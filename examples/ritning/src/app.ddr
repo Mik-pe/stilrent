@@ -6,12 +6,14 @@
 
 import stilrent.core.color as color
 import stilrent.core.geom as geom
+import stilrent.core.id as id
 import stilrent.core.input as input
 import stilrent.edit.editor as ed
 import stilrent.edit.syntax as syn
 import stilrent.extra.markdown as md
 import stilrent.kit.controls as ctrl
 import stilrent.kit.data as kdata
+import stilrent.kit.inputs as kin
 import stilrent.kit.overlays as ov
 import stilrent.runtime.node as ui
 import stilrent.style.style as st
@@ -28,6 +30,7 @@ pub const ID_BTN_THEME: u64 = 1005
 pub const ID_BTN_PALETTE: u64 = 1006
 pub const ID_BTN_SEARCH_FOCUS: u64 = 1007
 pub const ID_BTN_SEARCH_CLEAR: u64 = 1008
+pub const ID_BTN_SEARCH_CASE: u64 = 1009
 
 pub const ID_GRAPH_CANVAS: u64 = 1100
 pub const ID_GRAPH_FIT: u64 = 1101
@@ -238,11 +241,17 @@ pub struct RitningApp {
     viewport_h: f32,
     graph_rect: geom.Rect,
 
-    // Search & filter
-    search_focused: bool,
-    search_query: string,
+    // Search & filter (Stilrent v2 Pro Input Fields)
+    search_input: kin.TextInputState,
+    search_case_sensitive: bool,
     tag_filter: string,
     status_notice: string,
+
+    // Real ImageIO editorial hero photograph texture
+    hero_tex: id.TextureId,
+    hero_w: f32,
+    hero_h: f32,
+    hero_label: string,
 
     // Command palette & Quick Switcher
     palette_items: []ov.CommandItem,
@@ -277,10 +286,14 @@ impl RitningApp {
             viewport_w: viewport_w,
             viewport_h: viewport_h,
             graph_rect: geom.Rect::zero(),
-            search_focused: false,
-            search_query: "",
+            search_input: kin.TextInputState::new("", "Search notes…"),
+            search_case_sensitive: false,
             tag_filter: "",
             status_notice: "Warm Nordic Paper · Graph settled",
+            hero_tex: id.TextureId::invalid(),
+            hero_w: 0.0,
+            hero_h: 0.0,
+            hero_label: "",
             palette_items: [],
             palette: ov.CommandPaletteState::new(),
         }
@@ -292,6 +305,13 @@ impl RitningApp {
 
     pub fn current_theme(&self) -> theme.Theme {
         ritning_theme(self.dark_mode)
+    }
+
+    pub fn set_hero_image(&mut self, tex: id.TextureId, w: i32, h: i32, label: string) {
+        self.hero_tex = tex
+        self.hero_w = f32(w)
+        self.hero_h = f32(h)
+        self.hero_label = label.clone()
     }
 
     fn rebuild_palette_items(&mut self) {
@@ -416,7 +436,7 @@ impl RitningApp {
         } else if cmd_id == 7 {
             self.graph.zoom_to_fit(self.graph_rect.size())
         } else if cmd_id == 8 {
-            self.search_focused = true
+            self.search_input.focused = true
         } else if cmd_id >= 100 {
             self.open_note(i32(cmd_id - 100))
         }
@@ -484,6 +504,9 @@ impl RitningApp {
                     self.graph.camera.pan(delta.x, delta.y)
                 }
             }
+            .FocusChanged(_) => {
+                _ := self.search_input.handle_event(ev, ID_BTN_SEARCH_FOCUS)
+            }
             .Key(code, vk, mods) => {
                 self.handle_key(code, vk, mods)
             }
@@ -491,8 +514,8 @@ impl RitningApp {
                 if self.palette.open {
                     nq := self.palette.query.clone() + s.clone()
                     self.palette.set_query(nq, &self.palette_items)
-                } else if self.search_focused {
-                    self.search_query = self.search_query.clone() + s.clone()
+                } else if self.search_input.focused {
+                    _ := self.search_input.handle_event(ev, ID_BTN_SEARCH_FOCUS)
                 } else {
                     ie := input.InputEvent.TextInput(s.clone())
                     _ := self.editor.handle_event(&ie, 0)
@@ -534,9 +557,10 @@ impl RitningApp {
             self.status_notice = if self.dark_mode { "Theme: Dark Forest Obsidian" } else { "Theme: Warm Nordic Paper" }
             return
         }
-        if cid == ID_BTN_SEARCH_FOCUS { self.search_focused = true; return }
-        if cid == ID_BTN_SEARCH_CLEAR { self.search_query = ""; self.search_focused = false; return }
-        if cid == ID_EDITOR_FOCUS { self.search_focused = false; return }
+        if cid == ID_BTN_SEARCH_FOCUS { self.search_input.focused = true; return }
+        if cid == ID_BTN_SEARCH_CLEAR { self.search_input.clear(); self.search_input.focused = false; return }
+        if cid == ID_BTN_SEARCH_CASE { self.search_case_sensitive = !self.search_case_sensitive; return }
+        if cid == ID_EDITOR_FOCUS { self.search_input.focused = false; return }
 
         if cid == ID_GRAPH_FIT { self.graph.zoom_to_fit(self.graph_rect.size()); return }
         if cid == ID_GRAPH_ZOOM_IN {
@@ -626,18 +650,16 @@ impl RitningApp {
             return
         }
         if mods.cmd() && code == .Char(input.KEY_F) {
-            self.search_focused = true
+            self.search_input.focused = true
             return
         }
-        if self.search_focused {
+        if self.search_input.focused {
             match code {
-                .Escape => { self.search_focused = false }
-                .Backspace => {
-                    if self.search_query.len > 0 {
-                        self.search_query = self.search_query.as_str()[0..(self.search_query.len - 1)].to_string()
-                    }
+                .Escape => { self.search_input.focused = false }
+                _ => {
+                    kev := ui.UiEvent.Key(code, vk, mods)
+                    _ := self.search_input.handle_event(&kev, ID_BTN_SEARCH_FOCUS)
                 }
-                _ => {}
             }
             return
         }
@@ -762,38 +784,27 @@ impl RitningApp {
             .border(1.0, th.border_default)
             .key("vault_sidebar")
 
-        // Search bar
-        search_border := if self.search_focused { th.accent } else { th.border_default }
-        search_label := if self.search_query.len > 0 {
-            self.search_query.clone()
-        } else {
-            "Search notes & #tags… ⌘F"
-        }
-        search_fg := if self.search_query.len > 0 { th.text_primary } else { th.text_muted }
-        mut search_bar := ui.row()
-            .w_pct(100.0)
-            .h(30.0)
-            .px_py(9.0, 4.0)
-            .gap(6.0)
-            .items(.Center)
-            .rounded(6.0)
-            .bg(th.bg_elevated)
-            .border(1.0, search_border)
-            .cursor(.Text)
-            .on_click(ID_BTN_SEARCH_FOCUS)
-            .child(ui.text(search_label).font_size(11.5).text_color(search_fg).ellipsis().flex_1())
-        if self.search_query.len > 0 {
-            search_bar.push_child(
-                ui.div()
-                    .px_py(4.0, 1.0)
-                    .rounded(4.0)
-                    .bg(th.bg_hover)
-                    .cursor(.Pointer)
-                    .on_click(ID_BTN_SEARCH_CLEAR)
-                    .child(ui.text("×").font_size(11.0).text_color(th.text_secondary).no_wrap())
-            )
-        }
-        col.push_child(ui.div().w_pct(100.0).p(8.0).child(move search_bar))
+        // Recessed Stilrent v2 Pro Search Bar (vector magnifying glass, match badge, clear ×, ⌘F, Focus Halo)
+        has_q := self.search_input.value.len > 0
+        hits_count := if has_q { self.vault.search(self.search_input.value.as_str()).len } else { 0 }
+        match_badge := if has_q { hits_count.to_string() } else { "" }
+        shortcut_hint := if has_q { "" } else { "⌘F" }
+        col.push_child(
+            ui.div()
+                .w_pct(100.0)
+                .px_py(6.0, 6.0)
+                .child(kin.search_bar_pro(
+                    th,
+                    &self.search_input,
+                    ID_BTN_SEARCH_FOCUS,
+                    ID_BTN_SEARCH_CLEAR,
+                    match_badge,
+                    self.search_case_sensitive,
+                    0,
+                    shortcut_hint,
+                    SIDEBAR_W - 18.0,
+                ))
+        )
 
         // Tag filter cloud (compact wrap row)
         mut tag_wrap := ui.row().w_pct(100.0).px_py(8.0, 2.0).gap(4.0).wrap()
@@ -827,7 +838,7 @@ impl RitningApp {
         col.push_child(move tag_wrap)
 
         // Section heading
-        hdr_text := if self.search_query.len > 0 { "SEARCH RESULTS" } else { "VAULT NOTES" }
+        hdr_text := if has_q { "SEARCH RESULTS" } else { "VAULT NOTES" }
         col.push_child(
             ui.row()
                 .w_pct(100.0)
@@ -835,14 +846,14 @@ impl RitningApp {
                 .items(.Center)
                 .child(ui.text(hdr_text).font_size(10.0).bold().text_color(th.text_muted).no_wrap())
                 .child(ui.spacer())
-                .child(ui.text(self.vault.notes.len.to_string()).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                .child(ui.text(if has_q { hits_count.to_string() } else { self.vault.notes.len.to_string() }).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
         )
 
         // Scrollable Note List OR Search Results
         mut list := ui.scroll_y(ID_SIDEBAR_SCROLL).flex_1().w_pct(100.0).px_py(6.0, 2.0).gap(2.0)
 
-        if self.search_query.len > 0 {
-            hits := self.vault.search(self.search_query.as_str())
+        if has_q {
+            hits := self.vault.search(self.search_input.value.as_str())
             if hits.len == 0 {
                 list.push_child(
                     ui.div().p(10.0).child(ui.text("No matching notes.").font_size(11.5).text_color(th.text_muted))
@@ -1040,6 +1051,11 @@ impl RitningApp {
                     if b == 1 && nt.tags.len > 0 && spans.len == 1 && spans[0].text.len > 0 && spans[0].text[0] == u8(35) {
                         continue
                     }
+                    // Render Markdown image blocks `![caption](path)` as Cover-cropped editorial hero cards!
+                    if spans.len == 2 && spans[0].text == "!" && spans[1].kind == .Link {
+                        sheet.push_child(self.render_editorial_image(th, &spans[1].text, &spans[1].target).shrink(0.0))
+                        continue
+                    }
                     sheet.push_child(self.render_inline_flow(th, spans, 12.2, th.text_primary, content_w).shrink(0.0))
                 }
                 .Callout(kind, title, spans) => {
@@ -1095,6 +1111,59 @@ impl RitningApp {
             .key("editorial_preview_pane")
             .child(move hdr)
             .child(move sheet)
+    }
+
+    fn render_editorial_image(&self, th: &theme.Theme, caption: &string, _src_path: &string) -> ui.Node {
+        tc := terracotta(self.dark_mode)
+        mut card := ui.col()
+            .w_pct(100.0)
+            .rounded(9.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_default)
+            .clip_rounded(9.0)
+
+        if self.hero_tex.is_valid() {
+            card.push_child(
+                ui.image_cover(self.hero_tex, self.hero_w, self.hero_h)
+                    .w_pct(100.0)
+                    .h(142.0)
+            )
+        } else {
+            card.push_child(
+                ui.div()
+                    .w_pct(100.0)
+                    .h(80.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .bg(th.bg_surface)
+                    .child(ui.text("Image preview unavailable").font_size(11.0).text_color(th.text_muted))
+            )
+        }
+
+        res_lbl := if self.hero_w > 0.0 {
+            i32(self.hero_w).to_string() + "×" + i32(self.hero_h).to_string()
+        } else {
+            "IMG"
+        }
+        card.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(10.0, 6.0)
+                .gap(7.0)
+                .items(.Center)
+                .bg(th.bg_surface)
+                .border(1.0, th.border_subtle)
+                .child(
+                    ui.div()
+                        .px_py(5.0, 1.0)
+                        .rounded(4.0)
+                        .bg(tc.with_alpha(0.15))
+                        .child(ui.text("FIG. 01").font_size(8.8).mono().bold().text_color(tc).no_wrap())
+                )
+                .child(ui.text(caption.clone()).font_size(10.5).text_color(th.text_secondary).ellipsis().flex_1())
+                .child(ui.text(res_lbl).font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+        )
+        card
     }
 
     fn render_heading(&self, th: &theme.Theme, lvl: i32, spans: &[]md.InlineSpan, tc: color.Color) -> ui.Node {

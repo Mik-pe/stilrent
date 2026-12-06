@@ -3,6 +3,7 @@
 
 import stilrent.core.color as color
 import stilrent.core.geom as geom
+import stilrent.core.id as id
 import stilrent.core.input as input
 import stilrent.core.undo as undo
 import stilrent.kit.inputs as kit_inputs
@@ -10,6 +11,23 @@ import stilrent.kit.overlays as overlays
 import stilrent.pro.world_canvas as wcanvas
 import stilrent.style.theme as theme
 import .model as model
+
+pub struct AvatarTex {
+    loaded: bool,
+    tex_id: id.TextureId,
+    src_w: f32,
+    src_h: f32,
+}
+
+impl AvatarTex {
+    pub fn empty() -> Self {
+        Self { loaded: false, tex_id: id.TextureId::invalid(), src_w: 0.0, src_h: 0.0 }
+    }
+
+    pub fn from_loaded(tex_id: id.TextureId, w: i32, h: i32) -> Self {
+        Self { loaded: true, tex_id: tex_id, src_w: f32(w), src_h: f32(h) }
+    }
+}
 
 pub struct PlanState {
     issues: []model.Issue,
@@ -21,11 +39,23 @@ pub struct PlanState {
     inspector_open: bool,
     active_issue_id: u64,
 
+    // Real ImageIO portrait avatars (`docs/assets/avatar_{astrid,erik,linnea}.jpg`)
+    avatar_astrid: AvatarTex,
+    avatar_erik: AvatarTex,
+    avatar_linnea: AvatarTex,
+
     // Filters & sorting
     priority_filter: i32, // -1 = All, 0..3 = Urgent..Low
     search_input: kit_inputs.TextInputState,
+    search_case_sensitive: bool,
     table_sort_col: i32,  // 0=Key, 1=Title, 2=Status, 3=Priority, 4=Assignee, 5=Points
     table_sort_asc: bool,
+
+    // Slide-Over Inspector v2 Pro Input States (synced live to `active_issue_id`)
+    insp_synced_id: u64,
+    insp_title_input: kit_inputs.TextInputState,
+    insp_points_input: kit_inputs.NumberInputState,
+    insp_notes_area: kit_inputs.TextAreaState,
 
     // Kanban drag-and-drop state
     dragging_card_id: u64,
@@ -49,7 +79,7 @@ pub struct PlanState {
     status_toast: string,
 }
 
-fn contains_ci(hay: &string, needle: &string) -> bool {
+fn contains_match(hay: &string, needle: &string, case_sensitive: bool) -> bool {
     if needle.len == 0 { return true }
     if needle.len > hay.len { return false }
     limit := hay.len - needle.len + 1
@@ -58,8 +88,10 @@ fn contains_ci(hay: &string, needle: &string) -> bool {
         for j in 0..needle.len {
             mut a := hay[i + j]
             mut b := needle[j]
-            if a >= b'A' && a <= b'Z' { a = a + u8(32) }
-            if b >= b'A' && b <= b'Z' { b = b + u8(32) }
+            if !case_sensitive {
+                if a >= b'A' && a <= b'Z' { a = a + u8(32) }
+                if b >= b'A' && b <= b'Z' { b = b + u8(32) }
+            }
             if a != b { ok = false; break }
         }
         if ok { return true }
@@ -88,7 +120,7 @@ impl PlanState {
         mut pal := overlays.CommandPaletteState::new()
         pal.filter(&pal_items)
 
-        Self {
+        mut state := Self {
             issues: move issues,
             undo: undo.UndoStack<model.PlanSnapshot>::new(128),
             view_mode: .Overview,
@@ -96,13 +128,21 @@ impl PlanState {
             theme_dark: false, // Swiss Editorial Daylight & Bauhaus High-Craft default!
             inspector_open: true,
             active_issue_id: u64(13), // STL-113: GPU compute 100k-particle HDR splat (Urgent, Critical Path!)
+            avatar_astrid: AvatarTex::empty(),
+            avatar_erik: AvatarTex::empty(),
+            avatar_linnea: AvatarTex::empty(),
             priority_filter: -1,
             search_input: kit_inputs.TextInputState::new("", "Filter issues..."),
+            search_case_sensitive: false,
             table_sort_col: 0,
             table_sort_asc: true,
+            insp_synced_id: 0,
+            insp_title_input: kit_inputs.TextInputState::new("", "Issue title..."),
+            insp_points_input: kit_inputs.NumberInputState::new(8.0, 1.0, 21.0, 1.0, 0, "pts"),
+            insp_notes_area: kit_inputs.TextAreaState::new("", "Technical notes & acceptance criteria...").with_max_chars(240),
             dragging_card_id: 0,
             drag_hover_col: -1,
-            gantt_viewport: geom.Rect::new(14.0, 520.0, 740.0, 310.0),
+            gantt_viewport: geom.Rect::new(14.0, 520.0, 700.0, 310.0),
             gantt_drag_id: 0,
             gantt_drag_mode: 0,
             gantt_drag_start_x: 0.0,
@@ -116,6 +156,75 @@ impl PlanState {
             palette_items: move pal_items,
             status_toast: "Sprint 24 · Stilrent v2.0 Launch · 24 Issues",
         }
+        state.sync_inspector_inputs()
+        state
+    }
+
+    pub fn set_avatar(&mut self, slot: i32, tex_id: id.TextureId, w: i32, h: i32) {
+        av := AvatarTex::from_loaded(tex_id, w, h)
+        if slot == 0 { self.avatar_astrid = av }
+        else if slot == 1 { self.avatar_erik = av }
+        else { self.avatar_linnea = av }
+    }
+
+    pub fn avatar_for_assignee(&self, assignee: &string) -> AvatarTex {
+        if assignee == "Astrid" { return self.avatar_astrid }
+        if assignee == "Mikael" || assignee == "Soren" { return self.avatar_erik }
+        self.avatar_linnea
+    }
+
+    pub fn sync_inspector_inputs(&mut self) {
+        idx := self.find_index(self.active_issue_id)
+        if idx < 0 { return }
+        self.insp_synced_id = self.active_issue_id
+        self.insp_title_input.set_value(self.issues[idx].title.clone())
+        self.insp_points_input.set_value(f64(self.issues[idx].points))
+        self.insp_notes_area.value = self.issues[idx].description.clone()
+        self.insp_notes_area.cursor = self.insp_notes_area.value.len
+        self.insp_notes_area.anchor = self.insp_notes_area.value.len
+    }
+
+    pub fn select_issue(&mut self, id: u64) {
+        self.active_issue_id = id
+        self.sync_inspector_inputs()
+    }
+
+    pub fn commit_inspector_title(&mut self) {
+        idx := self.find_index(self.active_issue_id)
+        if idx < 0 { return }
+        if self.issues[idx].title != self.insp_title_input.value {
+            self.issues[idx].title = self.insp_title_input.value.clone()
+            self.status_toast = f"Updated {self.issues[idx].key} title"
+        }
+    }
+
+    pub fn commit_inspector_notes(&mut self) {
+        idx := self.find_index(self.active_issue_id)
+        if idx < 0 { return }
+        if self.issues[idx].description != self.insp_notes_area.value {
+            self.issues[idx].description = self.insp_notes_area.value.clone()
+            self.status_toast = f"Updated {self.issues[idx].key} spec"
+        }
+    }
+
+    pub fn commit_inspector_points(&mut self) {
+        idx := self.find_index(self.active_issue_id)
+        if idx < 0 { return }
+        mut pts := i32(self.insp_points_input.value.round())
+        if pts < 1 { pts = 1 }
+        if pts > 21 { pts = 21 }
+        if self.issues[idx].points != pts {
+            self.push_undo()
+            self.issues[idx].points = pts
+            self.status_toast = f"{self.issues[idx].key} estimate -> {pts} pts"
+        }
+    }
+
+    pub fn any_input_focused(&self) -> bool {
+        self.search_input.focused ||
+            self.insp_title_input.focused ||
+            self.insp_points_input.focused ||
+            self.insp_notes_area.focused
     }
 
     // Bespoke Swiss Editorial Daylight & Bauhaus High-Craft Theme (+ Midnight Slate Dark option)
@@ -190,7 +299,8 @@ impl PlanState {
         }
         q := &self.search_input.value
         if q.len > 0 {
-            if !contains_ci(&iss.title, q) && !contains_ci(&iss.key, q) && !contains_ci(&iss.assignee, q) && !contains_ci(&iss.label, q) {
+            cs := self.search_case_sensitive
+            if !contains_match(&iss.title, q, cs) && !contains_match(&iss.key, q, cs) && !contains_match(&iss.assignee, q, cs) && !contains_match(&iss.label, q, cs) {
                 return false
             }
         }
@@ -229,6 +339,7 @@ impl PlanState {
             .Some(prev) => {
                 self.issues = move prev.issues
                 self.active_issue_id = prev.active_issue_id
+                self.sync_inspector_inputs()
                 self.status_toast = "Undo applied"
                 true
             },
@@ -242,6 +353,7 @@ impl PlanState {
             .Some(next) => {
                 self.issues = move next.issues
                 self.active_issue_id = next.active_issue_id
+                self.sync_inspector_inputs()
                 self.status_toast = "Redo applied"
                 true
             },
@@ -277,6 +389,9 @@ impl PlanState {
         if pts > 21 { pts = 21 }
         self.push_undo()
         self.issues[idx].points = pts
+        if self.active_issue_id == id {
+            self.insp_points_input.set_value(f64(pts))
+        }
     }
 
     pub fn cycle_issue_assignee(&mut self, id: u64) {
@@ -543,7 +658,11 @@ impl PlanState {
             self.palette.toggle(&self.palette_items)
             return
         }
-        if self.palette.open || self.search_input.focused { return }
+        if cmd && raw_vk == input.KEY_F {
+            self.search_input.focused = true
+            return
+        }
+        if self.palette.open || self.any_input_focused() { return }
         if cmd && raw_vk == input.KEY_Z {
             if shift { _ := self.redo_action() } else { _ := self.undo_action() }
             return

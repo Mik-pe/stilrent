@@ -11,7 +11,9 @@ import ..scene.types as stypes
 import ..style.style as st
 import .coretext as ct
 import .custom_shader as cs
+import .imageio as imageio
 import .renderer as renderer
+import std.math as math
 
 const PLASMA_FRAG_MSL: string = r#"""
 fragment float4 fragment_main(CustomVSOut in [[stage_in]], constant CustomShaderUniforms& u [[buffer(0)]]) {
@@ -279,4 +281,195 @@ pub fn run_showcase() {
     }
     assert(decoded.width == 1280 && decoded.height == 840)
     print(f"PASS: Metal headless showcase rendered {w_px}x{h_px} Retina PNG -> {out_png} ({encoded.len} bytes)")
+}
+
+fn cover_uv(src_w: i32, src_h: i32, dst_w: f32, dst_h: f32) -> [f32; 4] {
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0]
+    }
+    src_ar := f32(src_w) / f32(src_h)
+    dst_ar := dst_w / dst_h
+    if src_ar > dst_ar {
+        keep_u := dst_ar / src_ar
+        pad := (1.0 - keep_u) * 0.5
+        return [pad, 0.0, 1.0 - pad, 1.0]
+    }
+    keep_v := src_ar / dst_ar
+    pad := (1.0 - keep_v) * 0.5
+    [0.0, pad, 1.0, 1.0 - pad]
+}
+
+@test
+fn test_v2_gpu_primitives_and_imageio() {
+    mut r := match renderer.MetalRenderer::new() {
+        .Ok(rr) => rr,
+        .Err(e) => { print(f"MetalRenderer::new failed: {e}"); assert(false); return },
+    }
+    defer { r.dispose() }
+
+    // 1. Decode real high-res JPEGs via 100% pure-Dunder macOS ImageIO + verify O(1) path cache hit!
+    jpg_photo := "/Users/mikpe/dev/stilrent/docs/assets/nordic_fjord.jpg"
+    jpg_av1 := "/Users/mikpe/dev/stilrent/docs/assets/avatar_astrid.jpg"
+    jpg_av2 := "/Users/mikpe/dev/stilrent/docs/assets/avatar_erik.jpg"
+    jpg_av3 := "/Users/mikpe/dev/stilrent/docs/assets/avatar_linnea.jpg"
+    (tex_a, wa, ha) := match r.load_image_file(jpg_photo.clone()) {
+        .Ok(res) => res,
+        .Err(e) => { print(f"ImageIO JPEG decode failed: {e}"); assert(false); return },
+    }
+    assert(tex_a.is_valid())
+    assert(wa > 200 && ha > 100)
+
+    (tex_a2, wa2, ha2) := match r.load_image_file(jpg_photo) {
+        .Ok(res) => res,
+        .Err(e) => { print(f"cached load_image_file failed: {e}"); assert(false); return },
+    }
+    assert(tex_a2.raw == tex_a.raw && wa2 == wa && ha2 == ha)
+
+    (tex_av1, w1, h1) := match r.load_image_file(jpg_av1) {
+        .Ok(res) => res,
+        .Err(e) => { print(f"ImageIO avatar_astrid failed: {e}"); assert(false); return },
+    }
+    (tex_av2, w2, h2) := match r.load_image_file(jpg_av2) {
+        .Ok(res) => res,
+        .Err(e) => { print(f"ImageIO avatar_erik failed: {e}"); assert(false); return },
+    }
+    (tex_av3, w3, h3) := match r.load_image_file(jpg_av3) {
+        .Ok(res) => res,
+        .Err(e) => { print(f"ImageIO avatar_linnea failed: {e}"); assert(false); return },
+    }
+    assert(tex_av1.is_valid() && tex_av2.is_valid() && tex_av3.is_valid())
+
+    // Also decode a real PNG through ImageIO decode_bytes
+    mut mini_rgba: []u8 = []
+    for y in 0..32 {
+        for x in 0..32 {
+            mini_rgba.push(u8((x * 8) % 256))
+            mini_rgba.push(u8((y * 8) % 256))
+            mini_rgba.push(u8(220))
+            mini_rgba.push(u8(255))
+        }
+    }
+    png_bytes := match png.encode_rgba(32, 32, &mini_rgba) {
+        .Ok(b) => b,
+        .Err(e) => { print(f"png.encode_rgba failed: {e}"); assert(false); return },
+    }
+    dec_png := match imageio.decode_bytes(&png_bytes) {
+        .Ok(d) => d,
+        .Err(e) => { print(f"ImageIO PNG decode_bytes failed: {e}"); assert(false); return },
+    }
+    assert(dec_png.width == 32 && dec_png.height == 32 && dec_png.rgba.len == 32 * 32 * 4)
+    (tex_png, wp, hp) := match r.load_image_bytes(&png_bytes) {
+        .Ok(res) => res,
+        .Err(e) => { print(f"load_image_bytes failed: {e}"); assert(false); return },
+    }
+    assert(tex_png.is_valid() && wp == 32 && hp == 32)
+
+    // 2. Render 960x600 @ 2x Retina (1920x1200) v2 GPU & ImageIO showcase PNG!
+    mut sc := scene.GpuScene::new(960.0, 600.0, 2.0)
+    sc.push_rect(geom.Rect::new(0.0, 0.0, 960.0, 600.0), geom.CornerRadii::zero(), color.Color::hex(0x0c1018), 0.0, color.Color::transparent(), 1.0)
+
+    hdr := "Stilrent v2 GPU Primitives & Native ImageIO (JPEG / PNG / AreaSlice / Arc / DashedLine)"
+    _ := r.push_text(&mut sc, &hdr, 28.0, 18.0, ct.FONT_UI_BOLD, 17.5, color.Color::hex(0xf8fafc), 1.0)
+
+    // Card A (Top-Left): Native ImageIO JPEG Cover Card + Circular Masked Avatars w/ Border Rings
+    sc.push_rect(geom.Rect::new(28.0, 56.0, 444.0, 252.0), geom.CornerRadii::all(16.0), color.Color::hex(0x131926), 1.0, color.Color::hex(0x263147), 1.0)
+    lbl_a := "1. Native macOS ImageIO (JPEG/PNG) + Cover Crop + Border Rings"
+    _ := r.push_text(&mut sc, &lbl_a, 44.0, 70.0, ct.FONT_UI_BOLD, 12.5, color.Color::hex(0x93c5fd), 1.0)
+
+    photo_r := geom.Rect::new(44.0, 98.0, 290.0, 192.0)
+    sc.push_image_ex(photo_r, tex_a, cover_uv(wa, ha, photo_r.w, photo_r.h), geom.CornerRadii::all(14.0), 2.0, color.Color::hex(0x38bdf8), 1.0)
+
+    av1 := geom.Rect::new(358.0, 98.0, 56.0, 56.0)
+    av2 := geom.Rect::new(358.0, 166.0, 56.0, 56.0)
+    av3 := geom.Rect::new(358.0, 234.0, 56.0, 56.0)
+    sc.push_image_ex(av1, tex_av1, cover_uv(w1, h1, 56.0, 56.0), geom.CornerRadii::all(28.0), 2.5, color.Color::hex(0x38bdf8), 1.0)
+    sc.push_image_ex(av2, tex_av2, cover_uv(w2, h2, 56.0, 56.0), geom.CornerRadii::all(28.0), 2.5, color.Color::hex(0xf5a623), 1.0)
+    sc.push_image_ex(av3, tex_av3, cover_uv(w3, h3, 56.0, 56.0), geom.CornerRadii::all(28.0), 2.5, color.Color::hex(0x34d399), 1.0)
+    // Also render the decoded PNG badge cleanly in the corner
+    sc.push_image_ex(geom.Rect::new(430.0, 258.0, 28.0, 28.0), tex_png, [0.0, 0.0, 1.0, 1.0], geom.CornerRadii::all(6.0), 1.5, color.Color::white().with_alpha(0.75), 1.0)
+
+    // Card B (Top-Right): Smooth AreaSlice Gradient Chart + DashedLine Grid
+    sc.push_rect(geom.Rect::new(488.0, 56.0, 444.0, 252.0), geom.CornerRadii::all(16.0), color.Color::hex(0x131926), 1.0, color.Color::hex(0x263147), 1.0)
+    lbl_b := "2. Seamless GPU AreaSlice Vertical Gradient + DashedLine Grid"
+    _ := r.push_text(&mut sc, &lbl_b, 504.0, 70.0, ct.FONT_UI_BOLD, 12.5, color.Color::hex(0x34d399), 1.0)
+
+    gx0: f32 = 508.0
+    gx1: f32 = 912.0
+    gy0: f32 = 104.0
+    gy1: f32 = 286.0
+    for gi in 0..5 {
+        y := gy0 + f32(gi) * ((gy1 - gy0) / 4.0)
+        sc.push_dashed_line(geom.Vec2::new(gx0, y), geom.Vec2::new(gx1, y), 1.0, color.Color::rgba(0.58, 0.68, 0.84, 0.30), 5.0, 4.0)
+    }
+    for gj in 0..5 {
+        x := gx0 + f32(gj) * ((gx1 - gx0) / 4.0)
+        sc.push_dashed_line(geom.Vec2::new(x, gy0), geom.Vec2::new(x, gy1), 1.0, color.Color::rgba(0.58, 0.68, 0.84, 0.22), 4.0, 5.0)
+    }
+
+    steps := 28
+    mut prev_x := gx0
+    mut prev_y := gy1 - 36.0
+    for si in 1..=steps {
+        t := f32(si) / f32(steps)
+        x := gx0 + t * (gx1 - gx0)
+        wave := f32(math.sin(f64(t) * 6.8) * 34.0 + math.cos(f64(t) * 3.1) * 26.0)
+        y := gy0 + 82.0 - wave - t * 34.0
+        sc.push_area_slice(
+            prev_x, prev_y, x, y, gy1,
+            color.Color::hex(0x10b981).with_alpha(0.46),
+            color.Color::hex(0x10b981).with_alpha(0.02),
+        )
+        sc.push_line(geom.Vec2::new(prev_x, prev_y), geom.Vec2::new(x, y), 2.4, color.Color::hex(0x34d399), 1.0)
+        prev_x = x
+        prev_y = y
+    }
+    sc.push_circle(geom.Vec2::new(prev_x, prev_y), 6.5, color.Color::hex(0x34d399).with_alpha(0.35), 0.0, color.Color::transparent(), 1.0)
+    sc.push_circle(geom.Vec2::new(prev_x, prev_y), 3.6, color.Color::hex(0x34d399), 1.4, color.Color::white(), 1.0)
+
+    // Card C (Bottom): Single-Instance Analytic GPU Arc / Donut Rings + Angled Dashed Lines
+    sc.push_rect(geom.Rect::new(28.0, 324.0, 904.0, 248.0), geom.CornerRadii::all(16.0), color.Color::hex(0x131926), 1.0, color.Color::hex(0x263147), 1.0)
+    lbl_c := "3. Single-Instance Analytic GPU Arc / Donut Segments (Flat & Round Caps) + Angled Dashed Lines"
+    _ := r.push_text(&mut sc, &lbl_c, 44.0, 338.0, ct.FONT_UI_BOLD, 12.5, color.Color::hex(0xfbbf24), 1.0)
+
+    dc := geom.Vec2::new(172.0, 464.0)
+    tau := f32(math.PI * 2.0)
+    top := f32(-math.PI * 0.5)
+    sc.push_arc(dc, 68.0, 22.0, top, top + tau * 0.34, color.Color::hex(0x38bdf8), false)
+    sc.push_arc(dc, 68.0, 22.0, top + tau * 0.36, top + tau * 0.62, color.Color::hex(0x34d399), false)
+    sc.push_arc(dc, 68.0, 22.0, top + tau * 0.64, top + tau * 0.84, color.Color::hex(0xf5a623), false)
+    sc.push_arc(dc, 68.0, 22.0, top + tau * 0.86, top + tau * 0.98, color.Color::hex(0xc084fc), false)
+    kpi_v := "94.2%"
+    _ := r.push_text(&mut sc, &kpi_v, 146.0, 452.0, ct.FONT_UI_BOLD, 18.0, color.Color::white(), 1.0)
+
+    rc := geom.Vec2::new(454.0, 464.0)
+    sc.push_arc(rc, 72.0, 12.0, 0.0, tau, color.Color::rgba(1.0, 1.0, 1.0, 0.08), false)
+    sc.push_arc(rc, 54.0, 12.0, 0.0, tau, color.Color::rgba(1.0, 1.0, 1.0, 0.08), false)
+    sc.push_arc(rc, 36.0, 12.0, 0.0, tau, color.Color::rgba(1.0, 1.0, 1.0, 0.08), false)
+    sc.push_arc(rc, 72.0, 12.0, top, top + tau * 0.78, color.Color::hex(0xf43f5e), true)
+    sc.push_arc(rc, 54.0, 12.0, top, top + tau * 0.62, color.Color::hex(0x34d399), true)
+    sc.push_arc(rc, 36.0, 12.0, top, top + tau * 0.86, color.Color::hex(0x38bdf8), true)
+
+    sc.push_dashed_line(geom.Vec2::new(620.0, 396.0), geom.Vec2::new(900.0, 396.0), 2.0, color.Color::hex(0xf5a623), 10.0, 6.0)
+    sc.push_dashed_line(geom.Vec2::new(620.0, 434.0), geom.Vec2::new(900.0, 534.0), 2.5, color.Color::hex(0x38bdf8), 12.0, 7.0)
+    sc.push_dashed_line(geom.Vec2::new(620.0, 534.0), geom.Vec2::new(900.0, 434.0), 2.5, color.Color::hex(0xc084fc), 6.0, 5.0)
+
+    out_png := "/Users/mikpe/.gemini/antigravity/brain/48d519c2-8359-4b73-a4e3-fe1a149c7bae/scratch/stilrent_v2_gfx_showcase.png"
+    (pw, ph) := match r.render_to_png(&mut sc, color.Color::hex(0x090c12), out_png.clone()) {
+        .Ok(dims) => dims,
+        .Err(e) => { print(f"v2 render_to_png failed: {e}"); assert(false); return },
+    }
+    assert(pw == 1920 && ph == 1200)
+
+    mut rgba_out: []u8 = []
+    match r.render_headless_rgba(&mut sc, color.Color::hex(0x090c12), &mut rgba_out) {
+        .Ok(_) => {},
+        .Err(e) => { print(f"v2 readback failed: {e}"); assert(false); return },
+    }
+    p_photo := ((180 * 2) * pw + (180 * 2)) * 4
+    assert(i32(rgba_out[p_photo]) + i32(rgba_out[p_photo + 1]) + i32(rgba_out[p_photo + 2]) > 60)
+    p_area := ((230 * 2) * pw + (720 * 2)) * 4
+    assert(i32(rgba_out[p_area + 1]) > i32(rgba_out[p_area]))
+    p_arc := (((464 - 68) * 2) * pw + (178 * 2)) * 4
+    assert(i32(rgba_out[p_arc + 2]) > 140)
+    print(f"PASS: v2 GPU primitives & ImageIO showcase rendered {pw}x{ph} Retina PNG -> {out_png}")
 }

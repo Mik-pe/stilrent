@@ -1,8 +1,14 @@
 // Comprehensive unit & scale tests for `src/extra/**` (charts, formula, markdown, sqlite).
 
+capability filesystem
+
 import ..core.color as color
 import ..core.geom as geom
+import ..kit.data as kdata
+import ..runtime.headless as hd
+import ..runtime.node as ui
 import ..scene.scene as sc
+import ..style.theme as theme
 import .charts as charts
 import .formula as formula
 import .markdown as md
@@ -305,4 +311,247 @@ fn main() { }
     assert(plan[0].detail.len > 0)
 
     db.close()
+}
+
+// --- 5. Pro Data Visualization & Charting v2 Tests + 2x Retina Showcase PNG ---
+
+@test fn test_nice_scale_and_pro_charts_v2_math() {
+    // 1. Heckbert NiceScale & compact axis value formatting
+    assert(charts.format_axis_value(1_250_000.0, .Auto) == "1.3M")
+    assert(charts.format_axis_value(4000.0, .Currency) == "$4.0k")
+    assert(charts.format_axis_value(84.0, .Percent) == "84%")
+    assert(charts.format_axis_value(14.2, .Millis) == "14.2ms")
+    assert(charts.format_axis_value(0.5, .Decimal(2)) == "0.50")
+
+    ns := charts.nice_scale(13.0, 94.0, 5, .Currency)
+    assert(ns.nice_min <= 13.0 && ns.nice_max >= 94.0)
+    assert(ns.ticks.len >= 4 && ns.ticks.len <= 8)
+    assert(approx32(ns.ticks[0].norm_t, 0.0))
+    assert(approx32(ns.ticks[ns.ticks.len - 1].norm_t, 1.0))
+
+    // 2. PlotArea + Catmull-Rom overshoot clamping
+    area := charts.PlotArea::compute(geom.Rect::new(0.0, 0.0, 500.0, 260.0), 54.0, 16.0, 40.0, 28.0)
+    assert(approx32(area.plot.w, 430.0) && approx32(area.plot.h, 192.0))
+    (c1, c2) := charts.catmull_rom_controls(
+        geom.Vec2::new(0.0, 100.0),
+        geom.Vec2::new(100.0, 80.0),
+        geom.Vec2::new(200.0, 120.0),
+        geom.Vec2::new(300.0, 60.0),
+        0.85,
+        40.0,
+        232.0,
+    )
+    assert(c1.y >= 40.0 && c1.y <= 232.0 && c2.y >= 40.0 && c2.y <= 232.0)
+
+    // 3. Emit all Pro v2 chart engines + Candlestick Bollinger Band fill & price grid directly into GpuScene
+    mut scene := sc.GpuScene::new(1440.0, 900.0, 2.0)
+
+    mut lac := charts.LineAreaChart::new("ARR Growth", .Currency)
+    lac.hover_index = 4
+    lac.add_series(charts.LineSeries::new("ARR", [1200.0, 1650.0, 1980.0, 2420.0, 3100.0, 3840.0], color.Color::hex(0x38bdf8)))
+    lac.add_series(charts.LineSeries::new("Target", [1100.0, 1500.0, 1850.0, 2200.0, 2700.0, 3300.0], color.Color::hex(0x34d399)))
+    lscale := lac.compute_y_scale(5)
+    lac.emit_to_scene(&mut scene, &area, &lscale, color.Color::hex(0x334155), color.Color::hex(0x64748b), color.Color::hex(0x181b21))
+
+    mut bcp := charts.BarChartPro::new("Quarterly Bookings", .Currency)
+    bcp.categories = ["Q1", "Q2", "Q3", "Q4"]
+    bcp.add_series(charts.BarSeries::new("Actual", [420.0, 580.0, 710.0, 890.0], color.Color::hex(0x6366f1)))
+    bcp.add_series(charts.BarSeries::new("Forecast", [390.0, 520.0, 660.0, 810.0], color.Color::hex(0x10b981)))
+    bscale := bcp.compute_y_scale(5)
+    bcp.emit_to_scene(&mut scene, &area, &bscale, color.Color::hex(0x334155), color.Color::hex(0x64748b))
+
+    mut dc := charts.DonutChart::new("Revenue Mix", "$2.48M", "Annual ARR")
+    dc.add_slice(charts.DonutSlice::new("Enterprise", 1120.0, color.Color::hex(0x38bdf8)))
+    dc.add_slice(charts.DonutSlice::new("Pro Teams", 740.0, color.Color::hex(0x34d399)))
+    dc.add_slice(charts.DonutSlice::new("Cloud API", 410.0, color.Color::hex(0xa78bfa)))
+    dc.add_slice(charts.DonutSlice::new("Support", 210.0, color.Color::hex(0xf59e0b)))
+    assert(approx64(dc.total(), 2480.0))
+    dc.emit_to_scene(&mut scene, geom.Vec2::new(200.0, 200.0), 68.0, color.Color::hex(0x242933))
+
+    mut hp := charts.HistogramPro::new("API Latency", [2.0, 8.0, 24.0, 48.0, 62.0, 44.0, 28.0, 14.0, 6.0, 3.0], 0.0, 100.0, color.Color::hex(0x3b82f6))
+    hp.add_marker(charts.PercentileMarker::new("p50", 36.0, color.Color::hex(0x34d399)))
+    hp.add_marker(charts.PercentileMarker::new("p95", 74.0, color.Color::hex(0xf59e0b)))
+    hp.add_marker(charts.PercentileMarker::new("p99", 91.0, color.Color::hex(0xef4444)))
+    hscale := hp.compute_y_scale(4)
+    hp.emit_to_scene(&mut scene, &area, &hscale, color.Color::hex(0x334155), color.Color::hex(0x64748b))
+
+    // Candlestick Bollinger Band AreaSlice channel + NiceScale dashed price grid
+    mut bars: []charts.OhlcBar = []
+    mut px: f64 = 180.0
+    for i in 0..48 {
+        d := if (i % 4) == 0 { -2.1 } else { 1.4 }
+        o := px
+        c := px + d
+        bars.push(charts.OhlcBar::new(i64(i) * 60, o, (if o > c { o } else { c }) + 1.8, (if o < c { o } else { c }) - 1.6, c, 1500.0 + f64(i * 40)))
+        px = c
+    }
+    cs := charts.CandlestickSeries::from_bars(move bars)
+    bb := cs.compute_bollinger(12, 2.0)
+    crect := geom.Rect::new(0.0, 0.0, 420.0, 200.0)
+    pgrid := cs.emit_price_grid(&mut scene, crect, 0, 48, 0.82, color.Color::hex(0x2d3544), color.Color::hex(0x38bdf8), .Currency)
+    assert(pgrid.ticks.len >= 3)
+    cs.emit_band_fill(&mut scene, &bb.upper, &bb.lower, crect, 0, 48, 0.82, color.Color::hexa(0x38bdf828), color.Color::hexa(0x38bdf80a))
+    _ := cs.emit_to_scene(&mut scene, crect, 0, 48, charts.CandleStyle::default())
+
+    assert(scene.instance_count() > 220)
+}
+
+@test fn test_pro_charts_v2_retina_showcase_png() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(app) => app,
+        .Err(_) => { assert(false); return }
+    }
+    defer { h.dispose() }
+
+    th := theme.Theme::dark()
+    h.set_clear_color(th.bg_base)
+
+    // 1. Multi-Series Smooth Spline + Gradient Area Chart + Active Crosshair Tooltip
+    mut lac := charts.LineAreaChart::new("Recurring Revenue & Net Cashflow", .Currency)
+    lac.subtitle = "Smooth Catmull-Rom Spline + GPU AreaSlice Gradient · Hover Q3 Sep"
+    lac.x_labels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    lac.hover_index = 8
+    lac.add_series(charts.LineSeries::new("ARR", [1420.0, 1680.0, 1890.0, 2150.0, 2410.0, 2680.0, 2940.0, 3260.0, 3690.0, 3910.0, 4280.0, 4640.0], color.Color::hex(0x38bdf8)))
+    lac.add_series(charts.LineSeries::new("Net Cash", [980.0, 1120.0, 1290.0, 1460.0, 1690.0, 1820.0, 2080.0, 2340.0, 2620.0, 2850.0, 3120.0, 3410.0], color.Color::hex(0x34d399)))
+
+    // 2. Single-Instance GPU Arc Donut Chart
+    mut dc := charts.DonutChart::new("Portfolio Allocation", "$4.64M", "Total ARR")
+    dc.add_slice(charts.DonutSlice::new("Enterprise Cloud", 1950.0, color.Color::hex(0x38bdf8)))
+    dc.add_slice(charts.DonutSlice::new("Pro Workstations", 1340.0, color.Color::hex(0x34d399)))
+    dc.add_slice(charts.DonutSlice::new("Realtime API", 860.0, color.Color::hex(0xa78bfa)))
+    dc.add_slice(charts.DonutSlice::new("Advisory", 490.0, color.Color::hex(0xf59e0b)))
+
+    // 3. Grouped Multi-Series BarChartPro
+    mut bcp := charts.BarChartPro::new("Regional Bookings vs Quota", .Currency)
+    bcp.subtitle = "FY26 Quarterly Comparison ($k)"
+    bcp.categories = ["Nordics", "DACH", "UK", "US-East", "US-West", "APAC"]
+    bcp.add_series(charts.BarSeries::new("Closed", [840.0, 690.0, 760.0, 1180.0, 990.0, 620.0], color.Color::hex(0x60a5fa)))
+    bcp.add_series(charts.BarSeries::new("Quota", [720.0, 650.0, 700.0, 1050.0, 920.0, 580.0], color.Color::hex(0x34d399)))
+
+    // 4. HistogramPro with Dashed p50 / p95 / p99 Percentile Badges
+    mut hp := charts.HistogramPro::new(
+        "Metal Frame & API Latency",
+        [4.0, 12.0, 29.0, 54.0, 86.0, 112.0, 124.0, 98.0, 74.0, 52.0, 38.0, 26.0, 19.0, 14.0, 10.0, 7.0, 5.0, 3.0],
+        0.0,
+        100.0,
+        color.Color::hex(0x818cf8),
+    )
+    hp.subtitle = "24k samples · Dashed percentile markers"
+    hp.add_marker(charts.PercentileMarker::new("p50", 34.0, color.Color::hex(0x34d399)))
+    hp.add_marker(charts.PercentileMarker::new("p95", 72.0, color.Color::hex(0xf59e0b)))
+    hp.add_marker(charts.PercentileMarker::new("p99", 89.0, color.Color::hex(0xf43f5e)))
+
+    // 5. Sparkline Strip KPI Cards
+    s1_vals: []f32 = [14.0, 18.0, 16.0, 22.0, 28.0, 25.0, 34.0, 39.0, 44.0, 48.0]
+    s2_vals: []f32 = [82.0, 79.0, 85.0, 88.0, 86.0, 91.0, 94.0, 92.0, 96.0, 98.0]
+    s3_vals: []f32 = [42.0, 38.0, 35.0, 31.0, 28.0, 26.0, 22.0, 19.0, 18.0, 14.0]
+
+    // Direct GpuScene paint hook for Candlestick + Bollinger AreaSlice + Depth Chart
+    mut c_bars: []charts.OhlcBar = []
+    mut price: f64 = 242.0
+    for i in 0..42 {
+        step := if (i % 5) == 0 { -2.8 } else if (i % 3) == 0 { -0.9 } else { 1.9 }
+        o := price
+        c := price + step
+        c_bars.push(charts.OhlcBar::new(
+            i64(i) * 300,
+            o,
+            (if o > c { o } else { c }) + 2.4,
+            (if o < c { o } else { c }) - 2.1,
+            c,
+            1200.0 + f64((i * 173) % 900),
+        ))
+        price = c
+    }
+    candle_series := charts.CandlestickSeries::from_bars(move c_bars)
+    bb := candle_series.compute_bollinger(10, 1.8)
+    ema := candle_series.compute_ema(10)
+
+    mut bids: []charts.DepthLevel = []
+    mut asks: []charts.DepthLevel = []
+    for i in 0..16 {
+        fi := f64(i + 1)
+        bids.push(charts.DepthLevel { price: 274.0 - fi * 0.4, cum_size: fi * fi * 4.5 + fi * 12.0 })
+        asks.push(charts.DepthLevel { price: 274.4 + fi * 0.4, cum_size: fi * fi * 3.8 + fi * 15.0 })
+    }
+
+    root := ui.col()
+        .size_full()
+        .p(20.0)
+        .gap(16.0)
+        .bg(th.bg_base)
+        // Header strip
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .h(46.0)
+                .px_py(16.0, 8.0)
+                .gap(16.0)
+                .items(.Center)
+                .rounded(10.0)
+                .bg(th.bg_surface)
+                .border(1.0, th.border_default)
+                .child(ui.text("Stilrent Pro Charts v2").font_size(16.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.text("GPU AreaSlice · Catmull-Rom Splines · Dashed Gridlines · Single-Instance Arc Donuts · Bollinger Channels").font_size(11.5).text_color(th.text_muted).no_wrap())
+                .child(ui.spacer())
+                .child(kdata.sparkline(&th, &s1_vals, 110.0, 28.0, color.Color::hex(0x38bdf8), true))
+                .child(kdata.sparkline(&th, &s2_vals, 110.0, 28.0, color.Color::hex(0x34d399), true))
+                .child(kdata.sparkline(&th, &s3_vals, 110.0, 28.0, color.Color::hex(0xf59e0b), true))
+        )
+        // Top Row: LineAreaChart (wide) + DonutChart
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .gap(16.0)
+                .child(kdata.line_area_chart_node(&th, &lac, 896.0, 386.0))
+                .child(kdata.donut_chart_node(&th, &dc, 488.0, 386.0))
+        )
+        // Bottom Row: BarChartPro + HistogramPro + Candlestick/Bollinger + Depth Card
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .gap(16.0)
+                .child(kdata.bar_chart_pro_node(&th, &bcp, 462.0, 396.0))
+                .child(kdata.histogram_pro_node(&th, &hp, 462.0, 396.0))
+                .child(
+                    ui.col()
+                        .size(444.0, 396.0)
+                        .p(14.0)
+                        .gap(10.0)
+                        .rounded(th.radius_md)
+                        .bg(th.bg_surface)
+                        .border(1.0, th.border_default)
+                        .child(ui.text("Bollinger Channel + Order-Book Depth").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.canvas_hook(9001).w_pct(100.0).h(214.0))
+                        .child(ui.canvas_hook(9002).w_pct(100.0).flex_1())
+                )
+        )
+
+    mut hook := fn[&candle_series, &bb, &ema, &bids, &asks](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+        if pid == 9001 {
+            _ := candle_series.emit_price_grid(s, rect, 0, 42, 0.82, color.Color::hexa(0xffffff16), color.Color::hex(0x38bdf8), .Currency)
+            candle_series.emit_band_fill(s, &bb.upper, &bb.lower, rect, 0, 42, 0.82, color.Color::hexa(0x38bdf82c), color.Color::hexa(0x38bdf808))
+            candle_series.emit_overlay_line(s, &ema, rect, 0, 42, 0.82, 1.6, color.Color::hex(0xf59e0b))
+            _ := candle_series.emit_to_scene(s, rect, 0, 42, charts.CandleStyle::default())
+        } else if pid == 9002 {
+            charts.emit_depth_chart(s, bids, asks, rect, color.Color::hex(0x22c55e), color.Color::hex(0xef4444))
+        }
+    }
+
+    match h.render_frame_with_hook(&root, &mut hook) {
+        .Ok(_) => {}
+        .Err(_) => assert(false),
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {}
+        .Err(_) => assert(false),
+    }
+
+    out_path := "/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/stilrent_charts_v2_showcase.png"
+    match h.snapshot_png(out_path) {
+        .Ok((pw, ph)) => {
+            assert(pw == 2880 && ph == 1800)
+        }
+        .Err(_) => assert(false),
+    }
 }

@@ -3,8 +3,11 @@
 import stilrent.core.color as color
 import stilrent.core.geom as geom
 import stilrent.core.input as input
+import stilrent.extra.charts as charts
 import stilrent.extra.formula as formula
 import stilrent.kit.controls as ctrl
+import stilrent.kit.data as data
+import stilrent.kit.inputs as inputs
 import stilrent.kit.overlays as ov
 import stilrent.pro.virtual_grid as vgrid
 import stilrent.runtime.node as ui
@@ -44,9 +47,9 @@ pub const ID_PALETTE_DISMISS: u64 = 4001
 pub const ID_PALETTE_ITEM_BASE: u64 = 4100
 
 const TOOLBAR_H: f32 = 44.0
-const FORMULA_H: f32 = 36.0
+const FORMULA_H: f32 = 42.0
 const STATUS_H: f32 = 34.0
-const ANALYTICS_W: f32 = 320.0
+const ANALYTICS_W: f32 = 352.0
 
 fn col_letter(col: i32) -> string {
     mut letters: []u8 = []
@@ -102,6 +105,7 @@ pub struct KalkylbladApp {
     edit_draft: string,
     edit_col: i32,
     edit_row: i32,
+    formula_input: inputs.TextInputState,
 
     // Status message & last exported CSV
     status_notice: string,
@@ -157,6 +161,7 @@ impl KalkylbladApp {
             edit_draft: "",
             edit_col: 0,
             edit_row: 0,
+            formula_input: inputs.TextInputState::new("", "Enter value or formula (e.g. =SUM(B2:E2))"),
             status_notice: "Ready — 100,000 × 256 virtualized grid",
             last_csv: "",
             palette_items: build_palette_commands(),
@@ -203,6 +208,8 @@ impl KalkylbladApp {
             .Some(s) => s.clone(),
             .None => self.workbook.active().get_raw(ac.col, i32(ac.row)),
         }
+        self.formula_input.set_value(self.edit_draft.clone())
+        self.formula_input.focused = true
         _ := self.workbook.active_mut().grid.begin_inline_edit(ac.row, ac.col)
     }
 
@@ -212,6 +219,7 @@ impl KalkylbladApp {
         row := self.edit_row
         draft := self.edit_draft.clone()
         self.editing = false
+        self.formula_input.focused = false
         self.workbook.active_mut().grid.end_inline_edit()
         recalc := self.workbook.active_mut().set_cell_with_undo(col, row, draft)
         self.status_notice = "Updated " + formula.format_cell_ref(col, row) + " (recalc: " + recalc.to_string() + " cells)"
@@ -220,6 +228,7 @@ impl KalkylbladApp {
     pub fn cancel_edit(&mut self) {
         self.editing = false
         self.edit_draft = ""
+        self.formula_input.focused = false
         self.workbook.active_mut().grid.end_inline_edit()
         self.status_notice = "Edit cancelled"
     }
@@ -325,8 +334,8 @@ impl KalkylbladApp {
                     self.workbook.active_mut().grid.scroll_by(f64(-delta.x), f64(-delta.y))
                 }
             }
-            .Key(code, _vk, mods) => {
-                self.handle_key(code, mods)
+            .Key(code, raw_vk, mods) => {
+                self.handle_key(code, raw_vk, mods)
             }
             .Text(s) => {
                 self.handle_text(s)
@@ -381,7 +390,11 @@ impl KalkylbladApp {
             return
         }
         if cid == ID_FORMULA_BAR {
-            if !self.editing { self.begin_edit_active(.None) }
+            if !self.editing {
+                self.begin_edit_active(.None)
+            } else {
+                _ := self.formula_input.handle_event(&ui.UiEvent.Click(cid, input.MouseButton.Left, clicks), ID_FORMULA_BAR)
+            }
             return
         }
         if cid == ID_FORMULA_COMMIT {
@@ -449,7 +462,7 @@ impl KalkylbladApp {
         }
     }
 
-    fn handle_key(&mut self, code: input.KeyCode, mods: input.Modifiers) {
+    fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
         if self.palette.open {
             match code {
                 .Escape => { self.palette.open = false }
@@ -488,20 +501,20 @@ impl KalkylbladApp {
         if self.editing {
             match code {
                 .Return => {
+                    self.edit_draft = self.formula_input.value.clone()
                     self.commit_edit()
                     _ := self.workbook.active_mut().grid.navigate(.Down, input.Modifiers::none())
                 }
                 .Tab => {
+                    self.edit_draft = self.formula_input.value.clone()
                     self.commit_edit()
                     _ := self.workbook.active_mut().grid.navigate(.Right, input.Modifiers::none())
                 }
                 .Escape => self.cancel_edit()
-                .Backspace => {
-                    if self.edit_draft.len > 0 {
-                        self.edit_draft = self.edit_draft.as_str()[0..(self.edit_draft.len - 1)].to_string()
-                    }
+                _ => {
+                    _ := self.formula_input.handle_event(&ui.UiEvent.Key(code, raw_vk, mods), ID_FORMULA_BAR)
+                    self.edit_draft = self.formula_input.value.clone()
                 }
-                _ => {}
             }
             return
         }
@@ -528,7 +541,8 @@ impl KalkylbladApp {
         if !self.editing {
             self.begin_edit_active(.Some(s.clone()))
         } else {
-            self.edit_draft = self.edit_draft.clone() + s.clone()
+            self.formula_input.insert_text(s.clone())
+            self.edit_draft = self.formula_input.value.clone()
         }
     }
 
@@ -633,34 +647,42 @@ impl KalkylbladApp {
             formula.format_cell_ref(a.col, i32(a.row)) + ":" + formula.format_cell_ref(b.col, i32(b.row))
         }
 
-        expr := if self.editing {
-            self.edit_draft.clone() + "|"
-        } else {
-            r := sheet.get_raw(ac.col, i32(ac.row))
-            if r.len > 0 { r } else { "(empty cell — type or double-click to edit)" }
-        }
-        is_formula := expr.len > 0 && expr.as_str().as_bytes()[0] == 61
+        raw_val := if self.editing { self.formula_input.value.clone() } else { sheet.get_raw(ac.col, i32(ac.row)) }
+        is_formula := raw_val.len > 0 && raw_val.as_str().as_bytes()[0] == 61
         eval_disp := sheet.get_display(ac.col, i32(ac.row))
         val_obj := sheet.get_value(ac.col, i32(ac.row))
-
         is_dark := self.theme_mode == .Dark
-        emerald := if is_dark { color.Color::hex(0x10b981) } else { color.Color::hex(0x0d7a5f) }
-        expr_color := if self.editing {
-            th.text_primary
-        } else if val_obj.is_error() {
-            th.danger
+
+        validation := if val_obj.is_error() {
+            inputs.InputValidation.Error
         } else if is_formula {
-            if is_dark { color.Color::hex(0x38bdf8) } else { emerald }
-        } else if sheet.get_raw(ac.col, i32(ac.row)).len == 0 {
-            th.text_muted
+            inputs.InputValidation.Success
         } else {
-            th.text_primary
+            inputs.InputValidation.Normal
+        }
+
+        mut fopts := inputs.InputOptions::default()
+            .with_icon(.Code)
+            .with_mono()
+            .with_height(28.0)
+            .with_validation(validation)
+
+        if !self.editing && eval_disp.len > 0 {
+            fopts = fopts.with_badge("= " + eval_disp)
+        }
+
+        formula_node := if self.editing {
+            inputs.text_input_pro(th, &self.formula_input, ID_FORMULA_BAR, 0.0, &fopts)
+        } else {
+            mut disp_state := inputs.TextInputState::new(raw_val, "Enter value or formula (e.g. =SUM(B2:E2))")
+            disp_state.focused = is_formula
+            inputs.text_input_pro(th, &disp_state, ID_FORMULA_BAR, 0.0, &fopts)
         }
 
         mut bar := ui.row()
             .w_pct(100.0)
             .h(FORMULA_H)
-            .px_py(12.0, 5.0)
+            .px_py(12.0, 4.0)
             .gap(8.0)
             .items(.Center)
             .bg(if is_dark { th.bg_elevated } else { color.Color::hex(0xffffff) })
@@ -670,58 +692,40 @@ impl KalkylbladApp {
             .child(
                 ui.div()
                     .w(88.0)
-                    .h(24.0)
-                    .px_py(8.0, 3.0)
+                    .h(28.0)
+                    .px_py(8.0, 4.0)
                     .items(.Center)
                     .justify(.Center)
-                    .rounded(5.0)
+                    .rounded(6.0)
+                    .squircle(4.0)
                     .bg(if is_dark { th.bg_base } else { th.bg_elevated })
                     .border(1.0, th.border_default)
                     .child(ui.text(ref_label).font_size(12.0).bold().mono().text_color(th.accent).no_wrap())
             )
-            // fx pill
+            // fx badge
             .child(
                 ui.div()
-                    .px_py(7.0, 3.0)
-                    .rounded(5.0)
+                    .h(28.0)
+                    .px_py(8.0, 4.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .rounded(6.0)
+                    .squircle(4.0)
                     .bg(if is_formula { th.accent.with_alpha(0.14) } else { th.bg_elevated })
                     .border(1.0, if is_formula { th.accent.with_alpha(0.4) } else { th.border_subtle })
                     .child(ui.text("fx").font_size(12.0).bold().mono().text_color(if is_formula { th.accent } else { th.text_muted }).no_wrap())
             )
-            // Expression box
+            // Stilrent v2 recessed formula input with InputIcon::Code, Focus Halo & evaluated value badge
             .child(
-                ui.row()
+                ui.div()
                     .flex_1()
-                    .h(24.0)
-                    .px_py(10.0, 3.0)
-                    .items(.Center)
-                    .rounded(5.0)
-                    .bg(if is_dark { th.bg_base } else { color.Color::hex(0xfafaf7) })
-                    .border(1.0, if self.editing { th.border_focus } else { th.border_default })
-                    .cursor(.IBeam)
-                    .on_click(ID_FORMULA_BAR)
-                    .child(ui.text(expr).font_size(12.5).mono().text_color(expr_color).ellipsis().flex_1())
+                    .min_w(160.0)
+                    .child(move formula_node)
             )
 
         if self.editing {
             bar.push_child(ctrl.button_sized(th, "Apply", .Primary, .Sm, ID_FORMULA_COMMIT))
             bar.push_child(ctrl.button_sized(th, "Cancel", .Ghost, .Sm, ID_FORMULA_CANCEL))
-        } else if eval_disp.len > 0 {
-            bar.push_child(
-                ui.div()
-                    .px_py(9.0, 3.0)
-                    .rounded(5.0)
-                    .bg(if val_obj.is_error() { th.danger.with_alpha(0.2) } else { emerald.with_alpha(0.12) })
-                    .border(1.0, if val_obj.is_error() { th.danger.with_alpha(0.5) } else { emerald.with_alpha(0.36) })
-                    .child(
-                        ui.text("= " + eval_disp)
-                            .font_size(11.5)
-                            .bold()
-                            .mono()
-                            .text_color(if val_obj.is_error() { th.danger } else { emerald })
-                            .no_wrap()
-                    )
-            )
         }
         bar
     }
@@ -1050,23 +1054,86 @@ impl KalkylbladApp {
     fn view_analytics_panel(&self, th: &theme.Theme) -> ui.Node {
         is_dark := self.theme_mode == .Dark
         emerald := if is_dark { color.Color::hex(0x10b981) } else { color.Color::hex(0x0d7a5f) }
-        slate_bar := if is_dark { color.Color::hex(0x64748b) } else { color.Color::hex(0x6b7a8f) }
+        slate_bar := if is_dark { color.Color::hex(0x64748b) } else { color.Color::hex(0x5b7083) }
+        amber_slice := if is_dark { color.Color::hex(0xf59e0b) } else { color.Color::hex(0xd9822b) }
         card_bg := if is_dark { th.bg_elevated } else { color.Color::hex(0xffffff) }
         card_shadow := st.DropShadow::new(0.0, 2.0, 8.0, 0.0, th.shadow_color)
 
+        // Elevated crisp white chart cards floating on the warm Nordic Ivory linen sidebar
+        mut chart_th := self.current_theme()
+        if is_dark {
+            chart_th.bg_surface = th.bg_elevated
+            chart_th.bg_elevated = th.bg_base.lighten(0.08)
+        } else {
+            chart_th.bg_surface = color.Color::hex(0xffffff)
+            chart_th.bg_elevated = color.Color::hex(0xf4f3ee)
+        }
+
         pnl := &self.workbook.sheets[0]
-        fy_rev := pnl.numeric_value(5, 4)    // F5 Total Revenue
-        fy_gp := pnl.numeric_value(5, 6)     // F7 Gross Profit
+        fy_rev := pnl.numeric_value(5, 4)    // F5 Total Revenue ($k)
         fy_gm := pnl.numeric_value(5, 7)     // F8 Gross Margin %
-        fy_ebitda := pnl.numeric_value(5, 12) // F13 EBITDA
+        fy_ebitda := pnl.numeric_value(5, 12) // F13 EBITDA ($k)
 
-        // Quarterly revenue & gross profit bars + EBITDA margin trend
-        q_rev: [f64; 4] = [pnl.numeric_value(1, 4), pnl.numeric_value(2, 4), pnl.numeric_value(3, 4), pnl.numeric_value(4, 4)]
-        q_gp: [f64; 4] = [pnl.numeric_value(1, 6), pnl.numeric_value(2, 6), pnl.numeric_value(3, 6), pnl.numeric_value(4, 6)]
-        q_ebm: [f64; 4] = [pnl.numeric_value(1, 13), pnl.numeric_value(2, 13), pnl.numeric_value(3, 13), pnl.numeric_value(4, 13)]
+        // Live FY26 revenue segment mix (Enterprise ARR, Self-Serve Pro, GPU Compute)
+        seg_ent := pnl.numeric_value(5, 1)
+        seg_pro := pnl.numeric_value(5, 2)
+        seg_gpu := pnl.numeric_value(5, 3)
 
-        bar_ops := build_quarterly_bar_chart_ops(th, &q_rev, &q_gp, 286.0, 146.0, emerald, slate_bar)
-        spark_ops := build_margin_sparkline_ops(th, &q_ebm, 286.0, 94.0, emerald, card_bg)
+        // 1. Stilrent v2 BarChartPro: Quarterly Revenue vs Gross Profit (scaled to USD for $k/$M ticks)
+        mut bar_chart := charts.BarChartPro::new("Revenue vs Gross Profit", .Currency)
+        bar_chart.categories = ["Q1", "Q2", "Q3", "Q4"]
+        bar_chart.show_values = true
+        bar_chart.bar_radius = 4.5
+        bar_chart.add_series(charts.BarSeries::new(
+            "Rev",
+            [
+                pnl.numeric_value(1, 4) * 1000.0,
+                pnl.numeric_value(2, 4) * 1000.0,
+                pnl.numeric_value(3, 4) * 1000.0,
+                pnl.numeric_value(4, 4) * 1000.0,
+            ],
+            emerald,
+        ))
+        bar_chart.add_series(charts.BarSeries::new(
+            "GP",
+            [
+                pnl.numeric_value(1, 6) * 1000.0,
+                pnl.numeric_value(2, 6) * 1000.0,
+                pnl.numeric_value(3, 6) * 1000.0,
+                pnl.numeric_value(4, 6) * 1000.0,
+            ],
+            slate_bar,
+        ))
+
+        // 2. Stilrent v2 LineAreaChart: EBITDA Margin smooth Catmull-Rom spline + GPU AreaSlice + Q3 Crosshair Tooltip
+        mut margin_chart := charts.LineAreaChart::new("EBITDA Margin", .Percent)
+        margin_chart.subtitle = "Quarterly operating leverage (B14:E14)"
+        margin_chart.x_labels = ["Q1", "Q2", "Q3", "Q4"]
+        margin_chart.smooth = true
+        margin_chart.show_grid = true
+        margin_chart.hover_index = 2
+        margin_chart.add_series(charts.LineSeries::new(
+            "EBITDA %",
+            [
+                pnl.numeric_value(1, 13) * 100.0,
+                pnl.numeric_value(2, 13) * 100.0,
+                pnl.numeric_value(3, 13) * 100.0,
+                pnl.numeric_value(4, 13) * 100.0,
+            ],
+            emerald,
+        ))
+
+        // 3. Stilrent v2 DonutChart: Revenue Segment Mix with single-instance GPU Arc rings & center ARR KPI
+        arr_center := "$" + wb.format_fixed(fy_rev / 1000.0, 2, false) + "M"
+        mut mix_donut := charts.DonutChart::new("Revenue Mix (FY26)", arr_center, "FY26 ARR")
+        mix_donut.thickness = 11.5
+        mix_donut.gap_rad = 0.055
+        mix_donut.round_caps = true
+        mix_donut.add_slice(charts.DonutSlice::new("Enterprise", seg_ent, emerald))
+        mix_donut.add_slice(charts.DonutSlice::new("Self-Serve", seg_pro, slate_bar))
+        mix_donut.add_slice(charts.DonutSlice::new("GPU Compute", seg_gpu, amber_slice))
+
+        chart_w := ANALYTICS_W - 20.0
 
         active := self.workbook.active()
         ac := active.grid.active_cell
@@ -1085,8 +1152,8 @@ impl KalkylbladApp {
         ui.col()
             .w(ANALYTICS_W)
             .h_pct(100.0)
-            .p(12.0)
-            .gap(10.0)
+            .p(10.0)
+            .gap(6.0)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
             .key("analytics_panel")
@@ -1095,99 +1162,60 @@ impl KalkylbladApp {
                 ui.row()
                     .w_pct(100.0)
                     .items(.Center)
-                    .child(ui.text("Live Model Analytics").font_size(13.5).bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text("Live Model Analytics").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
                     .child(ui.spacer())
                     .child(ctrl.badge(th, "DAG Live", .Success))
             )
-            // KPI Row (2 floating white cards side-by-side)
+            // Compact KPI Row (2 floating white cards side-by-side)
             .child(
                 ui.row()
                     .w_pct(100.0)
                     .gap(8.0)
                     .child(kpi_card(th, "FY Revenue", "$" + wb.format_fixed(fy_rev, 0, true) + "k", "+24.5% Q4", if is_dark { color.Color::hex(0x38bdf8) } else { th.text_primary }, emerald, card_bg, card_shadow))
-                    .child(kpi_card(th, "Gross Margin", wb.format_fixed(fy_gm * 100.0, 1, false) + "%", "$" + wb.format_fixed(fy_gp, 0, true) + "k GP", if is_dark { emerald } else { th.text_primary }, emerald, card_bg, card_shadow))
+                    .child(kpi_card(th, "FY EBITDA", "$" + wb.format_fixed(fy_ebitda, 0, true) + "k", wb.format_fixed(fy_gm * 100.0, 1, false) + "% GM · Rule 40+", emerald, th.text_secondary, card_bg, card_shadow))
             )
-            // EBITDA Highlight Card
+            // v2 BarChartPro: Quarterly Revenue vs Gross Profit
             .child(
-                ui.row()
-                    .w_pct(100.0)
-                    .px_py(12.0, 9.0)
-                    .items(.Center)
-                    .rounded(8.0)
-                    .squircle(4.0)
-                    .bg(card_bg)
-                    .border(1.0, th.border_default)
+                ui.div()
+                    .rounded(chart_th.radius_md)
                     .shadow(card_shadow)
-                    .child(
-                        ui.col().gap(2.0)
-                            .child(ui.text("FY 2026 EBITDA").font_size(11.0).text_color(th.text_muted).no_wrap())
-                            .child(ui.text("$" + wb.format_fixed(fy_ebitda, 1, true) + "k").font_size(18.0).bold().mono().text_color(emerald).no_wrap())
-                    )
-                    .child(ui.spacer())
-                    .child(ctrl.badge(th, "Rule of 40+", .Accent))
+                    .child(data.bar_chart_pro_node(&chart_th, &bar_chart, chart_w, 210.0))
             )
-            // Quarterly Revenue vs GP Bar Chart
+            // v2 LineAreaChart: EBITDA Margin Trajectory with smooth spline + GPU AreaSlice + Crosshair Tooltip
             .child(
-                ui.col()
-                    .w_pct(100.0)
-                    .p(10.0)
-                    .gap(6.0)
-                    .rounded(8.0)
-                    .squircle(4.0)
-                    .bg(card_bg)
-                    .border(1.0, th.border_default)
+                ui.div()
+                    .rounded(chart_th.radius_md)
                     .shadow(card_shadow)
-                    .child(
-                        ui.row().w_pct(100.0).items(.Center).gap(8.0)
-                            .child(ui.text("Revenue vs Gross Profit").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
-                            .child(ui.spacer())
-                            .child(ui.div().size(7.0, 7.0).rounded(2.0).bg(emerald))
-                            .child(ui.text("Rev").font_size(10.0).text_color(th.text_muted).no_wrap())
-                            .child(ui.div().size(7.0, 7.0).rounded(2.0).bg(slate_bar))
-                            .child(ui.text("GP").font_size(10.0).text_color(th.text_muted).no_wrap())
-                    )
-                    .child(ui.canvas(move bar_ops).w(286.0).h(146.0))
+                    .child(data.line_area_chart_node(&chart_th, &margin_chart, chart_w, 164.0))
             )
-            // EBITDA Margin Sparkline
+            // v2 DonutChart: Revenue Segment Mix with GPU Arc rings + center ARR KPI
+            .child(
+                ui.div()
+                    .rounded(chart_th.radius_md)
+                    .shadow(card_shadow)
+                    .child(data.donut_chart_node(&chart_th, &mix_donut, chart_w, 164.0))
+            )
+            // Compact Active Cell Inspector
             .child(
                 ui.col()
                     .w_pct(100.0)
-                    .p(10.0)
-                    .gap(6.0)
+                    .px_py(10.0, 7.0)
+                    .gap(3.0)
                     .rounded(8.0)
                     .squircle(4.0)
                     .bg(card_bg)
                     .border(1.0, th.border_default)
                     .shadow(card_shadow)
                     .child(
-                        ui.row().w_pct(100.0).items(.Center)
-                            .child(ui.text("EBITDA Margin Trajectory").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
-                            .child(ui.spacer())
-                            .child(ui.text("B14:E14").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
-                    )
-                    .child(ui.canvas(move spark_ops).w(286.0).h(94.0))
-            )
-            // Active Cell Inspector
-            .child(
-                ui.col()
-                    .w_pct(100.0)
-                    .p(10.0)
-                    .gap(5.0)
-                    .rounded(8.0)
-                    .squircle(4.0)
-                    .bg(card_bg)
-                    .border(1.0, th.border_default)
-                    .shadow(card_shadow)
-                    .child(
-                        ui.row().w_pct(100.0).items(.Center)
+                        ui.row().w_pct(100.0).items(.Center).gap(6.0)
                             .child(ui.text("Cell Inspector").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
                             .child(ui.spacer())
+                            .child(ui.text(active.last_recalc_count.to_string() + " recalc").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
                             .child(ctrl.badge(th, ac_ref, .Accent))
                     )
                     .child(inspector_kv(th, "Value", if ac_disp.len > 0 { ac_disp } else { "—" }))
                     .child(inspector_kv(th, "Expr", if ac_raw.len > 0 { ac_raw } else { "—" }))
                     .child(inspector_kv(th, "Format", fmt_name))
-                    .child(inspector_kv(th, "Last Recalc", active.last_recalc_count.to_string() + " cells"))
             )
     }
 
@@ -1263,16 +1291,16 @@ fn kpi_card(
 ) -> ui.Node {
     ui.col()
         .flex_1()
-        .p(10.0)
-        .gap(3.0)
+        .px_py(10.0, 8.0)
+        .gap(2.0)
         .rounded(8.0)
         .squircle(4.0)
         .bg(card_bg)
         .border(1.0, th.border_default)
         .shadow(card_shadow)
-        .child(ui.text(label).font_size(10.5).text_color(th.text_muted).no_wrap())
-        .child(ui.text(value).font_size(16.0).bold().mono().text_color(val_color).no_wrap())
-        .child(ui.text(sub).font_size(10.5).bold().text_color(sub_color).no_wrap())
+        .child(ui.text(label).font_size(10.0).text_color(th.text_muted).no_wrap())
+        .child(ui.text(value).font_size(15.5).bold().mono().text_color(val_color).no_wrap())
+        .child(ui.text(sub).font_size(10.0).bold().text_color(sub_color).no_wrap())
 }
 
 fn inspector_kv(th: &theme.Theme, k: string, v: string) -> ui.Node {
@@ -1280,8 +1308,8 @@ fn inspector_kv(th: &theme.Theme, k: string, v: string) -> ui.Node {
         .w_pct(100.0)
         .gap(8.0)
         .items(.Center)
-        .child(ui.text(k).font_size(11.0).text_color(th.text_muted).w(74.0).no_wrap())
-        .child(ui.text(v).font_size(11.0).mono().text_color(th.text_primary).ellipsis().flex_1())
+        .child(ui.text(k).font_size(10.5).text_color(th.text_muted).w(56.0).no_wrap())
+        .child(ui.text(v).font_size(10.5).mono().text_color(th.text_primary).ellipsis().flex_1())
 }
 
 fn status_pill(th: &theme.Theme, label: string, val: string, accent: color.Color) -> ui.Node {
@@ -1294,130 +1322,4 @@ fn status_pill(th: &theme.Theme, label: string, val: string, accent: color.Color
         .border(1.0, th.border_subtle)
         .child(ui.text(label).font_size(10.0).bold().text_color(th.text_muted).no_wrap())
         .child(ui.text(val).font_size(10.5).bold().mono().text_color(accent).no_wrap())
-}
-
-fn build_quarterly_bar_chart_ops(
-    th: &theme.Theme,
-    rev: &[f64; 4],
-    gp: &[f64; 4],
-    w: f32,
-    h: f32,
-    rev_col: color.Color,
-    gp_col: color.Color,
-) -> []ui.CanvasOp {
-    mut ops: []ui.CanvasOp = []
-    mut max_v: f64 = 100.0
-    for i in 0..4 {
-        if rev[i] > max_v { max_v = rev[i] }
-    }
-    max_v *= 1.12
-
-    plot_top: f32 = 10.0
-    plot_bot := h - 24.0
-    plot_h := plot_bot - plot_top
-
-    // Horizontal grid lines
-    for g in 0..4 {
-        gy := plot_top + (plot_h * f32(g)) / 3.0
-        ops.push(ui.CanvasOp.Line(geom.Vec2::new(4.0, gy), geom.Vec2::new(w - 4.0, gy), 1.0, th.border_subtle))
-    }
-
-    q_labels: [string; 4] = ["Q1", "Q2", "Q3", "Q4"]
-    slot_w := (w - 16.0) / 4.0
-
-    for i in 0..4 {
-        bx := 8.0 + f32(i) * slot_w
-        rh := f32((if rev[i] > 0.0 { rev[i] } else { 0.0 }) / max_v) * plot_h
-        gh := f32((if gp[i] > 0.0 { gp[i] } else { 0.0 }) / max_v) * plot_h
-        bw: f32 = 22.0
-        ops.push(ui.CanvasOp.FillRoundedRect(
-            geom.Rect::new(bx + 8.0, plot_bot - rh, bw, if rh > 2.0 { rh } else { 2.0 }),
-            geom.CornerRadii::top(4.0),
-            rev_col,
-        ))
-        ops.push(ui.CanvasOp.FillRoundedRect(
-            geom.Rect::new(bx + 34.0, plot_bot - gh, bw, if gh > 2.0 { gh } else { 2.0 }),
-            geom.CornerRadii::top(4.0),
-            gp_col,
-        ))
-        ops.push(ui.CanvasOp.Text(
-            geom.Vec2::new(bx + 24.0, plot_bot + 6.0),
-            q_labels[i].clone(),
-            10.5,
-            4,
-            th.text_muted,
-        ))
-    }
-    ops
-}
-
-fn build_margin_sparkline_ops(
-    th: &theme.Theme,
-    margins: &[f64; 4],
-    w: f32,
-    h: f32,
-    line_col: color.Color,
-    dot_center: color.Color,
-) -> []ui.CanvasOp {
-    mut ops: []ui.CanvasOp = []
-    mut lo := margins[0]
-    mut hi := margins[0]
-    for i in 1..4 {
-        if margins[i] < lo { lo = margins[i] }
-        if margins[i] > hi { hi = margins[i] }
-    }
-    lo -= 0.05
-    hi += 0.05
-    span := if hi - lo > 0.01 { hi - lo } else { 0.1 }
-
-    plot_top: f32 = 14.0
-    plot_bot := h - 22.0
-    plot_h := plot_bot - plot_top
-    pad_x: f32 = 22.0
-    step_x := (w - pad_x * 2.0) / 3.0
-
-    ops.push(ui.CanvasOp.Line(geom.Vec2::new(4.0, plot_bot), geom.Vec2::new(w - 4.0, plot_bot), 1.0, th.border_subtle))
-    ops.push(ui.CanvasOp.Line(geom.Vec2::new(4.0, plot_top), geom.Vec2::new(w - 4.0, plot_top), 1.0, th.border_subtle))
-
-    mut pts: []geom.Vec2 = []
-    for i in 0..4 {
-        x := pad_x + f32(i) * step_x
-        y := plot_bot - f32((margins[i] - lo) / span) * plot_h
-        pts.push(geom.Vec2::new(x, y))
-    }
-
-    // Soft mint-emerald area fill under sparkline segments (matching kalkylblad.jpg!)
-    area_col := line_col.with_alpha(0.13)
-    steps_per_seg: i32 = 16
-    for i in 0..3 {
-        p0 := pts[i]
-        p1 := pts[i + 1]
-        seg_dx := (p1.x - p0.x) / f32(steps_per_seg)
-        for s in 0..steps_per_seg {
-            t := (f32(s) + 0.5) / f32(steps_per_seg)
-            sx := p0.x + f32(s) * seg_dx
-            sy := p0.y + (p1.y - p0.y) * t
-            sh := plot_bot - sy
-            if sh > 0.5 {
-                ops.push(ui.CanvasOp.FillRect(geom.Rect::new(sx, sy, seg_dx + 0.6, sh), area_col))
-            }
-        }
-    }
-
-    for i in 0..3 {
-        ops.push(ui.CanvasOp.Line(pts[i], pts[i + 1], 2.4, line_col))
-    }
-    for i in 0..4 {
-        ops.push(ui.CanvasOp.FillCircle(pts[i], 4.5, line_col))
-        ops.push(ui.CanvasOp.FillCircle(pts[i], 2.0, dot_center))
-        pct_lbl := wb.format_fixed(margins[i] * 100.0, 0, false) + "%"
-        ops.push(ui.CanvasOp.Text(
-            geom.Vec2::new(pts[i].x - 12.0, plot_bot + 5.0),
-            pct_lbl,
-            10.0,
-            4,
-            th.text_muted,
-        ))
-    }
-    ops
 }

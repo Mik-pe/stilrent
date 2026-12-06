@@ -13,6 +13,8 @@ constant uint SDF_KIND_GLASS_RECT     = 7;
 constant uint SDF_KIND_TEXTURE_TARGET = 8;
 constant uint SDF_KIND_CELL_GRID      = 9;
 constant uint SDF_KIND_DROP_SHADOW    = 10;
+constant uint SDF_KIND_AREA_SLICE     = 11;
+constant uint SDF_KIND_ARC            = 12;
 
 constant uint SDF_FLAG_LINEAR_GRADIENT = 1;
 constant uint SDF_FLAG_RADIAL_GRADIENT = 2;
@@ -22,6 +24,7 @@ constant uint SDF_FLAG_INNER_SHADOW    = 16;
 constant uint SDF_FLAG_GLASS           = 32;
 constant uint SDF_FLAG_PATTERN         = 64;
 constant uint SDF_FLAG_EDGE_FADE       = 128;
+constant uint SDF_FLAG_DASHED          = 256;
 
 constant uint CELL_FLAG_BOLD          = 1;
 constant uint CELL_FLAG_ITALIC        = 2;
@@ -339,18 +342,31 @@ fragment float4 sdf_fragment(
         return float4(inst.fill_color.rgb * a, a);
     }
 
-    // 3. Image Quad / External TextureTarget (with optional rounded-corner mask)
+    // 3. Image Quad / External TextureTarget (bilinear sampling, rounded/circular SDF mask, crisp border ring + inner specular rim)
     if (inst.kind == SDF_KIND_IMAGE_QUAD || inst.kind == SDF_KIND_TEXTURE_TARGET) {
         float2 half_sz = inst.bounds.zw * 0.5;
         float2 p = pos - (inst.bounds.xy + half_sz);
-        float d = sd_rounded_box(p, half_sz, inst.radii);
+        float d = (inst.params.z > 2.01)
+            ? sd_squircle(p, half_sz, inst.radii, inst.params.z)
+            : sd_rounded_box(p, half_sz, inst.radii);
         float mask = 1.0 - smoothstep(-aa, aa, d);
         if (mask <= 0.001) discard_fragment();
         float2 uv = mix(inst.uv_or_aux.xy, inst.uv_or_aux.zw, clamp(in.local_uv, 0.0, 1.0));
         float4 tex_c = image_tex.sample(linear_samp, uv);
         float4 tinted = tex_c * inst.fill_color;
-        float a = tinted.a * mask * opacity;
-        return float4(tinted.rgb * a, a);
+        float4 img_pm = float4(tinted.rgb * tinted.a, tinted.a);
+        float bw = inst.params.x;
+        if (bw > 0.0 && inst.border_color.a > 0.0) {
+            float border_t = smoothstep(-bw - aa, -bw + aa, d);
+            float4 bord_pm = float4(inst.border_color.rgb * inst.border_color.a, inst.border_color.a);
+            // Subtle 1px inner specular highlight rim right inside border
+            float rim_t = (1.0 - border_t) * smoothstep(-bw - 1.5 - aa, -bw - aa, d);
+            float4 rim_pm = float4(float3(1.0) * 0.14, 0.14) * rim_t;
+            float4 base_pm = blend_over_premul(rim_pm, img_pm);
+            float4 mixed = mix(base_pm, bord_pm, border_t);
+            return mixed * (mask * opacity);
+        }
+        return img_pm * (mask * opacity);
     }
 
     // 4. Circle
@@ -374,9 +390,108 @@ fragment float4 sdf_fragment(
         return float4(col.rgb * a, a);
     }
 
-    // 5. Line segment
+    // 5. Line segment (solid or pixel-accurate anti-aliased dashed line)
     if (inst.kind == SDF_KIND_LINE) {
-        float d = sd_segment(pos, inst.radii.xy, inst.radii.zw) - inst.params.x * 0.5;
+        float2 a_pt = inst.radii.xy;
+        float2 b_pt = inst.radii.zw;
+        float d = sd_segment(pos, a_pt, b_pt) - inst.params.x * 0.5;
+        if ((inst.flags & SDF_FLAG_DASHED) != 0u) {
+            float2 ba = b_pt - a_pt;
+            float seg_len = max(length(ba), 1e-4);
+            float2 dir = ba / seg_len;
+            float along = dot(pos - a_pt, dir);
+            float dash_len = max(inst.uv_or_aux.x, 1.0);
+            float gap_len = max(inst.uv_or_aux.y, 1.0);
+            float period = dash_len + gap_len;
+            float phase = fmod(max(along, 0.0), period);
+            float d_dash = (phase <= dash_len)
+                ? max(-phase, phase - dash_len)
+                : min(phase - dash_len, period - phase);
+            d = max(d, d_dash);
+        }
+        float mask = 1.0 - smoothstep(-aa, aa, d);
+        if (mask <= 0.001) discard_fragment();
+        float a = inst.fill_color.a * mask * opacity;
+        return float4(inst.fill_color.rgb * a, a);
+    }
+
+    // 5b. Smooth anti-aliased vertical-gradient Area Slice trapezoid (seamless across adjacent spline slices)
+    if (inst.kind == SDF_KIND_AREA_SLICE) {
+        float x0 = inst.radii.x;
+        float y_top0 = inst.radii.y;
+        float x1 = inst.radii.z;
+        float y_top1 = inst.radii.w;
+        float y_bottom = inst.uv_or_aux.x;
+        // Half-open horizontal bounds eliminate double-blended seams between consecutive slices
+        if (pos.x < x0 || pos.x >= x1) discard_fragment();
+        float dx = max(x1 - x0, 1e-4);
+        float t = clamp((pos.x - x0) / dx, 0.0, 1.0);
+        float y_top = mix(y_top0, y_top1, t);
+        float slope = (y_top1 - y_top0) / dx;
+        float inv_norm = rsqrt(1.0 + slope * slope);
+
+        float cov_top = 0.0;
+        float cov_bot = 0.0;
+        float grad_t = 0.0;
+        if (y_bottom >= y_top) {
+            // Standard downward fill (y_top -> y_bottom)
+            float d_top = (y_top - pos.y) * inv_norm;
+            float d_bot = pos.y - y_bottom;
+            cov_top = 1.0 - smoothstep(-aa, aa, d_top);
+            cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
+            grad_t = clamp((pos.y - y_top) / max(y_bottom - y_top, 1.0), 0.0, 1.0);
+        } else {
+            // Upward fill for negative chart regions below baseline (y_bottom -> y_top)
+            float d_top = (pos.y - y_top) * inv_norm;
+            float d_bot = y_bottom - pos.y;
+            cov_top = 1.0 - smoothstep(-aa, aa, d_top);
+            cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
+            grad_t = clamp((y_top - pos.y) / max(y_top - y_bottom, 1.0), 0.0, 1.0);
+        }
+        float mask = cov_top * cov_bot;
+        if (mask <= 0.001) discard_fragment();
+        float4 col = mix(inst.fill_color, inst.border_color, grad_t);
+        float a = col.a * mask * opacity;
+        if (a <= 0.001) discard_fragment();
+        return float4(col.rgb * a, a);
+    }
+
+    // 5c. Single-instance analytic Circular Arc / Donut Ring with optional round caps
+    if (inst.kind == SDF_KIND_ARC) {
+        float2 center = inst.radii.xy;
+        float radius = inst.radii.z;
+        float half_t = inst.radii.w * 0.5;
+        float start_rad = inst.uv_or_aux.x;
+        float end_rad = inst.uv_or_aux.y;
+        bool round_caps = inst.uv_or_aux.z > 0.5;
+        float2 p = pos - center;
+        float sweep = abs(end_rad - start_rad);
+        float d = 0.0;
+        if (sweep >= 6.2825) {
+            d = abs(length(p) - radius) - half_t;
+        } else {
+            float mid = 0.5 * (start_rad + end_rad);
+            float half_sw = 0.5 * sweep;
+            float cm = cos(mid);
+            float sm = sin(mid);
+            // Rotate into canonical frame symmetric about +X axis
+            float2 q = float2(p.x * cm + p.y * sm, abs(-p.x * sm + p.y * cm));
+            float ang = atan2(q.y, q.x);
+            if (ang <= half_sw) {
+                d = abs(length(q) - radius) - half_t;
+            } else {
+                float cs = cos(half_sw);
+                float ss = sin(half_sw);
+                float2 end_pt = float2(cs, ss) * radius;
+                if (round_caps) {
+                    d = length(q - end_pt) - half_t;
+                } else {
+                    float d_rad = abs(length(q) - radius) - half_t;
+                    float d_cap = dot(q - end_pt, float2(-ss, cs));
+                    d = max(d_rad, d_cap);
+                }
+            }
+        }
         float mask = 1.0 - smoothstep(-aa, aa, d);
         if (mask <= 0.001) discard_fragment();
         float a = inst.fill_color.a * mask * opacity;

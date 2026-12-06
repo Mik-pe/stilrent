@@ -8,6 +8,7 @@ import ..core.color as color
 import ..core.geom as geom
 import ..scene.canvas as canvas
 import ..scene.scene as sc
+import ..style.style as st
 
 fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
@@ -337,6 +338,94 @@ impl CandlestickSeries {
             prev_y = y
         }
         scene.pop_clip()
+    }
+
+    // Smooth translucent GPU Bollinger/channel band fill between `upper` and `lower` series using `push_area_slice`.
+    pub fn emit_band_fill(
+        &self,
+        scene: &mut sc.GpuScene,
+        upper: &[]f64,
+        lower: &[]f64,
+        rect: geom.Rect,
+        start_bar: i32,
+        visible_count: i32,
+        price_h_ratio: f32,
+        top_color: color.Color,
+        bottom_color: color.Color,
+    ) {
+        if self.bars.len == 0 || upper.len < 2 || lower.len < 2 || visible_count <= 1 { return }
+        s := clamp_i32(start_bar, 0, self.bars.len - 1)
+        mut e := clamp_i32(s + visible_count, s + 1, self.bars.len)
+        if e > upper.len { e = upper.len }
+        if e > lower.len { e = lower.len }
+        if e - s < 2 { return }
+        (min_p, max_p) := self.visible_price_range(s, e - s)
+        price_span := max_f64(max_p - min_p, 1e-9)
+        price_h := rect.h * price_h_ratio
+        slot_w := rect.w / f32(visible_count)
+
+        scene.push_clip(rect, 0.0)
+        for i in s..(e - 1) {
+            x0 := rect.x + (f32(i - s) + 0.5) * slot_w
+            x1 := rect.x + (f32(i + 1 - s) + 0.5) * slot_w
+            yu0 := rect.y + f32((max_p - upper[i]) / price_span) * price_h
+            yu1 := rect.y + f32((max_p - upper[i + 1]) / price_span) * price_h
+            yl0 := rect.y + f32((max_p - lower[i]) / price_span) * price_h
+            yl1 := rect.y + f32((max_p - lower[i + 1]) / price_span) * price_h
+            y_bot := (yl0 + yl1) * 0.5
+            scene.push_area_slice(x0, yu0, x1, yu1, y_bot, top_color, bottom_color)
+        }
+        scene.pop_clip()
+    }
+
+    // Emit dashed horizontal NiceScale price gridlines + highlighted dashed last-price reference line.
+    pub fn emit_price_grid(
+        &self,
+        scene: &mut sc.GpuScene,
+        rect: geom.Rect,
+        start_bar: i32,
+        visible_count: i32,
+        price_h_ratio: f32,
+        grid_color: color.Color,
+        last_price_color: color.Color,
+        fmt: AxisFormat,
+    ) -> NiceScale {
+        if self.bars.len == 0 || visible_count <= 0 || rect.is_empty() {
+            return nice_scale(0.0, 100.0, 5, fmt)
+        }
+        s := clamp_i32(start_bar, 0, self.bars.len - 1)
+        e := clamp_i32(s + visible_count, s + 1, self.bars.len)
+        (min_p, max_p) := self.visible_price_range(s, e - s)
+        scale := nice_scale(min_p, max_p, 5, fmt)
+        price_span := max_f64(max_p - min_p, 1e-9)
+        price_h := rect.h * price_h_ratio
+
+        scene.push_clip(rect, 0.0)
+        for i in 0..scale.ticks.len {
+            tv := scale.ticks[i].value
+            if tv < min_p || tv > max_p { continue }
+            y := rect.y + f32((max_p - tv) / price_span) * price_h
+            scene.push_dashed_line(
+                geom.Vec2::new(rect.x, y),
+                geom.Vec2::new(rect.right(), y),
+                1.0,
+                grid_color,
+                4.0,
+                4.0,
+            )
+        }
+        last_close := self.bars[e - 1].close
+        ly := rect.y + f32((max_p - last_close) / price_span) * price_h
+        scene.push_dashed_line(
+            geom.Vec2::new(rect.x, ly),
+            geom.Vec2::new(rect.right(), ly),
+            1.25,
+            last_price_color,
+            5.0,
+            3.0,
+        )
+        scene.pop_clip()
+        scale
     }
 }
 
@@ -799,6 +888,22 @@ impl SquarifiedTreemap {
 // 4. Sparkline, WaveformChart, Histogram & Order-Book DepthChart
 // =============================================================================
 
+fn push_gradient_bar(
+    scene: &mut sc.GpuScene,
+    rect: geom.Rect,
+    radii: geom.CornerRadii,
+    base_color: color.Color,
+) {
+    if rect.w <= 0.25 || rect.h <= 0.25 { return }
+    mut ex := st.StyleExtras::default()
+    ex.gradient = st.FillGradient.Linear(st.LinearGradient::two(
+        180.0,
+        base_color.lighten(0.10),
+        base_color.darken(0.08),
+    ))
+    scene.push_rect_styled(rect, radii, 2.0, base_color, 0.0, color.Color::transparent(), 1.0, &ex)
+}
+
 pub fn emit_sparkline(
     scene: &mut sc.GpuScene,
     values: &[]f32,
@@ -814,15 +919,24 @@ pub fn emit_sparkline(
         if values[i] > hi { hi = values[i] }
     }
     span := max_f32(hi - lo, 1e-6)
+    pad_y := min_f32(3.0, rect.h * 0.12)
+    usable_h := max_f32(2.0, rect.h - pad_y * 2.0)
     step_x := rect.w / f32(values.len - 1)
+    top_fill := stroke_color.with_alpha(0.28)
+    bot_fill := stroke_color.with_alpha(0.01)
+
     c := canvas.Canvas::new()
     scene.push_clip(rect, 0.0)
-    mut prev := geom.Vec2::new(rect.x, rect.bottom() - ((values[0] - lo) / span) * rect.h)
+    mut prev := geom.Vec2::new(rect.x, rect.bottom() - pad_y - ((values[0] - lo) / span) * usable_h)
     for i in 1..values.len {
-        cur := geom.Vec2::new(rect.x + f32(i) * step_x, rect.bottom() - ((values[i] - lo) / span) * rect.h)
+        cur := geom.Vec2::new(rect.x + f32(i) * step_x, rect.bottom() - pad_y - ((values[i] - lo) / span) * usable_h)
+        scene.push_area_slice(prev.x, prev.y, cur.x, cur.y, rect.bottom(), top_fill, bot_fill)
         c.line(scene, prev, cur, stroke_w, stroke_color)
         prev = cur
     }
+    // Glowing terminal dot at latest value
+    scene.push_circle(prev, stroke_w * 2.8, stroke_color.with_alpha(0.24), 0.0, color.Color::transparent(), 1.0)
+    scene.push_circle(prev, max_f32(2.4, stroke_w * 1.4), stroke_color, 1.0, color.Color::white().with_alpha(0.85), 1.0)
     scene.pop_clip()
 }
 
@@ -895,13 +1009,11 @@ pub fn emit_histogram(
         h := (max_f32(0.0, bins[i]) / max_v) * rect.h
         if h > 0.5 {
             x := rect.x + f32(i) * (bw + gap)
-            scene.push_rect(
+            push_gradient_bar(
+                scene,
                 geom.Rect::new(x, rect.bottom() - h, bw, h),
-                geom.CornerRadii::top(if bw >= 4.0 { 2.0 } else { 0.0 }),
+                geom.CornerRadii::top(if bw >= 5.0 { 3.0 } else if bw >= 3.0 { 1.5 } else { 0.0 }),
                 bar_color,
-                0.0,
-                color.Color::transparent(),
-                1.0,
             )
         }
     }
@@ -913,7 +1025,7 @@ pub struct DepthLevel {
     cum_size: f64,
 }
 
-// Emits a financial order-book cumulative depth chart (bids left green, asks right red).
+// Emits a financial order-book cumulative depth chart with silky GPU gradient area curves + dashed mid-price line.
 pub fn emit_depth_chart(
     scene: &mut sc.GpuScene,
     bids: &[]DepthLevel, // sorted descending by price (best bid first)
@@ -935,52 +1047,830 @@ pub fn emit_depth_chart(
     mid_x := rect.x + half_w
     scene.push_clip(rect, 0.0)
 
-    // Bids extend left from mid_x
+    // Bids extend left from mid_x with smooth GPU vertical gradient area fill
     if bids.len > 0 {
         bw := half_w / f32(bids.len)
+        bid_top := bid_color.with_alpha(0.36)
+        bid_bot := bid_color.with_alpha(0.03)
+        mut prev_y := rect.bottom() - f32(bids[0].cum_size / max_size) * rect.h
         for i in 0..bids.len {
             h := f32(bids[i].cum_size / max_size) * rect.h
-            x := mid_x - f32(i + 1) * bw
-            scene.push_rect(
-                geom.Rect::new(x, rect.bottom() - h, max_f32(1.0, bw), h),
-                geom.CornerRadii::zero(),
-                bid_color.with_alpha(0.32),
-                0.0,
-                color.Color::transparent(),
-                1.0,
-            )
-            scene.push_line(
-                geom.Vec2::new(x, rect.bottom() - h),
-                geom.Vec2::new(x + bw, rect.bottom() - h),
-                1.5,
-                bid_color,
-                1.0,
-            )
+            y := rect.bottom() - h
+            x_right := mid_x - f32(i) * bw
+            x_left := x_right - bw
+            scene.push_area_slice(x_left, y, x_right, y, rect.bottom(), bid_top, bid_bot)
+            scene.push_line(geom.Vec2::new(x_left, y), geom.Vec2::new(x_right, y), 1.8, bid_color, 1.0)
+            if i > 0 {
+                scene.push_line(geom.Vec2::new(x_right, prev_y), geom.Vec2::new(x_right, y), 1.4, bid_color.with_alpha(0.85), 1.0)
+            }
+            prev_y = y
         }
     }
 
-    // Asks extend right from mid_x
+    // Asks extend right from mid_x with smooth GPU vertical gradient area fill
     if asks.len > 0 {
         aw := half_w / f32(asks.len)
+        ask_top := ask_color.with_alpha(0.36)
+        ask_bot := ask_color.with_alpha(0.03)
+        mut prev_y := rect.bottom() - f32(asks[0].cum_size / max_size) * rect.h
         for i in 0..asks.len {
             h := f32(asks[i].cum_size / max_size) * rect.h
-            x := mid_x + f32(i) * aw
-            scene.push_rect(
-                geom.Rect::new(x, rect.bottom() - h, max_f32(1.0, aw), h),
-                geom.CornerRadii::zero(),
-                ask_color.with_alpha(0.32),
-                0.0,
-                color.Color::transparent(),
-                1.0,
-            )
-            scene.push_line(
-                geom.Vec2::new(x, rect.bottom() - h),
-                geom.Vec2::new(x + aw, rect.bottom() - h),
-                1.5,
-                ask_color,
-                1.0,
-            )
+            y := rect.bottom() - h
+            x_left := mid_x + f32(i) * aw
+            x_right := x_left + aw
+            scene.push_area_slice(x_left, y, x_right, y, rect.bottom(), ask_top, ask_bot)
+            scene.push_line(geom.Vec2::new(x_left, y), geom.Vec2::new(x_right, y), 1.8, ask_color, 1.0)
+            if i > 0 {
+                scene.push_line(geom.Vec2::new(x_left, prev_y), geom.Vec2::new(x_left, y), 1.4, ask_color.with_alpha(0.85), 1.0)
+            }
+            prev_y = y
         }
     }
+
+    // Dashed mid-price vertical divider
+    scene.push_dashed_line(
+        geom.Vec2::new(mid_x, rect.y),
+        geom.Vec2::new(mid_x, rect.bottom()),
+        1.0,
+        color.Color::rgba(0.65, 0.72, 0.80, 0.45),
+        4.0,
+        4.0,
+    )
     scene.pop_clip()
+}
+
+// =============================================================================
+// 5. Pro Data Visualization v2: NiceScale, PlotArea, Catmull-Rom Splines,
+//    LineAreaChart, BarChartPro, DonutChart & HistogramPro
+// =============================================================================
+
+@derive(Eq, Hash, Display)
+pub enum AxisFormat {
+    Auto,
+    Currency,
+    Percent,
+    Millis,
+    Integer,
+    Decimal(i32),
+}
+
+pub struct AxisTick {
+    value: f64,
+    label: string,
+    norm_t: f32, // 0.0 at nice_min .. 1.0 at nice_max
+}
+
+pub struct NiceScale {
+    nice_min: f64,
+    nice_max: f64,
+    step: f64,
+    ticks: []AxisTick,
+}
+
+fn pow10_floor(val: f64) -> f64 {
+    if val <= 0.0 { return 1.0 }
+    mut p: f64 = 1.0
+    if val >= 1.0 {
+        while p * 10.0 <= val {
+            p *= 10.0
+        }
+    } else {
+        while p > val && p > 1e-12 {
+            p *= 0.1
+        }
+    }
+    p
+}
+
+// Heckbert Graphics Gems nice-number helper: chooses clean 1, 2, 5, 10 * 10^k intervals.
+pub fn nice_number(range_in: f64, round_val: bool) -> f64 {
+    r := if range_in.abs() > 1e-12 { range_in.abs() } else { 1.0 }
+    base := pow10_floor(r)
+    frac := r / base
+    nice_frac := if round_val {
+        if frac < 1.5 { 1.0 }
+        else if frac < 3.0 { 2.0 }
+        else if frac < 7.0 { 5.0 }
+        else { 10.0 }
+    } else {
+        if frac <= 1.0 { 1.0 }
+        else if frac <= 2.0 { 2.0 }
+        else if frac <= 5.0 { 5.0 }
+        else { 10.0 }
+    }
+    nice_frac * base
+}
+
+fn format_fixed(val: f64, decimals: i32) -> string {
+    neg := val < -1e-9
+    av := if neg { -val } else { val }
+    prefix := if neg { "-" } else { "" }
+    if decimals <= 0 {
+        return prefix + i64(av.round()).to_string()
+    }
+    mut scale: f64 = 1.0
+    for _ in 0..decimals { scale *= 10.0 }
+    scaled := i64((av * scale).round())
+    iscale := i64(scale)
+    whole := scaled / iscale
+    frac := scaled % iscale
+    mut fstr := frac.to_string()
+    while fstr.len < decimals {
+        fstr = "0" + fstr
+    }
+    prefix + whole.to_string() + "." + fstr
+}
+
+fn format_compact_num(val: f64, prefix: string, suffix: string) -> string {
+    neg := val < -1e-9
+    av := if neg { -val } else { val }
+    sign := if neg { "-" } else { "" }
+    if av >= 1_000_000_000.0 {
+        return sign + prefix + format_fixed(av / 1_000_000_000.0, 1) + "B" + suffix
+    }
+    if av >= 1_000_000.0 {
+        return sign + prefix + format_fixed(av / 1_000_000.0, 1) + "M" + suffix
+    }
+    if av >= 10_000.0 {
+        return sign + prefix + format_fixed(av / 1_000.0, 0) + "k" + suffix
+    }
+    if av >= 1_000.0 {
+        return sign + prefix + format_fixed(av / 1_000.0, 1) + "k" + suffix
+    }
+    if av < 1e-6 {
+        return prefix + "0" + suffix
+    }
+    if av < 10.0 && (av - av.round()).abs() > 1e-4 {
+        return sign + prefix + format_fixed(av, 2) + suffix
+    }
+    if av < 100.0 && (av - av.round()).abs() > 1e-4 {
+        return sign + prefix + format_fixed(av, 1) + suffix
+    }
+    sign + prefix + i64(av.round()).to_string() + suffix
+}
+
+pub fn format_axis_value(val: f64, fmt: AxisFormat) -> string {
+    match fmt {
+        .Auto => format_compact_num(val, "", ""),
+        .Currency => format_compact_num(val, "$", ""),
+        .Percent => {
+            if (val - val.round()).abs() > 0.05 && val.abs() < 100.0 {
+                format_fixed(val, 1) + "%"
+            } else {
+                i64(val.round()).to_string() + "%"
+            }
+        }
+        .Millis => {
+            av := val.abs()
+            if av >= 1000.0 {
+                format_fixed(val / 1000.0, 1) + "s"
+            } else if av < 100.0 && (val - val.round()).abs() > 0.05 {
+                format_fixed(val, 1) + "ms"
+            } else {
+                i64(val.round()).to_string() + "ms"
+            }
+        }
+        .Integer => format_compact_num(val.round(), "", ""),
+        .Decimal(d) => format_fixed(val, d),
+    }
+}
+
+pub fn nice_scale(min_in: f64, max_in: f64, target_ticks: i32, fmt: AxisFormat) -> NiceScale {
+    mut lo := min_in
+    mut hi := max_in
+    if hi < lo {
+        tmp := lo
+        lo = hi
+        hi = tmp
+    }
+    if (hi - lo).abs() < 1e-9 {
+        pad := if lo.abs() > 1e-6 { lo.abs() * 0.2 } else { 1.0 }
+        lo -= pad
+        hi += pad
+    }
+    nticks := if target_ticks < 2 { 2 } else if target_ticks > 12 { 12 } else { target_ticks }
+    range := nice_number(hi - lo, false)
+    step := nice_number(range / f64(nticks - 1), true)
+    nice_min := (lo / step).floor() * step
+    nice_max := (hi / step).ceil() * step
+    span := max_f64(nice_max - nice_min, 1e-9)
+
+    mut ticks: []AxisTick = []
+    mut v := nice_min
+    mut guard: i32 = 0
+    while v <= nice_max + step * 0.25 && guard < 18 {
+        clean_v := if v.abs() < step * 1e-6 { 0.0 } else { v }
+        t := f32((clean_v - nice_min) / span)
+        clamped_t: f32 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        ticks.push(AxisTick {
+            value: clean_v,
+            label: format_axis_value(clean_v, fmt),
+            norm_t: clamped_t,
+        })
+        v += step
+        guard += 1
+    }
+
+    NiceScale {
+        nice_min: nice_min,
+        nice_max: nice_max,
+        step: step,
+        ticks: move ticks,
+    }
+}
+
+// --- PlotArea Margin & Coordinate Mapper ---
+
+pub struct PlotArea {
+    outer: geom.Rect,
+    plot: geom.Rect,
+    left_gutter: f32,
+    right_gutter: f32,
+    top_gutter: f32,
+    bottom_gutter: f32,
+}
+
+impl PlotArea {
+    pub fn compute(outer: geom.Rect, left: f32, right: f32, top: f32, bottom: f32) -> Self {
+        pw := max_f32(16.0, outer.w - left - right)
+        ph := max_f32(16.0, outer.h - top - bottom)
+        Self {
+            outer: outer,
+            plot: geom.Rect::new(outer.x + left, outer.y + top, pw, ph),
+            left_gutter: left,
+            right_gutter: right,
+            top_gutter: top,
+            bottom_gutter: bottom,
+        }
+    }
+
+    pub fn x_at(&self, norm_t: f32) -> f32 {
+        self.plot.x + norm_t * self.plot.w
+    }
+
+    pub fn y_for_value(&self, val: f64, lo: f64, hi: f64) -> f32 {
+        span := max_f64(hi - lo, 1e-9)
+        t := f32((val - lo) / span)
+        clamped: f32 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        self.plot.bottom() - clamped * self.plot.h
+    }
+}
+
+// --- Catmull-Rom Cubic Bezier Spline Math (Overshoot-Clamped for Clean Charts) ---
+
+pub fn catmull_rom_controls(
+    p0: geom.Vec2,
+    p1: geom.Vec2,
+    p2: geom.Vec2,
+    p3: geom.Vec2,
+    tension: f32,
+    y_min: f32,
+    y_max: f32,
+) -> (geom.Vec2, geom.Vec2) {
+    k := tension / 6.0
+    mut c1 := geom.Vec2::new(p1.x + (p2.x - p0.x) * k, p1.y + (p2.y - p0.y) * k)
+    mut c2 := geom.Vec2::new(p2.x - (p3.x - p1.x) * k, p2.y - (p3.y - p1.y) * k)
+    // Clamp vertical control points to prevent spline ringing outside plot bounds
+    seg_lo := max_f32(y_min, min_f32(p1.y, p2.y) - (p1.y - p2.y).abs() * 0.12)
+    seg_hi := min_f32(y_max, max_f32(p1.y, p2.y) + (p1.y - p2.y).abs() * 0.12)
+    c1.y = max_f32(seg_lo, min_f32(seg_hi, c1.y))
+    c2.y = max_f32(seg_lo, min_f32(seg_hi, c2.y))
+    (c1, c2)
+}
+
+pub fn eval_cubic_bezier(p0: geom.Vec2, c1: geom.Vec2, c2: geom.Vec2, p3: geom.Vec2, t: f32) -> geom.Vec2 {
+    u := 1.0 - t
+    u2 := u * u
+    t2 := t * t
+    u3 := u2 * u
+    t3 := t2 * t
+    geom.Vec2::new(
+        u3 * p0.x + 3.0 * u2 * t * c1.x + 3.0 * u * t2 * c2.x + t3 * p3.x,
+        u3 * p0.y + 3.0 * u2 * t * c1.y + 3.0 * u * t2 * c2.y + t3 * p3.y,
+    )
+}
+
+// --- LineAreaChart Data Model ---
+
+pub struct LineSeries {
+    name: string,
+    values: []f64,
+    color: color.Color,
+    show_area: bool,
+    show_dots: bool,
+    stroke_width: f32,
+}
+
+impl LineSeries {
+    pub fn new(name: string, move values: []f64, c: color.Color) -> Self {
+        Self {
+            name: name.clone(),
+            values: move values,
+            color: c,
+            show_area: true,
+            show_dots: true,
+            stroke_width: 2.2,
+        }
+    }
+
+    pub fn line_only(name: string, move values: []f64, c: color.Color) -> Self {
+        Self {
+            name: name.clone(),
+            values: move values,
+            color: c,
+            show_area: false,
+            show_dots: false,
+            stroke_width: 2.0,
+        }
+    }
+}
+
+pub struct LineAreaChart {
+    title: string,
+    subtitle: string,
+    x_labels: []string,
+    series: []LineSeries,
+    y_format: AxisFormat,
+    smooth: bool,
+    show_grid: bool,
+    hover_index: i32,
+}
+
+impl LineAreaChart {
+    pub fn new(title: string, y_format: AxisFormat) -> Self {
+        Self {
+            title: title.clone(),
+            subtitle: "",
+            x_labels: [],
+            series: [],
+            y_format: y_format,
+            smooth: true,
+            show_grid: true,
+            hover_index: -1,
+        }
+    }
+
+    pub fn add_series(&mut self, move s: LineSeries) {
+        self.series.push(move s)
+    }
+
+    pub fn compute_y_scale(&self, target_ticks: i32) -> NiceScale {
+        mut lo: f64 = 1.0e30
+        mut hi: f64 = -1.0e30
+        mut any := false
+        for si in 0..self.series.len {
+            vals := &self.series[si].values
+            for i in 0..vals.len {
+                v := vals[i]
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+                any = true
+            }
+        }
+        if !any { return nice_scale(0.0, 100.0, target_ticks, self.y_format) }
+        // Anchor at 0 if all values are positive and minimum is close to zero
+        if lo > 0.0 && lo < hi * 0.35 {
+            lo = 0.0
+        }
+        nice_scale(lo, hi, target_ticks, self.y_format)
+    }
+
+    // Emit dashed gridlines, Catmull-Rom smooth Bezier curves, silky vertical-gradient AreaSlices,
+    // glowing data-point dots with inner rings, and optional vertical crosshair into GpuScene.
+    pub fn emit_to_scene(
+        &self,
+        scene: &mut sc.GpuScene,
+        area: &PlotArea,
+        scale: &NiceScale,
+        grid_color: color.Color,
+        baseline_color: color.Color,
+        dot_center_bg: color.Color,
+    ) {
+        if area.plot.is_empty() || self.series.len == 0 { return }
+        p := area.plot
+        scene.push_clip(p.expand(8.0), 0.0)
+
+        // 1. Crisp dashed horizontal gridlines at NiceScale ticks + solid baseline
+        if self.show_grid {
+            for ti in 0..scale.ticks.len {
+                y := p.bottom() - scale.ticks[ti].norm_t * p.h
+                if ti == 0 {
+                    scene.push_line(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, baseline_color, 1.0)
+                } else {
+                    scene.push_dashed_line(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, grid_color, 4.0, 4.0)
+                }
+            }
+        }
+
+        // 2. Plot each series (area gradient first, then smooth Bezier/line curve, then glowing dots)
+        mut max_pts: i32 = 0
+        for si in 0..self.series.len {
+            if self.series[si].values.len > max_pts { max_pts = self.series[si].values.len }
+        }
+        if max_pts < 2 {
+            scene.pop_clip()
+            return
+        }
+
+        for si in 0..self.series.len {
+            sr := &self.series[si]
+            n := sr.values.len
+            if n < 2 { continue }
+
+            mut pts: []geom.Vec2 = []
+            for i in 0..n {
+                tx := f32(i) / f32(n - 1)
+                x := area.x_at(tx)
+                y := area.y_for_value(sr.values[i], scale.nice_min, scale.nice_max)
+                pts.push(geom.Vec2::new(x, y))
+            }
+
+            top_fill := sr.color.with_alpha(if self.series.len > 1 { 0.22 } else { 0.30 })
+            bot_fill := sr.color.with_alpha(0.01)
+
+            // Area fill + curve stroke
+            for i in 0..(n - 1) {
+                p1 := pts[i]
+                p2 := pts[i + 1]
+                if self.smooth {
+                    p0 := if i > 0 { pts[i - 1] } else { p1 }
+                    p3 := if i + 2 < n { pts[i + 2] } else { p2 }
+                    (c1, c2) := catmull_rom_controls(p0, p1, p2, p3, 0.85, p.y, p.bottom())
+                    if sr.show_area {
+                        // 4 crisp GPU AreaSlice trapezoids hugging the smooth cubic Bezier
+                        mut prev_b := p1
+                        for sub in 1..5 {
+                            tt := f32(sub) * 0.25
+                            cur_b := eval_cubic_bezier(p1, c1, c2, p2, tt)
+                            scene.push_area_slice(prev_b.x, prev_b.y, cur_b.x, cur_b.y, p.bottom(), top_fill, bot_fill)
+                            prev_b = cur_b
+                        }
+                    }
+                    scene.push_bezier(p1, c1, c2, p2, sr.stroke_width, sr.color, 1.0)
+                } else {
+                    if sr.show_area {
+                        scene.push_area_slice(p1.x, p1.y, p2.x, p2.y, p.bottom(), top_fill, bot_fill)
+                    }
+                    scene.push_line(p1, p2, sr.stroke_width, sr.color, 1.0)
+                }
+            }
+
+            // Crisp data-point rings (auto-skip if dense > 32 points unless hovered)
+            if sr.show_dots && n <= 32 {
+                for i in 0..n {
+                    pt := pts[i]
+                    if i == self.hover_index {
+                        scene.push_circle(pt, 8.0, sr.color.with_alpha(0.24), 0.0, color.Color::transparent(), 1.0)
+                        scene.push_circle(pt, 4.5, dot_center_bg, 2.2, sr.color, 1.0)
+                    } else {
+                        scene.push_circle(pt, 3.2, dot_center_bg, 1.8, sr.color, 1.0)
+                    }
+                }
+            } else if self.hover_index >= 0 && self.hover_index < n {
+                pt := pts[self.hover_index]
+                scene.push_circle(pt, 8.0, sr.color.with_alpha(0.26), 0.0, color.Color::transparent(), 1.0)
+                scene.push_circle(pt, 4.5, dot_center_bg, 2.2, sr.color, 1.0)
+            }
+        }
+
+        // 3. Dashed vertical crosshair line when `hover_index` is active
+        if self.hover_index >= 0 && self.hover_index < max_pts {
+            hx := area.x_at(f32(self.hover_index) / f32(max_pts - 1))
+            scene.push_dashed_line(
+                geom.Vec2::new(hx, p.y),
+                geom.Vec2::new(hx, p.bottom()),
+                1.1,
+                baseline_color.with_alpha(0.85),
+                4.0,
+                3.0,
+            )
+        }
+        scene.pop_clip()
+    }
+}
+
+// --- BarChartPro Data Model ---
+
+pub struct BarSeries {
+    name: string,
+    values: []f64,
+    color: color.Color,
+}
+
+impl BarSeries {
+    pub fn new(name: string, move values: []f64, c: color.Color) -> Self {
+        Self { name: name.clone(), values: move values, color: c }
+    }
+}
+
+pub struct BarChartPro {
+    title: string,
+    subtitle: string,
+    categories: []string,
+    series: []BarSeries,
+    y_format: AxisFormat,
+    show_values: bool,
+    bar_radius: f32,
+}
+
+impl BarChartPro {
+    pub fn new(title: string, y_format: AxisFormat) -> Self {
+        Self {
+            title: title.clone(),
+            subtitle: "",
+            categories: [],
+            series: [],
+            y_format: y_format,
+            show_values: true,
+            bar_radius: 4.5,
+        }
+    }
+
+    pub fn add_series(&mut self, move s: BarSeries) {
+        self.series.push(move s)
+    }
+
+    pub fn compute_y_scale(&self, target_ticks: i32) -> NiceScale {
+        mut lo: f64 = 0.0
+        mut hi: f64 = 0.0
+        mut any := false
+        for si in 0..self.series.len {
+            vals := &self.series[si].values
+            for i in 0..vals.len {
+                v := vals[i]
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+                any = true
+            }
+        }
+        if !any || hi <= lo { return nice_scale(0.0, 100.0, target_ticks, self.y_format) }
+        nice_scale(lo, hi * 1.08, target_ticks, self.y_format)
+    }
+
+    // Emit dashed Y-axis gridlines, zero baseline, and grouped rounded-top gradient bars.
+    pub fn emit_to_scene(
+        &self,
+        scene: &mut sc.GpuScene,
+        area: &PlotArea,
+        scale: &NiceScale,
+        grid_color: color.Color,
+        baseline_color: color.Color,
+    ) {
+        if area.plot.is_empty() || self.series.len == 0 { return }
+        p := area.plot
+        scene.push_clip(p.expand(4.0), 0.0)
+
+        for ti in 0..scale.ticks.len {
+            y := p.bottom() - scale.ticks[ti].norm_t * p.h
+            if ti == 0 {
+                scene.push_line(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, baseline_color, 1.0)
+            } else {
+                scene.push_dashed_line(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, grid_color, 4.0, 4.0)
+            }
+        }
+
+        mut n_cats := self.categories.len
+        for si in 0..self.series.len {
+            if self.series[si].values.len > n_cats { n_cats = self.series[si].values.len }
+        }
+        if n_cats <= 0 {
+            scene.pop_clip()
+            return
+        }
+
+        n_ser := self.series.len
+        group_w := p.w / f32(n_cats)
+        inner_pad := group_w * 0.16
+        avail_w := max_f32(4.0, group_w - inner_pad * 2.0)
+        bar_gap: f32 = if n_ser > 1 { 4.0 } else { 0.0 }
+        bar_w := max_f32(2.0, (avail_w - bar_gap * f32(n_ser - 1)) / f32(n_ser))
+        zero_y := area.y_for_value(0.0, scale.nice_min, scale.nice_max)
+
+        for ci in 0..n_cats {
+            gx := p.x + f32(ci) * group_w + inner_pad
+            for si in 0..n_ser {
+                sr := &self.series[si]
+                if ci >= sr.values.len { continue }
+                val := sr.values[ci]
+                vy := area.y_for_value(val, scale.nice_min, scale.nice_max)
+                bx := gx + f32(si) * (bar_w + bar_gap)
+                top_y := min_f32(vy, zero_y)
+                bh := max_f32(1.0, (zero_y - vy).abs())
+                rad := min_f32(self.bar_radius, min_f32(bar_w * 0.45, bh * 0.45))
+                push_gradient_bar(
+                    scene,
+                    geom.Rect::new(bx, top_y, bar_w, bh),
+                    geom.CornerRadii::top(rad),
+                    sr.color,
+                )
+            }
+        }
+        scene.pop_clip()
+    }
+}
+
+// --- DonutChart Data Model ---
+
+pub struct DonutSlice {
+    label: string,
+    value: f64,
+    color: color.Color,
+}
+
+impl DonutSlice {
+    pub fn new(label: string, value: f64, c: color.Color) -> Self {
+        Self { label: label.clone(), value: value, color: c }
+    }
+}
+
+pub struct DonutChart {
+    title: string,
+    center_value: string,
+    center_subtitle: string,
+    slices: []DonutSlice,
+    thickness: f32,
+    gap_rad: f32,
+    round_caps: bool,
+}
+
+impl DonutChart {
+    pub fn new(title: string, center_value: string, center_subtitle: string) -> Self {
+        Self {
+            title: title.clone(),
+            center_value: center_value.clone(),
+            center_subtitle: center_subtitle.clone(),
+            slices: [],
+            thickness: 16.0,
+            gap_rad: 0.055,
+            round_caps: true,
+        }
+    }
+
+    pub fn add_slice(&mut self, move s: DonutSlice) {
+        self.slices.push(move s)
+    }
+
+    pub fn total(&self) -> f64 {
+        mut s: f64 = 0.0
+        for i in 0..self.slices.len {
+            if self.slices[i].value > 0.0 {
+                s += self.slices[i].value
+            }
+        }
+        s
+    }
+
+    // Emit crisp single-instance GPU Arc donut segments starting at 12 o'clock clockwise.
+    pub fn emit_to_scene(
+        &self,
+        scene: &mut sc.GpuScene,
+        center: geom.Vec2,
+        radius: f32,
+        track_color: color.Color,
+    ) {
+        if radius <= 4.0 { return }
+        two_pi: f32 = 6.2831853
+        start_top: f32 = -1.5707963
+
+        // Background track ring
+        scene.push_arc(center, radius, self.thickness, 0.0, two_pi, track_color, false)
+
+        tot := self.total()
+        if tot <= 0.0 { return }
+
+        mut active_count: i32 = 0
+        for i in 0..self.slices.len {
+            if self.slices[i].value > 0.0 { active_count += 1 }
+        }
+        cap_rad := if self.round_caps && radius > 1.0 { (self.thickness * 0.54) / radius } else { 0.0 }
+        eff_gap := if active_count > 1 { self.gap_rad + cap_rad * 2.0 } else { 0.0 }
+
+        mut angle := start_top
+        for i in 0..self.slices.len {
+            sl := &self.slices[i]
+            if sl.value <= 0.0 { continue }
+            sweep := f32(sl.value / tot) * two_pi
+            pad := if sweep > eff_gap + 0.04 { eff_gap * 0.5 } else { sweep * 0.15 }
+            a0 := angle + pad
+            a1 := angle + sweep - pad
+            if a1 > a0 + 0.01 {
+                scene.push_arc(center, radius, self.thickness, a0, a1, sl.color, self.round_caps)
+            }
+            angle += sweep
+        }
+    }
+}
+
+// --- HistogramPro Data Model ---
+
+pub struct PercentileMarker {
+    label: string,
+    value: f64,
+    color: color.Color,
+}
+
+impl PercentileMarker {
+    pub fn new(label: string, value: f64, c: color.Color) -> Self {
+        Self { label: label.clone(), value: value, color: c }
+    }
+}
+
+pub struct HistogramPro {
+    title: string,
+    subtitle: string,
+    bins: []f32,
+    min_x: f64,
+    max_x: f64,
+    x_format: AxisFormat,
+    y_format: AxisFormat,
+    bar_color: color.Color,
+    markers: []PercentileMarker,
+}
+
+impl HistogramPro {
+    pub fn new(title: string, move bins: []f32, min_x: f64, max_x: f64, bar_color: color.Color) -> Self {
+        Self {
+            title: title.clone(),
+            subtitle: "",
+            bins: move bins,
+            min_x: min_x,
+            max_x: max_x,
+            x_format: .Millis,
+            y_format: .Integer,
+            bar_color: bar_color,
+            markers: [],
+        }
+    }
+
+    pub fn add_marker(&mut self, move m: PercentileMarker) {
+        self.markers.push(move m)
+    }
+
+    pub fn compute_y_scale(&self, target_ticks: i32) -> NiceScale {
+        mut hi: f64 = 1.0
+        for i in 0..self.bins.len {
+            if f64(self.bins[i]) > hi { hi = f64(self.bins[i]) }
+        }
+        nice_scale(0.0, hi * 1.12, target_ticks, self.y_format)
+    }
+
+    // Emit dashed Y-axis gridlines, rounded-top gradient histogram bins, and dashed vertical percentile lines.
+    pub fn emit_to_scene(
+        &self,
+        scene: &mut sc.GpuScene,
+        area: &PlotArea,
+        scale: &NiceScale,
+        grid_color: color.Color,
+        baseline_color: color.Color,
+    ) {
+        if area.plot.is_empty() || self.bins.len == 0 { return }
+        p := area.plot
+        scene.push_clip(p.expand(4.0), 0.0)
+
+        for ti in 0..scale.ticks.len {
+            y := p.bottom() - scale.ticks[ti].norm_t * p.h
+            if ti == 0 {
+                scene.push_line(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, baseline_color, 1.0)
+            } else {
+                scene.push_dashed_line(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, grid_color, 4.0, 4.0)
+            }
+        }
+
+        gap: f32 = 2.5
+        total_gap := if self.bins.len > 1 { f32(self.bins.len - 1) * gap } else { 0.0 }
+        bw := max_f32(1.5, (p.w - total_gap) / f32(self.bins.len))
+        for i in 0..self.bins.len {
+            v := max_f64(0.0, f64(self.bins[i]))
+            vy := area.y_for_value(v, scale.nice_min, scale.nice_max)
+            bh := p.bottom() - vy
+            if bh > 0.5 {
+                bx := p.x + f32(i) * (bw + gap)
+                rad := min_f32(3.5, min_f32(bw * 0.45, bh * 0.45))
+                push_gradient_bar(
+                    scene,
+                    geom.Rect::new(bx, vy, bw, bh),
+                    geom.CornerRadii::top(rad),
+                    self.bar_color,
+                )
+            }
+        }
+
+        // Dashed vertical percentile reference lines (p50, p95, p99)
+        x_span := max_f64(self.max_x - self.min_x, 1e-9)
+        for mi in 0..self.markers.len {
+            m := &self.markers[mi]
+            t := f32((m.value - self.min_x) / x_span)
+            if t < 0.0 || t > 1.0 { continue }
+            mx := p.x + t * p.w
+            scene.push_dashed_line(
+                geom.Vec2::new(mx, p.y),
+                geom.Vec2::new(mx, p.bottom()),
+                1.5,
+                m.color,
+                4.5,
+                3.5,
+            )
+        }
+        scene.pop_clip()
+    }
 }

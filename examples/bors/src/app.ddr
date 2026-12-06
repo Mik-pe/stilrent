@@ -7,6 +7,7 @@ import stilrent.core.geom as geom
 import stilrent.core.input as input
 import stilrent.extra.charts as charts
 import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as inputs
 import stilrent.kit.overlays as overlays
 import stilrent.runtime.node as ui
 import stilrent.scene.scene as sc
@@ -37,12 +38,18 @@ const ID_PAN_LEFT: u64         = 1153
 const ID_PAN_RIGHT: u64        = 1154
 const ID_TOGGLE_THEME: u64     = 1160
 const ID_OPEN_PALETTE: u64     = 1161
+const ID_WL_SEARCH_FOCUS: u64  = 1162
+const ID_WL_SEARCH_CLEAR: u64  = 1163
 const ID_SIDE_BUY: u64         = 1170
 const ID_SIDE_SELL: u64        = 1171
 const ID_OTYPE_MARKET: u64     = 1172
 const ID_OTYPE_LIMIT: u64      = 1173
 const ID_QTY_DEC: u64          = 1174
 const ID_QTY_INC: u64          = 1175
+const ID_PRICE_FOCUS: u64      = 1176
+const ID_PRICE_DEC: u64        = 1177
+const ID_PRICE_INC: u64        = 1178
+const ID_QTY_FOCUS: u64        = 1179
 const ID_QTY_PRESET_BASE: u64  = 1180
 const ID_SUBMIT_ORDER: u64     = 1190
 const ID_PALETTE_DISMISS: u64  = 1200
@@ -120,11 +127,16 @@ pub struct BorsApp {
     pending_bar0: i32,
     pending_price0: f64,
 
-    // Order Entry ticket
+    // Order Entry ticket (v2 Pro NumberInputs)
     order_side: mkt.OrderSide,
     order_type: mkt.OrderType,
     order_qty: i32,
+    limit_price_input: inputs.NumberInputState,
+    order_qty_input: inputs.NumberInputState,
     order_status: string,
+
+    // Watchlist Search (v2 Pro SearchBar)
+    watchlist_search: inputs.TextInputState,
 
     // Theme, layout & Command Palette
     dark_mode: bool,
@@ -227,6 +239,40 @@ fn tf_from_index(i: i32) -> mkt.Timeframe {
     .D1
 }
 
+fn price_step_for_quote(price: f64, decimals: i32) -> f64 {
+    if decimals >= 4 { return 0.001 }
+    if price >= 10000.0 { return 10.0 }
+    if price >= 1000.0 { return 1.0 }
+    if price >= 50.0 { return 0.5 }
+    0.1
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= u8(65) && b <= u8(90) { b + u8(32) } else { b }
+}
+
+fn contains_ci(hay: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    last := hay.len - needle.len
+    for i in 0..(last + 1) {
+        mut ok := true
+        for j in 0..needle.len {
+            if ascii_lower_byte(hay[i + j]) != ascii_lower_byte(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn ticker_matches_query(t: &mkt.TickerInfo, query: &string) -> bool {
+    if query.len == 0 { return true }
+    contains_ci(&t.symbol, query) || contains_ci(&t.name, query) || contains_ci(&t.sector, query)
+}
+
 fn tf_to_index(tf: mkt.Timeframe) -> i32 {
     match tf {
         .M1 => 0,
@@ -260,6 +306,9 @@ impl BorsApp {
         portfolio := mkt.Portfolio::default_demo(tickers[0].symbol.clone(), last_b.close)
         cmds := build_bors_commands(&tickers)
 
+        init_price := last_b.close
+        init_dec := tickers[0].decimals
+        init_step := price_step_for_quote(init_price, init_dec)
         mut app := Self {
             tickers: move tickers,
             active_ticker: 0,
@@ -294,7 +343,10 @@ impl BorsApp {
             order_side: .Buy,
             order_type: .Limit,
             order_qty: 25,
+            limit_price_input: inputs.NumberInputState::new(init_price, 0.0001, 1_000_000.0, init_step, init_dec, "USD"),
+            order_qty_input: inputs.NumberInputState::new(25.0, 1.0, 100_000.0, 5.0, 0, "QTY"),
             order_status: "Ready",
+            watchlist_search: inputs.TextInputState::new("", "Filter tickers..."),
             dark_mode: dark_mode,
             theme: make_bors_theme(dark_mode),
             viewport_w: 1440.0,
@@ -411,6 +463,9 @@ impl BorsApp {
 
         self.book = mkt.generate_order_book(last_b.close, self.tickers[self.active_ticker].seed)
         self.tape = mkt.generate_trade_tape(last_b.close, self.tickers[self.active_ticker].seed)
+        dec := self.tickers[self.active_ticker].decimals
+        step := price_step_for_quote(last_b.close, dec)
+        self.limit_price_input = inputs.NumberInputState::new(last_b.close, 0.0001, 1_000_000.0, step, dec, "USD")
         self.raw_series = move raw
         self.ha_series = move ha
         self.indicators = move ind
@@ -498,11 +553,16 @@ impl BorsApp {
 
     pub fn submit_order(&mut self) {
         t := &self.tickers[self.active_ticker]
-        fill_p := match self.order_side {
-            .Buy => if self.book.asks.len > 0 { self.book.asks[0].price } else { t.last_price },
-            .Sell => if self.book.bids.len > 0 { self.book.bids[0].price } else { t.last_price },
+        fill_p := if self.order_type == .Limit && self.limit_price_input.value > 0.0 {
+            self.limit_price_input.value
+        } else {
+            match self.order_side {
+                .Buy => if self.book.asks.len > 0 { self.book.asks[0].price } else { t.last_price },
+                .Sell => if self.book.bids.len > 0 { self.book.bids[0].price } else { t.last_price },
+            }
         }
         qty_f := f64(self.order_qty)
+        self.order_qty_input.set_value(qty_f)
         self.portfolio.apply_fill(t.symbol.clone(), self.order_side, qty_f, fill_p)
 
         // Prepend live trade print onto Time & Sales tape
@@ -561,7 +621,25 @@ impl BorsApp {
     // --- Event Routing ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        if !self.palette.open {
+            if self.watchlist_search.handle_event(ev, ID_WL_SEARCH_FOCUS) {
+                self.needs_redraw = true
+            }
+            if self.limit_price_input.handle_event(ev, ID_PRICE_FOCUS, ID_PRICE_DEC, ID_PRICE_INC) {
+                self.order_type = .Limit
+                self.needs_redraw = true
+            }
+            if self.order_qty_input.handle_event(ev, ID_QTY_FOCUS, ID_QTY_DEC, ID_QTY_INC) {
+                q := i32(self.order_qty_input.value.round())
+                self.order_qty = if q >= 1 { q } else { 1 }
+                self.needs_redraw = true
+            }
+        }
+
         match ev {
+            .FocusChanged(_) => {
+                self.needs_redraw = true
+            },
             .Resize(sz, _scale) => {
                 self.set_viewport(sz.w, sz.h)
                 self.needs_redraw = true
@@ -643,6 +721,23 @@ impl BorsApp {
                         },
                         _ => {},
                     }
+                } else if self.watchlist_search.focused {
+                    match code {
+                        .Escape => {
+                            self.watchlist_search.focused = false
+                            self.needs_redraw = true
+                        },
+                        _ => {},
+                    }
+                } else if self.limit_price_input.focused || self.order_qty_input.focused {
+                    match code {
+                        .Escape => {
+                            self.limit_price_input.focused = false
+                            self.order_qty_input.focused = false
+                            self.needs_redraw = true
+                        },
+                        _ => {},
+                    }
                 } else {
                     match code {
                         .Left => { self.pan_bars(-10) },
@@ -690,17 +785,17 @@ impl BorsApp {
         else if cid == ID_PAN_RIGHT { self.pan_bars(25) }
         else if cid == ID_TOGGLE_THEME { self.toggle_theme() }
         else if cid == ID_OPEN_PALETTE { self.palette.toggle(&self.commands); self.needs_redraw = true }
+        else if cid == ID_WL_SEARCH_CLEAR { self.watchlist_search.clear(); self.needs_redraw = true }
         else if cid == ID_SIDE_BUY { self.order_side = .Buy; self.needs_redraw = true }
         else if cid == ID_SIDE_SELL { self.order_side = .Sell; self.needs_redraw = true }
-        else if cid == ID_OTYPE_MARKET { self.order_type = .Market; self.needs_redraw = true }
-        else if cid == ID_OTYPE_LIMIT { self.order_type = .Limit; self.needs_redraw = true }
-        else if cid == ID_QTY_DEC { if self.order_qty > 5 { self.order_qty -= 5 }; self.needs_redraw = true }
-        else if cid == ID_QTY_INC { self.order_qty += 5; self.needs_redraw = true }
+        else if cid == ID_OTYPE_MARKET { self.order_type = .Market; self.limit_price_input.disabled = true; self.needs_redraw = true }
+        else if cid == ID_OTYPE_LIMIT { self.order_type = .Limit; self.limit_price_input.disabled = false; self.needs_redraw = true }
         else if cid >= ID_QTY_PRESET_BASE && cid < ID_SUBMIT_ORDER {
             presets: [i32; 4] = [10, 25, 50, 100]
             pi := i32(cid - ID_QTY_PRESET_BASE)
             if pi >= 0 && pi < 4 {
                 self.order_qty = presets[pi]
+                self.order_qty_input.set_value(f64(self.order_qty))
                 self.needs_redraw = true
             }
         }
@@ -726,6 +821,7 @@ impl BorsApp {
             crosshair_y: self.crosshair_y,
             crosshair_valid: self.crosshair_valid,
             dark_mode: self.dark_mode,
+            decimals: self.tickers[self.active_ticker].decimals,
         }
 
         if paint_id == PAINT_MAIN_CHART {
@@ -851,7 +947,7 @@ impl BorsApp {
             .items(.Center)
             .child(ind_pill(th, "EMA20", self.show_ema20, color.Color::hex(0xf59e0b), ID_IND_EMA20))
             .child(ind_pill(th, "EMA50", self.show_ema50, color.Color::hex(0x38bdf8), ID_IND_EMA50))
-            .child(ind_pill(th, "BB", self.show_bb, color.Color::hex(0x818cf8), ID_IND_BB))
+            .child(ind_pill(th, "BB", self.show_bb, color.Color::hex(0x22d3ee), ID_IND_BB))
             .child(ind_pill(th, "VWAP", self.show_vwap, color.Color::hex(0xc084fc), ID_IND_VWAP))
             .child(ind_pill(th, "RSI", self.show_rsi, color.Color::hex(0xc084fc), ID_IND_RSI))
             .child(ind_pill(th, "MACD", self.show_macd, color.Color::hex(0x22c55e), ID_IND_MACD))
@@ -927,14 +1023,19 @@ impl BorsApp {
         th := &self.theme
         mut list := ui.col().flex_1().w_pct(100.0).p(6.0).gap(3.0).clip_content()
 
+        mut matched_count: i32 = 0
         for i in 0..self.tickers.len {
             t := &self.tickers[i]
+            if !ticker_matches_query(t, &self.watchlist_search.value) {
+                continue
+            }
+            matched_count += 1
             sel := i == self.active_ticker
             up := t.change_pct >= 0.0
             chg_c := if up { th.success } else { th.danger }
             row := ui.row()
                 .w_pct(100.0)
-                .h(46.0)
+                .h(44.0)
                 .px_py(8.0, 4.0)
                 .gap(6.0)
                 .items(.Center)
@@ -947,7 +1048,7 @@ impl BorsApp {
                 .key(f"bors_wl_{i}")
                 .child(
                     ui.col()
-                        .w(78.0)
+                        .w(76.0)
                         .gap(1.0)
                         .child(ui.text(t.symbol.clone()).font_size(11.5).bold().text_color(th.text_primary).no_wrap())
                         .child(ui.text(t.name.clone()).font_size(9.5).text_color(th.text_muted).ellipsis().no_wrap())
@@ -967,6 +1068,41 @@ impl BorsApp {
                 )
             list.push_child(move row)
         }
+
+        if matched_count == 0 {
+            list.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .px_py(10.0, 14.0)
+                    .justify(.Center)
+                    .child(ui.text("No matching tickers").font_size(11.0).text_color(th.text_muted).no_wrap())
+            )
+        }
+
+        match_badge := if self.watchlist_search.value.len > 0 {
+            f"{matched_count}/{self.tickers.len}"
+        } else {
+            ""
+        }
+        wl_search_bar := ui.div()
+            .w_pct(100.0)
+            .px_py(6.0, 5.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .key("bors_watchlist_search")
+            .child(
+                inputs.search_bar_pro(
+                    th,
+                    &self.watchlist_search,
+                    ID_WL_SEARCH_FOCUS,
+                    ID_WL_SEARCH_CLEAR,
+                    match_badge,
+                    false,
+                    0,
+                    if self.watchlist_search.value.len == 0 { "⌘K" } else { "" },
+                    0.0,
+                )
+            )
 
         // Bottom Portfolio & Active Position Summary Card
         act_t := &self.tickers[self.active_ticker]
@@ -1051,8 +1187,9 @@ impl BorsApp {
                     .border(1.0, th.border_subtle)
                     .child(ui.text("WATCHLIST").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
                     .child(ui.spacer())
-                    .child(ui.text("8 Assets").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                    .child(ui.text(f"{matched_count}/{self.tickers.len} Assets").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
             )
+            .child(move wl_search_bar)
             .child(move list)
             .child(move port_card)
     }
@@ -1096,43 +1233,53 @@ impl BorsApp {
             .child(ui.spacer())
             .child(ui.text(f"Trend:{self.trendlines.len} Fib:{self.fibs.len}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
 
-        // Compute visible price range for crisp right-hand Price Axis ticks
+        // Compute pixel-exact v2 NiceScale Price Axis aligned 1:1 with `CandlestickSeries.emit_price_grid`
         (min_p, max_p) := series.visible_price_range(self.start_bar, self.visible_count)
-        mut best_tick := 0
-        mut best_dist := 1e18
-        for pi in 0..6 {
-            pv := max_p - (f64(pi) / 5.0) * (max_p - min_p)
-            d := (pv - t.last_price).abs()
-            if d < best_dist {
-                best_dist = d
-                best_tick = pi
-            }
+        p_scale := charts.nice_scale(min_p, max_p, 5, charts.AxisFormat.Decimal(t.decimals))
+        price_span := if max_p - min_p > 1e-9 { max_p - min_p } else { 1.0 }
+        body_h_est := if self.viewport_h > 70.0 { self.viewport_h - 70.0 } else { 600.0 }
+        mut chart_h := body_h_est - 28.0 - 26.0
+        if self.show_rsi { chart_h -= 92.0 }
+        if self.show_macd { chart_h -= 96.0 }
+        if chart_h < 120.0 { chart_h = 120.0 }
+        price_h := chart_h * cpaint.PRICE_HEIGHT_RATIO
+
+        e_bar := clamp_i32(self.start_bar + self.visible_count, 1, n)
+        last_b := series.bars[e_bar - 1]
+        last_y := f32((max_p - last_b.close) / price_span) * price_h
+        last_pill_c := if last_b.close >= last_b.open { th.success } else { th.danger }
+
+        mut axis_ops: []ui.CanvasOp = []
+        // Volume divider line + subtle VOL label
+        axis_ops.push(.Line(geom.Vec2::new(0.0, price_h), geom.Vec2::new(68.0, price_h), 1.0, th.border_subtle))
+        axis_ops.push(.Text(geom.Vec2::new(10.0, price_h + 6.0), "VOL", 9.0, u32(4), th.text_muted))
+
+        // Crisp NiceScale ticks aligned to the exact Y pixel of each dashed horizontal gridline
+        for pi in 0..p_scale.ticks.len {
+            tv := p_scale.ticks[pi].value
+            if tv < min_p || tv > max_p { continue }
+            ty := f32((max_p - tv) / price_span) * price_h
+            if ty < 6.0 || ty > price_h - 6.0 { continue }
+            // Skip tick label if it would collide with the live last-price badge
+            if (ty - last_y).abs() < 16.0 { continue }
+            axis_ops.push(.Line(geom.Vec2::new(0.0, ty), geom.Vec2::new(4.0, ty), 1.0, th.border_default))
+            axis_ops.push(.Text(geom.Vec2::new(8.0, ty - 6.0), mkt.format_fixed(tv, t.decimals), 10.0, u32(4), th.text_muted))
         }
-        mut price_axis := ui.col()
+
+        // Highlighted live Last-Price pill aligned dead-center on the dashed last-price reference line
+        mut pill_y := last_y - 9.0
+        if pill_y < 2.0 { pill_y = 2.0 }
+        if pill_y > price_h - 20.0 { pill_y = price_h - 20.0 }
+        axis_ops.push(.FillRoundedRect(geom.Rect::new(4.0, pill_y, 60.0, 18.0), geom.CornerRadii::all(4.0), last_pill_c))
+        axis_ops.push(.Text(geom.Vec2::new(9.0, pill_y + 3.0), mkt.format_fixed(last_b.close, t.decimals), 10.0, u32(5), color.Color::white()))
+
+        price_axis := ui.div()
             .w(68.0)
             .h_pct(100.0)
-            .px_py(6.0, 8.0)
-            .justify(.SpaceBetween)
-            .items(.End)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
-        for pi in 0..6 {
-            frac := f64(pi) / 5.0
-            pv := max_p - frac * (max_p - min_p)
-            if pi == best_tick {
-                price_axis.push_child(
-                    ui.div()
-                        .px_py(4.0, 2.0)
-                        .rounded(4.0)
-                        .bg(if t.change_pct >= 0.0 { th.success } else { th.danger })
-                        .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(10.0).mono().bold().text_color(color.Color::white()).no_wrap())
-                )
-            } else {
-                price_axis.push_child(
-                    ui.text(mkt.format_fixed(pv, t.decimals)).font_size(10.0).mono().text_color(th.text_muted).no_wrap()
-                )
-            }
-        }
+            .clip_content()
+            .child(ui.canvas(move axis_ops).w(68.0).h(chart_h))
 
         main_chart_row := ui.row()
             .flex_1()
@@ -1275,11 +1422,11 @@ impl BorsApp {
         t := &self.tickers[self.active_ticker]
 
         // 1. Level-2 Order Book (5 Asks + Spread + 5 Bids with depth bars)
-        mut book_col := ui.col().w_pct(100.0).px_py(8.0, 4.0).gap(2.0)
+        mut book_col := ui.col().w_pct(100.0).px_py(8.0, 3.0).gap(1.5)
         book_col.push_child(
             ui.row()
                 .w_pct(100.0)
-                .px_py(2.0, 2.0)
+                .px_py(2.0, 1.0)
                 .child(ui.text("Price").font_size(9.5).bold().text_color(th.text_muted).w(82.0).no_wrap())
                 .child(ui.text("Size").font_size(9.5).bold().text_color(th.text_muted).flex_1().no_wrap())
                 .child(ui.text("Total").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
@@ -1295,25 +1442,25 @@ impl BorsApp {
             book_col.push_child(
                 ui.div()
                     .w_pct(100.0)
-                    .h(18.0)
+                    .h(16.0)
                     .clip_content()
                     .child(
                         ui.div()
                             .absolute()
                             .inset_px(0.0, 0.0, 0.0, 266.0 - bar_w)
                             .w(bar_w)
-                            .h(18.0)
+                            .h(16.0)
                             .bg(th.danger.with_alpha(0.14))
                     )
                     .child(
                         ui.row()
                             .w_pct(100.0)
-                            .h(18.0)
+                            .h(16.0)
                             .px_py(2.0, 0.0)
                             .items(.Center)
-                            .child(ui.text(mkt.format_fixed(row.price, t.decimals)).font_size(10.5).mono().bold().text_color(th.danger).w(82.0).no_wrap())
-                            .child(ui.text(mkt.format_fixed(row.size, 1)).font_size(10.5).mono().text_color(th.text_secondary).flex_1().no_wrap())
-                            .child(ui.text(mkt.format_fixed(row.cum_size, 0)).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.price, t.decimals)).font_size(10.0).mono().bold().text_color(th.danger).w(82.0).no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.size, 1)).font_size(10.0).mono().text_color(th.text_secondary).flex_1().no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.cum_size, 0)).font_size(9.5).mono().text_color(th.text_muted).no_wrap())
                     )
             )
             ai -= 1
@@ -1323,13 +1470,13 @@ impl BorsApp {
         book_col.push_child(
             ui.row()
                 .w_pct(100.0)
-                .h(24.0)
+                .h(22.0)
                 .px_py(6.0, 0.0)
                 .items(.Center)
                 .rounded(4.0)
                 .bg(th.bg_elevated)
                 .border(1.0, th.border_subtle)
-                .child(ui.text(mkt.format_fixed(self.book.mid_price, t.decimals)).font_size(12.0).mono().bold().text_color(th.text_primary).no_wrap())
+                .child(ui.text(mkt.format_fixed(self.book.mid_price, t.decimals)).font_size(11.5).mono().bold().text_color(th.text_primary).no_wrap())
                 .child(ui.spacer())
                 .child(ui.text(f"Spr {mkt.format_fixed(self.book.spread, t.decimals)} ({mkt.format_fixed(self.book.spread_bps, 1)} bps)").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
         )
@@ -1343,39 +1490,39 @@ impl BorsApp {
             book_col.push_child(
                 ui.div()
                     .w_pct(100.0)
-                    .h(18.0)
+                    .h(16.0)
                     .clip_content()
                     .child(
                         ui.div()
                             .absolute()
                             .inset_px(0.0, 0.0, 0.0, 266.0 - bar_w)
                             .w(bar_w)
-                            .h(18.0)
+                            .h(16.0)
                             .bg(th.success.with_alpha(0.14))
                     )
                     .child(
                         ui.row()
                             .w_pct(100.0)
-                            .h(18.0)
+                            .h(16.0)
                             .px_py(2.0, 0.0)
                             .items(.Center)
-                            .child(ui.text(mkt.format_fixed(row.price, t.decimals)).font_size(10.5).mono().bold().text_color(th.success).w(82.0).no_wrap())
-                            .child(ui.text(mkt.format_fixed(row.size, 1)).font_size(10.5).mono().text_color(th.text_secondary).flex_1().no_wrap())
-                            .child(ui.text(mkt.format_fixed(row.cum_size, 0)).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.price, t.decimals)).font_size(10.0).mono().bold().text_color(th.success).w(82.0).no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.size, 1)).font_size(10.0).mono().text_color(th.text_secondary).flex_1().no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.cum_size, 0)).font_size(9.5).mono().text_color(th.text_muted).no_wrap())
                     )
             )
         }
 
-        // 2. GPU Depth Chart (`charts.emit_depth_chart`)
+        // 2. GPU Depth Chart (v2 gradient `charts.emit_depth_chart`)
         depth_box := ui.col()
             .w_pct(100.0)
-            .h(92.0)
+            .h(82.0)
             .border(1.0, th.border_subtle)
             .bg(th.bg_base)
             .child(
                 ui.row()
                     .w_pct(100.0)
-                    .h(20.0)
+                    .h(18.0)
                     .px_py(8.0, 0.0)
                     .items(.Center)
                     .bg(th.bg_elevated)
@@ -1386,25 +1533,26 @@ impl BorsApp {
             .child(ui.canvas_hook(PAINT_DEPTH_CHART).flex_1().w_pct(100.0).key("bors_depth_chart"))
 
         // 3. Time & Sales Trade Tape
-        mut tape_col := ui.col().flex_1().w_pct(100.0).px_py(8.0, 4.0).gap(2.0).clip_content()
-        tape_shown := if self.tape.len > 8 { 8 } else { self.tape.len }
+        mut tape_col := ui.col().flex_1().w_pct(100.0).px_py(8.0, 3.0).gap(1.5).clip_content()
+        tape_shown := if self.tape.len > 6 { 6 } else { self.tape.len }
         for ti in 0..tape_shown {
             tr := &self.tape[ti]
             tc := if tr.is_buy { th.success } else { th.danger }
             tape_col.push_child(
                 ui.row()
                     .w_pct(100.0)
-                    .h(17.0)
+                    .h(16.0)
                     .items(.Center)
                     .child(ui.text(tr.time_str.clone()).font_size(10.0).mono().text_color(th.text_muted).w(72.0).no_wrap())
-                    .child(ui.text(mkt.format_fixed(tr.price, t.decimals)).font_size(10.5).mono().bold().text_color(tc).flex_1().no_wrap())
+                    .child(ui.text(mkt.format_fixed(tr.price, t.decimals)).font_size(10.0).mono().bold().text_color(tc).flex_1().no_wrap())
                     .child(ui.text(mkt.format_fixed(tr.size, 1)).font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
             )
         }
 
-        // 4. Order Entry Ticket (Buy/Sell, Market/Limit, Qty presets, Submit)
+        // 4. Order Entry Ticket (Buy/Sell, Market/Limit, v2 Pro NumberInputs for Limit Price & Qty, Presets, Submit)
         is_buy := self.order_side == .Buy
-        est_total := f64(self.order_qty) * t.last_price
+        exec_price := if self.order_type == .Limit { self.limit_price_input.value } else { t.last_price }
+        est_total := f64(self.order_qty) * exec_price
         mut qty_presets := ui.row().w_pct(100.0).gap(4.0)
         qvals: [i32; 4] = [10, 25, 50, 100]
         for qi in 0..4 {
@@ -1412,7 +1560,7 @@ impl BorsApp {
             qty_presets.push_child(
                 ui.row()
                     .flex_1()
-                    .h(22.0)
+                    .h(20.0)
                     .items(.Center)
                     .justify(.Center)
                     .rounded(4.0)
@@ -1427,8 +1575,8 @@ impl BorsApp {
 
         ticket := ui.col()
             .w_pct(100.0)
-            .p(10.0)
-            .gap(7.0)
+            .p(8.0)
+            .gap(5.0)
             .bg(th.bg_elevated)
             .border(1.0, th.border_subtle)
             .key("bors_order_ticket")
@@ -1439,7 +1587,7 @@ impl BorsApp {
                     .child(
                         ui.row()
                             .flex_1()
-                            .h(26.0)
+                            .h(25.0)
                             .items(.Center)
                             .justify(.Center)
                             .rounded(5.0)
@@ -1452,7 +1600,7 @@ impl BorsApp {
                     .child(
                         ui.row()
                             .flex_1()
-                            .h(26.0)
+                            .h(25.0)
                             .items(.Center)
                             .justify(.Center)
                             .rounded(5.0)
@@ -1471,18 +1619,29 @@ impl BorsApp {
                     .child(tool_pill(th, "Limit", self.order_type == .Limit, ID_OTYPE_LIMIT, "bors_otype_limit"))
                     .child(tool_pill(th, "Market", self.order_type == .Market, ID_OTYPE_MARKET, "bors_otype_mkt"))
                     .child(ui.spacer())
-                    .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text("Last " + mkt.format_fixed(t.last_price, t.decimals)).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
             )
             .child(
-                ui.row()
-                    .w_pct(100.0)
-                    .items(.Center)
-                    .gap(6.0)
-                    .child(ui.text("Qty").font_size(10.5).text_color(th.text_secondary).no_wrap())
-                    .child(ui.spacer())
-                    .child(mini_btn(th, "-", ID_QTY_DEC))
-                    .child(ui.text(f"{self.order_qty}").font_size(12.0).mono().bold().text_color(th.text_primary).no_wrap())
-                    .child(mini_btn(th, "+", ID_QTY_INC))
+                inputs.number_input(
+                    th,
+                    &self.limit_price_input,
+                    "Limit Price",
+                    0.0,
+                    ID_PRICE_FOCUS,
+                    ID_PRICE_DEC,
+                    ID_PRICE_INC,
+                ).key("bors_input_price")
+            )
+            .child(
+                inputs.number_input(
+                    th,
+                    &self.order_qty_input,
+                    "Quantity",
+                    0.0,
+                    ID_QTY_FOCUS,
+                    ID_QTY_DEC,
+                    ID_QTY_INC,
+                ).key("bors_input_qty")
             )
             .child(move qty_presets)
             .child(
@@ -1496,7 +1655,7 @@ impl BorsApp {
             .child(
                 ui.row()
                     .w_pct(100.0)
-                    .h(30.0)
+                    .h(29.0)
                     .items(.Center)
                     .justify(.Center)
                     .rounded(6.0)

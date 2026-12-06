@@ -2,11 +2,13 @@
 
 **A 100% Pure-Dunder, Metal-Backed Modern macOS GUI Framework & 22-App Pro Suite.**
 
-Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely in [Dunder 2.0](https://github.com/mikpe/dunder) — **zero `.c`, `.m`, `.mm`, `.rs`, or `.swift` files**, zero Xcode project, and zero third-party native runtime wrappers. It talks directly to **Metal**, **CoreText**, **CoreGraphics**, **QuartzCore**, **CoreVideo**, **AppKit**, **AudioToolbox**, and **SQLite** through Dunder's native FFI and lazy `std.dl` dynamic loading.
+Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely in [Dunder 2.0](https://github.com/mikpe/dunder) — **zero `.c`, `.m`, `.mm`, `.rs`, or `.swift` files**, zero Xcode project, and zero third-party native runtime wrappers. It talks directly to **Metal**, **ImageIO**, **CoreText**, **CoreGraphics**, **QuartzCore**, **CoreVideo**, **AppKit**, **AudioToolbox**, and **SQLite** through Dunder's native FFI and lazy `std.dl` dynamic loading.
 
-- **GPU-First 120Hz ProMotion Renderer**: Single-pass instanced Metal SDF pipeline (rounded rectangles, Apple squircles, gradients, analytic drop/inner shadows, cubic Beziers, circles, images, subpixel CoreText glyph atlas, single-draw-call `CellGrid` terminals, and 2-pass compute Liquid Glass frosted backdrop blur with Fresnel refraction & chromatic dispersion).
+- **GPU-First 120Hz ProMotion Renderer (v2)**: Single-pass instanced Metal SDF pipeline (rounded rectangles, Apple squircles, gradients, analytic drop/inner shadows, cubic Beziers, circles, zero-seam vertical-gradient `AreaSlice` trapezoids, single-instance analytic `Arc` rings/donuts, pixel-accurate anti-aliased `DashedLine`s, Cover/Contain SDF-masked `ImageQuad`s with bilinear sampling & border rings, subpixel CoreText glyph atlas, single-draw-call `CellGrid` terminals, and 2-pass compute Liquid Glass frosted backdrop blur with Fresnel refraction & chromatic dispersion).
+- **Pure-Dunder macOS ImageIO Hardware Media Pipeline (`src/metal/imageio.ddr`)**: Zero-shim native JPEG, compressed PNG, WebP, HEIC, GIF, and TIFF decoding directly into path-cached Metal textures (`HeadlessApp.load_image_file` / `WindowedApp.load_image_file`), paired with aspect-preserving `ui.image_cover` / `ui.image_contain` and `.image_border(...)`, showcased with bundled photography & artwork in `docs/assets/`.
+- **Pro Input Fields (`src/kit/inputs.ddr`) & Pro Data Visualization (`src/extra/charts.ddr`, `src/kit/data.ddr`)**: Recessed `InnerShadow` + 2px outer Focus Halo `text_input_pro` (8 crisp vector icons, validation states, password masking, horizontal scroll clipping, word/line navigation), `search_bar_pro` (`Aa` toggle, match badges, keycaps), multiline `text_area`, and tabular `number_input` steppers — alongside `NiceScale` + Catmull-Rom `LineAreaChart` (silky `AreaSlice` fills + floating Crosshair Tooltips), grouped `BarChartPro`, GPU `Arc` `DonutChart`, and `HistogramPro` (dashed `p50`/`p95`/`p99` percentile pills).
 - **Zero-AppKit Headless Mode**: Offscreen `MTLTexture` rendering, `HeadlessApp` automation driver, layout invariant checks, pixel queries, and 2× Retina PNG snapshots run cleanly in CI/SSH with zero WindowServer dependency.
-- **Blazing Dunder 2.0 Compile Speed**: Full 97-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~75–85 ms**; all 22 flagship apps average **~44 ms** (`36–61 ms`) across **194 `.ddr` files (99,077 LOC)** and **185/185 passing headless tests**.
+- **Blazing Dunder 2.0 Compile Speed**: Full 98-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~66 ms**; all 22 flagship apps average **~45 ms** (`34–64 ms`) across **194 `.ddr` files (104,271 LOC)** and **196/196 passing headless tests**.
 - **22 Bespoke Concept-Art Themes (`docs/concept-art/`)**: Every flagship app ships with a distinct, curated visual design system paired with its reference concept art in `docs/concept-art/<app>.jpg` — spanning Light Architectural Studio, Scandinavian Daylight Ivory, Warm Cream Atelier, Prussian Blueprint, Teenage Engineering Anodized Aluminum & Graphite, Apple Liquid Glass Arctic Frost, Volcanic Obsidian, Deep Forest Slate, Espresso Atelier, and Institutional Obsidian.
 - **100% `unsafe`-Free Application Code**: Declarative GPUI/Tailwind-like `Node` DSL and split `WindowedApp.pump_events` / `render_tree` loop let flagship apps run native 120Hz Metal windows without a single `unsafe` block.
 
@@ -19,17 +21,17 @@ Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely i
 | **Core** | `src/core/` | Arena IDs, 2D geometry (`Vec2`, `Rect`, `Transform2D`), sRGB/OKLCH `Color`, `InputEvent`, `VirtualClock`, `UndoStack<T>`, pure-Dunder PNG encoder/decoder |
 | **Reactive** | `src/reactive/` | Fine-grained `Signal<T>` graph w/ batching, analytic closed-form `Spring`, `CubicBezier`, `MotionBank` |
 | **Style & Theme** | `src/style/` | Compact `Copy` `Style` + fluent builders, out-of-line `StyleExtras` (gradients, shadows, `Glass`, patterns), `Theme::dark`/`light`/`high_contrast` |
-| **Scene & Canvas** | `src/scene/` | 16B-aligned `SdfInstance`, `GpuScene` clip stack, frustum culling, z-layer sorting, `Canvas` vector helper |
+| **Scene & Canvas** | `src/scene/` | 16B-aligned `SdfInstance` (`AreaSlice`, `Arc`, `DashedLine`, `ImageQuad`), `GpuScene` clip stack, frustum culling, z-layer sorting, `Canvas` vector helper |
 | **Objective-C Bridge** | `src/objc.ddr` | Pure-Dunder `objc_msgSend` typed dispatch, runtime class registration, autorelease pools |
-| **Metal & CoreText** | `src/metal/` | `MetalRenderer`, embedded MSL SDF + 2-pass compute `backdrop_blur` shaders, `CustomShaderPipeline`, `ImageCache`, subpixel CoreText `FontSystem` + `TextMeasurer` |
+| **Metal, ImageIO & CoreText** | `src/metal/` | `MetalRenderer`, pure-Dunder macOS `ImageIO` hardware decoder (`imageio.ddr`), embedded MSL SDF + 2-pass compute `backdrop_blur` shaders, `CustomShaderPipeline`, path-cached `ImageCache`, subpixel CoreText `FontSystem` + `TextMeasurer` |
 | **Layout & Text** | `src/layout/` | Arena `LayoutTree` (Flexbox + CSS Grid + scroll clamping), anchored `Overlay` placement solver, UTF-8 `TextSetter` (`TextRun` rich text) |
 | **macOS Platform** | `src/macos/` | Lazy-loaded `MacApp`, `MacWindow`, `CVDisplayLink` 120Hz pacing, `WakeHandle`, `NSPasteboard`, system dark mode (zero AppKit in headless) |
-| **Runtime** | `src/runtime/` | Declarative `Node` DSL, retained `SurfaceTree` reconciler, hitbox/drag/focus/scroll routing, chorded `Keymap`, `FramePipeline`, `HeadlessApp`, `WindowedApp` |
+| **Runtime** | `src/runtime/` | Declarative `Node` DSL (`ui.image_cover`/`contain`, `CanvasOp::AreaSlice`/`Arc`/`DashedLine`), retained `SurfaceTree`, hitbox/drag/focus/scroll routing, chorded `Keymap`, `FramePipeline`, `HeadlessApp`, `WindowedApp` |
 | **Edit Engine** | `src/edit/` | Piece-Table UTF-8 `TextBuffer`, multi-cursor `CursorSet`, incremental `SyntaxHighlighter` (Dunder/Rust/MSL/SQL/JSON/MD/Diff), DP `fuzzy_score`, `CodeEditorState` |
 | **Docking** | `src/dock/` | Arbitrary nested H/V split panes, tabbed groups, draggable sashes (`DockTree`) |
-| **Widget Kit** | `src/kit/` | Buttons, badges, toggles, sliders, DAW rotary knobs, text inputs, color picker, `TreeView`, `VirtualTable`, `code_editor_view`, modals, toasts, Spotlight `CommandPalette` |
+| **Widget Kit** | `src/kit/` | Buttons, badges, toggles, sliders, DAW rotary knobs, pro v2 `text_input_pro` / `search_bar_pro` / `text_area` / `number_input`, color picker, v2 chart widgets (`line_area_chart_node`, `bar_chart_pro_node`, `donut_chart_node`, `histogram_pro_node`), `TreeView`, `VirtualTable`, `code_editor_view`, modals, toasts, Spotlight `CommandPalette` |
 | **Pro Engines** | `src/pro/` | `VirtualGrid2D` (100M+ rows), infinite `WorldCanvas` + `SpatialIndex`, macOS `PtySession` + VT100 `TerminalState`, `run_git`/`AsyncProcess` + Mach `TelemetrySampler` |
-| **Extra Domain** | `src/extra/` | 50k `CandlestickSeries`, 50k `FlamegraphLayout`, `SquarifiedTreemap`, DAG `FormulaSheet`, `MarkdownDoc`, lazy `libsqlite3` `SqliteDb` |
+| **Extra Domain** | `src/extra/` | `NiceScale` + Catmull-Rom `LineAreaChart`/`BarChartPro`/`DonutChart`/`HistogramPro`, 50k `CandlestickSeries` (Bollinger `AreaSlice` + `NiceScale` price grids), 50k `FlamegraphLayout`, `SquarifiedTreemap`, DAG `FormulaSheet`, `MarkdownDoc`, lazy `libsqlite3` `SqliteDb` |
 | **Audio DSP** | `src/audio/` | 32-voice polyphonic synth (`AudioEngine`, ADSR, RBJ biquad, mixer/VU meters, Radix-2 FFT, WAV export) + lazy lock-free atomic SPSC CoreAudio `AudioOutput` |
 | **3D & Compute** | `src/gpu3d/` | `Mat4`/`OrbitCamera`, procedural + Wavefront `.obj` meshes, `Depth32Float` PBR `Viewport3D` w/ live MSL hot-reload, 100k `ParticleSystem`, GPU `RasterCompositor` |
 
@@ -116,7 +118,7 @@ fn main() {
 
 ## Running & Verifying Everything
 
-Run the complete pure-Dunder verification harness across root framework + all 22 flagship apps (verified: **0 shims**, **194 `.ddr` files / 99,077 LOC**, **16/16 root suites + 22/22 flagship apps = 185/185 tests passing**, **22/22 2880×1800 2× Retina PNGs**):
+Run the complete pure-Dunder verification harness across root framework + all 22 flagship apps (verified: **0 shims**, **194 `.ddr` files / 104,271 LOC**, **16/16 root suites + 22/22 flagship apps = 196/196 tests passing**, **22/22 2880×1800 2× Retina PNGs**):
 
 ```bash
 # Verify zero C/ObjC/Rust shims + type-check + run all root & flagship test suites
