@@ -66,6 +66,7 @@ pub struct KartaApp {
 
     // Multi-format Quick-Look Previewer + Featured ImageIO Photo Asset
     preview: fops.QuickPreviewData,
+    preview_scroll_y: f32,
     featured_photo_tex: u32,
     featured_photo_w: i32,
     featured_photo_h: i32,
@@ -96,6 +97,7 @@ pub struct KartaApp {
 
     viewport_w: f32,
     viewport_h: f32,
+    suppress_next_key: bool,
 }
 
 fn build_karta_commands() -> []overlays.CommandItem {
@@ -315,6 +317,7 @@ impl KartaApp {
             treemap_selected_idx: 0,
 
             preview: fops.empty_preview(),
+            preview_scroll_y: 0.0,
             featured_photo_tex: 0,
             featured_photo_w: 0,
             featured_photo_h: 0,
@@ -341,6 +344,7 @@ impl KartaApp {
 
             viewport_w: 1440.0,
             viewport_h: 900.0,
+            suppress_next_key: false,
         }
         app.reload_treemap(ldir)
         app.refresh_quick_preview()
@@ -431,6 +435,7 @@ impl KartaApp {
     }
 
     pub fn refresh_quick_preview(&mut self) {
+        self.preview_scroll_y = 0.0
         p := &self.panes[self.active_pane]
         match p.selected_item() {
             .Some(item) => {
@@ -675,11 +680,15 @@ impl KartaApp {
     // --- Event Dispatcher ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
         match ev {
             .Resize(sz, _) => {
                 self.viewport_w = sz.w
                 self.viewport_h = sz.h
-                return
+                return .None
             },
             .Action(act) => {
                 if act == "command_palette" {
@@ -687,45 +696,134 @@ impl KartaApp {
                     self.mkdir_open = false
                     self.ctx_open = false
                     self.palette.toggle(&self.commands)
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if act == "find" {
                     self.panes[self.active_pane].filter_input.focused = true
                     self.panes[self.other_pane()].filter_input.focused = false
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if act == "close_tab" {
                     self.execute_command(ids.CMD_CLOSE_TAB)
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
             },
-            _ => {},
+            .Key(_, _, _) => {
+                if self.suppress_next_key {
+                    self.suppress_next_key = false
+                    return .None
+                }
+            },
+            _ => {
+                self.suppress_next_key = false
+            },
         }
 
         // 1. Active modals capture events first
         if self.palette.open {
-            if self.handle_palette_event(ev) { return }
+            if self.handle_palette_event(ev) { return .None }
         }
         if self.rename_open {
-            if self.handle_rename_event(ev) { return }
+            match ev {
+                .Key(code, _, mods) => {
+                    if mods.cmd() {
+                        if self.rename_find.focused {
+                            b := self.rename_find.value.clone()
+                            res := self.rename_find.handle_clipboard_key(code, mods, clip_in.clone())
+                            if self.rename_find.value != b { self.refresh_rename_preview() }
+                            if res.is_some() || self.rename_find.value != b { return res }
+                        } else if self.rename_replace.focused {
+                            b := self.rename_replace.value.clone()
+                            res := self.rename_replace.handle_clipboard_key(code, mods, clip_in.clone())
+                            if self.rename_replace.value != b { self.refresh_rename_preview() }
+                            if res.is_some() || self.rename_replace.value != b { return res }
+                        } else if self.rename_prefix.focused {
+                            b := self.rename_prefix.value.clone()
+                            res := self.rename_prefix.handle_clipboard_key(code, mods, clip_in.clone())
+                            if self.rename_prefix.value != b { self.refresh_rename_preview() }
+                            if res.is_some() || self.rename_prefix.value != b { return res }
+                        } else if self.rename_suffix.focused {
+                            b := self.rename_suffix.value.clone()
+                            res := self.rename_suffix.handle_clipboard_key(code, mods, clip_in.clone())
+                            if self.rename_suffix.value != b { self.refresh_rename_preview() }
+                            if res.is_some() || self.rename_suffix.value != b { return res }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if self.handle_rename_event(ev) { return .None }
         }
         if self.mkdir_open {
-            if self.handle_mkdir_event(ev) { return }
+            match ev {
+                .Key(code, _, mods) => {
+                    if mods.cmd() && self.mkdir_input.focused {
+                        b := self.mkdir_input.value.clone()
+                        res := self.mkdir_input.handle_clipboard_key(code, mods, clip_in.clone())
+                        if res.is_some() || self.mkdir_input.value != b { return res }
+                    }
+                },
+                _ => {},
+            }
+            if self.handle_mkdir_event(ev) { return .None }
         }
 
-        // 2. Pane fuzzy filter input events
+        // 2. Pane fuzzy filter input events (PointerDown focus switch + Drag + Clipboard + Text/Key)
+        match ev {
+            .PointerDown(cid, _, _, _, _) => {
+                for pi in 0..2 {
+                    if cid == ids.pane_id(pi, ids.PANE_OFF_FILTER) {
+                        self.active_pane = pi
+                        self.panes[pi].filter_input.focused = true
+                        self.panes[if pi == 0 { 1 } else { 0 }].filter_input.focused = false
+                    }
+                }
+            },
+            .Key(code, _, mods) => {
+                if mods.cmd() {
+                    for pi in 0..2 {
+                        if self.panes[pi].filter_input.focused {
+                            b := self.panes[pi].filter_input.value.clone()
+                            res := self.panes[pi].filter_input.handle_clipboard_key(code, mods, clip_in.clone())
+                            if self.panes[pi].filter_input.value != b {
+                                self.active_pane = pi
+                                self.panes[pi].apply_filter()
+                                self.refresh_quick_preview()
+                                return res
+                            }
+                            if res.is_some() { return res }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
         for pi in 0..2 {
             fid := ids.pane_id(pi, ids.PANE_OFF_FILTER)
             if self.panes[pi].filter_input.handle_event(ev, fid) {
                 self.active_pane = pi
                 self.panes[pi].apply_filter()
                 self.refresh_quick_preview()
-                return
+                return .None
             }
         }
 
-        // 3. Clicks, Focus, Keyboard
+        // 3. Wheel, Clicks, Focus, Keyboard
         match ev {
+            .Wheel(hid, delta, _, _) => {
+                if hid == ids.ID_PREVIEW_SCROLL && self.preview.kind == .SourceCode {
+                    content_h := f32(self.preview.code_lines.len) * 17.5 + 16.0
+                    vis_h := if self.viewport_h > 420.0 { self.viewport_h - 420.0 } else { 220.0 }
+                    max_s := if content_h > vis_h { content_h - vis_h } else { 0.0 }
+                    mut ny := self.preview_scroll_y + delta.y
+                    if ny < 0.0 { ny = 0.0 }
+                    if ny > max_s { ny = max_s }
+                    self.preview_scroll_y = ny
+                }
+            },
             .Click(cid, btn, clicks) => {
                 self.handle_click(cid, btn, clicks)
             },
@@ -739,6 +837,7 @@ impl KartaApp {
             },
             _ => {},
         }
+        .None
     }
 
     fn handle_palette_event(&mut self, ev: &ui.UiEvent) -> bool {
@@ -1029,6 +1128,26 @@ impl KartaApp {
     }
 
     fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        // Global Cmd shortcuts that work even while filter is focused
+        if mods.cmd() {
+            if raw_vk == input.KEY_K && !mods.shift() {
+                self.rename_open = false
+                self.mkdir_open = false
+                self.ctx_open = false
+                self.palette.toggle(&self.commands)
+                return
+            }
+            if raw_vk == input.KEY_F && !mods.shift() {
+                self.panes[self.active_pane].filter_input.focused = true
+                self.panes[self.other_pane()].filter_input.focused = false
+                return
+            }
+            if raw_vk == input.KEY_W && !mods.shift() {
+                self.execute_command(ids.CMD_CLOSE_TAB)
+                return
+            }
+        }
+
         // Ignore navigation keys while typing inside filter box (except Escape/Return)
         if self.panes[self.active_pane].filter_input.focused {
             if code == .Escape || code == .Return {

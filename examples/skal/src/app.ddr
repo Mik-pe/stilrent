@@ -113,6 +113,8 @@ pub struct SkalApp {
     status_toast: string,
     needs_redraw: bool,
     last_scroll_y: f32,
+    wheel_accum_y: f32,
+    dragged_selection: bool,
 }
 
 fn build_command_items() -> []overlays.CommandItem {
@@ -142,14 +144,20 @@ fn build_command_items() -> []overlays.CommandItem {
 pub fn register_skal_keymap(keymap: &mut km.Keymap) {
     cmd := input.Modifiers::none().with_cmd()
     cmd_shift := cmd.with_shift()
+    keymap.bind("", km.KeyStroke::vk(input.KEY_K, cmd), "command_palette")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_P, cmd_shift), "command_palette")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_F, cmd), "find")
     keymap.bind("", km.KeyStroke::vk(input.KEY_D, cmd), "split_horizontal")
     keymap.bind("", km.KeyStroke::vk(input.KEY_D, cmd_shift), "split_vertical")
     keymap.bind("", km.KeyStroke::vk(input.KEY_T, cmd), "new_tab")
     keymap.bind("", km.KeyStroke::vk(input.KEY_W, cmd), "close_tab")
     keymap.bind("", km.KeyStroke::vk(input.KEY_RBRACKET, cmd), "next_pane")
     keymap.bind("", km.KeyStroke::vk(input.KEY_EQUAL, cmd), "font_increase")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_KP_PLUS, cmd), "font_increase")
     keymap.bind("", km.KeyStroke::vk(input.KEY_MINUS, cmd), "font_decrease")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_KP_MINUS, cmd), "font_decrease")
     keymap.bind("", km.KeyStroke::vk(input.KEY_0, cmd), "font_reset")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_KP_0, cmd), "font_reset")
     keymap.bind("", km.KeyStroke::vk(input.KEY_C, cmd), "copy_selection")
     keymap.bind("", km.KeyStroke::vk(input.KEY_V, cmd), "paste_clipboard")
     keymap.bind("", km.KeyStroke::vk(input.KEY_K, cmd_shift), "clear_scrollback")
@@ -224,6 +232,8 @@ impl SkalApp {
             status_toast: "",
             needs_redraw: true,
             last_scroll_y: 0.0,
+            wheel_accum_y: 0.0,
+            dragged_selection: false,
         }
     }
 
@@ -318,6 +328,8 @@ impl SkalApp {
             status_toast: "",
             needs_redraw: true,
             last_scroll_y: 0.0,
+            wheel_accum_y: 0.0,
+            dragged_selection: false,
         }
     }
 
@@ -337,6 +349,10 @@ impl SkalApp {
 
     pub fn clear_color(&self) -> color.Color {
         self.theme.ui.bg_base
+    }
+
+    pub fn is_dark_theme(&self) -> bool {
+        self.theme.ui.mode == .Dark
     }
 
     pub fn consume_redraw(&mut self) -> bool {
@@ -675,6 +691,21 @@ impl SkalApp {
             .Action(act) => {
                 self.handle_action(act.clone())
             },
+            .PointerDown(pid, _local_pos, win_pos, _btn, clicks) => {
+                if pid >= CLICK_TERM_BASE && pid < DRAG_TERM_BASE {
+                    tid := pid - CLICK_TERM_BASE
+                    _ := self.workspaces[self.active_ws].tree.activate_tab_by_id(tid)
+                    idx := self.find_pane_index(self.active_ws, tid)
+                    if idx >= 0 {
+                        self.dragged_selection = false
+                        if clicks == 1 {
+                            self.workspaces[self.active_ws].panes[idx].term.clear_selection()
+                        }
+                        self.workspaces[self.active_ws].panes[idx].begin_mouse_selection(win_pos)
+                        self.needs_redraw = true
+                    }
+                }
+            },
             .Click(cid, _btn, _clicks) => {
                 self.handle_click(cid)
             },
@@ -684,6 +715,7 @@ impl SkalApp {
                     _ := self.workspaces[self.active_ws].tree.activate_tab_by_id(tid)
                     idx := self.find_pane_index(self.active_ws, tid)
                     if idx >= 0 {
+                        self.dragged_selection = true
                         self.workspaces[self.active_ws].panes[idx].begin_mouse_selection(pos)
                         self.needs_redraw = true
                     }
@@ -694,6 +726,7 @@ impl SkalApp {
                     tid := did - DRAG_TERM_BASE
                     idx := self.find_pane_index(self.active_ws, tid)
                     if idx >= 0 {
+                        self.dragged_selection = true
                         self.workspaces[self.active_ws].panes[idx].update_mouse_selection(pos)
                         self.needs_redraw = true
                     }
@@ -708,6 +741,48 @@ impl SkalApp {
                         self.needs_redraw = true
                     }
                 }
+            },
+            .Wheel(wid, delta, pos, mods) => {
+                if mods.cmd() {
+                    if delta.y < -1.0 { self.adjust_font_size(1.0) }
+                    else if delta.y > 1.0 { self.adjust_font_size(-1.0) }
+                } else {
+                    mut idx := -1
+                    if wid >= SCROLL_TERM_BASE && wid < FOCUS_TERM_BASE {
+                        idx = self.find_pane_index(self.active_ws, wid - SCROLL_TERM_BASE)
+                    }
+                    if idx < 0 {
+                        panes := &self.workspaces[self.active_ws].panes
+                        for pi in 0..panes.len {
+                            if panes[pi].last_grid_rect.contains(pos) {
+                                idx = pi
+                                break
+                            }
+                        }
+                    }
+                    if idx < 0 { idx = self.active_pane_index() }
+                    if idx >= 0 {
+                        // Standardized sign: +dy = scroll DOWN toward live prompt (-lines); -dy = scroll UP into history (+lines)
+                        self.wheel_accum_y += delta.y
+                        mut lines: i32 = 0
+                        while self.wheel_accum_y >= 12.0 {
+                            lines -= 1
+                            self.wheel_accum_y -= 12.0
+                        }
+                        while self.wheel_accum_y <= -12.0 {
+                            lines += 1
+                            self.wheel_accum_y += 12.0
+                        }
+                        if lines != 0 {
+                            self.workspaces[self.active_ws].panes[idx].term.scroll_lines(lines)
+                            self.needs_redraw = true
+                        }
+                    }
+                }
+            },
+            .Magnify(delta, _pos) => {
+                if delta > 0.04 { self.adjust_font_size(1.0) }
+                else if delta < -0.04 { self.adjust_font_size(-1.0) }
             },
             .Scroll(sid, new_off) => {
                 if sid >= SCROLL_TERM_BASE && sid < FOCUS_TERM_BASE {
@@ -839,9 +914,10 @@ impl SkalApp {
             tid := cid - CLICK_TERM_BASE
             _ := self.workspaces[self.active_ws].tree.activate_tab_by_id(tid)
             idx := self.find_pane_index(self.active_ws, tid)
-            if idx >= 0 {
+            if idx >= 0 && !self.dragged_selection {
                 self.workspaces[self.active_ws].panes[idx].term.clear_selection()
             }
+            self.dragged_selection = false
             self.needs_redraw = true
         }
     }
@@ -1202,19 +1278,10 @@ impl SkalApp {
                     .child(ui.text("⌘⇧P").font_size(th.font_size_xs).mono().bold().text_color(th.accent).no_wrap())
             )
 
-        // Subtle traffic-light accent dots + Skal emblem on the left
+        // Sleek Skal emblem on the left (native macOS traffic lights live in the window titlebar above)
         brand := ui.row()
             .gap(8.0)
             .items(.Center)
-            .child(
-                ui.row()
-                    .gap(6.0)
-                    .items(.Center)
-                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0xff5f57)))
-                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0xfebc2e)))
-                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0x28c840)))
-            )
-            .child(ui.div().w(1.0).h(16.0).bg(th.border_subtle))
             .child(
                 ui.row()
                     .px_py(7.0, 3.0)

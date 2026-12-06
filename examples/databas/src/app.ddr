@@ -545,6 +545,32 @@ impl DatabasApp {
     // --- Event Handling ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
+        mut clip_out: Option<string> = .None
+
+        // Route PointerDown / DragMove / DragEnd / Wheel directly into active SQL CodeEditorState
+        if !self.palette.open && self.workspace_mode != .ErOnly {
+            match ev {
+                .PointerDown(_, _, _, _, _) | .DragMove(_, _, _) | .DragEnd(_, _) | .Wheel(_, _, _, _) => {
+                    (handled, co) := kdata.code_editor_handle_ui_event(
+                        &mut self.tabs[self.active_tab].editor,
+                        ev,
+                        ID_EDITOR_FOCUS,
+                        ID_EDITOR_SCROLL,
+                        true,
+                        clip_in.clone(),
+                        0,
+                    )
+                    if co.is_some() { clip_out = move co }
+                    if handled { return clip_out }
+                }
+                _ => {}
+            }
+        }
+
         match ev {
             .Resize(sz, _) => {
                 self.viewport_w = sz.w
@@ -554,6 +580,15 @@ impl DatabasApp {
             .Action(name) => {
                 if name == "command_palette" {
                     self.palette.toggle(&self.palette_items)
+                }
+            }
+            .PointerDown(cid, local_pos, _, btn, _) => {
+                if cid == ID_RESULT_GRID && btn == .Left {
+                    match self.result_grid.hit_test(local_pos) {
+                        .Cell(r, c) => self.result_grid.select_cell(r, c, false)
+                        .RowHeader(r) => self.result_grid.select_row(r, false)
+                        _ => {}
+                    }
                 }
             }
             .Click(cid, _btn, _clicks) => {
@@ -609,15 +644,37 @@ impl DatabasApp {
                     self.result_grid.end_col_resize()
                 }
             }
+            .Wheel(hid, delta, pos, mods) => {
+                in_er := hid == ID_ER_CANVAS || (self.workspace_mode != .SqlOnly && self.er_rect.contains(pos))
+                in_grid := hid == ID_RESULT_GRID || (self.bottom_tab == .Results && self.result_grid_rect.contains(pos))
+                if in_er {
+                    if mods.cmd() || mods.ctrl() {
+                        local := geom.Vec2::new(pos.x - self.er_rect.x, pos.y - self.er_rect.y)
+                        self.er.camera.zoom_wheel(local, -delta.y)
+                    } else {
+                        self.er.camera.pan(-delta.x, -delta.y)
+                    }
+                } else if in_grid {
+                    self.result_grid.scroll_by(f64(delta.x), f64(delta.y))
+                }
+            }
+            .Magnify(mag_delta, pos) => {
+                if self.workspace_mode != .SqlOnly && (self.workspace_mode == .ErOnly || self.er_rect.contains(pos)) {
+                    local := geom.Vec2::new(pos.x - self.er_rect.x, pos.y - self.er_rect.y)
+                    raw_f := 1.0 + f64(mag_delta)
+                    factor := if raw_f < 0.5 { 0.5 } else if raw_f > 2.0 { 2.0 } else { raw_f }
+                    self.er.camera.zoom_by(local, factor)
+                }
+            }
             .Scroll(sid, delta) => {
                 if sid == ID_RESULT_GRID {
-                    self.result_grid.scroll_by(f64(-delta.x), f64(-delta.y))
+                    self.result_grid.scroll_by(f64(delta.x), f64(delta.y))
                 } else if sid == ID_ER_CANVAS {
-                    self.er.camera.pan(delta.x, delta.y)
+                    self.er.camera.pan(-delta.x, -delta.y)
                 }
             }
             .Key(code, vk, mods) => {
-                self.handle_key(code, vk, mods)
+                clip_out = self.handle_key_with_clipboard(code, vk, mods, clip_in)
             }
             .Text(s) => {
                 if self.palette.open {
@@ -630,6 +687,7 @@ impl DatabasApp {
             }
             _ => {}
         }
+        clip_out
     }
 
     fn handle_click(&mut self, cid: u64) {
@@ -709,7 +767,7 @@ impl DatabasApp {
         }
     }
 
-    fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers) {
+    fn handle_key_with_clipboard(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers, clip_in: string) -> Option<string> {
         if self.palette.open {
             match code {
                 .Escape => { self.palette.open = false }
@@ -729,23 +787,58 @@ impl DatabasApp {
                 }
                 _ => {}
             }
-            return
+            return .None
         }
-        if mods.cmd() && code == .Char(input.KEY_K) {
-            self.palette.toggle(&self.palette_items)
-            return
+        if mods.cmd() {
+            if vk == input.KEY_K || code == .Char(input.KEY_K) || (mods.shift() && (vk == input.KEY_P || code == .Char(input.KEY_P))) {
+                self.palette.toggle(&self.palette_items)
+                return .None
+            }
+            if code == .Return {
+                self.run_active_query()
+                return .None
+            }
+            if vk == input.KEY_E || code == .Char(input.KEY_E) {
+                self.run_active_query()
+                self.bottom_tab = .Explain
+                return .None
+            }
+            if vk == input.KEY_EQUAL || code == .Char(input.KEY_EQUAL) || code == .Char(u16(43)) || code == .Char(u16(61)) {
+                self.er.camera.zoom_by(geom.Vec2::new(self.er_rect.w * 0.5, self.er_rect.h * 0.5), 1.2)
+                return .None
+            }
+            if vk == input.KEY_MINUS || code == .Char(input.KEY_MINUS) || code == .Char(u16(45)) {
+                self.er.camera.zoom_by(geom.Vec2::new(self.er_rect.w * 0.5, self.er_rect.h * 0.5), 0.83)
+                return .None
+            }
+            if vk == input.KEY_0 || code == .Char(input.KEY_0) || code == .Char(u16(48)) {
+                self.er.zoom_to_fit(self.er_rect.size())
+                return .None
+            }
+            if vk == input.KEY_1 || code == .Char(input.KEY_1) {
+                self.execute_palette_command(3)
+                return .None
+            }
+            if vk == input.KEY_2 || code == .Char(input.KEY_2) {
+                self.execute_palette_command(4)
+                return .None
+            }
+            if vk == input.KEY_3 || code == .Char(input.KEY_3) {
+                self.execute_palette_command(5)
+                return .None
+            }
         }
-        if mods.cmd() && code == .Return {
-            self.run_active_query()
-            return
-        }
-        if mods.cmd() && code == .Char(input.KEY_E) {
-            self.run_active_query()
-            self.bottom_tab = .Explain
-            return
-        }
-        ie := input.InputEvent.KeyDown(code, vk, false, mods, "")
-        _ := self.tabs[self.active_tab].editor.handle_event(&ie, 0)
+        kev := ui.UiEvent.Key(code, vk, mods)
+        (_, co) := kdata.code_editor_handle_ui_event(
+            &mut self.tabs[self.active_tab].editor,
+            &kev,
+            ID_EDITOR_FOCUS,
+            ID_EDITOR_SCROLL,
+            true,
+            clip_in,
+            0,
+        )
+        co
     }
 
     // --- UI Tree Construction ---

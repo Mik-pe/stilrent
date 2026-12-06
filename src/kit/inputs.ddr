@@ -156,6 +156,39 @@ fn measure_text_px(txt: &string, font_size: f32, mono: bool) -> f32 {
     em * font_size
 }
 
+fn char_offset_from_px(txt: &string, target_x: f32, font_size: f32, mono: bool) -> i32 {
+    if txt.len == 0 || target_x <= 0.0 { return 0 }
+    if mono {
+        cw := font_size * 0.603
+        mut pos := 0
+        mut x: f32 = 0.0
+        while pos < txt.len {
+            nxt := next_char_idx(txt, pos)
+            if target_x < x + cw * 0.5 { return pos }
+            x += cw
+            pos = nxt
+        }
+        return txt.len
+    }
+    mut pos := 0
+    mut x: f32 = 0.0
+    while pos < txt.len {
+        nxt := next_char_idx(txt, pos)
+        cw := sf_pro_char_em(txt[pos]) * font_size
+        if target_x < x + cw * 0.5 { return pos }
+        x += cw
+        pos = nxt
+    }
+    txt.len
+}
+
+fn is_cmd_key(code: input.KeyCode, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) -> bool {
+    match code {
+        .Char(ch) => ch == mac_vk || ch == lo_ascii || ch == hi_ascii,
+        _ => false,
+    }
+}
+
 // --- Input Visual Enums & Options ---
 
 @derive(Eq, Hash, Display)
@@ -353,6 +386,12 @@ pub struct TextInputState {
     focused: bool,
     disabled: bool,
     scroll_x: f32,
+    font_size: f32,
+    mono: bool,
+    password: bool,
+    is_selecting: bool,
+    has_left_icon: bool,
+    last_origin_x: f32,
 }
 
 impl TextInputState {
@@ -366,7 +405,18 @@ impl TextInputState {
             focused: false,
             disabled: false,
             scroll_x: 0.0,
+            font_size: 13.5,
+            mono: false,
+            password: false,
+            is_selecting: false,
+            has_left_icon: false,
+            last_origin_x: 0.0,
         }
+    }
+
+    pub fn with_left_icon(move mut self) -> Self {
+        self.has_left_icon = true
+        self
     }
 
     pub fn set_value(&mut self, text: string) {
@@ -474,12 +524,110 @@ impl TextInputState {
         self.anchor = self.cursor
     }
 
+    // Calibrated local_x -> UTF-8 byte offset matching text_input_pro / search_bar_pro caret rendering 1:1.
+    pub fn offset_from_local_x(&self, local_x: f32, has_left_icon: bool) -> i32 {
+        origin_x: f32 = if has_left_icon { 30.0 } else { 9.0 }
+        text_x := local_x - origin_x + self.scroll_x
+        if text_x <= 0.0 || self.value.len == 0 { return 0 }
+        if self.password {
+            bullet_w := if self.mono { self.font_size * 0.603 } else { 0.52 * self.font_size }
+            mut pos := 0
+            mut x: f32 = 0.0
+            while pos < self.value.len {
+                nxt := next_char_idx(&self.value, pos)
+                if text_x < x + bullet_w * 0.5 { return pos }
+                x += bullet_w
+                pos = nxt
+            }
+            return self.value.len
+        }
+        char_offset_from_px(&self.value, text_x, self.font_size, self.mono)
+    }
+
+    pub fn click_at(&mut self, local_x: f32, clicks: i32, shift: bool, has_left_icon: bool) {
+        if self.disabled { return }
+        self.focused = true
+        self.has_left_icon = has_left_icon
+        pos := self.offset_from_local_x(local_x, has_left_icon)
+        if clicks >= 3 {
+            self.select_all()
+            self.is_selecting = false
+        } else if clicks == 2 {
+            self.cursor = pos
+            self.select_word_at_cursor()
+            self.is_selecting = false
+        } else if shift {
+            self.cursor = pos
+            self.is_selecting = true
+        } else {
+            self.cursor = pos
+            self.anchor = pos
+            self.is_selecting = true
+        }
+    }
+
+    pub fn drag_to(&mut self, local_x: f32, has_left_icon: bool) {
+        if self.disabled { return }
+        self.focused = true
+        self.has_left_icon = has_left_icon
+        self.cursor = self.offset_from_local_x(local_x, has_left_icon)
+        self.is_selecting = true
+    }
+
+    pub fn end_drag(&mut self) {
+        self.is_selecting = false
+    }
+
+    // Handles Cmd+C / Cmd+X / Cmd+V returning Some(copied_or_cut_text) for Copy & Cut, or None for Paste / no-op.
+    pub fn handle_clipboard_key(&mut self, code: input.KeyCode, mods: input.Modifiers, clip_read: string) -> Option<string> {
+        if self.disabled || !mods.cmd() { return .None }
+        if is_cmd_key(code, input.KEY_C, 99, 67) {
+            sel := self.selected_text()
+            return if sel.len > 0 { .Some(sel) } else { .None }
+        }
+        if is_cmd_key(code, input.KEY_X, 120, 88) {
+            sel := self.selected_text()
+            if sel.len > 0 {
+                _ := self.delete_selection()
+                return .Some(sel)
+            }
+            return .None
+        }
+        if is_cmd_key(code, input.KEY_V, 118, 86) {
+            if clip_read.len > 0 {
+                self.insert_text(clip_read)
+            }
+            return .None
+        }
+        .None
+    }
+
     // Returns true if text value changed
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
         if self.disabled { return false }
         match ev {
             .FocusChanged(fid) => {
                 self.focused = fid == focus_id
+                if !self.focused { self.is_selecting = false }
+                false
+            },
+            .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
+                if cid == focus_id && btn == .Left {
+                    self.last_origin_x = win_pos.x - local_pos.x
+                    self.click_at(local_pos.x, clicks, false, self.has_left_icon)
+                }
+                false
+            },
+            .DragMove(did, win_pos, _) => {
+                if did == focus_id && self.is_selecting {
+                    self.drag_to(win_pos.x - self.last_origin_x, self.has_left_icon)
+                }
+                false
+            },
+            .DragEnd(did, _) => {
+                if did == focus_id {
+                    self.end_drag()
+                }
                 false
             },
             .Click(cid, _, clicks) => {
@@ -712,6 +860,7 @@ pub fn text_input_pro(
         .with_opacity(if state.disabled { 0.52 } else { 1.0 })
         .cursor(if state.disabled { .NotAllowed } else { .IBeam })
         .on_click(focus_id)
+        .on_drag(focus_id)
         .focusable(focus_id, 0)
         .clip_rounded(rad)
 
@@ -844,8 +993,9 @@ pub fn search_bar_pro(
         .inner_shadow(recessed_inner_shadow(th))
         .border(bw, bc)
         .hover_border(if state.focused { acc } else { th.border_strong })
-        .cursor(.IBeam)
+        .cursor(if state.disabled { .NotAllowed } else { .IBeam })
         .on_click(focus_id)
+        .on_drag(focus_id)
         .focusable(focus_id, 0)
         .clip_rounded(rad)
         .child(render_input_icon(.Search, if state.focused { acc } else { th.text_muted }))
@@ -918,6 +1068,12 @@ pub struct TextAreaState {
     disabled: bool,
     scroll_y: f32,
     max_chars: i32, // 0 = unlimited
+    font_size: f32,
+    wrap_width: f32,
+    viewport_h: f32,
+    is_selecting: bool,
+    last_origin_x: f32,
+    last_origin_y: f32,
 }
 
 impl TextAreaState {
@@ -932,6 +1088,12 @@ impl TextAreaState {
             disabled: false,
             scroll_y: 0.0,
             max_chars: 0,
+            font_size: 13.5,
+            wrap_width: 520.0,
+            viewport_h: 64.0,
+            is_selecting: false,
+            last_origin_x: 0.0,
+            last_origin_y: 0.0,
         }
     }
 
@@ -940,15 +1102,39 @@ impl TextAreaState {
         self
     }
 
+    pub fn set_viewport(&mut self, wrap_width: f32, viewport_h: f32) {
+        if wrap_width > 40.0 { self.wrap_width = wrap_width }
+        if viewport_h > 20.0 { self.viewport_h = viewport_h }
+    }
+
     pub fn has_selection(&self) -> bool { self.cursor != self.anchor }
 
     pub fn selection_range(&self) -> (i32, i32) {
         if self.cursor <= self.anchor { (self.cursor, self.anchor) } else { (self.anchor, self.cursor) }
     }
 
+    pub fn selected_text(&self) -> string {
+        (a, b) := self.selection_range()
+        if a >= b { return "" }
+        self.value[a..b]
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0
         self.cursor = self.value.len
+    }
+
+    pub fn select_word_at_cursor(&mut self) {
+        (a, b) := word_bounds_at(&self.value, self.cursor)
+        self.anchor = a
+        self.cursor = b
+    }
+
+    pub fn select_line_at_cursor(&mut self) {
+        ls := self.line_start_of(self.cursor)
+        le := self.line_end_of(self.cursor)
+        self.anchor = ls
+        self.cursor = if le < self.value.len { le + 1 } else { le }
     }
 
     pub fn line_count(&self) -> i32 {
@@ -1036,10 +1222,124 @@ impl TextAreaState {
         if !shift { self.anchor = self.cursor }
     }
 
+    // Calibrated multiline local (x, y) -> UTF-8 byte offset matching text_area rendering 1:1.
+    pub fn offset_from_local_pos(&self, local_x: f32, local_y: f32) -> i32 {
+        if self.value.len == 0 { return 0 }
+        text_x := local_x - 10.0
+        text_y := local_y - 6.0 + self.scroll_y
+        line_h := self.font_size * 1.45
+        slices := wrap_textarea_lines(&self.value, self.wrap_width, self.font_size, false)
+        if slices.len == 0 { return 0 }
+        mut li := i32((text_y / line_h).floor())
+        if li < 0 { li = 0 }
+        if li >= slices.len { li = slices.len - 1 }
+        sl := &slices[li]
+        line_txt := if sl.end > sl.start { self.value[sl.start..sl.end] } else { "" }
+        rel := char_offset_from_px(&line_txt, text_x, self.font_size, false)
+        sl.start + rel
+    }
+
+    pub fn click_at(&mut self, local_x: f32, local_y: f32, clicks: i32, shift: bool) {
+        if self.disabled { return }
+        self.focused = true
+        pos := self.offset_from_local_pos(local_x, local_y)
+        if clicks >= 3 {
+            self.cursor = pos
+            self.select_line_at_cursor()
+            self.is_selecting = false
+        } else if clicks == 2 {
+            self.cursor = pos
+            self.select_word_at_cursor()
+            self.is_selecting = false
+        } else if shift {
+            self.cursor = pos
+            self.is_selecting = true
+        } else {
+            self.cursor = pos
+            self.anchor = pos
+            self.is_selecting = true
+        }
+    }
+
+    pub fn drag_to(&mut self, local_x: f32, local_y: f32) {
+        if self.disabled { return }
+        self.focused = true
+        self.cursor = self.offset_from_local_pos(local_x, local_y)
+        self.is_selecting = true
+    }
+
+    pub fn end_drag(&mut self) {
+        self.is_selecting = false
+    }
+
+    // Standardized scroll convention: positive dy scrolls DOWN (increases scroll_y).
+    pub fn handle_wheel(&mut self, dy: f32) {
+        slices := wrap_textarea_lines(&self.value, self.wrap_width, self.font_size, false)
+        line_h := self.font_size * 1.45
+        content_h := f32(slices.len) * line_h
+        max_sy := if content_h > self.viewport_h { content_h - self.viewport_h } else { 0.0 }
+        self.scroll_y += dy
+        if self.scroll_y < 0.0 { self.scroll_y = 0.0 }
+        if self.scroll_y > max_sy { self.scroll_y = max_sy }
+    }
+
+    pub fn handle_clipboard_key(&mut self, code: input.KeyCode, mods: input.Modifiers, clip_read: string) -> Option<string> {
+        if self.disabled || !mods.cmd() { return .None }
+        if is_cmd_key(code, input.KEY_C, 99, 67) {
+            sel := self.selected_text()
+            return if sel.len > 0 { .Some(sel) } else { .None }
+        }
+        if is_cmd_key(code, input.KEY_X, 120, 88) {
+            sel := self.selected_text()
+            if sel.len > 0 {
+                _ := self.delete_selection()
+                return .Some(sel)
+            }
+            return .None
+        }
+        if is_cmd_key(code, input.KEY_V, 118, 86) {
+            if clip_read.len > 0 {
+                self.insert_text(clip_read)
+            }
+            return .None
+        }
+        .None
+    }
+
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
         if self.disabled { return false }
         match ev {
-            .FocusChanged(fid) => { self.focused = fid == focus_id; false },
+            .FocusChanged(fid) => {
+                self.focused = fid == focus_id
+                if !self.focused { self.is_selecting = false }
+                false
+            },
+            .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
+                if cid == focus_id && btn == .Left {
+                    self.last_origin_x = win_pos.x - local_pos.x
+                    self.last_origin_y = win_pos.y - local_pos.y
+                    self.click_at(local_pos.x, local_pos.y, clicks, false)
+                }
+                false
+            },
+            .DragMove(did, win_pos, _) => {
+                if did == focus_id && self.is_selecting {
+                    self.drag_to(win_pos.x - self.last_origin_x, win_pos.y - self.last_origin_y)
+                }
+                false
+            },
+            .DragEnd(did, _) => {
+                if did == focus_id {
+                    self.end_drag()
+                }
+                false
+            },
+            .Wheel(hid, delta, _, _) => {
+                if hid == focus_id {
+                    self.handle_wheel(delta.y)
+                }
+                false
+            },
             .Click(cid, _, clicks) => {
                 if cid == focus_id {
                     self.focused = true
@@ -1253,8 +1553,9 @@ pub fn text_area(
         .inner_shadow(recessed_inner_shadow(th))
         .border(bw, bc)
         .hover_border(if state.focused { acc } else { th.border_strong })
-        .cursor(.IBeam)
+        .cursor(if state.disabled { .NotAllowed } else { .IBeam })
         .on_click(focus_id)
+        .on_drag(focus_id)
         .focusable(focus_id, 0)
         .clip_rounded(rad)
         .child(

@@ -111,9 +111,11 @@ pub struct KalkylbladApp {
     status_notice: string,
     last_csv: string,
 
-    // Command palette
+    // Command palette & input guards
     palette_items: []ov.CommandItem,
     palette: ov.CommandPaletteState,
+    suppress_next_key: bool,
+    grid_pointer_down_handled: bool,
 }
 
 fn nordic_ivory_theme() -> theme.Theme {
@@ -166,6 +168,8 @@ impl KalkylbladApp {
             last_csv: "",
             palette_items: build_palette_commands(),
             palette: ov.CommandPaletteState::new(),
+            suppress_next_key: false,
+            grid_pointer_down_handled: false,
         }
         app.sync_grid_viewport()
         app
@@ -282,6 +286,10 @@ impl KalkylbladApp {
     // --- Event Handling ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
         match ev {
             .Resize(sz, _) => {
                 self.viewport_w = sz.w
@@ -291,26 +299,55 @@ impl KalkylbladApp {
             .Action(name) => {
                 if name == "command_palette" {
                     self.palette.toggle(&self.palette_items)
+                    self.suppress_next_key = true
+                    return .None
                 } else if name == "undo" {
                     if !self.editing && self.workbook.active_mut().undo() {
                         self.status_notice = "Undo applied"
                     }
+                    self.suppress_next_key = true
+                    return .None
                 } else if name == "redo" {
                     if !self.editing && self.workbook.active_mut().redo() {
                         self.status_notice = "Redo applied"
                     }
+                    self.suppress_next_key = true
+                    return .None
+                }
+            }
+            .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
+                self.suppress_next_key = false
+                if cid == ID_GRID_CANVAS && btn == .Left {
+                    self.grid_pointer_down_handled = true
+                    self.handle_grid_local_down(local_pos, clicks >= 2)
+                } else if cid == ID_FORMULA_BAR && btn == .Left {
+                    if !self.editing {
+                        self.begin_edit_active(.None)
+                    }
+                    _ := self.formula_input.handle_event(&ui.UiEvent.PointerDown(cid, local_pos, win_pos, btn, clicks), ID_FORMULA_BAR)
                 }
             }
             .Click(cid, _btn, clicks) => {
-                self.handle_click(cid, clicks)
+                self.suppress_next_key = false
+                if cid == ID_GRID_CANVAS {
+                    self.grid_pointer_down_handled = false
+                    if clicks >= 2 && !self.editing {
+                        self.begin_edit_active(.None)
+                    }
+                } else {
+                    self.handle_click(cid, clicks)
+                }
             }
             .DragStart(did, pos) => {
-                if did == ID_GRID_CANVAS {
+                self.suppress_next_key = false
+                if did == ID_GRID_CANVAS && !self.grid_pointer_down_handled {
                     self.handle_grid_pointer_down(pos, false)
                 }
             }
-            .DragMove(did, pos, _delta) => {
-                if did == ID_GRID_CANVAS {
+            .DragMove(did, pos, delta) => {
+                if did == ID_FORMULA_BAR && self.editing {
+                    _ := self.formula_input.handle_event(&ui.UiEvent.DragMove(did, pos, delta), ID_FORMULA_BAR)
+                } else if did == ID_GRID_CANVAS {
                     local := geom.Vec2::new(pos.x - self.grid_rect.x, pos.y - self.grid_rect.y)
                     if self.workbook.active().grid.is_resizing() {
                         _ := self.workbook.active_mut().grid.update_col_resize(local.x)
@@ -323,29 +360,45 @@ impl KalkylbladApp {
                     }
                 }
             }
-            .DragEnd(did, _pos) => {
-                if did == ID_GRID_CANVAS {
+            .DragEnd(did, pos) => {
+                if did == ID_FORMULA_BAR && self.editing {
+                    _ := self.formula_input.handle_event(&ui.UiEvent.DragEnd(did, pos), ID_FORMULA_BAR)
+                } else if did == ID_GRID_CANVAS {
+                    self.grid_pointer_down_handled = false
                     self.workbook.active_mut().grid.end_col_resize()
                     self.workbook.active_mut().grid.end_range_select()
                 }
             }
-            .Scroll(sid, delta) => {
-                if sid == ID_GRID_CANVAS {
-                    self.workbook.active_mut().grid.scroll_by(f64(-delta.x), f64(-delta.y))
+            .Wheel(hid, delta, _pos, _mods) => {
+                if hid == ID_GRID_CANVAS || hid == 0 {
+                    // Standardized sign convention: +dy scrolls DOWN, +dx scrolls RIGHT
+                    self.workbook.active_mut().grid.scroll_by(f64(delta.x), f64(delta.y))
                 }
             }
             .Key(code, raw_vk, mods) => {
-                self.handle_key(code, raw_vk, mods)
+                if self.suppress_next_key {
+                    self.suppress_next_key = false
+                    return .None
+                }
+                return self.handle_key(code, raw_vk, mods, clip_in)
             }
             .Text(s) => {
+                self.suppress_next_key = false
                 self.handle_text(s)
             }
-            _ => {}
+            _ => {
+                self.suppress_next_key = false
+            }
         }
+        .None
     }
 
     fn handle_grid_pointer_down(&mut self, pos: geom.Vec2, is_double_click: bool) {
         local := geom.Vec2::new(pos.x - self.grid_rect.x, pos.y - self.grid_rect.y)
+        self.handle_grid_local_down(local, is_double_click)
+    }
+
+    fn handle_grid_local_down(&mut self, local: geom.Vec2, is_double_click: bool) {
         hit := self.workbook.active_mut().grid.hit_test(local)
         match hit {
             .ColDivider(col) => {
@@ -462,7 +515,7 @@ impl KalkylbladApp {
         }
     }
 
-    fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+    fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers, clip_in: string) -> Option<string> {
         if self.palette.open {
             match code {
                 .Escape => { self.palette.open = false }
@@ -482,23 +535,35 @@ impl KalkylbladApp {
                 }
                 _ => {}
             }
-            return
+            return .None
         }
 
-        if mods.cmd() && code == .Char(input.KEY_K) {
+        if mods.cmd() && (raw_vk == input.KEY_K || code == .Char(input.KEY_K)) {
             self.palette.toggle(&self.palette_items)
-            return
+            return .None
         }
-        if mods.cmd() && code == .Char(input.KEY_Z) {
-            if mods.shift() {
-                _ := self.workbook.active_mut().redo()
-            } else {
-                _ := self.workbook.active_mut().undo()
+        if mods.cmd() && (raw_vk == input.KEY_Z || code == .Char(input.KEY_Z)) {
+            if !self.editing {
+                if mods.shift() {
+                    if self.workbook.active_mut().redo() { self.status_notice = "Redo applied" }
+                } else {
+                    if self.workbook.active_mut().undo() { self.status_notice = "Undo applied" }
+                }
             }
-            return
+            return .None
         }
 
         if self.editing {
+            if mods.cmd() {
+                before := self.formula_input.value.clone()
+                clip_out := self.formula_input.handle_clipboard_key(code, mods, clip_in)
+                if self.formula_input.value != before {
+                    self.edit_draft = self.formula_input.value.clone()
+                }
+                if clip_out.is_some() || self.formula_input.value != before {
+                    return clip_out
+                }
+            }
             match code {
                 .Return => {
                     self.edit_draft = self.formula_input.value.clone()
@@ -516,7 +581,29 @@ impl KalkylbladApp {
                     self.edit_draft = self.formula_input.value.clone()
                 }
             }
-            return
+            return .None
+        }
+
+        // Grid cell Cmd+C (copy cell expression/value) & Cmd+V (paste into active cell with DAG recalc)
+        if mods.cmd() {
+            is_copy := raw_vk == input.KEY_C || code == .Char(input.KEY_C) || code == .Char(u16(99)) || code == .Char(u16(67))
+            is_paste := raw_vk == input.KEY_V || code == .Char(input.KEY_V) || code == .Char(u16(118)) || code == .Char(u16(86))
+            if is_copy {
+                ac := self.workbook.active().grid.active_cell
+                raw := self.workbook.active().get_raw(ac.col, i32(ac.row))
+                txt := if raw.len > 0 { raw } else { self.workbook.active().get_display(ac.col, i32(ac.row)) }
+                if txt.len > 0 {
+                    self.status_notice = "Copied " + formula.format_cell_ref(ac.col, i32(ac.row))
+                    return .Some(txt)
+                }
+                return .None
+            }
+            if is_paste && clip_in.len > 0 {
+                ac := self.workbook.active().grid.active_cell
+                recalc := self.workbook.active_mut().set_cell_with_undo(ac.col, i32(ac.row), clip_in)
+                self.status_notice = "Pasted into " + formula.format_cell_ref(ac.col, i32(ac.row)) + " (recalc: " + recalc.to_string() + " cells)"
+                return .None
+            }
         }
 
         match code {
@@ -529,6 +616,7 @@ impl KalkylbladApp {
                 _ := self.workbook.active_mut().grid.navigate(code, mods)
             }
         }
+        .None
     }
 
     fn handle_text(&mut self, s: string) {

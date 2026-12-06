@@ -7,6 +7,20 @@ import .cursor as cur
 import .search as search
 import .syntax as syn
 
+// Shared layout metrics synchronized 1:1 between CodeEditorState hit-testing and kit.data.code_editor_view
+pub const EDITOR_GUTTER_W: f32 = 54.0
+pub const EDITOR_PAD_X: f32 = 10.0
+pub const EDITOR_PAD_Y: f32 = 8.0
+pub const EDITOR_LINE_H: f32 = 20.0
+pub const EDITOR_CHAR_W: f32 = 7.8
+
+@derive(Eq, Hash, Display)
+pub enum ClipboardAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
 @derive(Eq, Hash, Display)
 pub enum DiagnosticSeverity {
     Error,
@@ -65,12 +79,26 @@ pub struct CodeEditorState {
     tab_width: i32,
     read_only: bool,
     gutter_width: f32,
+    pad_x: f32,
+    pad_y: f32,
     line_height: f32,
     char_width: f32,
     viewport_w: f32,
     viewport_h: f32,
     scroll_x: f32,
     scroll_y: f32,
+    is_selecting: bool,
+    drag_anchor: i32,
+    last_origin_x: f32,
+    last_origin_y: f32,
+}
+
+fn editor_key_matches(code: input.KeyCode, vk: u16, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) -> bool {
+    if vk == mac_vk { return true }
+    match code {
+        .Char(ch) => ch == mac_vk || ch == lo_ascii || ch == hi_ascii,
+        _ => false,
+    }
 }
 
 fn line_indent_cols(line_str: &string, tab_width: i32) -> i32 {
@@ -108,13 +136,19 @@ impl CodeEditorState {
             git_marks: [],
             tab_width: 4,
             read_only: false,
-            gutter_width: 56.0,
-            line_height: 20.0,
-            char_width: 8.0,
+            gutter_width: EDITOR_GUTTER_W,
+            pad_x: EDITOR_PAD_X,
+            pad_y: EDITOR_PAD_Y,
+            line_height: EDITOR_LINE_H,
+            char_width: EDITOR_CHAR_W,
             viewport_w: 800.0,
             viewport_h: 600.0,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            is_selecting: false,
+            drag_anchor: 0,
+            last_origin_x: 0.0,
+            last_origin_y: 0.0,
         }
         ed.recompute_folds()
         ed
@@ -130,6 +164,11 @@ impl CodeEditorState {
         if line_height > 0.0 { self.line_height = line_height }
         if char_width > 0.0 { self.char_width = char_width }
         if gutter_width >= 0.0 { self.gutter_width = gutter_width }
+    }
+
+    pub fn set_padding(&mut self, pad_x: f32, pad_y: f32) {
+        if pad_x >= 0.0 { self.pad_x = pad_x }
+        if pad_y >= 0.0 { self.pad_y = pad_y }
     }
 
     pub fn set_language(&mut self, lang: syn.Language) {
@@ -261,7 +300,7 @@ impl CodeEditorState {
     }
 
     pub fn clamp_scroll(&mut self) {
-        total_h := f32(self.buffer.line_count()) * self.line_height
+        total_h := f32(self.buffer.line_count()) * self.line_height + self.pad_y * 2.0
         max_y := if total_h > self.viewport_h { total_h - self.viewport_h + self.line_height * 2.0 } else { 0.0 }
         if self.scroll_y < 0.0 { self.scroll_y = 0.0 }
         if self.scroll_y > max_y { self.scroll_y = max_y }
@@ -272,14 +311,27 @@ impl CodeEditorState {
         p := self.cursors.primary_cursor()
         (line, col) := self.buffer.byte_to_line_col(p.head)
         top_y := f32(line) * self.line_height
-        bot_y := top_y + self.line_height
+        bot_y := top_y + self.line_height + self.pad_y
         if top_y < self.scroll_y {
             self.scroll_y = top_y
         } else if bot_y > self.scroll_y + self.viewport_h {
             self.scroll_y = bot_y - self.viewport_h
         }
-        cx := f32(col) * self.char_width
-        text_w := if self.viewport_w > self.gutter_width { self.viewport_w - self.gutter_width } else { 100.0 }
+        // Compute UTF-8 visual character column on this line for exact horizontal scroll tracking
+        ls := self.buffer.line_start_byte(line)
+        mut vis_col := 0
+        mut bp := ls
+        target_b := ls + col
+        while bp < target_b {
+            nxt := self.buffer.next_char_boundary(bp)
+            if nxt <= bp { break }
+            bp = nxt
+            vis_col += 1
+        }
+        cx := f32(vis_col) * self.char_width
+        text_w := if self.viewport_w > self.gutter_width + self.pad_x {
+            self.viewport_w - self.gutter_width - self.pad_x
+        } else { 100.0 }
         if cx < self.scroll_x {
             self.scroll_x = cx
         } else if cx + self.char_width * 2.0 > self.scroll_x + text_w {
@@ -320,11 +372,177 @@ impl CodeEditorState {
         out
     }
 
+    // Pixel-exact local coordinate -> UTF-8 byte offset matching kit.data.code_editor_view 1:1.
+    // Accounts for gutter_width, pad_x, pad_y, scroll_x, scroll_y, folded regions, and UTF-8 char boundaries.
+    pub fn offset_from_local_pos(&self, local_x: f32, local_y: f32) -> i32 {
+        total := self.buffer.line_count()
+        if total <= 0 { return 0 }
+        (start_l, _) := self.visible_line_range()
+        rel_y := local_y - self.pad_y + (self.scroll_y - f32(start_l) * self.line_height)
+        target_vis := i32((rel_y / self.line_height).floor())
+
+        mut line := start_l
+        if target_vis < 0 {
+            mut rem := -target_vis
+            mut l := start_l - 1
+            while l >= 0 && rem > 0 {
+                if !self.is_line_hidden(l) {
+                    line = l
+                    rem -= 1
+                }
+                l -= 1
+            }
+            if rem > 0 { line = 0 }
+        } else {
+            mut vis_seen := 0
+            mut last_visible := start_l
+            mut l := start_l
+            while l < total {
+                if !self.is_line_hidden(l) {
+                    last_visible = l
+                    if vis_seen == target_vis {
+                        line = l
+                        break
+                    }
+                    vis_seen += 1
+                }
+                l += 1
+            }
+            if l >= total {
+                line = last_visible
+            }
+        }
+        if line < 0 { line = 0 }
+        if line >= total { line = total - 1 }
+
+        col_px := local_x - (self.gutter_width + self.pad_x) + self.scroll_x
+        target_chars := if col_px <= 0.0 { 0 } else { i32((col_px / self.char_width).round()) }
+        ls := self.buffer.line_start_byte(line)
+        le := self.buffer.line_end_byte(line)
+        mut pos := ls
+        mut c := 0
+        while c < target_chars && pos < le {
+            nxt := self.buffer.next_char_boundary(pos)
+            if nxt <= pos || nxt > le { break }
+            pos = nxt
+            c += 1
+        }
+        pos
+    }
+
     pub fn hit_test_point(&self, local_x: f32, local_y: f32) -> i32 {
-        line := i32(((local_y + self.scroll_y) / self.line_height).floor())
-        col_x := local_x - self.gutter_width + self.scroll_x
-        col := i32((col_x / self.char_width).round())
-        self.buffer.line_col_to_byte(line, if col < 0 { 0 } else { col })
+        self.offset_from_local_pos(local_x, local_y)
+    }
+
+    pub fn handle_pointer_down(&mut self, local_x: f32, local_y: f32, clicks: i32, shift: bool) {
+        pos := self.offset_from_local_pos(local_x, local_y)
+        if clicks >= 3 {
+            self.cursors.select_line_at(&self.buffer, pos)
+            self.is_selecting = false
+        } else if clicks == 2 {
+            self.cursors.select_word_at(&self.buffer, pos)
+            self.is_selecting = false
+        } else if shift {
+            p := self.cursors.primary_cursor()
+            self.cursors.set_single(p.anchor, pos)
+            self.drag_anchor = p.anchor
+            self.is_selecting = true
+        } else {
+            self.cursors.set_single(pos, pos)
+            self.drag_anchor = pos
+            self.is_selecting = true
+        }
+        self.ensure_cursor_visible()
+    }
+
+    pub fn handle_pointer_drag(&mut self, local_x: f32, local_y: f32) {
+        pos := self.offset_from_local_pos(local_x, local_y)
+        if !self.is_selecting {
+            self.drag_anchor = self.cursors.primary_cursor().anchor
+            self.is_selecting = true
+        }
+        self.cursors.set_single(self.drag_anchor, pos)
+        self.ensure_cursor_visible()
+    }
+
+    pub fn handle_pointer_up(&mut self) {
+        self.is_selecting = false
+    }
+
+    // Standardized scroll convention: positive dy scrolls DOWN (increases scroll_y), positive dx scrolls RIGHT.
+    pub fn handle_wheel(&mut self, dx: f32, dy: f32, viewport_h: f32) {
+        if viewport_h > 0.0 {
+            self.viewport_h = viewport_h
+        }
+        self.scroll_x += dx
+        self.scroll_y += dy
+        self.clamp_scroll()
+        self.sync_syntax()
+    }
+
+    pub fn selected_text(&self) -> string {
+        if self.cursors.cursors.len == 0 { return "" }
+        mut out := ""
+        mut any := false
+        for i in 0..self.cursors.cursors.len {
+            c := self.cursors.cursors[i]
+            if !c.is_empty() {
+                if any { out = out + "\n" }
+                out = out + self.buffer.slice(c.start(), c.end())
+                any = true
+            }
+        }
+        out
+    }
+
+    // Handles Copy / Cut / Paste returning Some(copied_text) for Copy & Cut, or None for Paste / empty selection.
+    pub fn handle_clipboard(&mut self, action: ClipboardAction, clip_in: string) -> Option<string> {
+        match action {
+            .Copy => {
+                sel := self.selected_text()
+                if sel.len > 0 { .Some(sel) } else { .None }
+            },
+            .Cut => {
+                if self.read_only { return .None }
+                sel := self.selected_text()
+                if sel.len == 0 { return .None }
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.backspace(&mut self.buffer, false, 0)
+                self.after_edit(l)
+                .Some(sel)
+            },
+            .Paste => {
+                if self.read_only || clip_in.len == 0 { return .None }
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.insert_text(&mut self.buffer, clip_in, 0)
+                self.after_edit(l)
+                .None
+            },
+        }
+    }
+
+    pub fn handle_clipboard_key(
+        &mut self,
+        code: input.KeyCode,
+        raw_vk: u16,
+        mods: input.Modifiers,
+        clip_in: string,
+    ) -> Option<string> {
+        if !mods.cmd() { return .None }
+        if editor_key_matches(code, raw_vk, input.KEY_C, 99, 67) {
+            return self.handle_clipboard(.Copy, "")
+        }
+        if editor_key_matches(code, raw_vk, input.KEY_X, 120, 88) {
+            return self.handle_clipboard(.Cut, "")
+        }
+        if editor_key_matches(code, raw_vk, input.KEY_V, 118, 86) {
+            return self.handle_clipboard(.Paste, clip_in)
+        }
+        .None
+    }
+
+    pub fn handle_key_event(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers, now_ms: i64) -> bool {
+        self.handle_key(code, vk, mods, now_ms)
     }
 
     fn after_edit(&mut self, edited_line: i32) {
@@ -337,28 +555,33 @@ impl CodeEditorState {
     pub fn handle_event(&mut self, ev: &input.InputEvent, now_ms: i64) -> bool {
         match ev {
             .Scroll(_, _, dx, dy, _, _, _) => {
-                self.scroll_x -= dx
-                self.scroll_y -= dy
-                self.clamp_scroll()
-                self.sync_syntax()
+                self.handle_wheel(dx, dy, self.viewport_h)
                 true
             },
             .MouseDown(x, y, btn, clicks, mods) => {
                 if btn != .Left { return false }
-                pos := self.hit_test_point(x, y)
-                if clicks >= 3 {
-                    self.cursors.select_line_at(&self.buffer, pos)
-                } else if clicks == 2 {
-                    self.cursors.select_word_at(&self.buffer, pos)
-                } else if mods.alt() {
+                if clicks == 1 && mods.alt() {
+                    pos := self.offset_from_local_pos(x, y)
                     self.cursors.add_cursor(pos, pos)
-                } else if mods.shift() {
-                    p := self.cursors.primary_cursor()
-                    self.cursors.set_single(p.anchor, pos)
-                } else {
-                    self.cursors.set_single(pos, pos)
+                    self.is_selecting = false
+                    return true
                 }
+                self.handle_pointer_down(x, y, clicks, mods.shift())
                 true
+            },
+            .MouseMove(x, y, _) => {
+                if self.is_selecting {
+                    self.handle_pointer_drag(x, y)
+                    return true
+                }
+                false
+            },
+            .MouseUp(_, _, btn, _) => {
+                if btn == .Left && self.is_selecting {
+                    self.handle_pointer_up()
+                    return true
+                }
+                false
             },
             .TextInput(txt) => {
                 if self.read_only || txt.len == 0 { return false }
@@ -384,7 +607,7 @@ impl CodeEditorState {
     fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers, now_ms: i64) -> bool {
         // Cmd shortcuts
         if mods.cmd() {
-            if vk == input.KEY_Z {
+            if editor_key_matches(code, vk, input.KEY_Z, 122, 90) {
                 if self.read_only { return false }
                 res := if mods.shift() { self.buffer.redo() } else { self.buffer.undo() }
                 match res {
@@ -396,11 +619,11 @@ impl CodeEditorState {
                     .None => { return false },
                 }
             }
-            if vk == input.KEY_A {
+            if editor_key_matches(code, vk, input.KEY_A, 97, 65) {
                 self.cursors.select_all(&self.buffer)
                 return true
             }
-            if vk == input.KEY_D {
+            if editor_key_matches(code, vk, input.KEY_D, 100, 68) {
                 if mods.shift() && !self.read_only {
                     (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
                     self.cursors.duplicate_lines(&mut self.buffer, now_ms)
@@ -409,7 +632,7 @@ impl CodeEditorState {
                 }
                 return self.cursors.select_next_occurrence(&self.buffer)
             }
-            if vk == input.KEY_SLASH && !self.read_only {
+            if editor_key_matches(code, vk, input.KEY_SLASH, 47, 47) && !self.read_only {
                 prefix := syn.line_comment_prefix(self.highlighter.language)
                 if prefix.len > 0 {
                     (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
@@ -667,4 +890,68 @@ impl CodeEditorState {
     cmd := input.Modifiers::none().with_cmd()
     assert(ed.handle_event(&input.InputEvent.KeyDown(.Char(input.KEY_Z), input.KEY_Z, false, cmd, ""), 200))
     assert(ed.buffer.line_text(0) == "fn outer() {")
+}
+
+@test fn edit_pointer_hit_test_drag_wheel_and_clipboard() {
+    src := "fn hello(name: string) {\n    let åäö = 42\n    return name\n}\n"
+    mut ed := CodeEditorState::new(src, .Dunder)
+    ed.set_viewport(600.0, 200.0)
+
+    // 1. Pixel click -> exact (line, col): click on line 0, col 3 ('h' in "hello")
+    x_col3 := EDITOR_GUTTER_W + EDITOR_PAD_X + 3.0 * EDITOR_CHAR_W
+    y_line0 := EDITOR_PAD_Y + 0.5 * EDITOR_LINE_H
+    ed.handle_pointer_down(x_col3, y_line0, 1, false)
+    (l0, c0) := ed.buffer.byte_to_line_col(ed.cursors.primary_cursor().head)
+    assert(l0 == 0 && c0 == 3)
+
+    // 2. Double-click on "hello" selects exact word "hello"
+    ed.handle_pointer_down(x_col3 + EDITOR_CHAR_W, y_line0, 2, false)
+    assert(ed.selected_text() == "hello")
+
+    // 3. Triple-click on line 2 selects entire line "    return name\n"
+    y_line2 := EDITOR_PAD_Y + 2.5 * EDITOR_LINE_H
+    ed.handle_pointer_down(EDITOR_GUTTER_W + EDITOR_PAD_X + 20.0, y_line2, 3, false)
+    assert(ed.selected_text() == "    return name\n")
+
+    // 4. UTF-8 column hit-testing on line 1 ("    let åäö = 42"):
+    // visual col 11 = after "    let åäö" (4 + 4 + 3 = 11 chars, 4 + 4 + 6 = 14 bytes!)
+    y_line1 := EDITOR_PAD_Y + 1.5 * EDITOR_LINE_H
+    x_after_utf8 := EDITOR_GUTTER_W + EDITOR_PAD_X + 11.0 * EDITOR_CHAR_W
+    ed.handle_pointer_down(x_after_utf8, y_line1, 1, false)
+    (lu, cu) := ed.buffer.byte_to_line_col(ed.cursors.primary_cursor().head)
+    assert(lu == 1 && cu == 14)
+
+    // 5. Drag-to-select across lines: from line 0 col 3 to line 1 col 7 ("    let")
+    ed.handle_pointer_down(x_col3, y_line0, 1, false)
+    x_col7 := EDITOR_GUTTER_W + EDITOR_PAD_X + 7.0 * EDITOR_CHAR_W
+    ed.handle_pointer_drag(x_col7, y_line1)
+    ed.handle_pointer_up()
+    assert(ed.selected_text() == "hello(name: string) {\n    let")
+
+    // 6. Clipboard Copy / Cut / Paste
+    ed.handle_pointer_down(x_col3 + EDITOR_CHAR_W, y_line0, 2, false)
+    copied := ed.handle_clipboard(.Copy, "")
+    assert(copied == .Some("hello"))
+    cut := ed.handle_clipboard(.Cut, "")
+    assert(cut == .Some("hello"))
+    assert(ed.buffer.line_text(0) == "fn (name: string) {")
+    _ := ed.handle_clipboard(.Paste, "world")
+    assert(ed.buffer.line_text(0) == "fn world(name: string) {")
+
+    // 7. Wheel scroll (positive dy scrolls DOWN -> increases scroll_y, clamped to bounds)
+    mut big_src := ""
+    for i in 0..40 {
+        big_src = big_src + f"line_{i} := {i}\n"
+    }
+    mut ed2 := CodeEditorState::new(big_src, .Dunder)
+    ed2.set_viewport(600.0, 200.0)
+    ed2.handle_wheel(0.0, 120.0, 200.0)
+    assert((ed2.scroll_y - 120.0).abs() < 0.1)
+    // Click after scrolling 120px (6 lines down) at visual row 1 -> lands on line 7!
+    ed2.handle_pointer_down(EDITOR_GUTTER_W + EDITOR_PAD_X + 2.0 * EDITOR_CHAR_W, EDITOR_PAD_Y + 1.5 * EDITOR_LINE_H, 1, false)
+    (ls, cs) := ed2.buffer.byte_to_line_col(ed2.cursors.primary_cursor().head)
+    assert(ls == 7 && cs == 2)
+    // Scroll back up past 0 clamps cleanly to 0
+    ed2.handle_wheel(0.0, -500.0, 200.0)
+    assert(ed2.scroll_y == 0.0)
 }

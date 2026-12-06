@@ -8,7 +8,7 @@ Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely i
 - **Pure-Dunder macOS ImageIO Hardware Media Pipeline (`src/metal/imageio.ddr`)**: Zero-shim native JPEG, compressed PNG, WebP, HEIC, GIF, and TIFF decoding directly into path-cached Metal textures (`HeadlessApp.load_image_file` / `WindowedApp.load_image_file`), paired with aspect-preserving `ui.image_cover` / `ui.image_contain` and `.image_border(...)`, showcased with bundled photography & artwork in `docs/assets/`.
 - **Pro Input Fields (`src/kit/inputs.ddr`) & Pro Data Visualization (`src/extra/charts.ddr`, `src/kit/data.ddr`)**: Recessed `InnerShadow` + 2px outer Focus Halo `text_input_pro` (8 crisp vector icons, validation states, password masking, horizontal scroll clipping, word/line navigation), `search_bar_pro` (`Aa` toggle, match badges, keycaps), multiline `text_area`, and tabular `number_input` steppers — alongside `NiceScale` + Catmull-Rom `LineAreaChart` (silky `AreaSlice` fills + floating Crosshair Tooltips), grouped `BarChartPro`, GPU `Arc` `DonutChart`, and `HistogramPro` (dashed `p50`/`p95`/`p99` percentile pills).
 - **Zero-AppKit Headless Mode**: Offscreen `MTLTexture` rendering, `HeadlessApp` automation driver, layout invariant checks, pixel queries, and 2× Retina PNG snapshots run cleanly in CI/SSH with zero WindowServer dependency.
-- **Blazing Dunder 2.0 Compile Speed**: Full 98-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~66 ms**; all 24 examples (`22 flagship apps + gui_test + perf_bench`) average **~45 ms** (`29–64 ms`) across **200 `.ddr` files (108,126 LOC)** and **205/205 passing headless tests**.
+- **Blazing Dunder 2.0 Compile Speed**: Full 98-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~71 ms**; all 24 examples (`22 flagship apps + gui_test + perf_bench`) average **~47 ms** (`30–66 ms`) across **200 `.ddr` files (112,324 LOC)** and **222/222 passing headless tests**.
 - **22 Bespoke Concept-Art Themes (`docs/concept-art/`)**: Every flagship app ships with a distinct, curated visual design system paired with its reference concept art in `docs/concept-art/<app>.jpg` — spanning Light Architectural Studio, Scandinavian Daylight Ivory, Warm Cream Atelier, Prussian Blueprint, Teenage Engineering Anodized Aluminum & Graphite, Apple Liquid Glass Arctic Frost, Volcanic Obsidian, Deep Forest Slate, Espresso Atelier, and Institutional Obsidian.
 - **100% `unsafe`-Free Application Code**: Declarative GPUI/Tailwind-like `Node` DSL and split `WindowedApp.pump_events` / `render_tree` loop let flagship apps run native 120Hz Metal windows without a single `unsafe` block.
 
@@ -156,7 +156,7 @@ dunder run --example perf_bench
 
 ## Running & Verifying Everything
 
-Run the complete pure-Dunder verification harness across root framework + all 24 examples (`22 flagship apps + gui_test + perf_bench`; verified: **0 shims**, **200 `.ddr` files / 108,126 LOC**, **16/16 root suites + 24/24 examples = 205/205 tests passing**):
+Run the complete pure-Dunder verification harness across root framework + all 24 examples (`22 flagship apps + gui_test + perf_bench`; verified: **0 shims**, **200 `.ddr` files / 112,324 LOC**, **16/16 root suites + 24/24 examples = 222/222 tests passing**):
 
 ```bash
 # Verify zero C/ObjC/Rust shims + type-check + run all root & flagship test suites

@@ -7,32 +7,12 @@ capability unsafe, filesystem
 
 import .state as st_app
 import .view as view
-import stilrent.core.color as color
 import stilrent.core.geom as geom
-import stilrent.extra.charts as charts
 import stilrent.runtime.headless as hd
 import stilrent.runtime.node as ui
 import stilrent.runtime.windowed as win
 import stilrent.scene.scene as sc
 import sys
-
-fn clone_ui_event(ev: &ui.UiEvent) -> ui.UiEvent {
-    match ev {
-        .Click(id, btn, clicks) => .Click(id, btn, clicks),
-        .Hover(id, entered) => .Hover(id, entered),
-        .DragStart(id, pos) => .DragStart(id, pos),
-        .DragMove(id, pos, delta) => .DragMove(id, pos, delta),
-        .DragEnd(id, pos) => .DragEnd(id, pos),
-        .Scroll(id, off) => .Scroll(id, off),
-        .FocusChanged(id) => .FocusChanged(id),
-        .Action(name) => .Action(name.clone()),
-        .Key(code, vk, mods) => .Key(code, vk, mods),
-        .Text(s) => .Text(s.clone()),
-        .Resize(sz, sc) => .Resize(sz, sc),
-        .Tick(ms) => .Tick(ms),
-        .FileDrop(path) => .FileDrop(path.clone()),
-    }
-}
 
 fn run_headless_snapshot(out_path: string) -> i32 {
     win_w: f32 = 1440.0
@@ -81,7 +61,9 @@ fn run_headless_snapshot(out_path: string) -> i32 {
 }
 
 fn run_windowed() -> i32 {
-    cfg := win.WindowedConfig::default("Pensel — Multi-Layer GPU Raster Studio", 1440.0, 900.0)
+    mut cfg := win.WindowedConfig::default("Pensel — Multi-Layer GPU Raster Studio", 1440.0, 900.0)
+    cfg.unified_titlebar = false
+    cfg.transparent_titlebar = false
     mut wapp := match win.WindowedApp::new(&cfg) {
         .Ok(a) => a,
         .Err(e) => {
@@ -94,55 +76,51 @@ fn run_windowed() -> i32 {
     mut state := st_app.PenselState::new()
     defer { state.dispose() }
     _ := state.ensure_gpu(&mut wapp.renderer)
+    mut last_dark := state.dark_mode
+    wapp.set_dark_appearance(last_dark)
 
     mut cur_w: f32 = 1440.0
     mut cur_h: f32 = 900.0
 
     while wapp.is_running() {
-        _ := state.recomposite(&mut wapp.renderer)
+        mut events: []ui.UiEvent = []
+        keep := match wapp.pump_events(&mut events) {
+            .Ok(k) => k,
+            .Err(e) => { print(f"Pensel pump error: {e}"); return 1 },
+        }
+        if !keep { break }
 
-        // Snapshot histogram bins BEFORE borrowing &mut state in build_fn!
-        hr := state.hist_r.clone()
-        hg := state.hist_g.clone()
-        hb := state.hist_b.clone()
-
-        mut pending: []ui.UiEvent = []
-        mut on_ev := fn[&mut pending](ev: &ui.UiEvent) {
-            pending.push(clone_ui_event(ev))
-        }
-        mut build_fn := fn[&mut state, cur_w, cur_h](_now_ms: f64) -> ui.Node {
-            view.build_view(&mut state, cur_w, cur_h)
-        }
-        mut hook := fn[hr, hg, hb](pid: u64, rect: geom.Rect, scene: &mut sc.GpuScene) {
-            if pid == st_app.ID_HISTOGRAM_HOOK {
-                inner := rect.inset(geom.Edges::all(6.0))
-                if !inner.is_empty() {
-                    charts.emit_histogram(scene, &hr, inner, 1.0, color.Color::rgba(0.95, 0.28, 0.34, 0.55))
-                    charts.emit_histogram(scene, &hg, inner, 1.0, color.Color::rgba(0.22, 0.88, 0.48, 0.52))
-                    charts.emit_histogram(scene, &hb, inner, 1.0, color.Color::rgba(0.24, 0.58, 0.98, 0.58))
-                }
-            }
-        }
-        match wapp.pump_and_render_with_hook(&mut on_ev, &mut build_fn, &mut hook) {
-            .Ok(keep) => { if !keep { break } },
-            .Err(e) => {
-                print(f"Pensel frame error: {e}")
-                return 1
-            },
-        }
-
-        if pending.len > 0 {
-            for i in 0..pending.len {
-                match &pending[i] {
+        if events.len > 0 {
+            for i in 0..events.len {
+                match &events[i] {
                     .Resize(sz, _sc) => {
                         cur_w = sz.w
                         cur_h = sz.h
                     },
                     _ => {},
                 }
-                state.handle_event(&pending[i])
+                state.handle_event(&events[i])
+            }
+            if state.dark_mode != last_dark {
+                last_dark = state.dark_mode
+                wapp.set_dark_appearance(last_dark)
             }
             wapp.request_redraw()
+        }
+
+        if wapp.needs_redraw() || state.dirty_composite {
+            _ := state.recomposite(&mut wapp.renderer)
+            root := view.build_view(&mut state, cur_w, cur_h)
+            mut hook := fn[&state](pid: u64, rect: geom.Rect, scene: &mut sc.GpuScene) {
+                view.paint_hooks(&state, pid, rect, scene)
+            }
+            match wapp.render_tree_with_hook(&root, &mut hook) {
+                .Ok(()) => {},
+                .Err(e) => {
+                    print(f"Pensel frame error: {e}")
+                    return 1
+                },
+            }
         }
     }
     0

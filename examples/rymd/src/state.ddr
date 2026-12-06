@@ -16,6 +16,7 @@ import stilrent.gpu3d.math3d as m3
 import stilrent.gpu3d.mesh as mesh
 import stilrent.gpu3d.viewport3d as vp3d
 import stilrent.kit.controls as ctrl
+import stilrent.kit.data as data
 import stilrent.kit.overlays as ov
 import stilrent.metal.renderer as mren
 import stilrent.runtime.node as ui
@@ -211,6 +212,7 @@ pub struct RymdState {
     // Live MSL Shader Editor + Diagnostics
     active_preset: ShaderPreset,
     shader_editor: ed.CodeEditorState,
+    editor_focused: bool,
     shader_compiled_ok: bool,
     compile_status_msg: string,
     compile_ms: f64,
@@ -306,6 +308,7 @@ impl RymdState {
 
             active_preset: .Iridescent,
             shader_editor: move editor,
+            editor_focused: false,
             shader_compiled_ok: true,
             compile_status_msg: "Ready · Depth32Float + Cook-Torrance GGX PBR",
             compile_ms: 0.0,
@@ -514,10 +517,89 @@ impl RymdState {
     }
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
         // 1. Dock sash/tab/sidebar events first
         if dock.dock_handle_event(&mut self.dock_tree, &mut self.dock_drag, ev) != .None {
             self.vp_dirty = true
-            return
+            return .None
+        }
+
+        // 2. Global Cmd+K / Cmd+R / Escape shortcuts & focus tracking BEFORE code editor consumes keys
+        match ev {
+            .Key(code, raw_vk, mods) => {
+                if mods.cmd() && raw_vk == input.KEY_K {
+                    self.palette.toggle(&self.commands)
+                    return .None
+                }
+                if mods.cmd() && raw_vk == input.KEY_R {
+                    _ := self.compile_active_shader()
+                    return .None
+                }
+                if self.palette.open {
+                    if code == .Escape {
+                        self.palette.open = false
+                    } else if code == .Down {
+                        self.palette.move_down()
+                    } else if code == .Up {
+                        self.palette.move_up()
+                    } else if code == .Return {
+                        match self.palette.selected_command_id(&self.commands) {
+                            .Some(cid) => { self.execute_command(cid) },
+                            .None => {},
+                        }
+                    } else if code == .Backspace && self.palette.query.len > 0 {
+                        q := self.palette.query[0..(self.palette.query.len - 1)]
+                        self.palette.set_query(q, &self.commands)
+                    }
+                    return .None
+                }
+                if code == .Escape {
+                    self.editor_focused = false
+                    return .None
+                }
+                if !self.editor_focused && !mods.cmd() && !mods.ctrl() {
+                    if code == .Space {
+                        self.auto_spin = !self.auto_spin
+                        self.vp_dirty = true
+                        return .None
+                    } else if raw_vk == input.KEY_1 { self.set_shade_mode(.PbrGgx); return .None }
+                    else if raw_vk == input.KEY_2 { self.set_shade_mode(.Normals); return .None }
+                    else if raw_vk == input.KEY_3 { self.set_shade_mode(.Albedo); return .None }
+                    else if raw_vk == input.KEY_4 { self.set_shade_mode(.Wireframe); return .None }
+                    else if raw_vk == input.KEY_5 { self.set_shade_mode(.Custom); return .None }
+                }
+            },
+            .Text(s) => {
+                if self.palette.open {
+                    next_q := self.palette.query + s.clone()
+                    self.palette.set_query(next_q, &self.commands)
+                    return .None
+                }
+            },
+            .PointerDown(cid, _, _, _, _) => {
+                self.editor_focused = cid == ID_EDITOR_FOCUS
+            },
+            .FocusChanged(fid) => {
+                self.editor_focused = fid == ID_EDITOR_FOCUS
+            },
+            _ => {},
+        }
+
+        // 3. Route PointerDown / DragMove / DragEnd / Wheel / Text / Key / Cmd+C/X/V into Live MSL CodeEditor!
+        (ed_handled, clip_out) := data.code_editor_handle_ui_event(
+            &mut self.shader_editor,
+            ev,
+            ID_EDITOR_FOCUS,
+            ID_EDITOR_SCROLL,
+            self.editor_focused,
+            clip_in,
+            i64(self.time_secs * 1000.0),
+        )
+        if ed_handled {
+            return clip_out
         }
 
         match ev {
@@ -602,51 +684,19 @@ impl RymdState {
             .DragEnd(_drag_id, _pos) => {
                 self.active_drag_id = 0
             },
-            .Scroll(scroll_id, offset) => {
-                if scroll_id == ID_VP_SCROLL {
-                    factor := if offset.y > 0.0 { f32(0.92) } else { f32(1.08) }
+            .Wheel(hit_id, delta, _pos, _mods) => {
+                if hit_id == ID_VP_SCROLL || hit_id == ID_VP_ORBIT {
+                    raw_f := 1.0 + delta.y * 0.0045
+                    factor := if raw_f < 0.78 { f32(0.78) } else if raw_f > 1.28 { f32(1.28) } else { raw_f }
                     self.camera.dolly(factor)
                     self.vp_dirty = true
                 }
             },
-            .Key(code, raw_vk, mods) => {
-                if mods.cmd() && raw_vk == input.KEY_K {
-                    self.palette.toggle(&self.commands)
-                    return
-                }
-                if mods.cmd() && raw_vk == input.KEY_R {
-                    _ := self.compile_active_shader()
-                    return
-                }
-                if self.palette.open {
-                    if code == .Escape {
-                        self.palette.open = false
-                    } else if code == .Down {
-                        self.palette.move_down()
-                    } else if code == .Up {
-                        self.palette.move_up()
-                    } else if code == .Return {
-                        match self.palette.selected_command_id(&self.commands) {
-                            .Some(cid) => { self.execute_command(cid) },
-                            .None => {},
-                        }
-                    } else if code == .Backspace && self.palette.query.len > 0 {
-                        q := self.palette.query[0..(self.palette.query.len - 1)]
-                        self.palette.set_query(q, &self.commands)
-                    }
-                    return
-                }
-                ev_in := input.InputEvent.KeyDown(code, raw_vk, false, mods, "")
-                _ := self.shader_editor.handle_event(&ev_in, i64(self.time_secs * 1000.0))
-            },
-            .Text(s) => {
-                if self.palette.open {
-                    next_q := self.palette.query + s.clone()
-                    self.palette.set_query(next_q, &self.commands)
-                } else {
-                    ev_in := input.InputEvent.TextInput(s.clone())
-                    _ := self.shader_editor.handle_event(&ev_in, i64(self.time_secs * 1000.0))
-                }
+            .Magnify(mag, _pos) => {
+                raw_f := 1.0 - mag
+                factor := if raw_f < 0.75 { f32(0.75) } else if raw_f > 1.35 { f32(1.35) } else { raw_f }
+                self.camera.dolly(factor)
+                self.vp_dirty = true
             },
             .Action(name) => {
                 if name == "command_palette" {
@@ -655,5 +705,6 @@ impl RymdState {
             },
             _ => {},
         }
+        .None
     }
 }

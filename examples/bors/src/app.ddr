@@ -9,6 +9,7 @@ import stilrent.extra.charts as charts
 import stilrent.kit.controls as ctrl
 import stilrent.kit.inputs as inputs
 import stilrent.kit.overlays as overlays
+import stilrent.runtime.keymap as km
 import stilrent.runtime.node as ui
 import stilrent.scene.scene as sc
 import stilrent.style.theme as theme
@@ -40,6 +41,7 @@ const ID_TOGGLE_THEME: u64     = 1160
 const ID_OPEN_PALETTE: u64     = 1161
 const ID_WL_SEARCH_FOCUS: u64  = 1162
 const ID_WL_SEARCH_CLEAR: u64  = 1163
+const ID_TOGGLE_LIVE_FEED: u64 = 1164
 const ID_SIDE_BUY: u64         = 1170
 const ID_SIDE_SELL: u64        = 1171
 const ID_OTYPE_MARKET: u64     = 1172
@@ -146,6 +148,11 @@ pub struct BorsApp {
     palette: overlays.CommandPaletteState,
     commands: []overlays.CommandItem,
     last_scroll_y: f32,
+    wheel_pan_accum: f32,
+    live_feed: bool,
+    last_live_tick_ms: f64,
+    live_tick_seq: u64,
+    pending_clipboard_write: Option<string>,
     needs_redraw: bool,
 }
 
@@ -212,6 +219,18 @@ fn build_bors_commands(tickers: &[]mkt.TickerInfo) -> []overlays.CommandItem {
     cmds.push(overlays.CommandItem::new(CMD_ZOOM_OUT, "Zoom Out Candles", "View", "-"))
     cmds.push(overlays.CommandItem::new(CMD_TOGGLE_THEME, "Toggle Dark / Light Theme", "Theme", ""))
     cmds
+}
+
+pub fn register_bors_keymap(keymap: &mut km.Keymap) {
+    cmd := input.Modifiers::none().with_cmd()
+    keymap.bind("", km.KeyStroke::vk(input.KEY_K, cmd), "command_palette")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_F, cmd), "focus_watchlist_search")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_EQUAL, cmd), "zoom_in")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_KP_PLUS, cmd), "zoom_in")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_MINUS, cmd), "zoom_out")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_KP_MINUS, cmd), "zoom_out")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_0, cmd), "zoom_fit")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_KP_0, cmd), "zoom_fit")
 }
 
 fn pop_last_utf8(s: string) -> string {
@@ -354,6 +373,11 @@ impl BorsApp {
             palette: overlays.CommandPaletteState::new(),
             commands: move cmds,
             last_scroll_y: 0.0,
+            wheel_pan_accum: 0.0,
+            live_feed: true,
+            last_live_tick_ms: 0.0,
+            live_tick_seq: 0,
+            pending_clipboard_write: .None,
             needs_redraw: true,
         }
         app.seed_default_drawings()
@@ -479,18 +503,54 @@ impl BorsApp {
     }
 
     pub fn zoom_bars(&mut self, factor: f64) {
+        self.zoom_bars_at(factor, 1.0)
+    }
+
+    pub fn zoom_bars_at(&mut self, factor: f64, anchor_frac: f64) {
         n := self.raw_series.bars.len
         if n <= 0 { return }
+        af := if anchor_frac < 0.0 { 0.0 } else if anchor_frac > 1.0 { 1.0 } else { anchor_frac }
         old_vis := self.visible_count
-        right_edge := self.start_bar + old_vis
+        anchor_bar := f64(self.start_bar) + af * f64(old_vis)
         mut next_vis := i32((f64(old_vis) * factor).round_ties_even())
         if next_vis < 20 { next_vis = 20 }
         if next_vis > 2500 { next_vis = 2500 }
         if next_vis > n { next_vis = n }
+        next_start := i32((anchor_bar - af * f64(next_vis)).round_ties_even())
         self.visible_count = next_vis
-        self.start_bar = clamp_i32(right_edge - next_vis, 0, n - next_vis)
+        self.start_bar = clamp_i32(next_start, 0, n - next_vis)
         self.crosshair_bar = clamp_i32(self.crosshair_bar, self.start_bar, self.start_bar + self.visible_count - 1)
         self.needs_redraw = true
+    }
+
+    pub fn take_clipboard_write(&mut self) -> Option<string> {
+        out := self.pending_clipboard_write.clone()
+        self.pending_clipboard_write = .None
+        out
+    }
+
+    pub fn on_tick(&mut self, now_ms: f64) {
+        if !self.live_feed { return }
+        if self.last_live_tick_ms > 0.0 && now_ms - self.last_live_tick_ms < 220.0 {
+            return
+        }
+        self.last_live_tick_ms = now_ms
+        self.live_tick_seq += 1
+        n := self.raw_series.bars.len
+        if n == 0 { return }
+        // Subtle deterministic live micro-tick on the active candle & L2 spread when Live Feed is on
+        phase := ((self.live_tick_seq.wrapping_mul(1103515245) + 12345).shr(16)).bit_and(255)
+        jitter := (f64(phase) / 255.0 - 0.5) * 0.0008
+        last_c := self.raw_series.bars[n - 1].close
+        next_c := last_c * (1.0 + jitter)
+        if next_c > 0.0001 {
+            self.raw_series.bars[n - 1].close = next_c
+            if next_c > self.raw_series.bars[n - 1].high { self.raw_series.bars[n - 1].high = next_c }
+            if next_c < self.raw_series.bars[n - 1].low { self.raw_series.bars[n - 1].low = next_c }
+            self.tickers[self.active_ticker].last_price = next_c
+            self.book = mkt.generate_order_book(next_c, self.tickers[self.active_ticker].seed + self.live_tick_seq)
+            self.needs_redraw = true
+        }
     }
 
     pub fn pan_bars(&mut self, delta_bars: i32) {
@@ -621,6 +681,10 @@ impl BorsApp {
     // --- Event Routing ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) {
         if !self.palette.open {
             if self.watchlist_search.handle_event(ev, ID_WL_SEARCH_FOCUS) {
                 self.needs_redraw = true
@@ -637,6 +701,9 @@ impl BorsApp {
         }
 
         match ev {
+            .Tick(now_ms) => {
+                self.on_tick(now_ms)
+            },
             .FocusChanged(_) => {
                 self.needs_redraw = true
             },
@@ -648,6 +715,17 @@ impl BorsApp {
                 if act == "command_palette" {
                     self.palette.toggle(&self.commands)
                     self.needs_redraw = true
+                } else if act == "focus_watchlist_search" {
+                    self.palette.open = false
+                    self.watchlist_search.focused = true
+                    self.watchlist_search.select_all()
+                    self.needs_redraw = true
+                } else if act == "zoom_in" {
+                    self.zoom_bars(0.80)
+                } else if act == "zoom_out" {
+                    self.zoom_bars(1.25)
+                } else if act == "zoom_fit" {
+                    self.zoom_fit_recent()
                 }
             },
             .Click(cid, _btn, _clicks) => {
@@ -693,6 +771,47 @@ impl BorsApp {
                     }
                 }
             },
+            .Wheel(wid, delta, pos, mods) => {
+                in_chart := wid == SCROLL_MAIN_CHART || self.last_main_rect.contains(pos) || (pos.x >= 232.0 && pos.x <= self.viewport_w - 284.0)
+                if in_chart {
+                    anchor := if self.last_main_rect.w > 10.0 {
+                        f64((pos.x - self.last_main_rect.x) / self.last_main_rect.w)
+                    } else {
+                        0.5
+                    }
+                    if mods.cmd() || mods.ctrl() {
+                        // Cmd+Wheel zooms candlesticks anchored at cursor!
+                        factor := if delta.y > 0.0 { 1.0 + f64(delta.y) * 0.008 } else { 1.0 / (1.0 + f64(-delta.y) * 0.008) }
+                        clamped_f := if factor < 0.72 { 0.72 } else if factor > 1.38 { 1.38 } else { factor }
+                        self.zoom_bars_at(clamped_f, anchor)
+                    } else {
+                        // Plain wheel / two-finger trackpad scroll pans the 50k-candle time axis smoothly!
+                        pan_px := if delta.x.abs() >= delta.y.abs() { delta.x } else { delta.y }
+                        slot_w := if self.visible_count > 0 && self.last_main_rect.w > 10.0 {
+                            self.last_main_rect.w / f32(self.visible_count)
+                        } else {
+                            8.0
+                        }
+                        self.wheel_pan_accum += pan_px
+                        bar_shift := i32((self.wheel_pan_accum / slot_w).trunc())
+                        if bar_shift != 0 {
+                            self.wheel_pan_accum -= f32(bar_shift) * slot_w
+                            self.pan_bars(bar_shift)
+                        }
+                    }
+                }
+            },
+            .Magnify(delta, pos) => {
+                anchor := if self.last_main_rect.w > 10.0 {
+                    f64((pos.x - self.last_main_rect.x) / self.last_main_rect.w)
+                } else {
+                    0.5
+                }
+                mut factor := 1.0 - f64(delta) * 1.4
+                if factor < 0.70 { factor = 0.70 }
+                if factor > 1.40 { factor = 1.40 }
+                self.zoom_bars_at(factor, anchor)
+            },
             .Scroll(sid, new_off) => {
                 if sid == SCROLL_MAIN_CHART {
                     dy := new_off.y - self.last_scroll_y
@@ -701,7 +820,7 @@ impl BorsApp {
                     else if dy < -0.5 { self.zoom_bars(0.84) }
                 }
             },
-            .Key(code, _vk, _mods) => {
+            .Key(code, raw_vk, mods) => {
                 if self.palette.open {
                     match code {
                         .Escape => { self.palette.open = false; self.needs_redraw = true },
@@ -722,12 +841,22 @@ impl BorsApp {
                         _ => {},
                     }
                 } else if self.watchlist_search.focused {
-                    match code {
-                        .Escape => {
-                            self.watchlist_search.focused = false
-                            self.needs_redraw = true
-                        },
-                        _ => {},
+                    if mods.cmd() {
+                        match self.watchlist_search.handle_clipboard_key(code, mods, clip_in.clone()) {
+                            .Some(copied) => {
+                                self.pending_clipboard_write = .Some(copied)
+                                self.needs_redraw = true
+                            },
+                            .None => { self.needs_redraw = true },
+                        }
+                    } else {
+                        match code {
+                            .Escape => {
+                                self.watchlist_search.focused = false
+                                self.needs_redraw = true
+                            },
+                            _ => {},
+                        }
                     }
                 } else if self.limit_price_input.focused || self.order_qty_input.focused {
                     match code {
@@ -738,7 +867,7 @@ impl BorsApp {
                         },
                         _ => {},
                     }
-                } else {
+                } else if !mods.cmd() {
                     match code {
                         .Left => { self.pan_bars(-10) },
                         .Right => { self.pan_bars(10) },
@@ -786,6 +915,7 @@ impl BorsApp {
         else if cid == ID_TOGGLE_THEME { self.toggle_theme() }
         else if cid == ID_OPEN_PALETTE { self.palette.toggle(&self.commands); self.needs_redraw = true }
         else if cid == ID_WL_SEARCH_CLEAR { self.watchlist_search.clear(); self.needs_redraw = true }
+        else if cid == ID_TOGGLE_LIVE_FEED { self.live_feed = !self.live_feed; self.needs_redraw = true }
         else if cid == ID_SIDE_BUY { self.order_side = .Buy; self.needs_redraw = true }
         else if cid == ID_SIDE_SELL { self.order_side = .Sell; self.needs_redraw = true }
         else if cid == ID_OTYPE_MARKET { self.order_type = .Market; self.limit_price_input.disabled = true; self.needs_redraw = true }
@@ -1718,9 +1848,15 @@ impl BorsApp {
             .child(
                 ui.row()
                     .gap(5.0)
+                    .px_py(5.0, 2.0)
+                    .rounded(4.0)
                     .items(.Center)
-                    .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(th.success))
-                    .child(ui.text("LIVE MARKET").font_size(10.0).bold().text_color(th.success).no_wrap())
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_TOGGLE_LIVE_FEED)
+                    .key("bors_btn_live_feed")
+                    .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(if self.live_feed { th.success } else { th.text_muted }))
+                    .child(ui.text(if self.live_feed { "LIVE MARKET" } else { "FEED PAUSED" }).font_size(10.0).bold().text_color(if self.live_feed { th.success } else { th.text_muted }).no_wrap())
             )
             .child(ui.text(f"{self.raw_series.bars.len} candles · {mkt.timeframe_label(self.timeframe)} · {mkt.chart_style_label(self.chart_style)}").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
             .child(ui.text(self.order_status.clone()).font_size(10.0).mono().text_color(th.accent).no_wrap())

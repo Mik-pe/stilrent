@@ -1,9 +1,10 @@
 // Flagship App #1: Smedja — Zed/VS Code-Class Code IDE written 100% in Dunder with Stilrent!
 // Supports BOTH native 120Hz macOS Metal windowed mode (default) and `--headless-snapshot <path.png>`.
 
-capability unsafe, filesystem, process, stdio
+capability filesystem, process, stdio
 
 import std.sys as sys
+import stilrent.core.input as input
 import stilrent.runtime.headless as hd
 import stilrent.runtime.node as ui
 import stilrent.runtime.windowed as win
@@ -65,6 +66,8 @@ fn run_windowed(workspace_dir: string, mode: theme.ThemeMode) -> i32 {
     defer { smedja.terminal.close_pty() }
 
     mut cfg := win.WindowedConfig::default("Smedja — Stilrent Code IDE", 1440.0, 900.0)
+    cfg.unified_titlebar = false
+    cfg.transparent_titlebar = false
     cfg.min_width = 960.0
     cfg.min_height = 600.0
     cfg.clear_color = smedja.theme.bg_base
@@ -78,47 +81,71 @@ fn run_windowed(workspace_dir: string, mode: theme.ThemeMode) -> i32 {
     }
     defer { wapp.dispose() }
 
+    mut last_dark := smedja.theme_mode != .Light
+    wapp.set_dark_appearance(last_dark)
+
     m_str := "M"
     cw := wapp.renderer.measure_text(4, smedja.theme.font_size_mono, &m_str)
     smedja.set_mono_char_width(cw)
     smedja.terminal.ensure_glyph_table(&mut wapp.renderer, wapp.window.scale())
 
+    mut events: []ui.UiEvent = []
     while wapp.is_running() {
-        wapp.set_clear_color(smedja.theme.bg_base)
-        smedja.viewport_w = wapp.window.width()
-        smedja.viewport_h = wapp.window.height()
-        smedja.terminal.ensure_glyph_table(&mut wapp.renderer, wapp.window.scale())
-        smedja_ptr := unsafe { addr_of(&mut smedja) }
-        mut on_event := fn[smedja_ptr](ev: &ui.UiEvent) {
-            mut owner: i32 = 0
-            unsafe {
-                match smedja_ptr.as_mut(&mut owner) {
-                    .Some(s) => s.handle_event(ev),
-                    .None => {},
-                }
-            }
-        }
-        mut build_tree := fn[smedja_ptr](_now_ms: f64) -> ui.Node {
-            mut owner: i32 = 0
-            unsafe {
-                match smedja_ptr.as_mut(&mut owner) {
-                    .Some(s) => {
-                        w := s.viewport_w
-                        h := s.viewport_h
-                        view.render_smedja(s, w, h)
-                    },
-                    .None => ui.div(),
-                }
-            }
-        }
-        match wapp.pump_and_render(&mut on_event, &mut build_tree) {
-            .Ok(cont) => {
-                if !cont { break }
-            },
+        // Keep 120Hz live redraw active while live PTY terminal drawer or async build is open/running
+        pty_live := (smedja.dock_tree.sidebar(.Bottom).open && smedja.active_bottom_tab == 0) || smedja.build.running
+        wapp.set_continuous_redraw(pty_live)
+
+        events.clear()
+        cont := match wapp.pump_events(&mut events) {
+            .Ok(c) => c,
             .Err(e) => {
-                _ := sys.eprint(f"smedja: frame error: {e}")
+                _ := sys.eprint(f"smedja: event pump error: {e}")
                 return 1
             },
+        }
+        if !cont { break }
+
+        mut had_non_tick := false
+        for i in 0..events.len {
+            ev := &events[i]
+            mut clip_in := ""
+            match ev {
+                .Tick(_) => {},
+                .Key(code, raw_vk, mods) => {
+                    had_non_tick = true
+                    if mods.cmd() && (raw_vk == input.KEY_V || code == .Char(input.KEY_V) || code == .Char(u16(118)) || code == .Char(u16(86))) {
+                        clip_in = wapp.clipboard_text()
+                    }
+                },
+                _ => { had_non_tick = true },
+            }
+            match smedja.handle_event_with_clipboard(ev, clip_in) {
+                .Some(clip_out) => {
+                    _ := wapp.clipboard_write_str(clip_out.as_str())
+                },
+                .None => {},
+            }
+        }
+
+        cur_dark := smedja.theme_mode != .Light
+        if cur_dark != last_dark {
+            last_dark = cur_dark
+            wapp.set_dark_appearance(cur_dark)
+        }
+
+        if had_non_tick || wapp.needs_redraw() {
+            wapp.set_clear_color(smedja.theme.bg_base)
+            smedja.viewport_w = wapp.window.width()
+            smedja.viewport_h = wapp.window.height()
+            smedja.terminal.ensure_glyph_table(&mut wapp.renderer, wapp.window.scale())
+            root := view.render_smedja(&mut smedja, smedja.viewport_w, smedja.viewport_h)
+            match wapp.render_tree(&root) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    _ := sys.eprint(f"smedja: render_tree error: {e}")
+                    return 1
+                },
+            }
         }
     }
     0

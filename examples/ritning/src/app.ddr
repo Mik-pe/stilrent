@@ -275,6 +275,8 @@ impl RitningApp {
         mut editor := ed.CodeEditorState::new(first_md, .Markdown)
         editor.set_metrics(18.5, 7.6, 36.0)
 
+        mut si := kin.TextInputState::new("", "Search notes…")
+        si.has_left_icon = true
         mut app := Self {
             vault: move vault,
             graph: move graph,
@@ -286,7 +288,7 @@ impl RitningApp {
             viewport_w: viewport_w,
             viewport_h: viewport_h,
             graph_rect: geom.Rect::zero(),
-            search_input: kin.TextInputState::new("", "Search notes…"),
+            search_input: move si,
             search_case_sensitive: false,
             tag_filter: "",
             status_notice: "Warm Nordic Paper · Graph settled",
@@ -445,6 +447,56 @@ impl RitningApp {
     // --- Event Handling ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
+        mut clip_out: Option<string> = .None
+
+        // Route PointerDown / DragMove / DragEnd / FocusChanged to Search Bar
+        if !self.palette.open {
+            match ev {
+                .PointerDown(cid, _, _, btn, _) => {
+                    if cid == ID_BTN_SEARCH_FOCUS && btn == .Left {
+                        self.search_input.focused = true
+                    } else if cid == ID_EDITOR_FOCUS && btn == .Left {
+                        self.search_input.focused = false
+                    }
+                }
+                _ => {}
+            }
+            match ev {
+                .PointerDown(_, _, _, _, _) | .DragMove(_, _, _) | .DragEnd(_, _) | .FocusChanged(_) => {
+                    _ := self.search_input.handle_event(ev, ID_BTN_SEARCH_FOCUS)
+                }
+                _ => {}
+            }
+        }
+
+        // Route PointerDown / DragMove / DragEnd / Wheel directly into Markdown CodeEditorState
+        if !self.palette.open {
+            match ev {
+                .PointerDown(_, _, _, _, _) | .DragMove(_, _, _) | .DragEnd(_, _) | .Wheel(_, _, _, _) => {
+                    ed_focused := !self.search_input.focused
+                    (handled, co) := kdata.code_editor_handle_ui_event(
+                        &mut self.editor,
+                        ev,
+                        ID_EDITOR_FOCUS,
+                        ID_EDITOR_SCROLL,
+                        ed_focused,
+                        clip_in.clone(),
+                        0,
+                    )
+                    if co.is_some() { clip_out = move co }
+                    if handled {
+                        self.sync_editor_to_vault()
+                        return clip_out
+                    }
+                }
+                _ => {}
+            }
+        }
+
         match ev {
             .Resize(sz, _) => {
                 self.viewport_w = sz.w
@@ -499,16 +551,32 @@ impl RitningApp {
                     self.graph.panning = false
                 }
             }
-            .Scroll(sid, delta) => {
-                if sid == ID_GRAPH_CANVAS {
-                    self.graph.camera.pan(delta.x, delta.y)
+            .Wheel(hid, delta, pos, mods) => {
+                in_graph := hid == ID_GRAPH_CANVAS || self.graph_rect.contains(pos)
+                if in_graph {
+                    if mods.cmd() || mods.ctrl() {
+                        local := geom.Vec2::new(pos.x - self.graph_rect.x, pos.y - self.graph_rect.y)
+                        self.graph.camera.zoom_wheel(local, -delta.y)
+                    } else {
+                        self.graph.camera.pan(-delta.x, -delta.y)
+                    }
                 }
             }
-            .FocusChanged(_) => {
-                _ := self.search_input.handle_event(ev, ID_BTN_SEARCH_FOCUS)
+            .Magnify(mag_delta, pos) => {
+                if self.mode == .GraphOnly || self.graph_rect.contains(pos) {
+                    local := geom.Vec2::new(pos.x - self.graph_rect.x, pos.y - self.graph_rect.y)
+                    raw_f := 1.0 + f64(mag_delta)
+                    factor := if raw_f < 0.5 { 0.5 } else if raw_f > 2.0 { 2.0 } else { raw_f }
+                    self.graph.camera.zoom_by(local, factor)
+                }
+            }
+            .Scroll(sid, delta) => {
+                if sid == ID_GRAPH_CANVAS {
+                    self.graph.camera.pan(-delta.x, -delta.y)
+                }
             }
             .Key(code, vk, mods) => {
-                self.handle_key(code, vk, mods)
+                clip_out = self.handle_key_with_clipboard(code, vk, mods, clip_in)
             }
             .Text(s) => {
                 if self.palette.open {
@@ -524,6 +592,7 @@ impl RitningApp {
             }
             _ => {}
         }
+        clip_out
     }
 
     fn handle_click(&mut self, cid: u64) {
@@ -623,7 +692,7 @@ impl RitningApp {
         }
     }
 
-    fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers) {
+    fn handle_key_with_clipboard(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers, clip_in: string) -> Option<string> {
         if self.palette.open {
             match code {
                 .Escape => { self.palette.open = false }
@@ -643,17 +712,55 @@ impl RitningApp {
                 }
                 _ => {}
             }
-            return
+            return .None
         }
-        if mods.cmd() && code == .Char(input.KEY_K) {
-            self.palette.toggle(&self.palette_items)
-            return
-        }
-        if mods.cmd() && code == .Char(input.KEY_F) {
-            self.search_input.focused = true
-            return
+        if mods.cmd() {
+            if vk == input.KEY_K || code == .Char(input.KEY_K) || (mods.shift() && (vk == input.KEY_P || code == .Char(input.KEY_P))) {
+                self.palette.toggle(&self.palette_items)
+                return .None
+            }
+            if vk == input.KEY_F || code == .Char(input.KEY_F) {
+                self.search_input.focused = true
+                return .None
+            }
+            if vk == input.KEY_EQUAL || code == .Char(input.KEY_EQUAL) || code == .Char(u16(43)) || code == .Char(u16(61)) {
+                self.graph.camera.zoom_by(geom.Vec2::new(self.graph_rect.w * 0.5, self.graph_rect.h * 0.5), 1.2)
+                return .None
+            }
+            if vk == input.KEY_MINUS || code == .Char(input.KEY_MINUS) || code == .Char(u16(45)) {
+                self.graph.camera.zoom_by(geom.Vec2::new(self.graph_rect.w * 0.5, self.graph_rect.h * 0.5), 0.83)
+                return .None
+            }
+            if vk == input.KEY_0 || code == .Char(input.KEY_0) || code == .Char(u16(48)) {
+                self.graph.zoom_to_fit(self.graph_rect.size())
+                return .None
+            }
+            if vk == input.KEY_1 || code == .Char(input.KEY_1) {
+                self.execute_palette_command(1)
+                return .None
+            }
+            if vk == input.KEY_2 || code == .Char(input.KEY_2) {
+                self.execute_palette_command(2)
+                return .None
+            }
+            if vk == input.KEY_3 || code == .Char(input.KEY_3) {
+                self.execute_palette_command(3)
+                return .None
+            }
+            if vk == input.KEY_T || code == .Char(input.KEY_T) {
+                self.execute_palette_command(4)
+                return .None
+            }
+            if vk == input.KEY_N || code == .Char(input.KEY_N) {
+                self.execute_palette_command(5)
+                return .None
+            }
         }
         if self.search_input.focused {
+            if mods.cmd() {
+                co := self.search_input.handle_clipboard_key(code, mods, clip_in)
+                if co.is_some() { return co }
+            }
             match code {
                 .Escape => { self.search_input.focused = false }
                 _ => {
@@ -661,11 +768,22 @@ impl RitningApp {
                     _ := self.search_input.handle_event(&kev, ID_BTN_SEARCH_FOCUS)
                 }
             }
-            return
+            return .None
         }
-        ie := input.InputEvent.KeyDown(code, vk, false, mods, "")
-        _ := self.editor.handle_event(&ie, 0)
-        self.sync_editor_to_vault()
+        kev := ui.UiEvent.Key(code, vk, mods)
+        (handled, co) := kdata.code_editor_handle_ui_event(
+            &mut self.editor,
+            &kev,
+            ID_EDITOR_FOCUS,
+            ID_EDITOR_SCROLL,
+            true,
+            clip_in,
+            0,
+        )
+        if handled {
+            self.sync_editor_to_vault()
+        }
+        co
     }
 
     // --- UI Tree Construction ---

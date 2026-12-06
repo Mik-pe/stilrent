@@ -96,6 +96,7 @@ pub struct SmedjaApp {
     focused_target: u64,
     now_ms: i64,
     untitled_counter: i32,
+    suppress_next_key: bool,
 }
 
 fn fallback_dunder_source() -> string {
@@ -264,6 +265,7 @@ impl SmedjaApp {
             focused_target: 0,
             now_ms: 0,
             untitled_counter: 1,
+            suppress_next_key: false,
         }
         app.load_default_workspace()
         app
@@ -1059,42 +1061,51 @@ impl SmedjaApp {
     // --- Unified UiEvent Dispatcher ---
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
         match ev {
             .Tick(ms) => {
                 self.now_ms = i64(ms)
                 _ := self.poll_background_tasks()
-                return
+                return .None
             },
             .Resize(sz, _) => {
                 self.viewport_w = sz.w
                 self.viewport_h = sz.h
-                return
+                return .None
             },
             _ => {},
         }
 
-        // 1. Keymap Actions (Cmd+P, Cmd+Shift+P, Cmd+F, Cmd+S, Cmd+W, Cmd+Z, etc.)
+        // 1. Keymap Actions (Cmd+P, Cmd+Shift+P, Cmd+K, Cmd+F, Cmd+S, Cmd+W, Cmd+Z, Cmd+Shift+Z)
         match ev {
             .Action(name) => {
                 if name == "quick_open" {
                     self.open_fuzzy_finder()
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if name == "command_palette" {
                     self.toggle_command_palette()
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if name == "find" {
                     self.open_find_bar()
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if name == "save" {
                     _ := self.save_active_file()
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if name == "close_tab" {
                     _ := self.close_active_tab()
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if name == "undo" {
                     di := self.active_doc_index()
@@ -1109,7 +1120,8 @@ impl SmedjaApp {
                             .None => {},
                         }
                     }
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
                 if name == "redo" {
                     di := self.active_doc_index()
@@ -1124,21 +1136,41 @@ impl SmedjaApp {
                             .None => {},
                         }
                     }
-                    return
+                    self.suppress_next_key = true
+                    return .None
                 }
             },
-            _ => {},
+            .Key(_, _, _) => {
+                if self.suppress_next_key {
+                    self.suppress_next_key = false
+                    return .None
+                }
+            },
+            _ => {
+                self.suppress_next_key = false
+            },
         }
 
         // 2. Active Modal Overlays capture keyboard & modal clicks first
         if self.palette.open {
-            if self.handle_palette_event(ev) { return }
+            if self.handle_palette_event(ev) { return .None }
         }
         if self.finder_open {
-            if self.handle_finder_event(ev) { return }
+            if self.handle_finder_event(ev) { return .None }
         }
         if self.goto_open {
-            if self.handle_goto_event(ev) { return }
+            match ev {
+                .Key(code, _, mods) => {
+                    if mods.cmd() {
+                        match self.goto_input.handle_clipboard_key(code, mods, clip_in.clone()) {
+                            .Some(out) => return .Some(out),
+                            .None => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if self.handle_goto_event(ev) { return .None }
         }
 
         // 3. Dockable Workspace events (sash drag, tab select/close/reorder, pane split buttons, sidebar rails)
@@ -1151,36 +1183,135 @@ impl SmedjaApp {
                     self.focused_target = ids.ID_EDITOR_FOCUS_BASE + tid
                     self.terminal.focused = false
                 }
-                return
+                return .None
             },
             .TabClosed(_pane_id, tid) => {
                 self.remove_doc_by_tab_id(tid)
-                return
+                return .None
             },
             .SplitRequested(pane_id, axis) => {
                 _ := self.dock_tree.focus_pane(pane_id)
                 _ := self.split_active_pane(axis)
-                return
+                return .None
             },
             .SidebarToggled(_, _) | .Handled => {
-                return
+                return .None
             },
             .None => {},
         }
 
-        // 4. Find & Replace bar input events when open and focused
+        // 4. Find & Replace bar input events (PointerDown/Drag/Clipboard/Text/Key) when open
         if self.find_open {
+            match ev {
+                .PointerDown(cid, _, _, _, _) => {
+                    if cid == ids.ID_FIND_INPUT {
+                        self.focused_target = ids.ID_FIND_INPUT
+                        self.find_input.focused = true
+                        self.replace_input.focused = false
+                    } else if cid == ids.ID_REPLACE_INPUT {
+                        self.focused_target = ids.ID_REPLACE_INPUT
+                        self.find_input.focused = false
+                        self.replace_input.focused = true
+                    }
+                },
+                .Key(code, _, mods) => {
+                    if mods.cmd() {
+                        if self.find_input.focused {
+                            before := self.find_input.value.clone()
+                            res := self.find_input.handle_clipboard_key(code, mods, clip_in.clone())
+                            if self.find_input.value != before { self.refresh_find_matches() }
+                            if res.is_some() || self.find_input.value != before { return res }
+                        } else if self.replace_input.focused {
+                            before := self.replace_input.value.clone()
+                            res := self.replace_input.handle_clipboard_key(code, mods, clip_in.clone())
+                            if res.is_some() || self.replace_input.value != before { return res }
+                        }
+                    }
+                },
+                _ => {},
+            }
             if self.find_input.handle_event(ev, ids.ID_FIND_INPUT) {
                 self.refresh_find_matches()
-                return
+                return .None
             }
             if self.replace_input.handle_event(ev, ids.ID_REPLACE_INPUT) {
-                return
+                return .None
             }
         }
 
-        // 5. Global & IDE UI Clicks, Scroll, Keyboard, and Text Input
+        // 5. Global & IDE UI PointerDown, Drag, Wheel, Clicks, Focus, Scroll, Keyboard, and Text Input
         match ev {
+            .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
+                if cid >= ids.ID_EDITOR_FOCUS_BASE && cid < ids.ID_EDITOR_FOCUS_BASE + 0x1000 && btn == .Left {
+                    tid := cid - ids.ID_EDITOR_FOCUS_BASE
+                    _ := self.dock_tree.activate_tab_by_id(tid)
+                    self.focused_target = cid
+                    self.terminal.focused = false
+                    self.find_input.focused = false
+                    self.replace_input.focused = false
+                    di := self.find_doc_index(tid)
+                    if di >= 0 {
+                        self.docs[di].editor.last_origin_x = win_pos.x - local_pos.x
+                        self.docs[di].editor.last_origin_y = win_pos.y - local_pos.y
+                        gw := self.docs[di].editor.gutter_width
+                        if clicks == 1 && local_pos.x >= gw - 16.0 && local_pos.x <= gw {
+                            off := self.docs[di].editor.offset_from_local_pos(gw + self.docs[di].editor.pad_x, local_pos.y)
+                            (fl, _) := self.docs[di].editor.buffer.byte_to_line_col(off)
+                            _ := self.docs[di].editor.toggle_fold(fl)
+                        } else {
+                            self.docs[di].editor.handle_pointer_down(local_pos.x, local_pos.y, clicks, false)
+                        }
+                    }
+                } else if cid == ids.ID_TERMINAL_FOCUS {
+                    self.focused_target = ids.ID_TERMINAL_FOCUS
+                    self.terminal.focused = true
+                    self.find_input.focused = false
+                    self.replace_input.focused = false
+                }
+            },
+            .DragMove(did, win_pos, _) => {
+                if did >= ids.ID_EDITOR_FOCUS_BASE && did < ids.ID_EDITOR_FOCUS_BASE + 0x1000 {
+                    tid := did - ids.ID_EDITOR_FOCUS_BASE
+                    di := self.find_doc_index(tid)
+                    if di >= 0 && self.docs[di].editor.is_selecting {
+                        lx := win_pos.x - self.docs[di].editor.last_origin_x
+                        ly := win_pos.y - self.docs[di].editor.last_origin_y
+                        self.docs[di].editor.handle_pointer_drag(lx, ly)
+                    }
+                }
+            },
+            .DragEnd(did, _) => {
+                if did >= ids.ID_EDITOR_FOCUS_BASE && did < ids.ID_EDITOR_FOCUS_BASE + 0x1000 {
+                    tid := did - ids.ID_EDITOR_FOCUS_BASE
+                    di := self.find_doc_index(tid)
+                    if di >= 0 {
+                        self.docs[di].editor.handle_pointer_up()
+                    }
+                }
+            },
+            .Wheel(hid, delta, _, _) => {
+                if hid >= ids.ID_EDITOR_FOCUS_BASE && hid < ids.ID_EDITOR_FOCUS_BASE + 0x1000 {
+                    di := self.find_doc_index(hid - ids.ID_EDITOR_FOCUS_BASE)
+                    if di >= 0 {
+                        vh := self.docs[di].editor.viewport_h
+                        self.docs[di].editor.handle_wheel(delta.x, delta.y, vh)
+                    }
+                } else if hid >= ids.ID_EDITOR_SCROLL_BASE && hid < ids.ID_EDITOR_SCROLL_BASE + 0x1000 {
+                    di := self.find_doc_index(hid - ids.ID_EDITOR_SCROLL_BASE)
+                    if di >= 0 {
+                        vh := self.docs[di].editor.viewport_h
+                        self.docs[di].editor.handle_wheel(delta.x, delta.y, vh)
+                    }
+                } else if hid == ids.ID_TERMINAL_FOCUS {
+                    mut lines := i32((-delta.y / 16.0).round())
+                    if lines == 0 && delta.y.abs() > 0.1 {
+                        lines = if delta.y > 0.0 { -1 } else { 1 }
+                    }
+                    if lines != 0 {
+                        self.terminal.state.scroll_lines(lines)
+                    }
+                }
+            },
             .Click(cid, _, _) => {
                 self.handle_click(cid)
             },
@@ -1190,25 +1321,15 @@ impl SmedjaApp {
                 self.find_input.focused = fid == ids.ID_FIND_INPUT
                 self.replace_input.focused = fid == ids.ID_REPLACE_INPUT
             },
-            .Scroll(sid, off) => {
-                if sid >= ids.ID_EDITOR_SCROLL_BASE && sid < ids.ID_EDITOR_SCROLL_BASE + 0x1000 {
-                    tid := sid - ids.ID_EDITOR_SCROLL_BASE
-                    di := self.find_doc_index(tid)
-                    if di >= 0 {
-                        self.docs[di].editor.scroll_y = off.y
-                        self.docs[di].editor.clamp_scroll()
-                        self.docs[di].editor.sync_syntax()
-                    }
-                }
-            },
             .Key(code, raw_vk, mods) => {
-                self.handle_ide_key(code, raw_vk, mods)
+                return self.handle_ide_key(code, raw_vk, mods, clip_in)
             },
             .Text(s) => {
                 self.handle_ide_text(s.clone())
             },
             _ => {},
         }
+        .None
     }
 
     fn handle_palette_event(&mut self, ev: &ui.UiEvent) -> bool {
@@ -1507,32 +1628,52 @@ impl SmedjaApp {
         }
     }
 
-    fn handle_ide_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
-        // IDE global shortcuts not in default keymap
+    fn handle_ide_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers, clip_in: string) -> Option<string> {
+        // IDE global shortcuts (safe fallback when not dispatched via Keymap .Action)
         if mods.cmd() {
+            if raw_vk == input.KEY_P {
+                if mods.shift() { self.toggle_command_palette() } else { self.open_fuzzy_finder() }
+                return .None
+            }
+            if raw_vk == input.KEY_K && !mods.shift() {
+                self.toggle_command_palette()
+                return .None
+            }
+            if raw_vk == input.KEY_F && !mods.shift() {
+                self.open_find_bar()
+                return .None
+            }
+            if raw_vk == input.KEY_S && !mods.shift() {
+                _ := self.save_active_file()
+                return .None
+            }
+            if raw_vk == input.KEY_W && !mods.shift() {
+                _ := self.close_active_tab()
+                return .None
+            }
             if raw_vk == input.KEY_B && !mods.shift() {
                 _ := self.dock_tree.toggle_sidebar(.Left)
-                return
+                return .None
             }
             if raw_vk == input.KEY_J && !mods.shift() {
                 _ := self.dock_tree.toggle_sidebar(.Bottom)
-                return
+                return .None
             }
             if raw_vk == input.KEY_O && mods.shift() {
                 _ := self.dock_tree.toggle_sidebar(.Right)
-                return
+                return .None
             }
             if raw_vk == input.KEY_G {
                 self.open_goto_line()
-                return
+                return .None
             }
             if raw_vk == input.KEY_BACKSLASH {
                 _ := self.split_active_pane(if mods.shift() { .Vertical } else { .Horizontal })
-                return
+                return .None
             }
             if raw_vk == input.KEY_N {
                 _ := self.new_untitled_file()
-                return
+                return .None
             }
         }
 
@@ -1541,7 +1682,7 @@ impl SmedjaApp {
                 self.find_open = false
                 self.find_input.focused = false
                 self.replace_input.focused = false
-                return
+                return .None
             }
             if code == .Return {
                 if self.find_input.focused {
@@ -1549,19 +1690,39 @@ impl SmedjaApp {
                 } else {
                     _ := self.replace_current_match()
                 }
-                return
+                return .None
             }
-            return
+            return .None
         }
 
         if self.terminal.focused && self.active_bottom_tab == 0 && self.dock_tree.sidebar(.Bottom).open {
+            if mods.cmd() && (raw_vk == input.KEY_V || code == .Char(input.KEY_V)) && clip_in.len > 0 {
+                self.terminal.send_text(clip_in)
+                return .None
+            }
             self.terminal.send_key(code, mods)
-            return
+            return .None
         }
 
-        // Route key to active CodeEditorState
+        // Route clipboard & editing keys to active CodeEditorState
         di := self.active_doc_index()
         if di >= 0 {
+            if mods.cmd() {
+                is_copy := raw_vk == input.KEY_C || code == .Char(input.KEY_C) || code == .Char(u16(99)) || code == .Char(u16(67))
+                is_cut := raw_vk == input.KEY_X || code == .Char(input.KEY_X) || code == .Char(u16(120)) || code == .Char(u16(88))
+                is_paste := raw_vk == input.KEY_V || code == .Char(input.KEY_V) || code == .Char(u16(118)) || code == .Char(u16(86))
+                if is_copy || is_cut || is_paste {
+                    before_len := self.docs[di].editor.buffer.len()
+                    clip_out := self.docs[di].editor.handle_clipboard_key(code, raw_vk, mods, clip_in)
+                    if self.docs[di].editor.buffer.len() != before_len {
+                        tid := self.docs[di].tab_id
+                        self.set_doc_dirty(tid, true)
+                        self.refresh_doc_symbols(di)
+                        if self.find_open { self.refresh_find_matches() }
+                    }
+                    return clip_out
+                }
+            }
             before_len := self.docs[di].editor.buffer.len()
             raw := input.InputEvent.KeyDown(code, raw_vk, false, mods, "")
             handled := self.docs[di].editor.handle_event(&raw, self.now_ms)
@@ -1575,6 +1736,7 @@ impl SmedjaApp {
                 }
             }
         }
+        .None
     }
 
     fn handle_ide_text(&mut self, txt: string) {

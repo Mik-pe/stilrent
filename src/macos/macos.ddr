@@ -44,6 +44,15 @@ pub fn scroll_phase_from_ns(phase: u64, momentum: u64) -> input.ScrollPhase {
     events.scroll_phase_from_ns(phase, momentum)
 }
 pub fn is_printable_text(text: &str) -> bool { events.is_printable_text(text) }
+pub fn normalize_scroll_deltas(raw_dx: f64, raw_dy: f64, precise: bool) -> (f32, f32) {
+    events.normalize_scroll_deltas(raw_dx, raw_dy, precise)
+}
+pub fn resolve_effective_vk(raw_vk: u16, chars_no_mods: &str) -> u16 {
+    events.resolve_effective_vk(raw_vk, chars_no_mods)
+}
+pub fn should_forward_key_to_appkit(eff_vk: u16, mods: input.Modifiers) -> bool {
+    events.should_forward_key_to_appkit(eff_vk, mods)
+}
 
 // ---------------------------------------------------------------------------
 // Pure-logic & Live macOS Integration Tests
@@ -82,13 +91,54 @@ fn test_modifier_and_scroll_translation() {
 
     assert(events.is_printable_text("a"))
     assert(events.is_printable_text("å"))
+    assert(events.is_printable_text("Ä"))
     assert(!events.is_printable_text(""))
     assert(!events.is_printable_text("\n"))
     assert(!events.is_printable_text("\x1b"))
+    // Reject Apple function-key PUA U+F700 (UTF-8: EF 9C 80)
+    assert(!events.is_printable_text("\xef\x9c\x80"))
+
+    // Standardized scroll convention: positive dy = scroll DOWN (increase scroll_offset.y)
+    // Trackpad (precise=true): macOS raw_dy = -12.5 (scroll down) -> dy = +12.5
+    (tdx, tdy) := events.normalize_scroll_deltas(-4.5, -12.5, true)
+    assert((tdx - 4.5).abs() < 0.001)
+    assert((tdy - 12.5).abs() < 0.001)
+    // Discrete mouse wheel (precise=false): scaled by 32.0 and negated
+    (wdx, wdy) := events.normalize_scroll_deltas(0.0, -1.0, false)
+    assert(wdx.abs() < 0.001)
+    assert((wdy - 32.0).abs() < 0.001)
+
+    // International (Swedish Mac) keyboard layout canonical VK resolution
+    assert(events.resolve_effective_vk(27, "+") == input.KEY_EQUAL) // Swedish '+' at physical VK 27 -> KEY_EQUAL
+    assert(events.resolve_effective_vk(44, "-") == input.KEY_MINUS) // Swedish '-' at physical VK 44 -> KEY_MINUS
+    assert(events.resolve_effective_vk(40, "k") == input.KEY_K)
+    assert(events.resolve_effective_vk(40, "K") == input.KEY_K)
+    assert(events.resolve_effective_vk(input.KEY_LEFT, "\xef\x9c\x82") == input.KEY_LEFT)
+
+    // Key forwarding policy: ONLY pure Cmd+Q / Cmd+H / Cmd+M go to AppKit; Cmd+K/W/Z/C/V/F/Shift+Q stay in Stilrent!
+    cmd_only := input.Modifiers::none().with_cmd()
+    cmd_shift := input.Modifiers::none().with_cmd().with_shift()
+    assert(events.should_forward_key_to_appkit(input.KEY_Q, cmd_only))
+    assert(events.should_forward_key_to_appkit(input.KEY_H, cmd_only))
+    assert(events.should_forward_key_to_appkit(input.KEY_M, cmd_only))
+    assert(!events.should_forward_key_to_appkit(input.KEY_Q, cmd_shift))
+    assert(!events.should_forward_key_to_appkit(input.KEY_K, cmd_only))
+    assert(!events.should_forward_key_to_appkit(input.KEY_W, cmd_only))
+    assert(!events.should_forward_key_to_appkit(input.KEY_Z, cmd_only))
+    assert(!events.should_forward_key_to_appkit(input.KEY_C, cmd_only))
+    assert(!events.should_forward_key_to_appkit(input.KEY_V, cmd_only))
+    assert(!events.should_forward_key_to_appkit(input.KEY_F, cmd_only))
 }
 
 @test
 fn test_window_config_style_mask() {
+    // Default config uses standard native titlebar (no traffic-light overlap!)
+    def_cfg := window.WindowConfig::default("Default", 800.0, 600.0)
+    assert(!def_cfg.full_size_content_view)
+    assert(!def_cfg.transparent_titlebar)
+    assert(def_cfg.style_mask() == usize(15)) // Titled(1)|Closable(2)|Miniaturizable(4)|Resizable(8)
+
+    // Explicit unified titlebar opt-in still works cleanly
     cfg := window.WindowConfig::default("Test", 800.0, 600.0).with_unified_titlebar()
     mask := cfg.style_mask()
     // Titled (1) | Closable (2) | Miniaturizable (4) | Resizable (8) | FullSizeContentView (32768)
@@ -143,6 +193,12 @@ fn test_live_macos_multi_window_and_wake() {
             return
         },
     }
+
+    // Verify traffic_light_inset and set_dark_appearance on both default & unified windows
+    assert(w1.traffic_light_inset() == 0.0)
+    assert(w2.traffic_light_inset() == 78.0)
+    w1.set_dark_appearance(true)
+    w1.set_dark_appearance(false)
 
     // Resize ONLY w1 -> verify w1 gets Resize event while w2 does NOT (proves multi-window ivar isolation!).
     w1.set_size(640.0, 480.0)

@@ -1,9 +1,9 @@
-// Forma — Figma-Class Vector Design & Prototyping Canvas in 100% Pure Dunder + Stilrent Metal!
+// Forma — Figma-Class Vector Design & Prototyping Canvas in 100% Pure Dunder + Stilrent Metal (ZERO `unsafe`!).
 // Supports BOTH:
 //   1. Native 120Hz ProMotion macOS Metal Window (`dunder run` / `dunder build --app`)
 //   2. Headless 1440x900 2x Retina PNG snapshot (`--headless-snapshot <path.png>`)
 
-capability unsafe, filesystem, stdio
+capability filesystem, stdio
 
 import std.sys as sys
 import stilrent.core.color as color
@@ -153,10 +153,15 @@ fn run_headless_snapshot(out_path: string) -> i32 {
 fn run_windowed() -> i32 {
     win_w: f32 = 1440.0
     win_h: f32 = 900.0
+    canvas_vp := geom.Rect::new(252.0, 46.0, win_w - 252.0 - 284.0, win_h - 46.0 - 26.0)
+    mut eng := engine.FormaEngine::new_showcase(canvas_vp)
+
     mut cfg := win.WindowedConfig::default("Forma — Vector Design Studio", win_w, win_h)
     cfg.min_width = 980.0
     cfg.min_height = 640.0
-    cfg.clear_color = color.Color::hex(0xeceef2)
+    cfg.unified_titlebar = false
+    cfg.transparent_titlebar = false
+    cfg.clear_color = eng.active_theme().bg_base
 
     mut app := match win.WindowedApp::new(&cfg) {
         .Ok(a) => move a,
@@ -166,65 +171,74 @@ fn run_windowed() -> i32 {
         },
     }
     defer { app.dispose() }
-
-    canvas_vp := geom.Rect::new(252.0, 46.0, win_w - 252.0 - 284.0, win_h - 46.0 - 26.0)
-    mut eng := engine.FormaEngine::new_showcase(canvas_vp)
+    app.set_dark_appearance(eng.theme_dark)
     load_forma_assets_windowed(&mut app, &mut eng)
 
+    mut events: []ui.UiEvent = []
+    mut last_dark := eng.theme_dark
     while app.is_running() {
-        pointer_pos := app.interaction.mouse_pos
-        eng_ptr := unsafe { addr_of(&mut eng) }
-        mut on_ev := fn[eng_ptr, pointer_pos](ev: &ui.UiEvent) {
-            mut owner: i32 = 0
-            unsafe {
-                match eng_ptr.as_mut(&mut owner) {
-                    .Some(e) => {
-                        panels.handle_forma_event(e, ev, pointer_pos)
-                        match ev {
-                            .Resize(sz, _) => {
-                                nvp := geom.Rect::new(252.0, 46.0, sz.w - 252.0 - 284.0, sz.h - 46.0 - 26.0)
-                                e.set_viewport(nvp)
-                            },
-                            _ => {},
-                        }
-                    },
-                    .None => {},
-                }
-            }
-        }
-        mut build_fn := fn[eng_ptr](_now_ms: f64) -> ui.Node {
-            mut owner: i32 = 0
-            unsafe {
-                match eng_ptr.as_mut(&mut owner) {
-                    .Some(e) => panels.build_forma_root(e),
-                    .None => ui.div(),
-                }
-            }
-        }
-        mut hook_fn := fn[eng_ptr](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
-            if pid == cview.CANVAS_PAINT_HOOK_ID {
-                mut owner: i32 = 0
-                unsafe {
-                    match eng_ptr.as_mut(&mut owner) {
-                        .Some(e) => {
-                            e.set_viewport(rect)
-                            th := e.active_theme()
-                            cview.paint_world_canvas(e, &th, rect, gpu)
-                        },
-                        .None => {},
-                    }
-                }
-            }
-        }
-        match app.pump_and_render_with_hook(&mut on_ev, &mut build_fn, &mut hook_fn) {
-            .Ok(cont) => {
-                if !cont { break }
-            },
+        cont := match app.pump_events(&mut events) {
+            .Ok(c) => c,
             .Err(e) => {
-                _ := sys.eprint(f"forma: frame error: {e}")
+                _ := sys.eprint(f"forma: event error: {e}")
                 return 1
             },
         }
+        if !cont { break }
+
+        match app.surface.rect_of_key("forma_canvas_viewport") {
+            .Some(r) => { eng.set_viewport(r) },
+            .None => {},
+        }
+
+        pointer_pos := app.interaction.mouse_pos
+        for i in 0..events.len {
+            // System clipboard Cmd+C/X/V for focused search_bar_pro
+            match &events[i] {
+                .Key(_, _, mods) => {
+                    if mods.cmd() && eng.search_input.focused {
+                        clip_in := app.clipboard_text()
+                        match panels.handle_forma_clipboard_key(&mut eng, &events[i], clip_in) {
+                            .Some(out_txt) => { _ := app.clipboard_write_str(out_txt.as_str()) },
+                            .None => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+            panels.handle_forma_event(&mut eng, &events[i], pointer_pos)
+            match &events[i] {
+                .Resize(sz, _) => {
+                    nvp := geom.Rect::new(252.0, 46.0, sz.w - 252.0 - 284.0, sz.h - 46.0 - 26.0)
+                    eng.set_viewport(nvp)
+                },
+                _ => {},
+            }
+        }
+
+        if eng.theme_dark != last_dark {
+            last_dark = eng.theme_dark
+            app.set_clear_color(eng.active_theme().bg_base)
+            app.set_dark_appearance(eng.theme_dark)
+        }
+
+        if app.needs_redraw() {
+            root := panels.build_forma_root(&eng)
+            mut hook := fn[&eng](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+                if pid == cview.CANVAS_PAINT_HOOK_ID {
+                    th := eng.active_theme()
+                    cview.paint_world_canvas(&eng, &th, rect, gpu)
+                }
+            }
+            match app.render_tree_with_hook(&root, &mut hook) {
+                .Ok => {},
+                .Err(e) => {
+                    _ := sys.eprint(f"forma: frame error: {e}")
+                    return 1
+                },
+            }
+        }
+
         if eng.export_svg_requested {
             eng.export_svg_requested = false
             match svg_exp.write_svg_file(&eng.doc, "forma_export.svg") {

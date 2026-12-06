@@ -11,7 +11,6 @@ capability filesystem, stdio
 
 import stilrent.core.clock as clock
 import stilrent.core.geom as geom
-import stilrent.core.input as input
 import stilrent.runtime.headless as hd
 import stilrent.runtime.node as ui
 import stilrent.runtime.windowed as win
@@ -95,80 +94,51 @@ fn run_windowed(theme_id: themes.SkalThemeId) -> i32 {
     defer { wapp.dispose() }
 
     app.register_skal_keymap(&mut wapp.keymap)
+    mut last_dark := skal.is_dark_theme()
+    wapp.set_dark_appearance(last_dark)
+    // Keep 120Hz ProMotion continuous redraw active while live macOS PTY sessions run
+    wapp.set_continuous_redraw(true)
     skal.set_viewport(wapp.window.width(), wapp.window.height(), wapp.window.scale())
     skal.ensure_glyphs(&mut wapp.renderer)
 
-    while wapp.is_running() && !wapp.app.should_quit() {
-        mut raw_events: []input.InputEvent = []
-        // Short 8ms poll interval keeps live PTY output ultra-responsive at 120Hz while idle CPU stays low
-        timeout := if wapp.surface.motion.is_active() || wapp.dirty { 0.004 } else { 0.008 }
-        wapp.app.wait_window_events(timeout, &mut wapp.window, &mut raw_events)
-
-        now_ms := wapp.elapsed_ms()
-        dt_secs := if now_ms > wapp.last_frame_ms { f32((now_ms - wapp.last_frame_ms) * 0.001) } else { f32(0.0) }
-        wapp.last_frame_ms = now_ms
-
-        mut ui_events: []ui.UiEvent = []
-        for i in 0..raw_events.len {
-            ev := &raw_events[i]
-            wapp.dirty = true
-            match ev {
-                .Close => {
-                    wapp.quit()
-                    break
-                },
-                .Resize(w, h) => {
-                    ui_events.push(.Resize(geom.Size::new(w, h), wapp.window.scale()))
-                },
-                .ScaleChange(s) => {
-                    ui_events.push(.Resize(wapp.window.logical_size(), s))
-                },
-                .KeyDown(code, vk, _, mods, _) => {
-                    match wapp.keymap.dispatch(&wapp.contexts, code, vk, mods, now_ms) {
-                        .Some(act) => {
-                            if act == "quit" {
-                                wapp.quit()
-                                break
-                            }
-                            ui_events.push(.Action(move act))
-                        },
-                        .None => {},
-                    }
-                },
-                _ => {},
-            }
-            wapp.interaction.process_input(ev, &mut wapp.surface, now_ms, &mut ui_events)
+    mut ui_events: []ui.UiEvent = []
+    while wapp.is_running() {
+        cont := match wapp.pump_events(&mut ui_events) {
+            .Ok(c) => c,
+            .Err(e) => {
+                _ := sys.eprint(f"skal: pump_events error: {e}")
+                return 1
+            },
         }
-        if !wapp.is_running() { break }
-
-        if wapp.surface.motion.step(now_ms) { wapp.dirty = true }
-        if wapp.surface.step_scroll_glide(dt_secs) { wapp.dirty = true }
+        if !cont { break }
 
         for i in 0..ui_events.len {
             skal.handle_event(&ui_events[i])
         }
-        skal.handle_event(&ui.UiEvent.Tick(now_ms))
 
         // Sync NSPasteboard clipboard requests cleanly
         match skal.take_clipboard_write() {
-            .Some(txt) => { _ := wapp.clipboard_write(txt) },
+            .Some(txt) => { _ := wapp.clipboard_write_str(&txt) },
             .None => {},
         }
         if skal.take_paste_request() {
-            match wapp.clipboard_read() {
-                .Some(txt) => { skal.apply_paste_text(txt) },
-                .None => {},
+            clip := wapp.clipboard_text()
+            if clip.len > 0 {
+                skal.apply_paste_text(clip)
             }
         }
 
+        cur_dark := skal.is_dark_theme()
+        if cur_dark != last_dark {
+            last_dark = cur_dark
+            wapp.set_dark_appearance(cur_dark)
+        }
         if skal.consume_redraw() {
-            wapp.dirty = true
+            wapp.request_redraw()
         }
         wapp.set_clear_color(skal.clear_color())
-        wapp.window.set_cursor(wapp.interaction.active_cursor())
 
         if wapp.dirty {
-            wapp.dirty = false
             t0 := clock.monotonic_ns()
             skal.set_viewport(wapp.window.width(), wapp.window.height(), wapp.window.scale())
             skal.ensure_glyphs(&mut wapp.renderer)
@@ -176,27 +146,12 @@ fn run_windowed(theme_id: themes.SkalThemeId) -> i32 {
             mut hook := fn[&mut skal](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
                 skal.paint_hook(pid, rect, s)
             }
-            wapp.pipeline.run_frame(
-                &root,
-                wapp.window.width(),
-                wapp.window.height(),
-                wapp.window.scale(),
-                f32(now_ms * 0.001),
-                &mut wapp.surface,
-                &mut wapp.interaction,
-                &mut wapp.renderer,
-                &mut wapp.scene,
-                &mut hook,
-            )
-            drawable := wapp.window.next_drawable()
-            if !drawable.is_null() {
-                (pw, ph) := wapp.window.pixel_size()
-                match wapp.renderer.render_to_drawable(&mut wapp.scene, wapp.clear_color, drawable, pw, ph) {
-                    .Ok(_) => {},
-                    .Err(e) => {
-                        _ := sys.eprint(f"skal: Metal present error: {e}")
-                    },
-                }
+            match wapp.render_tree_with_hook(&root, &mut hook) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    _ := sys.eprint(f"skal: render error: {e}")
+                    return 1
+                },
             }
             t1 := clock.monotonic_ns()
             ms := f64(t1 - t0) / 1_000_000.0

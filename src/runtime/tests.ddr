@@ -232,11 +232,11 @@ fn build_showcase_tree(th: &theme.Theme, run_clicks: i32, drag_x: f32) -> ui.Nod
     }
     assert(saw_drag_start && saw_drag_end && (drag_x - 40.0).abs() < 1.0)
 
-    // Scroll inside scroll_list and verify row_0 shifts upward on next frame
+    // Scroll DOWN (+48.0) inside scroll_list and verify row_0 shifts upward on next frame
     row0_before := app.rect_of("row_0").unwrap()
     scroll_r := app.rect_of("scroll_list").unwrap()
-    scroll_evs := app.scroll_at(scroll_r.center().x, scroll_r.center().y, 0.0, -48.0)
-    assert(scroll_evs.len >= 1)
+    scroll_evs := app.scroll_at(scroll_r.center().x, scroll_r.center().y, 0.0, 48.0)
+    assert(scroll_evs.len >= 2) // emits both Wheel and Scroll!
     app.advance_ms(32.0)
 
     // Frame 2: Render updated interactive state + save 2x Retina PNG snapshot!
@@ -477,6 +477,8 @@ fn build_inputs_showcase_column(th: &theme.Theme, heading: string, subtitle: str
             tab_index: 0,
             cursor: .Pointer,
             blocks_pointer: false,
+            max_scroll: geom.Vec2::zero(),
+            show_scrollbar: false,
         })
     }
     t0 := clock.monotonic_ns()
@@ -510,4 +512,117 @@ fn build_inputs_showcase_column(th: &theme.Theme, heading: string, subtitle: str
     assert(t.instances > 100 && t.instance_count == t.instances)
     assert(t.layout_us > 0.0 && t.prepaint_us >= 0.0 && t.paint_us > 0.0)
     assert(t.gpu_us > 0.0 && t.total_us >= t.frame_us && t.fps > 0.0)
+}
+
+@test fn runtime_ux_scroll_wheel_magnify_pointerdown_and_scrollbar_drag() {
+    mut app := hd.HeadlessApp::new(960.0, 540.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    // Scroll container with auto-assigned fallback scroll_id (scroll_id == 0 -> stable_key!)
+    mut list := ui.scroll_y(u64(0)).key("auto_scroll").w(260.0).h(200.0).bg(th.bg_surface).p(8.0).gap(6.0)
+    for i in 0..20 {
+        list.push_child(
+            ui.row().h(26.0).key(f"srow_{i}").bg(th.bg_elevated)
+                .child(ui.text(f"Scroll Row {i}").font_size(12.0).text_color(th.text_primary).no_wrap())
+        )
+    }
+
+    // IBeam interactive target for exact PointerDown local_pos + 1px drag + Cmd+Wheel + Magnify
+    editor_box := ui.div()
+        .key("ed_box")
+        .w(320.0).h(140.0)
+        .bg(th.bg_surface)
+        .cursor(.IBeam)
+        .on_click(u64(9001))
+        .on_drag(u64(9001))
+        .focusable(u64(9001), 0)
+
+    root := ui.row().size_full().p(20.0).gap(20.0).bg(th.bg_base)
+        .child(move list)
+        .child(move editor_box)
+
+    app.render_frame(&root).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    // 1. PointerDown emits exact local_pos relative to ed_box.origin!
+    ed_r := app.rect_of("ed_box").unwrap()
+    click_pt := geom.Vec2::new(ed_r.x + 42.0, ed_r.y + 31.0)
+    evs_click := app.click_at(click_pt.x, click_pt.y)
+    mut saw_pdown := false
+    for i in 0..evs_click.len {
+        match evs_click[i] {
+            .PointerDown(hid, lpos, wpos, btn, clicks) => {
+                if hid == u64(9001) && btn == .Left && clicks == 1 {
+                    assert((lpos.x - 42.0).abs() < 0.5 && (lpos.y - 31.0).abs() < 0.5)
+                    assert((wpos.x - click_pt.x).abs() < 0.5 && (wpos.y - click_pt.y).abs() < 0.5)
+                    saw_pdown = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(saw_pdown, "expected UiEvent::PointerDown with exact local_pos")
+
+    // Verify local_pos_for_id lookup helper matches
+    lp := app.local_pos_for_id(u64(9001), click_pt).unwrap()
+    assert((lp.x - 42.0).abs() < 0.5 && (lp.y - 31.0).abs() < 0.5)
+
+    // 2. Cmd+Wheel emits UiEvent::Wheel with modifiers and does NOT mutate scroll_offset
+    cmd_mod := input.Modifiers::none().with_cmd()
+    wheel_evs := app.scroll_with_mods(ed_r.center().x, ed_r.center().y, 0.0, 24.0, cmd_mod)
+    mut saw_wheel := false
+    for i in 0..wheel_evs.len {
+        match wheel_evs[i] {
+            .Wheel(hid, delta, _, mods) => {
+                if hid == u64(9001) && (delta.y - 24.0).abs() < 0.01 && mods.cmd() {
+                    saw_wheel = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert(saw_wheel, "expected UiEvent::Wheel with Cmd modifier")
+
+    // 3. Magnify emits UiEvent::Magnify
+    mag_evs := app.magnify_at(ed_r.center().x, ed_r.center().y, 0.25)
+    mut saw_mag := false
+    for i in 0..mag_evs.len {
+        match mag_evs[i] {
+            .Magnify(d, _) if (d - 0.25).abs() < 0.001 => { saw_mag = true },
+            _ => {},
+        }
+    }
+    assert(saw_mag, "expected UiEvent::Magnify")
+
+    // 4. Auto-registered scroll container scrolls DOWN on +dy AND supports scrollbar thumb dragging!
+    sr := app.rect_of("auto_scroll").unwrap()
+    s0_evs := app.scroll_at(sr.center().x, sr.center().y, 0.0, 60.0)
+    mut scrolled_y: f32 = 0.0
+    for i in 0..s0_evs.len {
+        match s0_evs[i] {
+            .Scroll(_, off) => { scrolled_y = off.y },
+            _ => {},
+        }
+    }
+    assert(scrolled_y > 50.0, f"expected positive scroll_offset.y on +dy, got {scrolled_y}")
+
+    // Grab scrollbar track near bottom-right of auto_scroll and drag further down
+    sb_start := geom.Vec2::new(sr.right() - 5.0, sr.y + 40.0)
+    sb_end := geom.Vec2::new(sr.right() - 5.0, sr.y + 150.0)
+    sb_evs := app.drag(sb_start, sb_end, 4)
+    mut sb_y: f32 = 0.0
+    for i in 0..sb_evs.len {
+        match sb_evs[i] {
+            .Scroll(_, off) => { sb_y = off.y },
+            _ => {},
+        }
+    }
+    assert(sb_y > scrolled_y + 20.0, f"expected scrollbar thumb drag to scroll further down, got {sb_y}")
+
+    // 5. Keycode completeness (Swedish/US ASCII + KP_ENTER)
+    assert(input.keycode_from_mac_vk(input.KEY_KP_ENTER) == .Return)
+    assert(input.mac_vk_from_ascii(u8(107)) == input.KEY_K)
+    assert(input.mac_vk_from_ascii(u8(43)) == input.KEY_EQUAL)
+    assert(input.mac_vk_from_ascii(u8(45)) == input.KEY_MINUS)
 }

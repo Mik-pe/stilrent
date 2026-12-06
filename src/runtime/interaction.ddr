@@ -21,6 +21,8 @@ pub struct Hitbox {
     tab_index: i32,
     cursor: input.CursorKind,
     blocks_pointer: bool,
+    max_scroll: geom.Vec2,
+    show_scrollbar: bool,
 }
 
 impl Hitbox {
@@ -49,9 +51,20 @@ pub struct InteractionState {
     // Drag pointer capture
     drag_armed: bool,
     drag_started: bool,
+    drag_is_ibeam: bool,
     drag_key: u64,
     drag_id: u64,
     drag_last_pos: geom.Vec2,
+
+    // Interactive vertical scrollbar thumb drag
+    sb_dragging: bool,
+    sb_key: u64,
+    sb_scroll_id: u64,
+    sb_track_y: f32,
+    sb_track_h: f32,
+    sb_thumb_h: f32,
+    sb_grab_off: f32,
+    sb_max_y: f32,
 
     // Multi-click detection fallback
     last_click_ms: f64,
@@ -83,9 +96,18 @@ impl InteractionState {
             active_cursor: .Arrow,
             drag_armed: false,
             drag_started: false,
+            drag_is_ibeam: false,
             drag_key: 0,
             drag_id: 0,
             drag_last_pos: geom.Vec2::zero(),
+            sb_dragging: false,
+            sb_key: 0,
+            sb_scroll_id: 0,
+            sb_track_y: 0.0,
+            sb_track_h: 0.0,
+            sb_thumb_h: 0.0,
+            sb_grab_off: 0.0,
+            sb_max_y: 0.0,
             last_click_ms: -10000.0,
             last_click_pos: geom.Vec2::zero(),
             last_click_count: 0,
@@ -138,6 +160,20 @@ impl InteractionState {
     pub fn focused_id(&self) -> u64 { self.focused_id }
     pub fn active_cursor(&self) -> input.CursorKind { self.active_cursor }
 
+    // Look up local coordinates relative to a target hitbox (by click_id, drag_id, scroll_id, or focus_id)
+    pub fn local_pos_for_id(&self, target_id: u64, window_pos: geom.Vec2) -> Option<geom.Vec2> {
+        if target_id == 0 { return .None }
+        mut i := self.hitboxes.len - 1
+        while i >= 0 {
+            hb := &self.hitboxes[i]
+            if hb.click_id == target_id || hb.drag_id == target_id || hb.scroll_id == target_id || hb.focus_id == target_id {
+                return .Some(geom.Vec2::new(window_pos.x - hb.rect.x, window_pos.y - hb.rect.y))
+            }
+            i -= 1
+        }
+        .None
+    }
+
     pub fn set_focus(&mut self, stable_key: u64, focus_id: u64, out: &mut []ui.UiEvent) {
         if self.focused_key == stable_key && self.focused_id == focus_id { return }
         self.focused_key = stable_key
@@ -180,23 +216,33 @@ impl InteractionState {
     }
 
     pub fn hit_test_scroll_index(&self, p: geom.Vec2) -> i32 {
-        mut best_idx := -1
-        mut best_z := -2_000_000_000
-        mut best_order := -1
+        mut best_scrollable := -1
+        mut best_scrollable_z := -2_000_000_000
+        mut best_scrollable_order := -1
+        mut best_any := -1
+        mut best_any_z := -2_000_000_000
+        mut best_any_order := -1
         mut si := self.scroll_hitboxes.len - 1
         while si >= 0 {
             idx := self.scroll_hitboxes[si]
             hb := &self.hitboxes[idx]
-            if hb.z_layer >= self.modal_trap_z && hb.z_layer >= best_z && hb.contains(p) {
-                if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
-                    best_idx = idx
-                    best_z = hb.z_layer
-                    best_order = hb.order
+            if hb.z_layer >= self.modal_trap_z && hb.contains(p) {
+                if hb.z_layer > best_any_z || (hb.z_layer == best_any_z && hb.order > best_any_order) {
+                    best_any = idx
+                    best_any_z = hb.z_layer
+                    best_any_order = hb.order
+                }
+                if hb.max_scroll.x > 0.5 || hb.max_scroll.y > 0.5 {
+                    if hb.z_layer > best_scrollable_z || (hb.z_layer == best_scrollable_z && hb.order > best_scrollable_order) {
+                        best_scrollable = idx
+                        best_scrollable_z = hb.z_layer
+                        best_scrollable_order = hb.order
+                    }
                 }
             }
             si -= 1
         }
-        best_idx
+        if best_scrollable >= 0 { best_scrollable } else { best_any }
     }
 
     pub fn cycle_focus(&mut self, reverse: bool, out: &mut []ui.UiEvent) {
@@ -256,9 +302,20 @@ impl InteractionState {
             .MouseMove(x, y, _) => {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
+                if self.sb_dragging {
+                    travel := self.sb_track_h - self.sb_thumb_h
+                    eff_travel: f32 = if travel > 1.0 { travel } else { 1.0 }
+                    raw_frac := (p.y - self.sb_grab_off - self.sb_track_y) / eff_travel
+                    frac: f32 = if raw_frac < 0.0 { 0.0 } else if raw_frac > 1.0 { 1.0 } else { raw_frac }
+                    cur_off := surface.scroll_offset(self.sb_key)
+                    new_off := surface.set_scroll_offset(self.sb_key, geom.Vec2::new(cur_off.x, frac * self.sb_max_y))
+                    out.push(.Scroll(self.sb_scroll_id, new_off))
+                    return
+                }
                 if self.drag_armed {
                     if !self.drag_started {
-                        if p.dist(self.mouse_down_pos) >= 2.0 {
+                        thresh: f32 = if self.drag_is_ibeam { 1.0 } else { 2.0 }
+                        if p.dist(self.mouse_down_pos) >= thresh {
                             self.drag_started = true
                             self.drag_last_pos = self.mouse_down_pos
                             out.push(.DragStart(self.drag_id, self.mouse_down_pos))
@@ -306,6 +363,50 @@ impl InteractionState {
                 self.last_click_pos = p
                 self.last_click_count = clicks
 
+                // Check interactive vertical scrollbar thumb/track grab first on Left mouse-down
+                if btn == .Left {
+                    mut si := self.scroll_hitboxes.len - 1
+                    while si >= 0 {
+                        sidx := self.scroll_hitboxes[si]
+                        shb := &self.hitboxes[sidx]
+                        if shb.z_layer >= self.modal_trap_z &&
+                            shb.show_scrollbar &&
+                            shb.max_scroll.y > 1.0 &&
+                            shb.rect.h > 20.0 &&
+                            shb.contains(p) &&
+                            p.x >= shb.rect.right() - 14.0 {
+                            track_y := shb.rect.y + 3.0
+                            track_h := shb.rect.h - 6.0
+                            csz_h := shb.rect.h + shb.max_scroll.y
+                            raw_thumb := shb.rect.h * (shb.rect.h / csz_h)
+                            thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
+                            travel := track_h - thumb_h
+                            eff_travel: f32 = if travel > 1.0 { travel } else { 1.0 }
+                            cur_off := surface.scroll_offset(shb.stable_key)
+                            cur_frac := cur_off.y / shb.max_scroll.y
+                            thumb_y := track_y + eff_travel * cur_frac
+                            self.sb_dragging = true
+                            self.sb_key = shb.stable_key
+                            self.sb_scroll_id = shb.scroll_id
+                            self.sb_track_y = track_y
+                            self.sb_track_h = track_h
+                            self.sb_thumb_h = thumb_h
+                            self.sb_max_y = shb.max_scroll.y
+                            if p.y >= thumb_y && p.y <= thumb_y + thumb_h {
+                                self.sb_grab_off = p.y - thumb_y
+                            } else {
+                                self.sb_grab_off = thumb_h * 0.5
+                                raw_f := (p.y - self.sb_grab_off - track_y) / eff_travel
+                                nf: f32 = if raw_f < 0.0 { 0.0 } else if raw_f > 1.0 { 1.0 } else { raw_f }
+                                new_off := surface.set_scroll_offset(shb.stable_key, geom.Vec2::new(cur_off.x, nf * shb.max_scroll.y))
+                                out.push(.Scroll(shb.scroll_id, new_off))
+                            }
+                            return
+                        }
+                        si -= 1
+                    }
+                }
+
                 idx := self.hit_test_index(p)
                 if idx >= 0 {
                     hb_key := self.hitboxes[idx].stable_key
@@ -313,8 +414,21 @@ impl InteractionState {
                     hb_focusable := self.hitboxes[idx].focusable
                     hb_fid := self.hitboxes[idx].focus_id
                     hb_drag := self.hitboxes[idx].drag_id
+                    hb_rect := self.hitboxes[idx].rect
+                    hb_ibeam := self.hitboxes[idx].cursor == .IBeam
                     self.active_key = hb_key
                     self.active_click_id = hb_click
+                    hit_id := if hb_click != 0 {
+                        hb_click
+                    } else if hb_drag != 0 {
+                        hb_drag
+                    } else if hb_focusable {
+                        hb_fid
+                    } else {
+                        hb_key
+                    }
+                    local_pos := geom.Vec2::new(p.x - hb_rect.x, p.y - hb_rect.y)
+                    out.push(.PointerDown(hit_id, local_pos, p, btn, clicks))
                     if hb_focusable {
                         self.set_focus(hb_key, hb_fid, &mut out)
                     } else if self.focused_key != 0 {
@@ -323,6 +437,7 @@ impl InteractionState {
                     if btn == .Left && hb_drag != 0 {
                         self.drag_armed = true
                         self.drag_started = false
+                        self.drag_is_ibeam = hb_ibeam
                         self.drag_key = hb_key
                         self.drag_id = hb_drag
                         self.drag_last_pos = p
@@ -339,11 +454,16 @@ impl InteractionState {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
                 self.mouse_down_active = false
+                if self.sb_dragging {
+                    self.sb_dragging = false
+                    return
+                }
                 if self.drag_armed {
                     was_started := self.drag_started
                     did := self.drag_id
                     self.drag_armed = false
                     self.drag_started = false
+                    self.drag_is_ibeam = false
                     self.drag_key = 0
                     self.drag_id = 0
                     if was_started {
@@ -363,17 +483,48 @@ impl InteractionState {
                 self.active_key = 0
                 self.active_click_id = 0
             },
-            .Scroll(x, y, dx, dy, precise, phase, _) => {
+            .Scroll(x, y, dx, dy, precise, phase, mods) => {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
-                idx := self.hit_test_scroll_index(p)
-                if idx >= 0 {
-                    hb := &self.hitboxes[idx]
-                    scale := if precise { f32(1.0) } else { f32(24.0) }
-                    glide := !precise && phase == .Ended
-                    new_off := surface.apply_scroll_delta(hb.stable_key, dx * scale, dy * scale, glide)
-                    out.push(.Scroll(hb.scroll_id, new_off))
+                // Standardized convention: dx/dy already in logical points; +dy = scroll DOWN.
+                delta := geom.Vec2::new(dx, dy)
+                hit_idx := self.hit_test_index(p)
+                scroll_idx := self.hit_test_scroll_index(p)
+                wheel_id := if hit_idx >= 0 {
+                    hb := &self.hitboxes[hit_idx]
+                    if hb.scroll_id != 0 {
+                        hb.scroll_id
+                    } else if hb.click_id != 0 {
+                        hb.click_id
+                    } else if hb.drag_id != 0 {
+                        hb.drag_id
+                    } else if hb.focusable {
+                        hb.focus_id
+                    } else if scroll_idx >= 0 {
+                        self.hitboxes[scroll_idx].scroll_id
+                    } else {
+                        u64(0)
+                    }
+                } else if scroll_idx >= 0 {
+                    self.hitboxes[scroll_idx].scroll_id
+                } else {
+                    u64(0)
                 }
+                // Always emit raw Wheel event for canvases, editors, virtual grids, charts, and Cmd+Wheel zoom
+                out.push(.Wheel(wheel_id, delta, p, mods))
+
+                // Apply retained ScrollView offset automatically when not Cmd/Ctrl-zooming
+                if !mods.cmd() && !mods.ctrl() && scroll_idx >= 0 {
+                    shb := &self.hitboxes[scroll_idx]
+                    glide := !precise && phase == .Ended
+                    new_off := surface.apply_scroll_delta(shb.stable_key, dx, dy, glide)
+                    out.push(.Scroll(shb.scroll_id, new_off))
+                }
+            },
+            .Magnify(x, y, delta, _) => {
+                p := geom.Vec2::new(x, y)
+                self.mouse_pos = p
+                out.push(.Magnify(delta, p))
             },
             .KeyDown(code, vk, _, mods, _) => {
                 if code == .Tab && !mods.cmd() && !mods.ctrl() && !mods.alt() {

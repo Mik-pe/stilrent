@@ -4,6 +4,7 @@
 
 import ..core.color as color
 import ..core.geom as geom
+import ..core.input as input
 import ..edit.editor as edit_ed
 import ..edit.syntax as syn
 import ..extra.charts as charts
@@ -274,6 +275,19 @@ pub fn virtual_table(
 
 // --- CodeEditorView (renders edit.CodeEditorState with syntax, multi-cursors, gutter, diagnostics, minimap) ---
 
+fn utf8_visual_col(s: &string, byte_off: i32) -> i32 {
+    limit := if byte_off < 0 { 0 } else if byte_off > s.len { s.len } else { byte_off }
+    mut cols := 0
+    mut i := 0
+    while i < limit {
+        if s[i].bit_and(u8(0xc0)) != u8(0x80) {
+            cols += 1
+        }
+        i += 1
+    }
+    cols
+}
+
 pub fn code_editor_view(
     th: &theme.Theme,
     ed: &mut edit_ed.CodeEditorState,
@@ -291,6 +305,8 @@ pub fn code_editor_view(
     minimap_w: f32 = if show_minimap && w > 260.0 { 76.0 } else { 0.0 }
     code_w := w - minimap_w
     gutter_w := ed.gutter_width
+    pad_x := ed.pad_x
+    pad_y := ed.pad_y
     lh := ed.line_height
     cw := ed.char_width
     (start_l, end_l) := ed.visible_line_range()
@@ -307,7 +323,7 @@ pub fn code_editor_view(
     mut visual_row: i32 = 0
     for line in start_l..(end_l + 1) {
         if ed.is_line_hidden(line) { continue }
-        y := f32(visual_row) * lh - (ed.scroll_y - f32(start_l) * lh)
+        y := pad_y + f32(visual_row) * lh - (ed.scroll_y - f32(start_l) * lh)
         if y > h { break }
         if y + lh < 0.0 {
             visual_row += 1
@@ -337,15 +353,18 @@ pub fn code_editor_view(
         line_start_b := ed.buffer.line_start_byte(line)
         line_txt := ed.buffer.line_text(line)
         line_end_b := line_start_b + line_txt.len
+        text_origin_x := gutter_w + pad_x - ed.scroll_x
         for ci in 0..ed.cursors.cursors.len {
             c := ed.cursors.cursors[ci]
             if !c.is_empty() {
                 s0 := c.start()
                 s1 := c.end()
                 if s1 > line_start_b && s0 <= line_end_b {
-                    col0 := if s0 > line_start_b { s0 - line_start_b } else { 0 }
-                    col1 := if s1 < line_end_b { s1 - line_start_b } else { line_txt.len + 1 }
-                    sx := gutter_w + 8.0 + f32(col0) * cw - ed.scroll_x
+                    b0 := if s0 > line_start_b { s0 - line_start_b } else { 0 }
+                    b1 := if s1 < line_end_b { s1 - line_start_b } else { line_txt.len }
+                    col0 := utf8_visual_col(&line_txt, b0)
+                    col1 := utf8_visual_col(&line_txt, b1) + (if s1 > line_end_b { 1 } else { 0 })
+                    sx := text_origin_x + f32(col0) * cw
                     sw := f32(if col1 > col0 { col1 - col0 } else { 1 }) * cw
                     ops.push(.FillRoundedRect(geom.Rect::new(sx, y + 1.0, sw, lh - 2.0), geom.CornerRadii::all(2.0), th.bg_selected))
                 }
@@ -357,7 +376,7 @@ pub fn code_editor_view(
         if spans.len == 0 {
             if line_txt.len > 0 {
                 ops.push(.Text(
-                    geom.Vec2::new(gutter_w + 8.0 - ed.scroll_x, y + 2.0),
+                    geom.Vec2::new(text_origin_x, y + 2.0),
                     line_txt.clone(),
                     th.font_size_mono,
                     4,
@@ -372,8 +391,9 @@ pub fn code_editor_view(
                 if s1 > s0 {
                     seg := line_txt[s0..s1]
                     tc := syn.token_color(sp.kind, th)
+                    vis_c0 := utf8_visual_col(&line_txt, s0)
                     ops.push(.Text(
-                        geom.Vec2::new(gutter_w + 8.0 + f32(s0) * cw - ed.scroll_x, y + 2.0),
+                        geom.Vec2::new(text_origin_x + f32(vis_c0) * cw, y + 2.0),
                         seg,
                         th.font_size_mono,
                         4,
@@ -393,7 +413,7 @@ pub fn code_editor_view(
                     .Info => th.info,
                     .Hint => th.text_muted,
                 }
-                x0 := gutter_w + 8.0 + f32(d.col_start) * cw - ed.scroll_x
+                x0 := text_origin_x + f32(d.col_start) * cw
                 len_cols := if d.col_end > d.col_start { d.col_end - d.col_start } else { 2 }
                 x1 := x0 + f32(len_cols) * cw
                 ops.push(.Line(geom.Vec2::new(x0, y + lh - 2.0), geom.Vec2::new(x1, y + lh - 2.0), 1.75, dc))
@@ -405,7 +425,8 @@ pub fn code_editor_view(
             c := ed.cursors.cursors[ci]
             (cl, cc) := ed.buffer.byte_to_line_col(c.head)
             if cl == line {
-                cx := gutter_w + 8.0 + f32(cc) * cw - ed.scroll_x
+                vis_cc := utf8_visual_col(&line_txt, cc)
+                cx := text_origin_x + f32(vis_cc) * cw
                 ops.push(.FillRect(geom.Rect::new(cx, y + 1.5, 2.0, lh - 3.0), th.accent))
             }
         }
@@ -453,9 +474,76 @@ pub fn code_editor_view(
         .size(w, h)
         .cursor(.IBeam)
         .on_click(focus_id)
+        .on_drag(focus_id)
         .on_scroll(scroll_id)
         .focusable(focus_id, 0)
         .clip_content()
+}
+
+// High-level UiEvent dispatcher for CodeEditorState wiring PointerDown, DragMove, DragEnd, Wheel,
+// Text, Key, and Cmd+C/X/V clipboard seamlessly. Returns (handled_or_changed, optional_clipboard_write).
+pub fn code_editor_handle_ui_event(
+    ed: &mut edit_ed.CodeEditorState,
+    ev: &ui.UiEvent,
+    focus_id: u64,
+    scroll_id: u64,
+    is_focused: bool,
+    clip_in: string,
+    now_ms: i64,
+) -> (bool, Option<string>) {
+    match ev {
+        .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
+            if cid == focus_id && btn == .Left {
+                ed.last_origin_x = win_pos.x - local_pos.x
+                ed.last_origin_y = win_pos.y - local_pos.y
+                ed.handle_pointer_down(local_pos.x, local_pos.y, clicks, false)
+                return (true, .None)
+            }
+            (false, .None)
+        },
+        .DragMove(did, win_pos, _) => {
+            if did == focus_id && ed.is_selecting {
+                ed.handle_pointer_drag(win_pos.x - ed.last_origin_x, win_pos.y - ed.last_origin_y)
+                return (true, .None)
+            }
+            (false, .None)
+        },
+        .DragEnd(did, _) => {
+            if did == focus_id {
+                ed.handle_pointer_up()
+                return (true, .None)
+            }
+            (false, .None)
+        },
+        .Wheel(hid, delta, _, _) => {
+            if hid == focus_id || (scroll_id != 0 && hid == scroll_id) {
+                ed.handle_wheel(delta.x, delta.y, ed.viewport_h)
+                return (true, .None)
+            }
+            (false, .None)
+        },
+        .Text(txt) => {
+            if !is_focused { return (false, .None) }
+            (ed.handle_event(&input.InputEvent.TextInput(txt.clone()), now_ms), .None)
+        },
+        .Key(code, vk, mods) => {
+            if !is_focused { return (false, .None) }
+            if mods.cmd() {
+                if vk == input.KEY_C || code == .Char(input.KEY_C) || code == .Char(u16(99)) || code == .Char(u16(67)) {
+                    return (true, ed.handle_clipboard(.Copy, ""))
+                }
+                if vk == input.KEY_X || code == .Char(input.KEY_X) || code == .Char(u16(120)) || code == .Char(u16(88)) {
+                    return (true, ed.handle_clipboard(.Cut, ""))
+                }
+                if vk == input.KEY_V || code == .Char(input.KEY_V) || code == .Char(u16(118)) || code == .Char(u16(86)) {
+                    _ := ed.handle_clipboard(.Paste, clip_in)
+                    return (true, .None)
+                }
+            }
+            (ed.handle_key_event(code, vk, mods, now_ms), .None)
+        },
+        _ => (false, .None),
+    }
 }
 
 // --- Data Visualization Helpers: Sparkline, BarChart, Histogram, TreemapTile + Pro v2 Charts ---

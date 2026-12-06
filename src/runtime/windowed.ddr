@@ -41,8 +41,8 @@ impl WindowedConfig {
             min_width: 480.0,
             min_height: 320.0,
             clear_color: color.Color::hex(0x111317),
-            unified_titlebar: true,
-            transparent_titlebar: true,
+            unified_titlebar: false,
+            transparent_titlebar: false,
             resizable: true,
         }
     }
@@ -66,8 +66,13 @@ pub struct WindowedApp {
     last_timings: FrameTimings,
     raw_events_scratch: []input.InputEvent,
     ui_events_scratch: []ui.UiEvent,
+    continuous_redraw: bool,
     running: bool,
     dirty: bool,
+}
+
+fn color_is_dark(c: color.Color) -> bool {
+    (c.r * 0.299 + c.g * 0.587 + c.b * 0.114) < 0.5
 }
 
 fn noop_window_hook(_id: u64, _rect: geom.Rect, _sc: &mut sc.GpuScene) {}
@@ -85,6 +90,7 @@ impl WindowedApp {
         if cfg.transparent_titlebar { wcfg = wcfg.with_transparent_titlebar(true) }
 
         window := app.create_window(renderer.device(), &wcfg)?
+        window.set_dark_appearance(color_is_dark(cfg.clear_color))
         window.center()
         window.show()
         app.activate()
@@ -117,6 +123,7 @@ impl WindowedApp {
             last_timings: pipe.FrameTimings::zero(),
             raw_events_scratch: [],
             ui_events_scratch: [],
+            continuous_redraw: false,
             running: true,
             dirty: true,
         })
@@ -133,11 +140,27 @@ impl WindowedApp {
 
     pub fn wake_handle(&self) -> dl.WakeHandle { self.app.wake_handle() }
     pub fn is_dark_mode(&self) -> bool { self.app.is_dark_mode() }
+    pub fn set_dark_appearance(&self, dark: bool) { self.window.set_dark_appearance(dark) }
+    pub fn traffic_light_inset(&self) -> f32 { self.window.traffic_light_inset() }
     pub fn clipboard_read(&self) -> Option<string> { self.app.clipboard_read() }
+    pub fn clipboard_text(&self) -> string {
+        match self.app.clipboard_read() {
+            .Some(s) => s,
+            .None => "",
+        }
+    }
     pub fn clipboard_write(&self, text: string) -> bool { self.app.clipboard_write(text) }
+    pub fn clipboard_write_str(&self, text: &str) -> bool { self.app.clipboard_write(text.to_string()) }
     pub fn set_title(&self, title: string) { self.window.set_title(title) }
-    pub fn set_clear_color(&mut self, c: color.Color) { self.clear_color = c; self.dirty = true }
+    pub fn set_clear_color(&mut self, c: color.Color) {
+        self.clear_color = c
+        self.window.set_dark_appearance(color_is_dark(c))
+        self.dirty = true
+    }
     pub fn set_contexts(&mut self, move ctxs: []string) { self.contexts = move ctxs }
+    pub fn local_pos_for_id(&self, target_id: u64, window_pos: geom.Vec2) -> Option<geom.Vec2> {
+        self.interaction.local_pos_for_id(target_id, window_pos)
+    }
 
     @requires(filesystem)
     pub fn load_image_file(&mut self, path: string) -> Result<(id.TextureId, i32, i32), string> {
@@ -148,7 +171,15 @@ impl WindowedApp {
         self.renderer.load_image_bytes(data)
     }
     pub fn request_redraw(&mut self) { self.dirty = true }
-    pub fn needs_redraw(&self) -> bool { self.dirty }
+    pub fn needs_redraw(&self) -> bool { self.dirty || self.continuous_redraw }
+    pub fn set_continuous_redraw(&mut self, enabled: bool) {
+        self.continuous_redraw = enabled
+        if enabled {
+            self.dirty = true
+            self.sync_display_link(true)
+        }
+    }
+    pub fn is_continuous_redraw(&self) -> bool { self.continuous_redraw }
     pub fn frame_count(&self) -> u64 { self.frame_count }
     pub fn last_timings(&self) -> FrameTimings { self.last_timings }
     pub fn quit(&mut self) { self.running = false }
@@ -183,12 +214,13 @@ impl WindowedApp {
         }
 
         self.raw_events_scratch.clear()
-        animating := self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
+        animating := self.continuous_redraw || self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
         self.sync_display_link(animating)
         // When idle, sleep indefinitely (-1.0) at 0% CPU; wakes instantly on pointer/key/scroll/resize/WakeHandle!
-        // When animating or dirty, wake at 120Hz ProMotion vsync (8ms ceiling).
+        // When animating, continuous_redraw, or dirty, wake at 120Hz ProMotion vsync (8ms ceiling).
         timeout := if animating { 0.008 } else { -1.0 }
         self.app.wait_window_events(timeout, &mut self.window, &mut self.raw_events_scratch)
+        if self.continuous_redraw { self.dirty = true }
 
         now_ms := self.elapsed_ms()
         dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
@@ -313,10 +345,11 @@ impl WindowedApp {
 
         self.raw_events_scratch.clear()
         self.ui_events_scratch.clear()
-        animating := self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
+        animating := self.continuous_redraw || self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
         self.sync_display_link(animating)
         timeout := if animating { 0.008 } else { -1.0 }
         self.app.wait_window_events(timeout, &mut self.window, &mut self.raw_events_scratch)
+        if self.continuous_redraw { self.dirty = true }
 
         now_ms := self.elapsed_ms()
         dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }

@@ -19,6 +19,7 @@ import .parser as parser
 // --- Stable Interactive Element IDs ---
 
 pub const ID_SEARCH_INPUT: u64 = 1001
+pub const ID_SEARCH_CLEAR: u64 = 1027
 pub const ID_BTN_SRC_100M: u64 = 1002
 pub const ID_BTN_SRC_REAL: u64 = 1003
 pub const ID_BTN_SRC_PNG: u64 = 1004
@@ -66,7 +67,7 @@ const CMD_UNDO: u64 = 11
 const CMD_REDO: u64 = 12
 const CMD_TOGGLE_THEME: u64 = 13
 
-const HEX_ROW_H: f32 = 22.0
+pub const HEX_ROW_H: f32 = 22.0
 const HEX_VIEW_W: f32 = 860.0
 const HEX_VIEW_H: f32 = 758.0
 
@@ -390,26 +391,32 @@ impl HexApp {
     }
 
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_read: string) -> Option<string> {
+        mut clip_out: Option<string> = .None
+
         if self.palette_state.open {
             match ev {
                 .Key(code, _, _) => {
                     match code {
-                        .Escape => { self.palette_state.open = false; return },
-                        .Up => { self.palette_state.move_up(); return },
-                        .Down => { self.palette_state.move_down(); return },
+                        .Escape => { self.palette_state.open = false; return .None },
+                        .Up => { self.palette_state.move_up(); return .None },
+                        .Down => { self.palette_state.move_down(); return .None },
                         .Return => {
                             match self.palette_state.selected_command_id(&self.palette_items) {
                                 .Some(cid) => self.execute_command(cid),
                                 .None => { self.palette_state.open = false },
                             }
-                            return
+                            return .None
                         },
                         .Backspace => {
                             if self.palette_state.query.len > 0 {
                                 nq := self.palette_state.query[0..(self.palette_state.query.len - 1)]
                                 self.palette_state.set_query(nq, &self.palette_items)
                             }
-                            return
+                            return .None
                         },
                         _ => {},
                     }
@@ -417,20 +424,49 @@ impl HexApp {
                 .Text(s) => {
                     nq := self.palette_state.query.clone() + s.clone()
                     self.palette_state.set_query(nq, &self.palette_items)
-                    return
+                    return .None
                 },
                 .Click(cid, _, _) => {
                     if cid == ID_PALETTE_DISMISS {
                         self.palette_state.open = false
-                        return
+                        return .None
                     }
                     if cid >= ID_PALETTE_ITEM_BASE && cid < ID_TOAST_DISMISS_BASE {
                         self.execute_command(cid - ID_PALETTE_ITEM_BASE)
-                        return
+                        return .None
                     }
                 },
                 _ => {},
             }
+        }
+
+        // Clipboard shortcuts (Cmd+C / Cmd+X / Cmd+V) on search bar or hex selection
+        match ev {
+            .Key(code, raw_vk, mods) => {
+                if mods.cmd() {
+                    if self.search_input.focused {
+                        prev := self.search_input.value.clone()
+                        match self.search_input.handle_clipboard_key(code, mods, clip_read.clone()) {
+                            .Some(c) => { clip_out = .Some(move c) },
+                            .None => {},
+                        }
+                        if self.search_input.value != prev {
+                            self.last_match_offset = -1
+                        }
+                    } else if raw_vk == input.KEY_C {
+                        // Copy selected bytes as uppercase hex string
+                        mut hex_out := ""
+                        n_copy := if self.sel_len > 64 { i64(64) } else if self.sel_len > 0 { self.sel_len } else { i64(1) }
+                        for i in 0..i32(n_copy) {
+                            b := self.buffer.byte_at(self.sel_start + i64(i))
+                            if i > 0 { hex_out = hex_out + " " }
+                            hex_out = hex_out + buf.format_hex_u8(b)
+                        }
+                        clip_out = .Some(move hex_out)
+                    }
+                }
+            },
+            _ => {},
         }
 
         if self.search_input.handle_event(ev, ID_SEARCH_INPUT) {
@@ -446,19 +482,23 @@ impl HexApp {
             .Key(code, raw_vk, mods) => {
                 if mods.cmd() && raw_vk == input.KEY_K {
                     self.palette_state.toggle(&self.palette_items)
-                    return
+                    return clip_out
                 }
                 if mods.cmd() && raw_vk == input.KEY_F {
                     self.search_input.focused = true
-                    return
+                    return clip_out
                 }
                 if mods.cmd() && raw_vk == input.KEY_Z {
                     if mods.shift() { _ := self.redo_edit() } else { _ := self.undo_edit() }
-                    return
+                    return clip_out
+                }
+                if code == .Escape {
+                    self.search_input.focused = false
+                    return clip_out
                 }
                 if self.search_input.focused && code == .Return {
                     _ := self.run_search()
-                    return
+                    return clip_out
                 }
                 if !self.search_input.focused {
                     if !mods.cmd() && raw_vk == input.KEY_E {
@@ -478,13 +518,40 @@ impl HexApp {
                     }
                 }
             },
-            .Scroll(sid, new_off) => {
-                if sid == ID_HEX_CANVAS {
-                    self.grid.set_scroll(0.0, f64(new_off.y))
+            .Wheel(wid, delta, _, _) => {
+                if wid == ID_HEX_CANVAS || wid == u64(0) {
+                    self.grid.scroll_by(0.0, f64(delta.y))
+                }
+            },
+            .PointerDown(hid, lpos, _, btn, _) => {
+                if hid == ID_HEX_CANVAS && btn == .Left {
+                    self.search_input.focused = false
+                    vis := self.grid.visible_range()
+                    row_off := i64(lpos.y / HEX_ROW_H)
+                    target_row := vis.row_start + (if row_off >= 0 { row_off } else { i64(0) })
+                    mut col: i64 = 0
+                    if lpos.x >= 600.0 {
+                        c := i64((lpos.x - 602.0) / 9.6)
+                        col = if c < 0 { i64(0) } else if c > 15 { i64(15) } else { c }
+                    } else if lpos.x >= 100.0 {
+                        rel := lpos.x - 104.0
+                        adj := if rel > 8.0 * 30.0 { rel - 10.0 } else { rel }
+                        c := i64(adj / 30.0)
+                        col = if c < 0 { i64(0) } else if c > 15 { i64(15) } else { c }
+                    }
+                    off := target_row * 16 + col
+                    if off >= 0 && off < self.buffer.size_bytes {
+                        self.cursor_offset = off
+                        self.sel_start = off
+                        self.sel_len = 1
+                    }
                 }
             },
             .Click(cid, _, _) => {
-                if cid == ID_BTN_SRC_100M {
+                if cid == ID_SEARCH_CLEAR {
+                    self.search_input.clear()
+                    self.last_match_offset = -1
+                } else if cid == ID_BTN_SRC_100M {
                     self.execute_command(CMD_LOAD_100M)
                 } else if cid == ID_BTN_SRC_REAL {
                     self.execute_command(CMD_LOAD_DUNDER_BIN)
@@ -562,6 +629,7 @@ impl HexApp {
             },
             _ => {},
         }
+        clip_out
     }
 
     // Optional direct GpuScene paint hook calling stilrent.extra.charts.emit_sparkline
@@ -695,29 +763,19 @@ impl HexApp {
             .child(ctrl.button_full(th, "Undo", "", .Ghost, .Sm, !self.buffer.can_undo(), ID_BTN_UNDO).key("btn-undo"))
             .child(ctrl.button_full(th, "Redo", "", .Ghost, .Sm, !self.buffer.can_redo(), ID_BTN_REDO).key("btn-redo"))
             .child(ui.spacer())
-            // Hex / ASCII search input
+            // Hex / ASCII search input (v2 pro search_bar_pro w/ click-to-caret, drag-select & Focus Halo)
             .child(
-                ui.row()
-                    .w(218.0)
-                    .h(28.0)
-                    .px_py(8.0, 3.0)
-                    .gap(6.0)
-                    .items(.Center)
-                    .rounded(7.0)
-                    .bg(th.bg_base)
-                    .border(1.0, if self.search_input.focused { th.border_focus } else { th.border_default })
-                    .on_click(ID_SEARCH_INPUT)
-                    .focusable(ID_SEARCH_INPUT, 0)
-                    .key("hex-search-input")
-                    .child(ui.text("0x").font_size(10.5).mono().bold().text_color(th.accent_hover).no_wrap())
-                    .child(
-                        ui.text(if self.search_input.value.len > 0 { self.search_input.value.clone() } else { self.search_input.placeholder.clone() })
-                            .font_size(11.0)
-                            .mono()
-                            .text_color(if self.search_input.value.len > 0 { th.text_primary } else { th.text_muted })
-                            .ellipsis()
-                            .flex_1()
-                    )
+                kin.search_bar_pro(
+                    th,
+                    &self.search_input,
+                    ID_SEARCH_INPUT,
+                    ID_SEARCH_CLEAR,
+                    "",
+                    false,
+                    u64(0),
+                    "⌘F",
+                    218.0,
+                ).key("hex-search-input")
             )
             .child(ctrl.button_sized(th, "Find", .Secondary, .Sm, ID_BTN_SEARCH_NEXT).key("btn-find"))
             .child(ctrl.button_with_shortcut(th, "Cmds", "⌘K", .Secondary, ID_BTN_PALETTE).key("btn-palette"))
@@ -1078,6 +1136,9 @@ impl HexApp {
                         ui.canvas(move ops)
                             .w(856.0)
                             .h(HEX_VIEW_H)
+                            .cursor(.Crosshair)
+                            .on_click(ID_HEX_CANVAS)
+                            .on_scroll(ID_HEX_CANVAS)
                             .key("hex-grid-canvas")
                     )
             )

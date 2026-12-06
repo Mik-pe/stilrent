@@ -85,6 +85,7 @@ pub struct NatverkApp {
     msl_source: string,
     msl_lines: i32,
     msl_editor: editor.CodeEditorState,
+    msl_editor_focused: bool,
     preview_time: f32,
     playing: bool,
     status_toast: string,
@@ -187,7 +188,7 @@ impl NatverkApp {
             knife_tool: false,
             param_drag_start: [0.0, 0.0, 0.0],
             right_tab: 0,
-            lib_search: inputs.TextInputState::new("", "Filter nodes..."),
+            lib_search: inputs.TextInputState::new("", "Filter nodes...").with_left_icon(),
             palette: overlays.CommandPaletteState::new(),
             palette_items: build_palette_items(),
             custom_shader: .None,
@@ -198,6 +199,7 @@ impl NatverkApp {
             msl_source: "",
             msl_lines: 0,
             msl_editor: editor.CodeEditorState::new("// Generating MSL...\n", .Msl),
+            msl_editor_focused: false,
             preview_time: 1.85,
             playing: true,
             status_toast: "",
@@ -424,31 +426,91 @@ impl NatverkApp {
         .None
     }
 
+    pub fn is_dark(&self) -> bool {
+        self.theme_mode == .Dark
+    }
+
     pub fn handle_event(&mut self, ev: &ui.UiEvent) {
-        // Library search input
+        _ := self.handle_event_with_clipboard(ev, "")
+    }
+
+    pub fn handle_event_with_clipboard(&mut self, ev: &ui.UiEvent, clip_in: string) -> Option<string> {
+        // Track MSL code view focus + forward PointerDown/Drag/Wheel/Key/Text/Clipboard cleanly
+        match ev {
+            .FocusChanged(fid) => {
+                self.msl_editor_focused = fid == ID_MSL_EDITOR_FOCUS
+            },
+            .PointerDown(cid, _, _, _, _) => {
+                if cid == ID_MSL_EDITOR_FOCUS {
+                    self.msl_editor_focused = true
+                    self.lib_search.focused = false
+                } else if cid == ID_LIB_SEARCH {
+                    self.msl_editor_focused = false
+                }
+            },
+            _ => {},
+        }
+
+        // Library search input (PointerDown / DragMove / Key / Text + Cmd+C/X/V clipboard)
         _ := self.lib_search.handle_event(ev, ID_LIB_SEARCH)
+        if self.lib_search.focused {
+            match ev {
+                .Key(code, _, mods) => {
+                    match self.lib_search.handle_clipboard_key(code, mods, clip_in.clone()) {
+                        .Some(c) => return .Some(c),
+                        .None => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        // Generated MSL CodeEditorView (click-to-caret, drag-select, wheel scroll, Cmd+C copy)
+        if self.right_tab == 1 {
+            (ed_handled, ed_clip) := data.code_editor_handle_ui_event(
+                &mut self.msl_editor,
+                ev,
+                ID_MSL_EDITOR_FOCUS,
+                ID_MSL_EDITOR_SCROLL,
+                self.msl_editor_focused,
+                clip_in.clone(),
+                0,
+            )
+            match ed_clip {
+                .Some(c) => return .Some(c),
+                .None => {},
+            }
+            if ed_handled {
+                match ev {
+                    .Wheel(_, _, _, _) | .PointerDown(_, _, _, _, _) | .DragMove(_, _, _) | .DragEnd(_, _) => {
+                        return .None
+                    },
+                    _ => {},
+                }
+            }
+        }
 
         // Command palette keyboard handling when open
         if self.palette.open {
             match ev {
                 .Key(code, _, _) => {
                     match code {
-                        .Escape => { self.palette.open = false; return },
-                        .Up => { self.palette.move_up(); return },
-                        .Down => { self.palette.move_down(); return },
+                        .Escape => { self.palette.open = false; return .None },
+                        .Up => { self.palette.move_up(); return .None },
+                        .Down => { self.palette.move_down(); return .None },
                         .Return => {
                             match self.palette.selected_command_id(&self.palette_items) {
                                 .Some(cid) => self.execute_palette_command(cid),
                                 .None => { self.palette.open = false },
                             }
-                            return
+                            return .None
                         },
                         .Backspace => {
                             if self.palette.query.len > 0 {
                                 nq := self.palette.query[0..(self.palette.query.len - 1)]
                                 self.palette.set_query(nq, &self.palette_items)
                             }
-                            return
+                            return .None
                         },
                         _ => {},
                     }
@@ -456,7 +518,7 @@ impl NatverkApp {
                 .Text(s) => {
                     nq := self.palette.query.clone() + s.clone()
                     self.palette.set_query(nq, &self.palette_items)
-                    return
+                    return .None
                 },
                 _ => {},
             }
@@ -484,12 +546,22 @@ impl NatverkApp {
                 }
             },
             .Key(code, raw_vk, mods) => {
-                if mods.cmd() && raw_vk == input.KEY_K {
+                if mods.cmd() && (raw_vk == input.KEY_K || code == .Char(input.KEY_K)) {
                     self.palette.toggle(&self.palette_items)
-                } else if mods.cmd() && raw_vk == input.KEY_Z {
+                } else if mods.cmd() && (raw_vk == input.KEY_Z || code == .Char(input.KEY_Z)) {
                     if mods.shift() { _ := self.redo() } else { _ := self.undo() }
-                } else if !self.lib_search.focused {
+                } else if mods.cmd() && (raw_vk == input.KEY_EQUAL || code == .Char(input.KEY_EQUAL) || code == .Char(u16(43)) || code == .Char(u16(61))) {
+                    center := geom.Vec2::new(self.canvas_rect.w * 0.5, self.canvas_rect.h * 0.5)
+                    self.camera.zoom_by(center, 1.18)
+                } else if mods.cmd() && (raw_vk == input.KEY_MINUS || code == .Char(input.KEY_MINUS) || code == .Char(u16(45))) {
+                    center := geom.Vec2::new(self.canvas_rect.w * 0.5, self.canvas_rect.h * 0.5)
+                    self.camera.zoom_by(center, 1.0 / 1.18)
+                } else if mods.cmd() && (raw_vk == input.KEY_0 || code == .Char(input.KEY_0) || code == .Char(u16(48))) {
+                    self.fit_graph()
+                } else if !self.lib_search.focused && !self.msl_editor_focused {
                     match code {
+                        .Space => { self.playing = !self.playing },
+                        .Escape => { self.knife_tool = false },
                         .Backspace | .Delete => {
                             if self.selected_node_id != 0 {
                                 self.push_undo_snapshot()
@@ -497,10 +569,13 @@ impl NatverkApp {
                             }
                         },
                         .Char(ch) => {
-                            if ch == u16(102) || raw_vk == input.KEY_F { self.fit_graph() }
+                            if raw_vk == input.KEY_F || ch == u16(102) || ch == u16(70) { self.fit_graph() }
                         },
                         _ => {},
                     }
+                } else if code == .Escape {
+                    self.lib_search.focused = false
+                    self.msl_editor_focused = false
                 }
             },
             .Click(cid, _, clicks) => {
@@ -549,6 +624,20 @@ impl NatverkApp {
                 } else if cid == ID_CANVAS_CLICK && clicks >= 2 {
                     self.palette.toggle(&self.palette_items)
                 }
+            },
+            .Wheel(hid, delta, win_pos, mods) => {
+                if hid != ID_MSL_EDITOR_FOCUS && hid != ID_MSL_EDITOR_SCROLL {
+                    local := geom.Vec2::new(win_pos.x - self.canvas_rect.x, win_pos.y - self.canvas_rect.y)
+                    if mods.cmd() || mods.ctrl() {
+                        self.camera.zoom_wheel(local, -delta.y)
+                    } else {
+                        self.camera.pan(-delta.x, -delta.y)
+                    }
+                }
+            },
+            .Magnify(mag, win_pos) => {
+                local := geom.Vec2::new(win_pos.x - self.canvas_rect.x, win_pos.y - self.canvas_rect.y)
+                self.camera.zoom_magnify(local, mag)
             },
             .Scroll(sid, offset) => {
                 if sid == ID_CANVAS_SCROLL {
@@ -655,6 +744,7 @@ impl NatverkApp {
             },
             _ => {},
         }
+        .None
     }
 
     // --- Render infinite zoomable Node Graph Canvas + Minimap ---

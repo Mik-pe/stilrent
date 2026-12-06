@@ -61,8 +61,10 @@ pub struct PlanState {
     dragging_card_id: u64,
     drag_hover_col: i32, // -1 if none, 0..3
 
-    // Gantt interactive drag/resize state
+    // Gantt interactive drag/resize + smooth wheel scroll & Cmd+Wheel/Magnify zoom state
     gantt_viewport: geom.Rect,
+    gantt_zoom: f32,        // 0.65 .. 3.0 (1.0 = full 4-week sprint fits cleanly)
+    gantt_scroll_days: f32, // horizontal pan offset in days
     gantt_drag_id: u64,
     gantt_drag_mode: i32, // 0=none, 1=move, 2=resize_left, 3=resize_right
     gantt_drag_start_x: f32,
@@ -143,6 +145,8 @@ impl PlanState {
             dragging_card_id: 0,
             drag_hover_col: -1,
             gantt_viewport: geom.Rect::new(14.0, 520.0, 700.0, 310.0),
+            gantt_zoom: 1.0,
+            gantt_scroll_days: 0.0,
             gantt_drag_id: 0,
             gantt_drag_mode: 0,
             gantt_drag_start_x: 0.0,
@@ -225,6 +229,13 @@ impl PlanState {
             self.insp_title_input.focused ||
             self.insp_points_input.focused ||
             self.insp_notes_area.focused
+    }
+
+    pub fn blur_all_inputs(&mut self) {
+        self.search_input.focused = false
+        self.insp_title_input.focused = false
+        self.insp_points_input.focused = false
+        self.insp_notes_area.focused = false
     }
 
     // Bespoke Swiss Editorial Daylight & Bauhaus High-Craft Theme (+ Midnight Slate Dark option)
@@ -483,13 +494,41 @@ impl PlanState {
 
     pub fn gantt_day_to_x(&self, vp: geom.Rect, day: f32) -> f32 {
         track_x := vp.x + self.gantt_label_w()
-        track_w := if vp.w - self.gantt_label_w() - 12.0 > 40.0 { vp.w - self.gantt_label_w() - 12.0 } else { 40.0 }
-        track_x + (day / self.gantt_total_days()) * track_w
+        track_x + (day - self.gantt_scroll_days) * self.gantt_px_per_day(vp)
     }
 
     pub fn gantt_px_per_day(&self, vp: geom.Rect) -> f32 {
         track_w := if vp.w - self.gantt_label_w() - 12.0 > 40.0 { vp.w - self.gantt_label_w() - 12.0 } else { 40.0 }
-        track_w / self.gantt_total_days()
+        (track_w / self.gantt_total_days()) * self.gantt_zoom
+    }
+
+    pub fn gantt_zoom_by(&mut self, factor: f32) {
+        if factor <= 0.0 { return }
+        mut nz := self.gantt_zoom * factor
+        if nz < 0.65 { nz = 0.65 }
+        if nz > 3.0 { nz = 3.0 }
+        self.gantt_zoom = nz
+        self.clamp_gantt_scroll()
+    }
+
+    pub fn gantt_scroll_by(&mut self, dx: f32, dy: f32) {
+        // Verified macOS scroll convention: +dx = scroll RIGHT (days increase), +dy = scroll DOWN
+        ppd := self.gantt_px_per_day(self.gantt_viewport)
+        delta_px := if dx.abs() >= dy.abs() { dx } else { dy }
+        if ppd > 0.5 {
+            self.gantt_scroll_days += delta_px / ppd
+            self.clamp_gantt_scroll()
+        }
+    }
+
+    fn clamp_gantt_scroll(&mut self) {
+        max_scroll := if self.gantt_zoom > 1.0 {
+            self.gantt_total_days() * (1.0 - 1.0 / self.gantt_zoom)
+        } else {
+            0.0
+        }
+        if self.gantt_scroll_days < 0.0 { self.gantt_scroll_days = 0.0 }
+        if self.gantt_scroll_days > max_scroll { self.gantt_scroll_days = max_scroll }
     }
 
     pub fn gantt_pointer_down(&mut self, screen_pt: geom.Vec2) {
@@ -654,11 +693,25 @@ impl PlanState {
     pub fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
         cmd := mods.cmd()
         shift := mods.shift()
+        if code == .Escape {
+            if self.palette.open {
+                self.palette.open = false
+                return
+            }
+            if self.any_input_focused() {
+                self.blur_all_inputs()
+                return
+            }
+            self.dragging_card_id = 0
+            self.drag_hover_col = -1
+            return
+        }
         if cmd && raw_vk == input.KEY_K {
             self.palette.toggle(&self.palette_items)
             return
         }
         if cmd && raw_vk == input.KEY_F {
+            self.blur_all_inputs()
             self.search_input.focused = true
             return
         }
@@ -667,6 +720,9 @@ impl PlanState {
             if shift { _ := self.redo_action() } else { _ := self.undo_action() }
             return
         }
+        if cmd && (raw_vk == input.KEY_EQUAL || raw_vk == input.KEY_KP_PLUS) { self.gantt_zoom_by(1.25); return }
+        if cmd && (raw_vk == input.KEY_MINUS || raw_vk == input.KEY_KP_MINUS) { self.gantt_zoom_by(0.8); return }
+        if cmd && (raw_vk == input.KEY_0 || raw_vk == input.KEY_KP_0) { self.gantt_zoom = 1.0; self.gantt_scroll_days = 0.0; return }
         if cmd && raw_vk == input.KEY_T { self.theme_dark = !self.theme_dark; return }
         if !cmd {
             if raw_vk == input.KEY_1 { self.view_mode = .Overview; return }
@@ -675,6 +731,5 @@ impl PlanState {
             if raw_vk == input.KEY_4 { self.view_mode = .Table; return }
             if raw_vk == input.KEY_I { self.inspector_open = !self.inspector_open; return }
         }
-        _ := code
     }
 }
