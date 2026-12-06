@@ -1,7 +1,9 @@
 // WindowedApp: Native 120Hz ProMotion macOS Metal + AppKit runner (lazy-loads AppKit only on launch).
+// Supports synchronous 120Hz live-resize redraw during macOS modal window-drag tracking loops!
 
-capability filesystem
+capability unsafe, filesystem
 
+import std.ffi as ffi
 import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
@@ -38,12 +40,81 @@ impl WindowedConfig {
             title: title.clone(),
             width: width,
             height: height,
-            min_width: 480.0,
-            min_height: 320.0,
+            min_width: 360.0,
+            min_height: 400.0,
             clear_color: color.Color::hex(0x111317),
             unified_titlebar: false,
             transparent_titlebar: false,
             resizable: true,
+        }
+    }
+}
+
+struct LiveResizeSlot {
+    typed_ctx_addr: usize,
+    invoke_fn: fn(usize, f32, f32, f32),
+}
+
+struct TypedLiveResize<S> {
+    win_addr: usize,
+    state_addr: usize,
+    build_fn: fn(&mut S, f32, f32, f32) -> ui.Node,
+    hook_fn: fn(&mut S, u64, geom.Rect, &mut sc.GpuScene),
+    has_hook: bool,
+}
+
+fn noop_typed_hook<S>(_s: &mut S, _id: u64, _r: geom.Rect, _g: &mut sc.GpuScene) {}
+
+extern "C" fn windowed_live_resize_trampoline(ctx: *mut ffi.c_void, w: f32, h: f32, scale: f32) {
+    if ctx.is_null() { return }
+    unsafe {
+        slot := ctx.cast<LiveResizeSlot>().read()
+        (slot.invoke_fn)(slot.typed_ctx_addr, w, h, scale)
+    }
+}
+
+fn invoke_typed_hook<S>(typed_ctx_addr: usize, pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+    if typed_ctx_addr == 0 { return }
+    unsafe {
+        tctx := ffi.from_addr_mut<TypedLiveResize<S>>(typed_ctx_addr).read()
+        mut s_owner: i32 = 0
+        match ffi.from_addr_mut<S>(tctx.state_addr).as_mut(&mut s_owner) {
+            .Some(st_ref) => (tctx.hook_fn)(st_ref, pid, rect, gpu),
+            .None => {},
+        }
+    }
+}
+
+fn invoke_typed_live_resize<S>(typed_ctx_addr: usize, w: f32, h: f32, scale: f32) {
+    if typed_ctx_addr == 0 || w <= 1.0 || h <= 1.0 { return }
+    unsafe {
+        tctx := ffi.from_addr_mut<TypedLiveResize<S>>(typed_ctx_addr).read()
+        mut w_owner: i32 = 0
+        mut s_owner: i32 = 0
+        win_ptr := ffi.from_addr_mut<WindowedApp>(tctx.win_addr)
+        st_ptr := ffi.from_addr_mut<S>(tctx.state_addr)
+        match win_ptr.as_mut(&mut w_owner) {
+            .Some(wapp) => {
+                match st_ptr.as_mut(&mut s_owner) {
+                    .Some(state) => {
+                        root := (tctx.build_fn)(state, w, h, scale)
+                        if tctx.has_hook {
+                            _ := wapp.render_live_resize_frame_erased(
+                                &root,
+                                w,
+                                h,
+                                scale,
+                                typed_ctx_addr,
+                                invoke_typed_hook<S>,
+                            )
+                        } else {
+                            _ := wapp.render_live_resize_frame(&root, w, h, scale)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
         }
     }
 }
@@ -142,6 +213,8 @@ impl WindowedApp {
     pub fn is_dark_mode(&self) -> bool { self.app.is_dark_mode() }
     pub fn set_dark_appearance(&self, dark: bool) { self.window.set_dark_appearance(dark) }
     pub fn traffic_light_inset(&self) -> f32 { self.window.traffic_light_inset() }
+    pub fn window_size(&self) -> geom.Size { self.window.logical_size() }
+    pub fn is_in_live_resize(&self) -> bool { self.window.is_in_live_resize() }
     pub fn clipboard_read(&self) -> Option<string> { self.app.clipboard_read() }
     pub fn clipboard_text(&self) -> string {
         match self.app.clipboard_read() {
@@ -262,6 +335,158 @@ impl WindowedApp {
         out.push(.Tick(now_ms))
         self.window.set_cursor(self.interaction.active_cursor())
         .Ok(true)
+    }
+
+    // Synchronous live-resize frame render invoked directly inside macOS `windowDidResize:`.
+    // Eliminates rubber-band stretching and black flashes during modal window-corner drags!
+    pub fn render_live_resize_frame(&mut self, root: &ui.Node, w: f32, h: f32, scale: f32) -> Result<(), string> {
+        mut hook := fn(id: u64, r: geom.Rect, s: &mut sc.GpuScene) { noop_window_hook(id, r, s) }
+        self.render_live_resize_frame_with_hook(root, w, h, scale, &mut hook)
+    }
+
+    fn render_live_resize_frame_erased(
+        &mut self,
+        root: &ui.Node,
+        w: f32,
+        h: f32,
+        scale: f32,
+        ctx_addr: usize,
+        erased_hook: fn(usize, u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<(), string> {
+        mut hook := fn[ctx_addr, erased_hook](id: u64, r: geom.Rect, s: &mut sc.GpuScene) {
+            erased_hook(ctx_addr, id, r, s)
+        }
+        self.render_live_resize_frame_with_hook(root, w, h, scale, &mut hook)
+    }
+
+    pub fn render_live_resize_frame_with_hook(
+        &mut self,
+        root: &ui.Node,
+        w: f32,
+        h: f32,
+        scale: f32,
+        paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<(), string> {
+        if w <= 1.0 || h <= 1.0 { return .Ok }
+        eff_scale := if scale > 0.0 { scale } else { self.window.scale() }
+        now_ms := self.elapsed_ms()
+        self.last_frame_ms = now_ms
+        self.dirty = false
+        t0 := clock.monotonic_ns()
+        self.pipeline.run_frame(
+            root,
+            w,
+            h,
+            eff_scale,
+            f32(now_ms * 0.001),
+            &mut self.surface,
+            &mut self.interaction,
+            &mut self.renderer,
+            &mut self.scene,
+            paint_hook,
+        )
+        t1 := clock.monotonic_ns()
+        drawable := self.window.next_drawable()
+        if !drawable.is_null() {
+            pw := i32((w * eff_scale).round())
+            ph := i32((h * eff_scale).round())
+            self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
+        }
+        t2 := clock.monotonic_ns()
+        self.frame_count += 1
+        frame_us := f64(t1 - t0) / 1000.0
+        gpu_us := f64(t2 - t1) / 1000.0
+        total_us := f64(t2 - t0) / 1000.0
+        inst_n := self.scene.instance_count()
+        node_n := self.pipeline.node_count()
+        fps := pipe.compute_smoothed_fps(self.last_timings.fps, total_us)
+        self.last_timings = pipe.FrameTimings {
+            layout_us: self.pipeline.last_layout_us(),
+            prepaint_us: self.pipeline.last_prepaint_us(),
+            paint_us: self.pipeline.last_paint_us(),
+            gpu_us: gpu_us,
+            total_us: total_us,
+            frame_us: frame_us,
+            instance_count: inst_n,
+            node_count: node_n,
+            instances: inst_n,
+            nodes: node_n,
+            fps: fps,
+        }
+        .Ok
+    }
+
+    // 100% unsafe-free responsive event pump: installs a synchronous live-resize redraw hook during
+    // `wait_window_events` so dragging the macOS window corner reflows and renders on EVERY pixel at 120Hz!
+    pub fn pump_events_responsive<S>(
+        &mut self,
+        state: &mut S,
+        out: &mut []ui.UiEvent,
+        on_resize_build: fn(&mut S, f32, f32, f32) -> ui.Node,
+    ) -> Result<bool, string> {
+        self.pump_events_responsive_inner(state, out, on_resize_build, noop_typed_hook<S>, false)
+    }
+
+    pub fn pump_events_responsive_with_hook<S>(
+        &mut self,
+        state: &mut S,
+        out: &mut []ui.UiEvent,
+        on_resize_build: fn(&mut S, f32, f32, f32) -> ui.Node,
+        paint_hook: fn(&mut S, u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<bool, string> {
+        self.pump_events_responsive_inner(state, out, on_resize_build, paint_hook, true)
+    }
+
+    fn pump_events_responsive_inner<S>(
+        &mut self,
+        state: &mut S,
+        out: &mut []ui.UiEvent,
+        on_resize_build: fn(&mut S, f32, f32, f32) -> ui.Node,
+        paint_hook: fn(&mut S, u64, geom.Rect, &mut sc.GpuScene),
+        has_hook: bool,
+    ) -> Result<bool, string> {
+        mut typed := TypedLiveResize<S> {
+            win_addr: unsafe { addr_of(&mut self).addr() },
+            state_addr: unsafe { addr_of(&mut state).addr() },
+            build_fn: on_resize_build,
+            hook_fn: paint_hook,
+            has_hook: has_hook,
+        }
+        mut slot := LiveResizeSlot {
+            typed_ctx_addr: unsafe { addr_of(&mut typed).addr() },
+            invoke_fn: invoke_typed_live_resize<S>,
+        }
+        unsafe {
+            self.window.set_live_resize_callback(
+                windowed_live_resize_trampoline,
+                addr_of(&mut slot).cast<ffi.c_void>(),
+            )
+        }
+        defer { self.window.clear_live_resize_callback() }
+        self.pump_events(out)
+    }
+
+    // Full 100% unsafe-free responsive app loop with live 120Hz resize redraw!
+    pub fn run_responsive<S>(
+        &mut self,
+        state: &mut S,
+        on_event: fn(&mut S, &ui.UiEvent),
+        build_tree: fn(&mut S, f32, f32, f32) -> ui.Node,
+    ) -> Result<(), string> {
+        mut events: []ui.UiEvent = []
+        while self.is_running() {
+            cont := self.pump_events_responsive(&mut state, &mut events, build_tree)?
+            if !cont { break }
+            for i in 0..events.len {
+                on_event(&mut state, &events[i])
+            }
+            if self.needs_redraw() {
+                sz := self.window.logical_size()
+                tree := build_tree(&mut state, sz.w, sz.h, self.window.scale())
+                self.render_tree(&tree)?
+            }
+        }
+        .Ok
     }
 
     pub fn render_tree(&mut self, root: &ui.Node) -> Result<(), string> {
@@ -467,4 +692,79 @@ impl WindowedApp {
         }
         .Ok
     }
+}
+
+struct DummyResizeState {
+    calls: i32,
+    last_w: f32,
+    last_h: f32,
+    last_scale: f32,
+}
+
+impl DummyResizeState {
+    fn self_addr(&mut self) -> usize {
+        unsafe { addr_of(&mut self).addr() }
+    }
+}
+
+fn dummy_resize_build(st: &mut DummyResizeState, w: f32, h: f32, scale: f32) -> ui.Node {
+    st.calls += 1
+    st.last_w = w
+    st.last_h = h
+    st.last_scale = scale
+    ui.div().size(w, h)
+}
+
+fn dummy_resize_event(_st: &mut DummyResizeState, _ev: &ui.UiEvent) {}
+fn dummy_resize_hook(_st: &mut DummyResizeState, _id: u64, _r: geom.Rect, _g: &mut sc.GpuScene) {}
+
+fn dummy_slot_invoke(state_addr: usize, w: f32, h: f32, scale: f32) {
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<DummyResizeState>(state_addr).as_mut(&mut owner) {
+            .Some(st) => {
+                _ := dummy_resize_build(st, w, h, scale)
+            },
+            .None => {},
+        }
+    }
+}
+
+fn dummy_ref_addr(st: &mut DummyResizeState) -> usize {
+    unsafe { addr_of(&mut st).addr() }
+}
+
+fn compile_check_responsive_monomorphization(wapp: &mut WindowedApp, st: &mut DummyResizeState) {
+    mut evs: []ui.UiEvent = []
+    _ := wapp.pump_events_responsive(&mut st, &mut evs, dummy_resize_build)
+    _ := wapp.pump_events_responsive_with_hook(&mut st, &mut evs, dummy_resize_build, dummy_resize_hook)
+    _ := wapp.run_responsive(&mut st, dummy_resize_event, dummy_resize_build)
+}
+
+@test fn windowed_responsive_config_and_trampoline_roundtrip() {
+    cfg := WindowedConfig::default("Responsive Test", 960.0, 640.0)
+    assert(cfg.min_width == 360.0 && cfg.min_height == 400.0)
+    assert(cfg.resizable)
+
+    // Verify `addr_of(&mut st)` on a `&mut S` parameter points to the exact same `DummyResizeState`
+    // and that `windowed_live_resize_trampoline` dispatches exact dimensions + scale!
+    mut st := DummyResizeState { calls: 0, last_w: 0.0, last_h: 0.0, last_scale: 0.0 }
+    direct_addr := unsafe { addr_of(&mut st).addr() }
+    ref_addr := dummy_ref_addr(&mut st)
+    method_self_addr := st.self_addr()
+    assert(direct_addr == ref_addr, f"direct={direct_addr} != ref={ref_addr}")
+    assert(direct_addr == method_self_addr, f"direct={direct_addr} != self={method_self_addr}")
+    mut slot := LiveResizeSlot {
+        typed_ctx_addr: ref_addr,
+        invoke_fn: dummy_slot_invoke,
+    }
+    unsafe {
+        windowed_live_resize_trampoline(addr_of(&mut slot).cast<ffi.c_void>(), 460.0, 820.0, 2.0)
+    }
+    assert(st.calls == 1, f"expected 1 trampoline call, got {st.calls}")
+    assert((st.last_w - 460.0).abs() < 0.01 && (st.last_h - 820.0).abs() < 0.01 && (st.last_scale - 2.0).abs() < 0.01)
+
+    // Reference monomorphized generic wrappers without creating a window (0 AppKit calls)
+    keep_fn: fn(&mut WindowedApp, &mut DummyResizeState) = compile_check_responsive_monomorphization
+    _ := keep_fn
 }

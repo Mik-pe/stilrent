@@ -9,6 +9,7 @@ import stilrent.extra.charts as charts
 import stilrent.kit.controls as ctrl
 import stilrent.kit.inputs as inputs
 import stilrent.kit.overlays as overlays
+import stilrent.layout.responsive as resp
 import stilrent.runtime.keymap as km
 import stilrent.runtime.node as ui
 import stilrent.scene.scene as sc
@@ -42,6 +43,8 @@ const ID_OPEN_PALETTE: u64     = 1161
 const ID_WL_SEARCH_FOCUS: u64  = 1162
 const ID_WL_SEARCH_CLEAR: u64  = 1163
 const ID_TOGGLE_LIVE_FEED: u64 = 1164
+const ID_TOGGLE_WATCHLIST: u64 = 1165
+const ID_TOGGLE_ORDERBOOK: u64 = 1166
 const ID_SIDE_BUY: u64         = 1170
 const ID_SIDE_SELL: u64        = 1171
 const ID_OTYPE_MARKET: u64     = 1172
@@ -145,6 +148,8 @@ pub struct BorsApp {
     theme: theme.Theme,
     viewport_w: f32,
     viewport_h: f32,
+    watchlist_override: i32, // 0 = auto, 1 = open, -1 = closed
+    orderbook_override: i32, // 0 = auto, 1 = open, -1 = closed
     palette: overlays.CommandPaletteState,
     commands: []overlays.CommandItem,
     last_scroll_y: f32,
@@ -370,6 +375,8 @@ impl BorsApp {
             theme: make_bors_theme(dark_mode),
             viewport_w: 1440.0,
             viewport_h: 900.0,
+            watchlist_override: 0,
+            orderbook_override: 0,
             palette: overlays.CommandPaletteState::new(),
             commands: move cmds,
             last_scroll_y: 0.0,
@@ -916,6 +923,16 @@ impl BorsApp {
         else if cid == ID_OPEN_PALETTE { self.palette.toggle(&self.commands); self.needs_redraw = true }
         else if cid == ID_WL_SEARCH_CLEAR { self.watchlist_search.clear(); self.needs_redraw = true }
         else if cid == ID_TOGGLE_LIVE_FEED { self.live_feed = !self.live_feed; self.needs_redraw = true }
+        else if cid == ID_TOGGLE_WATCHLIST {
+            cur := self.is_watchlist_visible()
+            self.watchlist_override = if cur { -1 } else { 1 }
+            self.needs_redraw = true
+        }
+        else if cid == ID_TOGGLE_ORDERBOOK {
+            cur := self.is_orderbook_visible()
+            self.orderbook_override = if cur { -1 } else { 1 }
+            self.needs_redraw = true
+        }
         else if cid == ID_SIDE_BUY { self.order_side = .Buy; self.needs_redraw = true }
         else if cid == ID_SIDE_SELL { self.order_side = .Sell; self.needs_redraw = true }
         else if cid == ID_OTYPE_MARKET { self.order_type = .Market; self.limit_price_input.disabled = true; self.needs_redraw = true }
@@ -982,17 +999,46 @@ impl BorsApp {
         }
     }
 
+    pub fn is_watchlist_visible(&self) -> bool {
+        if self.watchlist_override > 0 { return true }
+        if self.watchlist_override < 0 { return false }
+        self.viewport_w >= 720.0
+    }
+
+    pub fn is_orderbook_visible(&self) -> bool {
+        if self.orderbook_override > 0 { return true }
+        if self.orderbook_override < 0 { return false }
+        self.viewport_w >= 1080.0
+    }
+
     // --- Declarative UI Tree ---
 
     pub fn build_ui(&self) -> ui.Node {
         th := &self.theme
+        show_wl := self.is_watchlist_visible()
+        show_ob := self.is_orderbook_visible()
+        wl_w := if show_wl { resp.fluid(self.viewport_w, 720.0, 1080.0, 178.0, 232.0) } else { 0.0 }
+        ob_w := if show_ob { resp.fluid(self.viewport_w, 1080.0, 1360.0, 252.0, 284.0) } else { 0.0 }
+        center_w := self.viewport_w - wl_w - ob_w
+
         topbar := self.build_topbar()
-        watchlist := self.build_watchlist_sidebar()
-        center := self.build_center_charts()
-        right_dock := self.build_right_dock()
+        center := self.build_center_charts(center_w)
         statusbar := self.build_statusbar()
 
         body_h := if self.viewport_h > 70.0 { self.viewport_h - 44.0 - 26.0 } else { 600.0 }
+
+        mut body := ui.row()
+            .w(self.viewport_w)
+            .h(body_h)
+            .bg(th.bg_base)
+            .clip_content()
+        if show_wl {
+            body.push_child(self.build_watchlist_sidebar(wl_w))
+        }
+        body.push_child(move center)
+        if show_ob {
+            body.push_child(self.build_right_dock(ob_w))
+        }
 
         mut root := ui.col()
             .size(self.viewport_w, self.viewport_h)
@@ -1000,16 +1046,7 @@ impl BorsApp {
             .clip_content()
             .key("bors_root")
             .child(move topbar)
-            .child(
-                ui.row()
-                    .w(self.viewport_w)
-                    .h(body_h)
-                    .bg(th.bg_base)
-                    .clip_content()
-                    .child(move watchlist)
-                    .child(move center)
-                    .child(move right_dock)
-            )
+            .child(move body)
             .child(move statusbar)
 
         if self.palette.open {
@@ -1030,19 +1067,25 @@ impl BorsApp {
     fn build_topbar(&self) -> ui.Node {
         th := &self.theme
         t := &self.tickers[self.active_ticker]
+        w := self.viewport_w
+        bp := resp.Breakpoint::from_width(w)
+        is_wide := w >= 1220.0
+        is_desktop := w >= 1080.0
+        is_compact := w < 720.0
         is_up := t.change_pct >= 0.0
         chg_col := if is_up { th.success } else { th.danger }
         chg_tone := if is_up { ctrl.BadgeTone.Success } else { ctrl.BadgeTone.Danger }
 
-        // Timeframe pills
+        // Timeframe pills (full 6 on >= 760px, concise 15m/1H/1D on compact)
         mut tf_row := ui.row().gap(2.0).items(.Center).p(2.0).rounded(6.0).bg(th.bg_base).border(1.0, th.border_subtle)
         tf_labels: [string; 6] = ["1m", "5m", "15m", "1H", "4H", "1D"]
         act_tf := tf_to_index(self.timeframe)
         for i in 0..6 {
+            if is_compact && i != 2 && i != 3 && i != 5 { continue }
             sel := i == act_tf
             tf_row.push_child(
                 ui.div()
-                    .px_py(7.0, 3.0)
+                    .px_py(if is_compact { 5.0 } else { 7.0 }, 3.0)
                     .rounded(4.0)
                     .bg(if sel { th.accent } else { color.Color::transparent() })
                     .hover_bg(if sel { th.accent } else { th.bg_hover })
@@ -1071,16 +1114,18 @@ impl BorsApp {
             )
         }
 
-        // Indicator toggles
-        ind_row := ui.row()
-            .gap(4.0)
-            .items(.Center)
-            .child(ind_pill(th, "EMA20", self.show_ema20, color.Color::hex(0xf59e0b), ID_IND_EMA20))
-            .child(ind_pill(th, "EMA50", self.show_ema50, color.Color::hex(0x38bdf8), ID_IND_EMA50))
-            .child(ind_pill(th, "BB", self.show_bb, color.Color::hex(0x22d3ee), ID_IND_BB))
-            .child(ind_pill(th, "VWAP", self.show_vwap, color.Color::hex(0xc084fc), ID_IND_VWAP))
-            .child(ind_pill(th, "RSI", self.show_rsi, color.Color::hex(0xc084fc), ID_IND_RSI))
-            .child(ind_pill(th, "MACD", self.show_macd, color.Color::hex(0x22c55e), ID_IND_MACD))
+        // Indicator toggles (full set on Wide, concise BB/RSI/MACD on Split View)
+        mut ind_row := ui.row().gap(4.0).items(.Center)
+        if is_wide {
+            ind_row.push_child(ind_pill(th, "EMA20", self.show_ema20, color.Color::hex(0xf59e0b), ID_IND_EMA20))
+            ind_row.push_child(ind_pill(th, "EMA50", self.show_ema50, color.Color::hex(0x38bdf8), ID_IND_EMA50))
+        }
+        ind_row.push_child(ind_pill(th, "BB", self.show_bb, color.Color::hex(0x22d3ee), ID_IND_BB))
+        if is_wide {
+            ind_row.push_child(ind_pill(th, "VWAP", self.show_vwap, color.Color::hex(0xc084fc), ID_IND_VWAP))
+        }
+        ind_row.push_child(ind_pill(th, "RSI", self.show_rsi, color.Color::hex(0xc084fc), ID_IND_RSI))
+        ind_row.push_child(ind_pill(th, "MACD", self.show_macd, color.Color::hex(0x22c55e), ID_IND_MACD))
 
         // Drawing tool pills
         draw_row := ui.row()
@@ -1090,40 +1135,57 @@ impl BorsApp {
             .child(tool_pill(th, "Trend", self.active_tool == .Trendline, ID_TOOL_TRENDLINE, "bors_tool_trend"))
             .child(tool_pill(th, "Fib", self.active_tool == .Fibonacci, ID_TOOL_FIB, "bors_tool_fib"))
 
-        ui.row()
+        mut quote_row := ui.row()
+            .gap(if is_compact { 6.0 } else { 8.0 })
+            .items(.Center)
+            .child(ui.text(t.symbol.clone()).font_size(if is_compact { 12.5 } else { 14.0 }).bold().text_color(th.text_primary).no_wrap())
+            .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(if is_compact { 12.5 } else { 14.0 }).mono().bold().text_color(chg_col).no_wrap())
+        if !bp.is_compact() {
+            quote_row.push_child(ctrl.badge(th, mkt.format_signed_pct(t.change_pct), chg_tone))
+        }
+
+        mut bar := ui.row()
             .w(self.viewport_w)
             .h(44.0)
-            .px_py(12.0, 0.0)
-            .gap(10.0)
+            .px_py(resp.fluid(w, 440.0, 1440.0, 8.0, 12.0), 0.0)
+            .gap(resp.fluid(w, 440.0, 1440.0, 6.0, 10.0))
             .items(.Center)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
+            .clip_content()
             .key("bors_topbar")
             .child(
                 ui.row()
-                    .px_py(8.0, 4.0)
+                    .px_py(7.0, 4.0)
                     .gap(5.0)
                     .items(.Center)
                     .rounded(6.0)
                     .bg(th.accent.with_alpha(0.16))
                     .border(1.0, th.accent.with_alpha(0.45))
-                    .child(ui.text("BÖRS").font_size(11.5).bold().text_color(th.accent).no_wrap())
+                    .child(ui.text("BÖRS").font_size(11.0).bold().text_color(th.accent).no_wrap())
             )
-            .child(
-                ui.row()
-                    .gap(8.0)
-                    .items(.Center)
-                    .child(ui.text(t.symbol.clone()).font_size(14.0).bold().text_color(th.text_primary).no_wrap())
-                    .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(14.0).mono().bold().text_color(chg_col).no_wrap())
-                    .child(ctrl.badge(th, mkt.format_signed_pct(t.change_pct), chg_tone))
-            )
+            .child(move quote_row)
             .child(ui.div().w(1.0).h(18.0).bg(th.border_subtle))
             .child(move tf_row)
-            .child(move style_row)
-            .child(move ind_row)
-            .child(move draw_row)
-            .child(ui.spacer())
-            .child(
+
+        if is_desktop {
+            bar.push_child(move style_row)
+        }
+        if !is_compact {
+            bar.push_child(move ind_row)
+        }
+        if is_wide {
+            bar.push_child(move draw_row)
+        }
+        bar.push_child(ui.spacer())
+        if is_compact {
+            bar.push_child(tool_pill(th, "List", self.is_watchlist_visible(), ID_TOGGLE_WATCHLIST, "bors_btn_watchlist"))
+        }
+        if !is_desktop {
+            bar.push_child(tool_pill(th, "Book", self.is_orderbook_visible(), ID_TOGGLE_ORDERBOOK, "bors_btn_orderbook"))
+        }
+        if !is_compact {
+            bar.push_child(
                 ui.div()
                     .px_py(8.0, 4.0)
                     .rounded(5.0)
@@ -1135,22 +1197,25 @@ impl BorsApp {
                     .key("bors_btn_theme")
                     .child(ui.text(if self.dark_mode { "Dark" } else { "Light" }).font_size(11.0).bold().text_color(th.text_secondary).no_wrap())
             )
-            .child(
-                ui.div()
-                    .px_py(8.0, 4.0)
-                    .rounded(5.0)
-                    .bg(th.accent.with_alpha(0.16))
-                    .border(1.0, th.accent.with_alpha(0.45))
-                    .hover_bg(th.accent.with_alpha(0.28))
-                    .cursor(.Pointer)
-                    .on_click(ID_OPEN_PALETTE)
-                    .key("bors_btn_palette")
-                    .child(ui.text("⌘K").font_size(11.0).mono().bold().text_color(th.accent).no_wrap())
-            )
+        }
+        bar.push_child(
+            ui.div()
+                .px_py(8.0, 4.0)
+                .rounded(5.0)
+                .bg(th.accent.with_alpha(0.16))
+                .border(1.0, th.accent.with_alpha(0.45))
+                .hover_bg(th.accent.with_alpha(0.28))
+                .cursor(.Pointer)
+                .on_click(ID_OPEN_PALETTE)
+                .key("bors_btn_palette")
+                .child(ui.text("⌘K").font_size(11.0).mono().bold().text_color(th.accent).no_wrap())
+        )
+        bar
     }
 
-    fn build_watchlist_sidebar(&self) -> ui.Node {
+    fn build_watchlist_sidebar(&self, wl_w: f32) -> ui.Node {
         th := &self.theme
+        show_spark := wl_w >= 205.0
         mut list := ui.col().flex_1().w_pct(100.0).p(6.0).gap(3.0).clip_content()
 
         mut matched_count: i32 = 0
@@ -1163,7 +1228,7 @@ impl BorsApp {
             sel := i == self.active_ticker
             up := t.change_pct >= 0.0
             chg_c := if up { th.success } else { th.danger }
-            row := ui.row()
+            mut row := ui.row()
                 .w_pct(100.0)
                 .h(44.0)
                 .px_py(8.0, 4.0)
@@ -1178,24 +1243,26 @@ impl BorsApp {
                 .key(f"bors_wl_{i}")
                 .child(
                     ui.col()
-                        .w(76.0)
+                        .w(if show_spark { 76.0 } else { 88.0 })
                         .gap(1.0)
                         .child(ui.text(t.symbol.clone()).font_size(11.5).bold().text_color(th.text_primary).no_wrap())
                         .child(ui.text(t.name.clone()).font_size(9.5).text_color(th.text_muted).ellipsis().no_wrap())
                 )
-                .child(
+            if show_spark {
+                row.push_child(
                     ui.canvas_hook(PAINT_SPARK_BASE + u64(i))
                         .w(54.0)
                         .h(26.0)
                 )
-                .child(
-                    ui.col()
-                        .flex_1()
-                        .items(.End)
-                        .gap(1.0)
-                        .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
-                        .child(ui.text(mkt.format_signed_pct(t.change_pct)).font_size(10.0).mono().bold().text_color(chg_c).no_wrap())
-                )
+            }
+            row.push_child(
+                ui.col()
+                    .flex_1()
+                    .items(.End)
+                    .gap(1.0)
+                    .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text(mkt.format_signed_pct(t.change_pct)).font_size(10.0).mono().bold().text_color(chg_c).no_wrap())
+            )
             list.push_child(move row)
         }
 
@@ -1301,7 +1368,7 @@ impl BorsApp {
             )
 
         ui.col()
-            .w(232.0)
+            .w(wl_w)
             .h_pct(100.0)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
@@ -1324,7 +1391,7 @@ impl BorsApp {
             .child(move port_card)
     }
 
-    fn build_center_charts(&self) -> ui.Node {
+    fn build_center_charts(&self, center_w: f32) -> ui.Node {
         th := &self.theme
         t := &self.tickers[self.active_ticker]
         series := self.active_series()
@@ -1341,27 +1408,34 @@ impl BorsApp {
         rsi_v := if bar_i < self.indicators.rsi14.len { self.indicators.rsi14[bar_i] } else { 50.0 }
         macd_v := if bar_i < self.indicators.macd_line.len { self.indicators.macd_line[bar_i] } else { 0.0 }
 
-        hud_bar := ui.row()
+        mut hud_bar := ui.row()
             .w_pct(100.0)
             .h(28.0)
             .px_py(10.0, 0.0)
-            .gap(10.0)
+            .gap(if center_w < 540.0 { 6.0 } else { 10.0 })
             .items(.Center)
             .bg(th.bg_elevated)
             .border(1.0, th.border_subtle)
+            .clip_content()
             .key("bors_crosshair_hud")
             .child(ui.text(f"#{bar_i + 1}").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
             .child(ui.text("O " + mkt.format_fixed(b.open, t.decimals)).font_size(11.0).mono().text_color(bar_col).no_wrap())
             .child(ui.text("H " + mkt.format_fixed(b.high, t.decimals)).font_size(11.0).mono().text_color(bar_col).no_wrap())
             .child(ui.text("L " + mkt.format_fixed(b.low, t.decimals)).font_size(11.0).mono().text_color(bar_col).no_wrap())
             .child(ui.text("C " + mkt.format_fixed(b.close, t.decimals)).font_size(11.0).mono().bold().text_color(bar_col).no_wrap())
-            .child(ui.text("Vol " + mkt.format_compact_vol(b.volume)).font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
-            .child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
-            .child(ui.text("EMA20 " + mkt.format_fixed(ema20_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0xf59e0b)).no_wrap())
-            .child(ui.text("EMA50 " + mkt.format_fixed(ema50_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0x38bdf8)).no_wrap())
-            .child(ui.text("VWAP " + mkt.format_fixed(vwap_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0xc084fc)).no_wrap())
-            .child(ui.spacer())
-            .child(ui.text(f"Trend:{self.trendlines.len} Fib:{self.fibs.len}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+        if center_w >= 480.0 {
+            hud_bar.push_child(ui.text("Vol " + mkt.format_compact_vol(b.volume)).font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+        }
+        if center_w >= 720.0 {
+            hud_bar.push_child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
+            hud_bar.push_child(ui.text("EMA20 " + mkt.format_fixed(ema20_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0xf59e0b)).no_wrap())
+            hud_bar.push_child(ui.text("EMA50 " + mkt.format_fixed(ema50_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0x38bdf8)).no_wrap())
+        }
+        if center_w >= 860.0 {
+            hud_bar.push_child(ui.text("VWAP " + mkt.format_fixed(vwap_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0xc084fc)).no_wrap())
+            hud_bar.push_child(ui.spacer())
+            hud_bar.push_child(ui.text(f"Trend:{self.trendlines.len} Fib:{self.fibs.len}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+        }
 
         // Compute pixel-exact v2 NiceScale Price Axis aligned 1:1 with `CandlestickSeries.emit_price_grid`
         (min_p, max_p) := series.visible_price_range(self.start_bar, self.visible_count)
@@ -1547,7 +1621,7 @@ impl BorsApp {
         stack
     }
 
-    fn build_right_dock(&self) -> ui.Node {
+    fn build_right_dock(&self, ob_w: f32) -> ui.Node {
         th := &self.theme
         t := &self.tickers[self.active_ticker]
 
@@ -1799,7 +1873,7 @@ impl BorsApp {
             )
 
         ui.col()
-            .w(284.0)
+            .w(ob_w)
             .h_pct(100.0)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
@@ -1836,14 +1910,19 @@ impl BorsApp {
     fn build_statusbar(&self) -> ui.Node {
         th := &self.theme
         t := &self.tickers[self.active_ticker]
-        ui.row()
+        w := self.viewport_w
+        is_compact := w < 720.0
+        is_wide := w >= 1080.0
+
+        mut sb := ui.row()
             .w(self.viewport_w)
             .h(26.0)
-            .px_py(12.0, 0.0)
-            .gap(12.0)
+            .px_py(resp.fluid(w, 440.0, 1440.0, 8.0, 12.0), 0.0)
+            .gap(if is_compact { 8.0 } else { 12.0 })
             .items(.Center)
             .bg(th.bg_elevated)
             .border(1.0, th.border_subtle)
+            .clip_content()
             .key("bors_statusbar")
             .child(
                 ui.row()
@@ -1856,14 +1935,19 @@ impl BorsApp {
                     .on_click(ID_TOGGLE_LIVE_FEED)
                     .key("bors_btn_live_feed")
                     .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(if self.live_feed { th.success } else { th.text_muted }))
-                    .child(ui.text(if self.live_feed { "LIVE MARKET" } else { "FEED PAUSED" }).font_size(10.0).bold().text_color(if self.live_feed { th.success } else { th.text_muted }).no_wrap())
+                    .child(ui.text(if self.live_feed { if is_compact { "LIVE" } else { "LIVE MARKET" } } else { "PAUSED" }).font_size(10.0).bold().text_color(if self.live_feed { th.success } else { th.text_muted }).no_wrap())
             )
-            .child(ui.text(f"{self.raw_series.bars.len} candles · {mkt.timeframe_label(self.timeframe)} · {mkt.chart_style_label(self.chart_style)}").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
-            .child(ui.text(self.order_status.clone()).font_size(10.0).mono().text_color(th.accent).no_wrap())
-            .child(ui.spacer())
-            .child(ui.text(f"Orders: {self.portfolio.order_count}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
-            .child(ui.text(f"Spread: {mkt.format_fixed(self.book.spread_bps, 1)} bps").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
-            .child(ui.text(f"{t.symbol} · Metal 120Hz").font_size(10.0).mono().bold().text_color(th.accent).no_wrap())
+            .child(ui.text(f"{self.raw_series.bars.len} candles · {mkt.timeframe_label(self.timeframe)}").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+        if !is_compact {
+            sb.push_child(ui.text(self.order_status.clone()).font_size(10.0).mono().text_color(th.accent).no_wrap())
+        }
+        sb.push_child(ui.spacer())
+        if is_wide {
+            sb.push_child(ui.text(f"Orders: {self.portfolio.order_count}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+            sb.push_child(ui.text(f"Spread: {mkt.format_fixed(self.book.spread_bps, 1)} bps").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+        }
+        sb.push_child(ui.text(if is_compact { t.symbol.clone() } else { f"{t.symbol} · Metal 120Hz" }).font_size(10.0).mono().bold().text_color(th.accent).no_wrap())
+        sb
     }
 }
 

@@ -34,6 +34,10 @@ const NS_DRAG_OP_COPY: usize = 1
 
 const DROP_BUF_CAP: i32 = 4096
 
+pub type LiveResizeCallback = extern "C" fn(*mut ffi.c_void, f32, f32, f32)
+
+extern "C" fn noop_live_resize_cb(_ctx: *mut ffi.c_void, _w: f32, _h: f32, _scale: f32) {}
+
 // Heap-allocated per-window callback state stored in ObjC ivar `_state_ptr`.
 // Kept strictly @repr(C) POD so ObjC callbacks never touch Dunder RC objects.
 @repr(C)
@@ -44,6 +48,18 @@ pub struct WindowCallbackState {
     focus_changed: u32,
     focused: u32,
     live_resize: u32,
+    has_live_resize_cb: u32,
+    in_live_cb: u32,
+    live_resize_cb: LiveResizeCallback,
+    live_resize_ctx: *mut ffi.c_void,
+    ns_window: objc.Id,
+    ns_view: objc.Id,
+    ns_layer: objc.Id,
+    width: f32,
+    height: f32,
+    scale: f32,
+    pixel_width: i32,
+    pixel_height: i32,
     drop_len: i32,
     drop_buf: [u8; 4096],
 }
@@ -72,8 +88,8 @@ impl WindowConfig {
             title: title.clone(),
             width: if width > 0.0 { width } else { 1024.0 },
             height: if height > 0.0 { height } else { 720.0 },
-            min_width: 240.0,
-            min_height: 160.0,
+            min_width: 360.0,
+            min_height: 400.0,
             resizable: true,
             closable: true,
             miniaturizable: true,
@@ -149,14 +165,80 @@ extern "C" fn on_window_will_close(self_obj: objc.Id, _sel: objc.Sel, _note: obj
     }
 }
 
+// Synchronizes CAMetalLayer bounds/scale/drawableSize atomically inside CATransaction
+// without implicit animations. Shared by MacWindow.sync_layer_size and on_window_did_resize.
+unsafe fn sync_layer_handles(
+    win: objc.Id,
+    view: objc.Id,
+    layer: objc.Id,
+    fallback_w: f32,
+    fallback_h: f32,
+) -> (f32, f32, f32, i32, i32) {
+    if view.is_null() || layer.is_null() || win.is_null() {
+        return (fallback_w, fallback_h, 1.0, i32(fallback_w), i32(fallback_h))
+    }
+    bounds := objc.msg_get_rect(view, objc.sel(c"bounds"))
+    backing := objc.msg_convert_rect(view, objc.sel(c"convertRectToBacking:"), bounds)
+    raw_scale := objc.msg_get_f64(win, objc.sel(c"backingScaleFactor"))
+    scale_f64 := if raw_scale > 0.0 { raw_scale } else { 1.0 }
+
+    lw := if bounds.size.width > 0.0 { f32(bounds.size.width) } else { fallback_w }
+    lh := if bounds.size.height > 0.0 { f32(bounds.size.height) } else { fallback_h }
+    pw_raw := i32(backing.size.width.round_ties_even())
+    ph_raw := i32(backing.size.height.round_ties_even())
+    pw := if pw_raw > 0 { pw_raw } else { i32((f64(lw) * scale_f64).round_ties_even()) }
+    ph := if ph_raw > 0 { ph_raw } else { i32((f64(lh) * scale_f64).round_ties_even()) }
+
+    catx := objc.cls(c"CATransaction")
+    if !catx.is_null() {
+        objc.msg_void(catx, objc.sel(c"begin"))
+        objc.msg_set_bool(catx, objc.sel(c"setDisableActions:"), 1)
+    }
+    objc.msg_set_rect(layer, objc.sel(c"setFrame:"), bounds)
+    objc.msg_set_f64(layer, objc.sel(c"setContentsScale:"), scale_f64)
+    objc.msg_set_size(
+        layer,
+        objc.sel(c"setDrawableSize:"),
+        objc.CGSize { width: f64(pw), height: f64(ph) },
+    )
+    if !catx.is_null() {
+        objc.msg_void(catx, objc.sel(c"commit"))
+    }
+    (lw, lh, f32(scale_f64), pw, ph)
+}
+
 extern "C" fn on_window_did_resize(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
     unsafe {
         st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
         if st_raw.is_null() { return }
         st := st_raw.cast<WindowCallbackState>()
         mut v := st.read()
+        (lw, lh, sc, pw, ph) := sync_layer_handles(v.ns_window, v.ns_view, v.ns_layer, v.width, v.height)
+        v.width = lw
+        v.height = lh
+        v.scale = sc
+        v.pixel_width = pw
+        v.pixel_height = ph
         v.resized = 1
+
+        should_invoke := v.has_live_resize_cb != 0 && v.in_live_cb == 0 && lw > 0.0 && lh > 0.0
+        if should_invoke {
+            v.in_live_cb = 1
+        }
+        cb := v.live_resize_cb
+        ctx := v.live_resize_ctx
         st.write(v)
+
+        // Synchronously redraw inside AppKit's modal live-resize loop on every pixel!
+        if should_invoke {
+            pool := objc.pool_push()
+            cb(ctx, lw, lh, sc)
+            objc.pool_pop(pool)
+
+            mut v_after := st.read()
+            v_after.in_live_cb = 0
+            st.write(v_after)
+        }
     }
 }
 
@@ -441,12 +523,30 @@ impl MacWindow {
             objc.msg_set_usize(layer, objc.sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_BGRA8_UNORM)
             objc.msg_set_bool(layer, objc.sel(c"setFramebufferOnly:"), if cfg.framebuffer_only { 1 } else { 0 })
             objc.msg_set_bool(layer, objc.sel(c"setDisplaySyncEnabled:"), if cfg.display_sync { 1 } else { 0 })
+            // Zero rubber-band stretching during live window resize: anchor top-left & redraw on bounds change
+            top_left_gravity := objc.nsstring_cstr(c"topLeft")
+            objc.msg_set_ptr(layer, objc.sel(c"setContentsGravity:"), top_left_gravity)
+            objc.msg_set_bool(layer, objc.sel(c"setNeedsDisplayOnBoundsChange:"), 1)
+            objc.msg_set_bool(layer, objc.sel(c"setPresentsWithTransaction:"), 0)
             max_drawables := if cfg.maximum_drawable_count >= 2 && cfg.maximum_drawable_count <= 3 {
                 cfg.maximum_drawable_count
             } else {
                 usize(3)
             }
             objc.msg_set_usize(layer, objc.sel(c"setMaximumDrawableCount:"), max_drawables)
+
+            // Store non-owning ObjC handles + default no-op callback in heap callback state
+            mut init_st := state_ptr.read()
+            init_st.live_resize_cb = noop_live_resize_cb
+            init_st.ns_window = win
+            init_st.ns_view = view
+            init_st.ns_layer = layer
+            init_st.width = f32(w_f64)
+            init_st.height = f32(h_f64)
+            init_st.scale = 1.0
+            init_st.pixel_width = i32(w_f64)
+            init_st.pixel_height = i32(h_f64)
+            state_ptr.write(init_st)
 
             // Attach CAMetalLayer BEFORE setWantsLayer:YES (layer-hosting view pattern).
             objc.msg_set_ptr(view, objc.sel(c"setLayer:"), layer)
@@ -502,44 +602,52 @@ impl MacWindow {
     pub fn sync_layer_size(&mut self) {
         if !target_is("macos") { return }
         unsafe {
-            if self.view.is_null() || self.layer.is_null() || self.window.is_null() { return }
-            bounds := objc.msg_get_rect(self.view, objc.sel(c"bounds"))
-            backing := objc.msg_convert_rect(self.view, objc.sel(c"convertRectToBacking:"), bounds)
-            raw_scale := objc.msg_get_f64(self.window, objc.sel(c"backingScaleFactor"))
-            scale_f64 := if raw_scale > 0.0 { raw_scale } else { 1.0 }
-
-            lw := if bounds.size.width > 0.0 { f32(bounds.size.width) } else { self.width }
-            lh := if bounds.size.height > 0.0 { f32(bounds.size.height) } else { self.height }
-            pw := i32(backing.size.width.round_ties_even())
-            ph := i32(backing.size.height.round_ties_even())
-
+            (lw, lh, sc, pw, ph) := sync_layer_handles(self.window, self.view, self.layer, self.width, self.height)
             self.width = lw
             self.height = lh
-            self.scale = f32(scale_f64)
-            if pw > 0 && ph > 0 {
-                self.pixel_width = pw
-                self.pixel_height = ph
-            } else {
-                self.pixel_width = i32((f64(lw) * scale_f64).round_ties_even())
-                self.pixel_height = i32((f64(lh) * scale_f64).round_ties_even())
-            }
-
-            catx := objc.cls(c"CATransaction")
-            if !catx.is_null() {
-                objc.msg_void(catx, objc.sel(c"begin"))
-                objc.msg_set_bool(catx, objc.sel(c"setDisableActions:"), 1)
-            }
-            objc.msg_set_rect(self.layer, objc.sel(c"setFrame:"), bounds)
-            objc.msg_set_f64(self.layer, objc.sel(c"setContentsScale:"), scale_f64)
-            objc.msg_set_size(
-                self.layer,
-                objc.sel(c"setDrawableSize:"),
-                objc.CGSize { width: f64(self.pixel_width), height: f64(self.pixel_height) },
-            )
-            if !catx.is_null() {
-                objc.msg_void(catx, objc.sel(c"commit"))
+            self.scale = sc
+            self.pixel_width = pw
+            self.pixel_height = ph
+            if !self.state_ptr.is_null() {
+                mut st := self.state_ptr.read()
+                st.width = lw
+                st.height = lh
+                st.scale = sc
+                st.pixel_width = pw
+                st.pixel_height = ph
+                self.state_ptr.write(st)
             }
         }
+    }
+
+    // Registers a synchronous callback invoked directly inside AppKit's `windowDidResize:`
+    // delegate method (wrapped in an autorelease pool) so callers can re-layout and render
+    // a fresh Metal frame on every pixel of a live macOS modal window-resize drag!
+    pub fn set_live_resize_callback(&mut self, cb: LiveResizeCallback, ctx: *mut ffi.c_void) {
+        if self.state_ptr.is_null() { return }
+        unsafe {
+            mut st := self.state_ptr.read()
+            st.live_resize_cb = cb
+            st.live_resize_ctx = ctx
+            st.has_live_resize_cb = 1
+            self.state_ptr.write(st)
+        }
+    }
+
+    pub fn clear_live_resize_callback(&mut self) {
+        if self.state_ptr.is_null() { return }
+        unsafe {
+            mut st := self.state_ptr.read()
+            st.has_live_resize_cb = 0
+            st.live_resize_cb = noop_live_resize_cb
+            st.live_resize_ctx = ffi.null_mut<ffi.c_void>()
+            self.state_ptr.write(st)
+        }
+    }
+
+    pub fn is_in_live_resize(&self) -> bool {
+        if self.state_ptr.is_null() { return false }
+        unsafe { self.state_ptr.read().live_resize != 0 }
     }
 
     // Drains pending delegate/view callback state (resize, backing scale, focus, close, file drops)
@@ -764,7 +872,17 @@ impl MacWindow {
 
     fn dispose(&mut self) {
         unsafe {
-            // Detach raw state pointer from ObjC objects BEFORE releasing/freeing.
+            // Detach raw state pointer and clear callbacks BEFORE releasing/freeing.
+            if !self.state_ptr.is_null() {
+                mut st := self.state_ptr.read()
+                st.has_live_resize_cb = 0
+                st.live_resize_cb = noop_live_resize_cb
+                st.live_resize_ctx = ffi.null_mut<ffi.c_void>()
+                st.ns_window = ffi.null_mut<ffi.c_void>()
+                st.ns_view = ffi.null_mut<ffi.c_void>()
+                st.ns_layer = ffi.null_mut<ffi.c_void>()
+                self.state_ptr.write(st)
+            }
             if !self.delegate.is_null() {
                 _ := objc.set_ivar_ptr(self.delegate, c"_state_ptr", ffi.null_mut<ffi.c_void>())
             }

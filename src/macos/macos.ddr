@@ -26,6 +26,7 @@ pub type MenuItem = dialogs.MenuItem
 pub type MenuItemKind = dialogs.MenuItemKind
 pub type WindowConfig = window.WindowConfig
 pub type MacWindow = window.MacWindow
+pub type LiveResizeCallback = window.LiveResizeCallback
 pub type MacApp = app.MacApp
 pub type WindowEvent = app.WindowEvent
 pub type SystemAppearance = app.SystemAppearance
@@ -132,10 +133,12 @@ fn test_modifier_and_scroll_translation() {
 
 @test
 fn test_window_config_style_mask() {
-    // Default config uses standard native titlebar (no traffic-light overlap!)
+    // Default config uses standard native titlebar (no traffic-light overlap!) and compact min size (360x400)
     def_cfg := window.WindowConfig::default("Default", 800.0, 600.0)
     assert(!def_cfg.full_size_content_view)
     assert(!def_cfg.transparent_titlebar)
+    assert(def_cfg.min_width == 360.0)
+    assert(def_cfg.min_height == 400.0)
     assert(def_cfg.style_mask() == usize(15)) // Titled(1)|Closable(2)|Miniaturizable(4)|Resizable(8)
 
     // Explicit unified titlebar opt-in still works cleanly
@@ -145,6 +148,27 @@ fn test_window_config_style_mask() {
     assert(mask == usize(32783))
     assert(cfg.framebuffer_only)
     assert(cfg.transparent_titlebar)
+}
+
+@repr(C)
+struct LiveResizeProbe {
+    calls: i32,
+    last_w: f32,
+    last_h: f32,
+    last_scale: f32,
+}
+
+extern "C" fn test_live_resize_probe_cb(ctx: *mut ffi.c_void, w: f32, h: f32, scale: f32) {
+    unsafe {
+        if ctx.is_null() { return }
+        p := ctx.cast<LiveResizeProbe>()
+        mut v := p.read()
+        v.calls += 1
+        v.last_w = w
+        v.last_h = h
+        v.last_scale = scale
+        p.write(v)
+    }
 }
 
 extern "C" fn test_bg_wake_thread(arg: ptr) -> ptr {
@@ -200,8 +224,33 @@ fn test_live_macos_multi_window_and_wake() {
     w1.set_dark_appearance(true)
     w1.set_dark_appearance(false)
 
-    // Resize ONLY w1 -> verify w1 gets Resize event while w2 does NOT (proves multi-window ivar isolation!).
-    w1.set_size(640.0, 480.0)
+    // Verify synchronous live_resize_cb fires inside windowDidResize: on setFrame:display:!
+    unsafe {
+        probe := frameworks.calloc(1, size_of(LiveResizeProbe)).cast<LiveResizeProbe>()
+        assert(!probe.is_null())
+        defer { frameworks.free(probe.cast<ffi.c_void>()) }
+
+        w1.set_live_resize_callback(test_live_resize_probe_cb, probe.cast<ffi.c_void>())
+        // Trigger NSWindow setFrame:display: directly to exercise AppKit's windowDidResize: hook
+        new_frame := objc.CGRect {
+            origin: objc.CGPoint { x: 100.0, y: 100.0 },
+            size: objc.CGSize { width: 520.0, height: 460.0 },
+        }
+        objc.msg_set_rect_bool(w1.ns_window(), objc.sel(c"setFrame:display:"), new_frame, 1)
+
+        snap := probe.read()
+        assert(snap.calls >= 1)
+        assert(snap.last_w >= 500.0)
+        assert(snap.last_h >= 400.0)
+        assert(snap.last_scale >= 1.0)
+        calls_before_clear := snap.calls
+        w1.clear_live_resize_callback()
+
+        // Resize ONLY w1 -> verify w1 gets Resize event while w2 does NOT (proves multi-window ivar isolation!)
+        // and live_resize_cb no longer fires after clear_live_resize_callback().
+        w1.set_size(640.0, 480.0)
+        assert(probe.read().calls == calls_before_clear)
+    }
     mut ev1: []input.InputEvent = []
     mut ev2: []input.InputEvent = []
     w1.drain_delegate_events(&mut ev1)

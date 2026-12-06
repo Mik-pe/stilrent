@@ -12,6 +12,7 @@ import stilrent.extra.sqlite as sqlite
 import stilrent.kit.controls as ctrl
 import stilrent.kit.data as kdata
 import stilrent.kit.overlays as ov
+import stilrent.layout.responsive as resp
 import stilrent.pro.virtual_grid as vgrid
 import stilrent.runtime.node as ui
 import stilrent.style.style as st
@@ -29,6 +30,7 @@ pub const ID_BTN_EXPORT_JSON: u64 = 1007
 pub const ID_BTN_THEME: u64 = 1008
 pub const ID_BTN_PALETTE: u64 = 1009
 pub const ID_BTN_REFRESH: u64 = 1010
+pub const ID_BTN_SIDEBAR_TOGGLE: u64 = 1011
 
 pub const ID_PRESET_BASE: u64 = 1100
 pub const ID_SQL_TAB_BASE: u64 = 1200
@@ -146,6 +148,8 @@ pub struct DatabasApp {
     bottom_tab: BottomTab,
     viewport_w: f32,
     viewport_h: f32,
+    sidebar_override: i32, // 0 = auto (>= 720px), 1 = force open, -1 = force hidden
+    split_override_narrow: bool, // true when user explicitly selects Split below 1080px
 
     // Cached layout bounds for canvas hit-testing
     er_rect: geom.Rect,
@@ -231,6 +235,8 @@ impl DatabasApp {
             bottom_tab: .Results,
             viewport_w: viewport_w,
             viewport_h: viewport_h,
+            sidebar_override: 0,
+            split_override_narrow: false,
             er_rect: geom.Rect::zero(),
             result_grid_rect: geom.Rect::zero(),
             sec_tables_open: true,
@@ -350,20 +356,70 @@ impl DatabasApp {
         sb
     }
 
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        if w > 0.0 && h > 0.0 {
+            self.viewport_w = w
+            self.viewport_h = h
+            self.sync_layout_rects()
+        }
+    }
+
+    pub fn is_sidebar_visible(&self) -> bool {
+        if self.sidebar_override > 0 {
+            true
+        } else if self.sidebar_override < 0 {
+            false
+        } else {
+            self.viewport_w >= 720.0
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        if self.is_sidebar_visible() {
+            self.sidebar_override = -1
+        } else {
+            self.sidebar_override = 1
+        }
+        self.sync_layout_rects()
+    }
+
+    pub fn eff_sidebar_w(&self) -> f32 {
+        if !self.is_sidebar_visible() {
+            return 0.0
+        }
+        if self.viewport_w >= 1080.0 {
+            resp.fluid(self.viewport_w, 1080.0, 1440.0, 208.0, SIDEBAR_W)
+        } else if self.viewport_w >= 720.0 {
+            resp.fluid(self.viewport_w, 720.0, 1080.0, 178.0, 208.0)
+        } else {
+            176.0
+        }
+    }
+
+    pub fn effective_workspace_mode(&self) -> WorkspaceMode {
+        if self.workspace_mode == .Split && self.viewport_w < 1080.0 && !self.split_override_narrow {
+            .SqlOnly
+        } else {
+            self.workspace_mode
+        }
+    }
+
     pub fn sync_layout_rects(&mut self) {
-        main_w := if self.viewport_w - SIDEBAR_W > 200.0 { self.viewport_w - SIDEBAR_W } else { 200.0 }
+        sb_w := self.eff_sidebar_w()
+        eff_mode := self.effective_workspace_mode()
+        main_w := if self.viewport_w - sb_w > 200.0 { self.viewport_w - sb_w } else { 200.0 }
         main_h := if self.viewport_h - TOOLBAR_H - STATUS_H > 200.0 { self.viewport_h - TOOLBAR_H - STATUS_H } else { 200.0 }
 
-        top_h := match self.workspace_mode {
+        top_h := match eff_mode {
             .ErOnly => main_h - 140.0,
             _ => if TOP_PANE_H < main_h * 0.55 { TOP_PANE_H } else { main_h * 0.5 },
         }
-        er_w := match self.workspace_mode {
+        er_w := match eff_mode {
             .Split => main_w * 0.48,
             .ErOnly => main_w,
             .SqlOnly => 0.0,
         }
-        er_x := SIDEBAR_W + (main_w - er_w)
+        er_x := sb_w + (main_w - er_w)
         self.er_rect = geom.Rect::new(er_x, TOOLBAR_H + 34.0, er_w, if top_h > 40.0 { top_h - 34.0 } else { 40.0 })
         self.er.camera.set_viewport(geom.Rect::new(0.0, 0.0, self.er_rect.w, self.er_rect.h))
 
@@ -371,7 +427,7 @@ impl DatabasApp {
         bot_h := if self.viewport_h - STATUS_H - bot_y - 26.0 > 60.0 {
             self.viewport_h - STATUS_H - bot_y - 26.0
         } else { 60.0 }
-        self.result_grid_rect = geom.Rect::new(SIDEBAR_W, bot_y, main_w, bot_h)
+        self.result_grid_rect = geom.Rect::new(sb_w, bot_y, main_w, bot_h)
         self.result_grid.set_viewport(main_w, bot_h)
     }
 
@@ -645,7 +701,8 @@ impl DatabasApp {
                 }
             }
             .Wheel(hid, delta, pos, mods) => {
-                in_er := hid == ID_ER_CANVAS || (self.workspace_mode != .SqlOnly && self.er_rect.contains(pos))
+                eff_mode := self.effective_workspace_mode()
+                in_er := hid == ID_ER_CANVAS || (eff_mode != .SqlOnly && self.er_rect.contains(pos))
                 in_grid := hid == ID_RESULT_GRID || (self.bottom_tab == .Results && self.result_grid_rect.contains(pos))
                 if in_er {
                     if mods.cmd() || mods.ctrl() {
@@ -659,7 +716,8 @@ impl DatabasApp {
                 }
             }
             .Magnify(mag_delta, pos) => {
-                if self.workspace_mode != .SqlOnly && (self.workspace_mode == .ErOnly || self.er_rect.contains(pos)) {
+                eff_mode := self.effective_workspace_mode()
+                if eff_mode != .SqlOnly && (eff_mode == .ErOnly || self.er_rect.contains(pos)) {
                     local := geom.Vec2::new(pos.x - self.er_rect.x, pos.y - self.er_rect.y)
                     raw_f := 1.0 + f64(mag_delta)
                     factor := if raw_f < 0.5 { 0.5 } else if raw_f > 2.0 { 2.0 } else { raw_f }
@@ -699,9 +757,30 @@ impl DatabasApp {
         if cid == ID_BTN_PALETTE { self.palette.toggle(&self.palette_items); return }
         if cid == ID_BTN_RUN { self.run_active_query(); self.bottom_tab = .Results; return }
         if cid == ID_BTN_EXPLAIN { self.run_active_query(); self.bottom_tab = .Explain; return }
-        if cid == ID_BTN_MODE_SPLIT { self.workspace_mode = .Split; self.sync_layout_rects(); self.er.zoom_to_fit(self.er_rect.size()); return }
-        if cid == ID_BTN_MODE_SQL { self.workspace_mode = .SqlOnly; self.sync_layout_rects(); return }
-        if cid == ID_BTN_MODE_ER { self.workspace_mode = .ErOnly; self.sync_layout_rects(); self.er.zoom_to_fit(self.er_rect.size()); return }
+        if cid == ID_BTN_MODE_SPLIT {
+            self.workspace_mode = .Split
+            self.split_override_narrow = true
+            self.sync_layout_rects()
+            self.er.zoom_to_fit(self.er_rect.size())
+            return
+        }
+        if cid == ID_BTN_MODE_SQL {
+            self.workspace_mode = .SqlOnly
+            self.split_override_narrow = false
+            self.sync_layout_rects()
+            return
+        }
+        if cid == ID_BTN_MODE_ER {
+            self.workspace_mode = .ErOnly
+            self.split_override_narrow = false
+            self.sync_layout_rects()
+            self.er.zoom_to_fit(self.er_rect.size())
+            return
+        }
+        if cid == ID_BTN_SIDEBAR_TOGGLE {
+            self.toggle_sidebar()
+            return
+        }
         if cid == ID_BTN_EXPORT_CSV { _ := self.export_results_csv(); return }
         if cid == ID_BTN_EXPORT_JSON { _ := self.export_results_json(); return }
         if cid == ID_BTN_THEME { self.theme_mode = match self.theme_mode { .Dark => .Light, _ => .Dark }; return }
@@ -847,18 +926,18 @@ impl DatabasApp {
         self.sync_layout_rects()
         th := self.current_theme()
 
+        mut body_row := ui.row().w_pct(100.0).flex_1()
+        if self.is_sidebar_visible() {
+            body_row.push_child(self.view_schema_sidebar(&th))
+        }
+        body_row.push_child(self.view_main_panes(&th))
+
         mut root := ui.col()
             .size_full()
             .bg(th.bg_base)
             .key("databas_root")
             .child(self.view_toolbar(&th))
-            .child(
-                ui.row()
-                    .w_pct(100.0)
-                    .flex_1()
-                    .child(self.view_schema_sidebar(&th))
-                    .child(self.view_main_panes(&th))
-            )
+            .child(move body_row)
             .child(self.view_status_bar(&th))
 
         if self.palette.open {
@@ -878,46 +957,87 @@ impl DatabasApp {
 
     fn view_toolbar(&self, th: &theme.Theme) -> ui.Node {
         petrol := if self.theme_mode == .Dark { color.Color::hex(0x2dd4bf) } else { color.Color::hex(0x0d3b46) }
-        ui.row()
+        is_desktop := self.viewport_w >= 1080.0
+        is_compact := self.viewport_w < 720.0
+        eff_mode := self.effective_workspace_mode()
+
+        mut bar := ui.row()
             .w_pct(100.0)
             .h(TOOLBAR_H)
-            .px_py(12.0, 6.0)
-            .gap(6.0)
+            .px_py(if is_compact { 8.0 } else { 12.0 }, 6.0)
+            .gap(if is_compact { 4.0 } else { 6.0 })
             .items(.Center)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
             .key("toolbar")
-            .child(
-                ui.row()
-                    .px_py(9.0, 5.0)
-                    .gap(7.0)
-                    .items(.Center)
-                    .rounded(7.0)
-                    .squircle(4.2)
-                    .bg(petrol.with_alpha(0.12))
-                    .border(1.0, petrol.with_alpha(0.35))
-                    .child(ui.div().size(8.0, 8.0).rounded(3.0).bg(petrol))
-                    .child(ui.text("Databas").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+
+        if !is_desktop {
+            sb_lbl := if self.is_sidebar_visible() { "Hide" } else { "Schema" }
+            bar.push_child(
+                ctrl.button_sized(
+                    th,
+                    sb_lbl,
+                    if self.is_sidebar_visible() { .Secondary } else { .Ghost },
+                    .Sm,
+                    ID_BTN_SIDEBAR_TOGGLE,
+                ).key("sidebar_toggle_btn")
             )
-            .child(ctrl.badge(th, self.schema.db_label.clone(), .Neutral))
-            .child(ctrl.divider_v(th))
-            .child(ctrl.button_with_shortcut(th, "Run", "⌘⏎", .Primary, ID_BTN_RUN).key("run_btn"))
-            .child(ctrl.button_sized(th, "Explain", .Secondary, .Sm, ID_BTN_EXPLAIN).key("explain_btn"))
-            .child(ctrl.divider_v(th))
-            .child(ctrl.button_sized(th, "LTV Join", .Ghost, .Sm, ID_PRESET_BASE + 0))
-            .child(ctrl.button_sized(th, "Warehouses", .Ghost, .Sm, ID_PRESET_BASE + 1))
-            .child(ctrl.button_sized(th, "Priority", .Ghost, .Sm, ID_PRESET_BASE + 2))
-            .child(ctrl.button_sized(th, "Audit", .Ghost, .Sm, ID_PRESET_BASE + 3))
-            .child(ui.spacer())
-            // Workspace layout mode
-            .child(ctrl.button_sized(th, "Split", if self.workspace_mode == .Split { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_SPLIT))
-            .child(ctrl.button_sized(th, "SQL", if self.workspace_mode == .SqlOnly { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_SQL))
-            .child(ctrl.button_sized(th, "ER", if self.workspace_mode == .ErOnly { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_ER).key("er_mode_btn"))
-            .child(ctrl.divider_v(th))
-            .child(ctrl.button_sized(th, "CSV", .Ghost, .Sm, ID_BTN_EXPORT_CSV))
-            .child(ctrl.button_sized(th, "JSON", .Ghost, .Sm, ID_BTN_EXPORT_JSON))
-            .child(ctrl.button_sized(th, if self.theme_mode == .Dark { "Light" } else { "Dark" }, .Secondary, .Sm, ID_BTN_THEME))
-            .child(ctrl.button_with_shortcut(th, "Cmd", "⌘K", .Secondary, ID_BTN_PALETTE))
+        }
+
+        bar.push_child(
+            ui.row()
+                .px_py(if is_compact { 7.0 } else { 9.0 }, 5.0)
+                .gap(6.0)
+                .items(.Center)
+                .rounded(7.0)
+                .squircle(4.2)
+                .bg(petrol.with_alpha(0.12))
+                .border(1.0, petrol.with_alpha(0.35))
+                .child(ui.div().size(8.0, 8.0).rounded(3.0).bg(petrol))
+                .child(ui.text("Databas").font_size(if is_compact { 12.0 } else { 13.0 }).bold().text_color(th.text_primary).no_wrap())
+        )
+
+        if self.viewport_w >= 1220.0 {
+            bar.push_child(ctrl.badge(th, self.schema.db_label.clone(), .Neutral))
+        }
+        if !is_compact {
+            bar.push_child(ctrl.divider_v(th))
+            bar.push_child(ctrl.button_with_shortcut(th, "Run", "⌘⏎", .Primary, ID_BTN_RUN).key("run_btn"))
+            bar.push_child(ctrl.button_sized(th, "Explain", .Secondary, .Sm, ID_BTN_EXPLAIN).key("explain_btn"))
+        } else {
+            bar.push_child(ctrl.button_sized(th, "Run", .Primary, .Sm, ID_BTN_RUN).key("run_btn"))
+        }
+
+        if self.viewport_w >= 1280.0 {
+            bar.push_child(ctrl.divider_v(th))
+            bar.push_child(ctrl.button_sized(th, "LTV Join", .Ghost, .Sm, ID_PRESET_BASE + 0))
+            bar.push_child(ctrl.button_sized(th, "Warehouses", .Ghost, .Sm, ID_PRESET_BASE + 1))
+            bar.push_child(ctrl.button_sized(th, "Priority", .Ghost, .Sm, ID_PRESET_BASE + 2))
+            bar.push_child(ctrl.button_sized(th, "Audit", .Ghost, .Sm, ID_PRESET_BASE + 3))
+        }
+
+        bar.push_child(ui.spacer())
+
+        // Workspace layout mode
+        bar.push_child(ctrl.button_sized(th, "Split", if eff_mode == .Split { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_SPLIT).key("split_mode_btn"))
+        bar.push_child(ctrl.button_sized(th, "SQL", if eff_mode == .SqlOnly { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_SQL))
+        bar.push_child(ctrl.button_sized(th, "ER", if eff_mode == .ErOnly { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_ER).key("er_mode_btn"))
+
+        if is_desktop {
+            bar.push_child(ctrl.divider_v(th))
+            bar.push_child(ctrl.button_sized(th, "CSV", .Ghost, .Sm, ID_BTN_EXPORT_CSV))
+            bar.push_child(ctrl.button_sized(th, "JSON", .Ghost, .Sm, ID_BTN_EXPORT_JSON))
+        }
+
+        if self.viewport_w >= 560.0 {
+            bar.push_child(ctrl.button_sized(th, if self.theme_mode == .Dark { "Light" } else { "Dark" }, .Secondary, .Sm, ID_BTN_THEME))
+        }
+        if is_desktop {
+            bar.push_child(ctrl.button_with_shortcut(th, "Cmd", "⌘K", .Secondary, ID_BTN_PALETTE))
+        } else {
+            bar.push_child(ctrl.button_sized(th, "⌘K", .Secondary, .Sm, ID_BTN_PALETTE))
+        }
+        bar
     }
 
     fn view_schema_sidebar(&self, th: &theme.Theme) -> ui.Node {
@@ -991,8 +1111,11 @@ impl DatabasApp {
             }
         }
 
+        sb_w := self.eff_sidebar_w()
+        hdr_title := if sb_w < 195.0 { "SCHEMA" } else { "SCHEMA EXPLORER" }
+
         ui.col()
-            .w(SIDEBAR_W)
+            .w(sb_w)
             .h_pct(100.0)
             .bg(sb_th.bg_surface)
             .border(1.0, sb_th.border_subtle)
@@ -1005,7 +1128,7 @@ impl DatabasApp {
                     .items(.Center)
                     .bg(sb_th.bg_elevated)
                     .border(1.0, sb_th.border_subtle)
-                    .child(ui.text("SCHEMA EXPLORER").font_size(10.5).bold().mono().text_color(sb_th.text_secondary).no_wrap())
+                    .child(ui.text(hdr_title).font_size(10.5).bold().mono().text_color(sb_th.text_secondary).no_wrap())
                     .child(ui.spacer())
                     .child(ctrl.icon_button(&sb_th, "↻", false, ID_BTN_REFRESH))
             )
@@ -1110,21 +1233,23 @@ impl DatabasApp {
     }
 
     fn view_main_panes(&mut self, th: &theme.Theme) -> ui.Node {
-        main_w := if self.viewport_w - SIDEBAR_W > 200.0 { self.viewport_w - SIDEBAR_W } else { 200.0 }
+        sb_w := self.eff_sidebar_w()
+        eff_mode := self.effective_workspace_mode()
+        main_w := if self.viewport_w - sb_w > 200.0 { self.viewport_w - sb_w } else { 200.0 }
         main_h := if self.viewport_h - TOOLBAR_H - STATUS_H > 200.0 { self.viewport_h - TOOLBAR_H - STATUS_H } else { 200.0 }
-        top_h := match self.workspace_mode {
+        top_h := match eff_mode {
             .ErOnly => main_h - 140.0,
             _ => if TOP_PANE_H < main_h * 0.55 { TOP_PANE_H } else { main_h * 0.5 },
         }
 
         mut top_row := ui.row().w_pct(100.0).h(top_h).key("top_workspace")
 
-        if self.workspace_mode != .ErOnly {
-            sql_w := if self.workspace_mode == .Split { main_w * 0.52 } else { main_w }
+        if eff_mode != .ErOnly {
+            sql_w := if eff_mode == .Split { main_w * 0.52 } else { main_w }
             top_row.push_child(self.view_sql_editor_pane(th, sql_w, top_h))
         }
-        if self.workspace_mode != .SqlOnly {
-            er_w := if self.workspace_mode == .Split { main_w * 0.48 } else { main_w }
+        if eff_mode != .SqlOnly {
+            er_w := if eff_mode == .Split { main_w * 0.48 } else { main_w }
             top_row.push_child(self.view_er_diagram_pane(th, er_w, top_h))
         }
 
@@ -1167,7 +1292,9 @@ impl DatabasApp {
         }
         tab_bar.push_child(ctrl.icon_button(th, "+", false, ID_SQL_TAB_ADD))
         tab_bar.push_child(ui.spacer())
-        tab_bar.push_child(ctrl.badge(th, "SQLite", .Info))
+        if pane_w >= 380.0 {
+            tab_bar.push_child(ctrl.badge(th, "SQLite", .Info))
+        }
 
         ed_h := if pane_h - 34.0 > 60.0 { pane_h - 34.0 } else { 60.0 }
         editor_node := kdata.code_editor_view(
@@ -1419,11 +1546,25 @@ impl DatabasApp {
             ctrl.BadgeTone.Warning
         }
 
+        main_w := self.viewport_w - self.eff_sidebar_w()
+        tight_tabs := main_w < 700.0
+        explain_lbl := if tight_tabs {
+            "Plan (" + self.explain_steps.len.to_string() + ")"
+        } else {
+            "EXPLAIN PLAN (" + self.explain_steps.len.to_string() + ")"
+        }
+        ddl_lbl := if tight_tabs { "DDL" } else { "Table DDL" }
+        hist_lbl := if tight_tabs {
+            "Hist (" + self.history.len.to_string() + ")"
+        } else {
+            "History (" + self.history.len.to_string() + ")"
+        }
+
         mut tab_bar := ui.row()
             .w_pct(100.0)
             .h(36.0)
-            .px_py(10.0, 5.0)
-            .gap(6.0)
+            .px_py(if tight_tabs { 8.0 } else { 10.0 }, 5.0)
+            .gap(if tight_tabs { 4.0 } else { 6.0 })
             .items(.Center)
             .bg(th.bg_elevated)
             .border(1.0, th.border_subtle)
@@ -1436,21 +1577,21 @@ impl DatabasApp {
             ))
             .child(ctrl.button_sized(
                 th,
-                "EXPLAIN PLAN (" + self.explain_steps.len.to_string() + ")",
+                explain_lbl,
                 if self.bottom_tab == .Explain { .Primary } else { .Ghost },
                 .Sm,
                 ID_BOTTOM_EXPLAIN,
             ).key("explain_tab_btn"))
             .child(ctrl.button_sized(
                 th,
-                "Table DDL",
+                ddl_lbl,
                 if self.bottom_tab == .Ddl { .Primary } else { .Ghost },
                 .Sm,
                 ID_BOTTOM_DDL,
             ))
             .child(ctrl.button_sized(
                 th,
-                "History (" + self.history.len.to_string() + ")",
+                hist_lbl,
                 if self.bottom_tab == .History { .Primary } else { .Ghost },
                 .Sm,
                 ID_BOTTOM_HISTORY,
@@ -1460,19 +1601,23 @@ impl DatabasApp {
         if self.last_error.len > 0 {
             tab_bar.push_child(ctrl.badge(th, "ERROR: " + self.last_error.clone(), .Danger))
         } else {
-            if self.explain_steps.len > 0 && has_index {
-                // Iconic solid Petrol-Teal INDEX SEARCH pill (matching databas.jpg!)
-                tab_bar.push_child(
-                    ui.div()
-                        .px_py(9.0, 3.0)
-                        .rounded(999.0)
-                        .bg(color.Color::hex(0x147d82))
-                        .child(ui.text("INDEX SEARCH").font_size(10.0).bold().mono().text_color(color.Color::white()).no_wrap())
-                )
-            } else {
-                tab_bar.push_child(ctrl.badge(th, plan_badge_txt, plan_tone))
+            if main_w >= 480.0 {
+                if self.explain_steps.len > 0 && has_index {
+                    // Iconic solid Petrol-Teal INDEX SEARCH pill (matching databas.jpg!)
+                    tab_bar.push_child(
+                        ui.div()
+                            .px_py(9.0, 3.0)
+                            .rounded(999.0)
+                            .bg(color.Color::hex(0x147d82))
+                            .child(ui.text("INDEX SEARCH").font_size(10.0).bold().mono().text_color(color.Color::white()).no_wrap())
+                    )
+                } else {
+                    tab_bar.push_child(ctrl.badge(th, plan_badge_txt, plan_tone))
+                }
             }
-            tab_bar.push_child(ctrl.badge(th, format_ms(self.last_elapsed_ms), .Neutral))
+            if main_w >= 580.0 {
+                tab_bar.push_child(ctrl.badge(th, format_ms(self.last_elapsed_ms), .Neutral))
+            }
         }
 
         body := match self.bottom_tab {
@@ -1755,24 +1900,33 @@ impl DatabasApp {
 
     fn view_status_bar(&self, th: &theme.Theme) -> ui.Node {
         emerald := color.Color::hex(0x10b981)
+        bp := resp.Breakpoint::from_width(self.viewport_w)
         summary := self.schema.tables.len.to_string() + " tables · " +
             self.schema.indexes.len.to_string() + " indexes · " +
             self.schema.views.len.to_string() + " views · " +
             self.schema.total_rows.to_string() + " rows"
 
-        ui.row()
+        mut bar := ui.row()
             .w_pct(100.0)
             .h(STATUS_H)
-            .px_py(12.0, 4.0)
-            .gap(10.0)
+            .px_py(if self.viewport_w < 720.0 { 8.0 } else { 12.0 }, 4.0)
+            .gap(if self.viewport_w < 720.0 { 6.0 } else { 10.0 })
             .items(.Center)
             .bg(th.bg_surface)
             .border(1.0, th.border_subtle)
             .key("status_bar")
             .child(ui.div().size(7.0, 7.0).rounded(4.0).bg(emerald))
-            .child(ui.text("SQLite 3 Live").font_size(11.0).bold().text_color(emerald).no_wrap())
+            .child(ui.text(if self.viewport_w < 520.0 { "SQLite" } else { "SQLite 3 Live" }).font_size(11.0).bold().text_color(emerald).no_wrap())
             .child(ctrl.divider_v(th))
             .child(ui.text(self.status_notice.clone()).font_size(11.0).text_color(th.text_muted).ellipsis().flex_1())
-            .child(ui.text(summary).font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+
+        if self.viewport_w >= 860.0 {
+            bar.push_child(ui.text(summary).font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+        } else if self.viewport_w >= 640.0 {
+            compact_summary := self.schema.tables.len.to_string() + " tables · " + self.schema.total_rows.to_string() + " rows"
+            bar.push_child(ui.text(compact_summary).font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+        }
+        bar.push_child(ctrl.badge(th, bp.badge_label(self.viewport_w), .Neutral))
+        bar
     }
 }

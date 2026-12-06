@@ -7,10 +7,11 @@ Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely i
 - **GPU-First 120Hz ProMotion Renderer (v2)**: Single-pass instanced Metal SDF pipeline (rounded rectangles, Apple squircles, gradients, analytic drop/inner shadows, cubic Beziers, circles, zero-seam vertical-gradient `AreaSlice` trapezoids, single-instance analytic `Arc` rings/donuts, pixel-accurate anti-aliased `DashedLine`s, Cover/Contain SDF-masked `ImageQuad`s with bilinear sampling & border rings, subpixel CoreText glyph atlas, single-draw-call `CellGrid` terminals, and 2-pass compute Liquid Glass frosted backdrop blur with Fresnel refraction & chromatic dispersion).
 - **Pure-Dunder macOS ImageIO Hardware Media Pipeline (`src/metal/imageio.ddr`)**: Zero-shim native JPEG, compressed PNG, WebP, HEIC, GIF, and TIFF decoding directly into path-cached Metal textures (`HeadlessApp.load_image_file` / `WindowedApp.load_image_file`), paired with aspect-preserving `ui.image_cover` / `ui.image_contain` and `.image_border(...)`, showcased with bundled photography & artwork in `docs/assets/`.
 - **Pro Input Fields (`src/kit/inputs.ddr`) & Pro Data Visualization (`src/extra/charts.ddr`, `src/kit/data.ddr`)**: Recessed `InnerShadow` + 2px outer Focus Halo `text_input_pro` (8 crisp vector icons, validation states, password masking, horizontal scroll clipping, word/line navigation), `search_bar_pro` (`Aa` toggle, match badges, keycaps), multiline `text_area`, and tabular `number_input` steppers — alongside `NiceScale` + Catmull-Rom `LineAreaChart` (silky `AreaSlice` fills + floating Crosshair Tooltips), grouped `BarChartPro`, GPU `Arc` `DonutChart`, and `HistogramPro` (dashed `p50`/`p95`/`p99` percentile pills).
-- **Zero-AppKit Headless Mode**: Offscreen `MTLTexture` rendering, `HeadlessApp` automation driver, layout invariant checks, pixel queries, and 2× Retina PNG snapshots run cleanly in CI/SSH with zero WindowServer dependency.
-- **Blazing Dunder 2.0 Compile Speed**: Full 98-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~71 ms**; all 24 examples (`22 flagship apps + gui_test + perf_bench`) average **~47 ms** (`30–66 ms`) across **200 `.ddr` files (112,324 LOC)** and **222/222 passing headless tests**.
+- **Modern Responsive Layout System (`src/layout/responsive.ddr`, `src/kit/responsive.ddr`) & Synchronous 120Hz Live macOS Window Resize**: Effortless Scandinavian/Linear responsiveness built in — `Breakpoint` (`Xs..Xl`), clamped `fluid()`, `auto_fit_cols()`, `adaptive_pad()`, `adaptive_gap()`, `auto_grid()`, `adaptive_stack()`, `wrap_bar()`, `section_card()`, and 3-tier `AdaptiveShell` (Wide desktop + optional right panel, Medium compact sidebar, and Compact `< 620px` frosted Liquid Glass slide-over drawer overlay). Paired with `CAMetalLayer.contentsGravity = topLeft` + atomic `CATransaction` drawable sizing + `WindowedApp.pump_events_responsive` / `run_responsive` for zero-rubber-band 120Hz live corner-drag reflow across `gui_test` and all 22 flagship apps!
+- **Zero-AppKit Headless Mode**: Offscreen `MTLTexture` rendering, `HeadlessApp` automation driver (with dynamic `resize(w, h)` multi-breakpoint testing), layout invariant checks, pixel queries, and 2× Retina PNG snapshots run cleanly in CI/SSH with zero WindowServer dependency.
+- **Blazing Dunder 2.0 Compile Speed**: Full 100-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~73 ms**; all 24 examples (`22 flagship apps + gui_test + perf_bench`) average **~49 ms** (`31–70 ms`) across **203 `.ddr` files (117,891 LOC)** and **240/240 passing headless tests**.
 - **22 Bespoke Concept-Art Themes (`docs/concept-art/`)**: Every flagship app ships with a distinct, curated visual design system paired with its reference concept art in `docs/concept-art/<app>.jpg` — spanning Light Architectural Studio, Scandinavian Daylight Ivory, Warm Cream Atelier, Prussian Blueprint, Teenage Engineering Anodized Aluminum & Graphite, Apple Liquid Glass Arctic Frost, Volcanic Obsidian, Deep Forest Slate, Espresso Atelier, and Institutional Obsidian.
-- **100% `unsafe`-Free Application Code**: Declarative GPUI/Tailwind-like `Node` DSL and split `WindowedApp.pump_events` / `render_tree` loop let flagship apps run native 120Hz Metal windows without a single `unsafe` block.
+- **100% `unsafe`-Free Application Code**: Declarative GPUI/Tailwind-like `Node` DSL and split `WindowedApp.pump_events_responsive` / `render_tree` loop let flagship apps run native 120Hz Metal windows with live resize reflow without a single `unsafe` block.
 
 ---
 
@@ -24,12 +25,12 @@ Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely i
 | **Scene & Canvas** | `src/scene/` | 16B-aligned `SdfInstance` (`AreaSlice`, `Arc`, `DashedLine`, `ImageQuad`), `GpuScene` clip stack, frustum culling, z-layer sorting, `Canvas` vector helper |
 | **Objective-C Bridge** | `src/objc.ddr` | Pure-Dunder `objc_msgSend` typed dispatch, runtime class registration, autorelease pools |
 | **Metal, ImageIO & CoreText** | `src/metal/` | `MetalRenderer`, pure-Dunder macOS `ImageIO` hardware decoder (`imageio.ddr`), embedded MSL SDF + 2-pass compute `backdrop_blur` shaders, `CustomShaderPipeline`, path-cached `ImageCache`, subpixel CoreText `FontSystem` + `TextMeasurer` |
-| **Layout & Text** | `src/layout/` | Arena `LayoutTree` (Flexbox + CSS Grid + scroll clamping), anchored `Overlay` placement solver, UTF-8 `TextSetter` (`TextRun` rich text) |
-| **macOS Platform** | `src/macos/` | Lazy-loaded `MacApp`, `MacWindow`, `CVDisplayLink` 120Hz pacing, `WakeHandle`, `NSPasteboard`, system dark mode (zero AppKit in headless) |
-| **Runtime** | `src/runtime/` | Declarative `Node` DSL (`ui.image_cover`/`contain`, `CanvasOp::AreaSlice`/`Arc`/`DashedLine`), retained `SurfaceTree`, hitbox/drag/focus/scroll routing, chorded `Keymap`, `FramePipeline`, `HeadlessApp`, `WindowedApp` |
+| **Layout & Text** | `src/layout/` | Arena `LayoutTree` (Flexbox + CSS Grid + scroll clamping), responsive `Breakpoint`/`fluid`/`auto_fit_cols`/`adaptive_pad` (`responsive.ddr`), anchored `Overlay` placement solver, UTF-8 `TextSetter` (`TextRun` rich text) |
+| **macOS Platform** | `src/macos/` | Lazy-loaded `MacApp`, `MacWindow` (zero-stretch `CAMetalLayer.contentsGravity = topLeft` + synchronous `set_live_resize_callback`), `CVDisplayLink` 120Hz pacing, `WakeHandle`, `NSPasteboard`, system dark mode (zero AppKit in headless) |
+| **Runtime** | `src/runtime/` | Declarative `Node` DSL (`ui.image_cover`/`contain`, `CanvasOp::AreaSlice`/`Arc`/`DashedLine`), retained `SurfaceTree`, hitbox/drag/focus/scroll routing, chorded `Keymap`, `FramePipeline`, `HeadlessApp` (`resize`), `WindowedApp` (`pump_events_responsive` / `run_responsive`) |
 | **Edit Engine** | `src/edit/` | Piece-Table UTF-8 `TextBuffer`, multi-cursor `CursorSet`, incremental `SyntaxHighlighter` (Dunder/Rust/MSL/SQL/JSON/MD/Diff), DP `fuzzy_score`, `CodeEditorState` |
 | **Docking** | `src/dock/` | Arbitrary nested H/V split panes, tabbed groups, draggable sashes (`DockTree`) |
-| **Widget Kit** | `src/kit/` | Buttons, badges, toggles, sliders, DAW rotary knobs, pro v2 `text_input_pro` / `search_bar_pro` / `text_area` / `number_input`, color picker, v2 chart widgets (`line_area_chart_node`, `bar_chart_pro_node`, `donut_chart_node`, `histogram_pro_node`), `TreeView`, `VirtualTable`, `code_editor_view`, modals, toasts, Spotlight `CommandPalette` |
+| **Widget Kit** | `src/kit/` | Responsive `AdaptiveShell` (frosted Liquid Glass compact drawer), `auto_grid`, `adaptive_stack`, `wrap_bar`, `section_card`, buttons, badges, toggles, sliders, DAW rotary knobs, pro v2 `text_input_pro` / `search_bar_pro` / `text_area` / `number_input`, color picker, v2 chart widgets (`line_area_chart_node`, `bar_chart_pro_node`, `donut_chart_node`, `histogram_pro_node`), `TreeView`, `VirtualTable`, `code_editor_view`, modals, toasts, Spotlight `CommandPalette` |
 | **Pro Engines** | `src/pro/` | `VirtualGrid2D` (100M+ rows), infinite `WorldCanvas` + `SpatialIndex`, macOS `PtySession` + VT100 `TerminalState`, `run_git`/`AsyncProcess` + Mach `TelemetrySampler` |
 | **Extra Domain** | `src/extra/` | `NiceScale` + Catmull-Rom `LineAreaChart`/`BarChartPro`/`DonutChart`/`HistogramPro`, 50k `CandlestickSeries` (Bollinger `AreaSlice` + `NiceScale` price grids), 50k `FlamegraphLayout`, `SquarifiedTreemap`, DAG `FormulaSheet`, `MarkdownDoc`, lazy `libsqlite3` `SqliteDb` |
 | **Audio DSP** | `src/audio/` | 32-voice polyphonic synth (`AudioEngine`, ADSR, RBJ biquad, mixer/VU meters, Radix-2 FFT, WAV export) + lazy lock-free atomic SPSC CoreAudio `AudioOutput` |
@@ -121,10 +122,14 @@ fn main() {
 Want a clean, uncluttered GUI & layout playground or live hardware benchmarks? Launch directly from the repo root:
 
 ```bash
-# Clean 3-tab GUI Lab (Layouts, Controls, 120Hz 100k-Instance GPU Stress)
+# Clean 4-tab Responsive GUI Lab (Responsive, Layouts, Controls, 120Hz 100k-Instance GPU Stress)
 dunder run --example gui_test
 
-# Export 2880x1800 2x Retina snapshots of any GUI Lab tab
+# Preview or export 2x Retina snapshots at any viewport size (--size WxH)
+dunder run --example gui_test -- --size 1440x900 --headless-snapshot /tmp/gui_xl.png
+dunder run --example gui_test -- --size 860x780  --headless-snapshot /tmp/gui_md.png
+dunder run --example gui_test -- --size 460x820  --headless-snapshot /tmp/gui_xs.png
+dunder run --example gui_test -- --size 460x820  --drawer --headless-snapshot /tmp/gui_xs_drawer.png
 dunder run --example gui_test -- --headless-snapshot /tmp/gui_layouts.png --tab layouts
 dunder run --example gui_test -- --headless-snapshot /tmp/gui_controls.png --tab controls
 dunder run --example gui_test -- --headless-snapshot /tmp/gui_stress.png --tab stress --count 50000
@@ -156,7 +161,7 @@ dunder run --example perf_bench
 
 ## Running & Verifying Everything
 
-Run the complete pure-Dunder verification harness across root framework + all 24 examples (`22 flagship apps + gui_test + perf_bench`; verified: **0 shims**, **200 `.ddr` files / 112,324 LOC**, **16/16 root suites + 24/24 examples = 222/222 tests passing**):
+Run the complete pure-Dunder verification harness across root framework + all 24 examples (`22 flagship apps + gui_test + perf_bench`; verified: **0 shims**, **203 `.ddr` files / 117,891 LOC**, **16/16 root suites + 24/24 examples = 240/240 tests passing**):
 
 ```bash
 # Verify zero C/ObjC/Rust shims + type-check + run all root & flagship test suites
@@ -169,11 +174,12 @@ Run the complete pure-Dunder verification harness across root framework + all 24
 ./scripts/verify_all.sh --only smed,hex,smedja
 ```
 
-Launch any flagship app interactively (120Hz native macOS Metal window) or export an offscreen 2880×1800 2× Retina PNG from the repo root:
+Launch any flagship app interactively (120Hz native macOS Metal window with synchronous live-resize reflow) or export an offscreen 2× Retina PNG at default (`1440×900`) or Split-View (`--size 860x780`) resolution from the repo root:
 
 ```bash
 dunder run --example <name>
 dunder run --example <name> -- --headless-snapshot /tmp/<name>.png
+dunder run --example smedja -- --size 860x780 --headless-snapshot /tmp/smedja_split.png
 ```
 
 ---
