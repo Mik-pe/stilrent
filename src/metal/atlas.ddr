@@ -20,9 +20,20 @@ pub struct AtlasGlyph {
 }
 
 struct AtlasEntry {
-    key: u64,
+    key: u64, // 0 = empty slot in open-addressing hash table
     glyph: AtlasGlyph,
 }
+
+pub struct AsciiGlyphPage {
+    family_id: u32,
+    size_q: i32,
+    scale_q: i32,
+    present: [bool; 128],
+    glyphs: [AtlasGlyph; 128],
+}
+
+const ATLAS_HASH_CAP: i32 = 4096 // power of 2
+const ATLAS_HASH_MASK: i32 = 4095
 
 pub struct GlyphAtlas {
     device: objc.Id,
@@ -33,6 +44,12 @@ pub struct GlyphAtlas {
     cursor_y: i32,
     shelf_h: i32,
     entries: []AtlasEntry,
+    entry_count: i32,
+    ascii_pages: []AsciiGlyphPage,
+    last_page_idx: i32,
+    last_family_id: u32,
+    last_size_q: i32,
+    last_scale_q: i32,
     generation: u32,
 }
 
@@ -42,7 +59,7 @@ fn glyph_key(family_id: u32, size_q: i32, scale_q: i32, codepoint: u32) -> u64 {
     h = h.bit_xor(u64(u32(size_q))).wrapping_mul(1099511628211)
     h = h.bit_xor(u64(u32(scale_q))).wrapping_mul(1099511628211)
     h = h.bit_xor(u64(codepoint)).wrapping_mul(1099511628211)
-    h
+    if h == 0 { u64(1) } else { h }
 }
 
 fn empty_glyph(advance_pt: f32) -> AtlasGlyph {
@@ -96,6 +113,12 @@ impl GlyphAtlas {
                 cursor_y: 1,
                 shelf_h: 0,
                 entries: [],
+                entry_count: 0,
+                ascii_pages: [],
+                last_page_idx: -1,
+                last_family_id: 0,
+                last_size_q: -1,
+                last_scale_q: -1,
                 generation: 1,
             })
         }
@@ -109,6 +132,11 @@ impl GlyphAtlas {
         self.texture = ffi.null_mut<ffi.c_void>()
         self.device = ffi.null_mut<ffi.c_void>()
         self.entries.clear()
+        self.entry_count = 0
+        self.ascii_pages.clear()
+        self.last_page_idx = -1
+        self.last_size_q = -1
+        self.last_scale_q = -1
     }
 
     pub fn clear(&mut self) {
@@ -116,6 +144,11 @@ impl GlyphAtlas {
         self.cursor_y = 1
         self.shelf_h = 0
         self.entries.clear()
+        self.entry_count = 0
+        self.ascii_pages.clear()
+        self.last_page_idx = -1
+        self.last_size_q = -1
+        self.last_scale_q = -1
         self.generation += 1
         if !self.texture.is_null() {
             unsafe {
@@ -134,30 +167,63 @@ impl GlyphAtlas {
         }
     }
 
-    pub fn get_or_rasterize(
+    pub fn ensure_ascii_page(&mut self, family_id: u32, size_pt: f32, scale: f32) -> i32 {
+        s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
+        size_q := i32((size_pt * 4.0).round_ties_even())
+        scale_q := i32((s * 4.0).round_ties_even())
+        self.ensure_ascii_page_q(family_id, size_q, scale_q)
+    }
+
+    fn ensure_ascii_page_q(&mut self, family_id: u32, size_q: i32, scale_q: i32) -> i32 {
+        if self.last_page_idx >= 0 && self.last_family_id == family_id && self.last_size_q == size_q && self.last_scale_q == scale_q {
+            return self.last_page_idx
+        }
+        for i in 0..self.ascii_pages.len {
+            if self.ascii_pages[i].family_id == family_id && self.ascii_pages[i].size_q == size_q && self.ascii_pages[i].scale_q == scale_q {
+                self.last_page_idx = i
+                self.last_family_id = family_id
+                self.last_size_q = size_q
+                self.last_scale_q = scale_q
+                return i
+            }
+        }
+        idx := self.ascii_pages.len
+        glyphs := unsafe { ffi.zeroed<[AtlasGlyph; 128]>() }
+        self.ascii_pages.push(AsciiGlyphPage {
+            family_id: family_id,
+            size_q: size_q,
+            scale_q: scale_q,
+            present: [false; 128],
+            glyphs: glyphs,
+        })
+        self.last_page_idx = idx
+        self.last_family_id = family_id
+        self.last_size_q = size_q
+        self.last_scale_q = scale_q
+        idx
+    }
+
+    fn ensure_hash_table(&mut self) {
+        if self.entries.len == ATLAS_HASH_CAP { return }
+        self.entries.clear()
+        empty := AtlasEntry { key: 0, glyph: empty_glyph(0.0) }
+        for _ in 0..ATLAS_HASH_CAP {
+            self.entries.push(empty)
+        }
+        self.entry_count = 0
+    }
+
+    fn rasterize_and_pack(
         &mut self,
         fonts: &mut ct.FontSystem,
         family_id: u32,
         size_pt: f32,
-        scale: f32,
+        s: f32,
         codepoint: u32,
     ) -> AtlasGlyph {
-        s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
-        size_q := i32((size_pt * 4.0).round_ties_even())
-        scale_q := i32((s * 4.0).round_ties_even())
-        key := glyph_key(family_id, size_q, scale_q, codepoint)
-
-        for i in 0..self.entries.len {
-            if self.entries[i].key == key {
-                return self.entries[i].glyph
-            }
-        }
-
         raster := fonts.rasterize_glyph(family_id, size_pt, s, codepoint)
         if raster.width_px <= 0 || raster.height_px <= 0 || raster.pixels.len < raster.width_px * raster.height_px {
-            g := empty_glyph(raster.advance_pt)
-            self.entries.push(AtlasEntry { key: key, glyph: g })
-            return g
+            return empty_glyph(raster.advance_pt)
         }
 
         w := raster.width_px
@@ -196,7 +262,7 @@ impl GlyphAtlas {
 
         inv_w := 1.0 / f32(self.width)
         inv_h := 1.0 / f32(self.height)
-        g := AtlasGlyph {
+        AtlasGlyph {
             u0: f32(px) * inv_w,
             v0: f32(py) * inv_h,
             u1: f32(px + w) * inv_w,
@@ -208,7 +274,70 @@ impl GlyphAtlas {
             advance_pt: raster.advance_pt,
             valid: true,
         }
-        self.entries.push(AtlasEntry { key: key, glyph: g })
+    }
+
+    pub fn get_or_rasterize(
+        &mut self,
+        fonts: &mut ct.FontSystem,
+        family_id: u32,
+        size_pt: f32,
+        scale: f32,
+        codepoint: u32,
+    ) -> AtlasGlyph {
+        s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
+        size_q := i32((size_pt * 4.0).round_ties_even())
+        scale_q := i32((s * 4.0).round_ties_even())
+
+        // O(1) direct array indexing fast path for all 128 ASCII characters!
+        if codepoint < 128 {
+            c := i32(codepoint)
+            page_idx := self.ensure_ascii_page_q(family_id, size_q, scale_q)
+            if self.ascii_pages[page_idx].present[c] {
+                return self.ascii_pages[page_idx].glyphs[c]
+            }
+            gen_before := self.generation
+            g := self.rasterize_and_pack(fonts, family_id, size_pt, s, codepoint)
+            dst_page := if self.generation == gen_before {
+                page_idx
+            } else {
+                self.ensure_ascii_page_q(family_id, size_q, scale_q)
+            }
+            self.ascii_pages[dst_page].glyphs[c] = g
+            self.ascii_pages[dst_page].present[c] = true
+            return g
+        }
+
+        // O(1) open-addressing hash lookup for non-ASCII Unicode glyphs
+        key := glyph_key(family_id, size_q, scale_q, codepoint)
+        if self.entries.len == ATLAS_HASH_CAP {
+            mut slot := i32(key.bit_and(u64(ATLAS_HASH_MASK)))
+            for _ in 0..32 {
+                e := self.entries[slot]
+                if e.key == key {
+                    return e.glyph
+                }
+                if e.key == 0 {
+                    break
+                }
+                slot = (slot + 1).bit_and(ATLAS_HASH_MASK)
+            }
+        }
+
+        g := self.rasterize_and_pack(fonts, family_id, size_pt, s, codepoint)
+        self.ensure_hash_table()
+        if self.entry_count < 3072 {
+            mut slot := i32(key.bit_and(u64(ATLAS_HASH_MASK)))
+            for _ in 0..32 {
+                if self.entries[slot].key == 0 || self.entries[slot].key == key {
+                    if self.entries[slot].key == 0 {
+                        self.entry_count += 1
+                    }
+                    self.entries[slot] = AtlasEntry { key: key, glyph: g }
+                    break
+                }
+                slot = (slot + 1).bit_and(ATLAS_HASH_MASK)
+            }
+        }
         g
     }
 }

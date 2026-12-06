@@ -1,0 +1,767 @@
+// Stilrent Real-Hardware Performance Benchmark Kernels (100% Pure Dunder, zero unsafe).
+// Measures Flexbox/CSS Grid layout, CoreText ASCII fast-path, GpuScene z-layer sorting,
+// real Apple Silicon Metal SDF + Liquid Glass throughput, and full HeadlessApp GUI frames.
+
+capability filesystem
+
+import stilrent.core.clock as clock
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.id as id
+import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as inputs
+import stilrent.layout.arena as arena
+import stilrent.metal.coretext as ct
+import stilrent.metal.renderer as mren
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+
+// --- Benchmark Result Records ---
+
+pub struct LayoutBenchResults {
+    cold_1k_us: f64,
+    cold_1k_nodes: i32,
+    cold_10k_us: f64,
+    cold_10k_nodes: i32,
+    warm_10k_hit_us: f64,
+    warm_10k_cache_hits: u64,
+    grid_flex_reflow_us: f64,
+    grid_flex_nodes: i32,
+}
+
+pub struct TextBenchResults {
+    measure_100k_us: f64,
+    measure_100k_mchars_s: f64,
+    emit_20k_us: f64,
+    emit_20k_mglyphs_s: f64,
+    emitted_glyph_count: i32,
+}
+
+pub struct SortBenchResults {
+    sort_50k_ms: f64,
+    sort_50k_minst_s: f64,
+    sorted_ok: bool,
+}
+
+pub struct MetalGpuBenchResults {
+    sdf_1k_ms: f64,
+    sdf_1k_encode_us: f64,
+    sdf_1k_gpu_us: f64,
+    sdf_10k_ms: f64,
+    sdf_10k_encode_us: f64,
+    sdf_10k_gpu_us: f64,
+    sdf_50k_ms: f64,
+    sdf_50k_encode_us: f64,
+    sdf_50k_gpu_us: f64,
+    sdf_100k_ms: f64,
+    sdf_100k_encode_us: f64,
+    sdf_100k_gpu_us: f64,
+    glass_1080p_ms: f64,
+    glass_1080p_encode_us: f64,
+    glass_1080p_gpu_us: f64,
+    sdf_1k_fps: f64,
+    sdf_10k_fps: f64,
+    sdf_50k_fps: f64,
+    sdf_100k_fps: f64,
+    glass_1080p_fps: f64,
+}
+
+pub struct PipelineBenchResults {
+    simple_nodes: i32,
+    simple_instances: i32,
+    simple_layout_us: f64,
+    simple_prepaint_us: f64,
+    simple_paint_us: f64,
+    simple_cpu_ms: f64,
+    simple_gpu_ms: f64,
+    simple_total_ms: f64,
+    simple_fps: f64,
+    dense_nodes: i32,
+    dense_instances: i32,
+    dense_layout_us: f64,
+    dense_prepaint_us: f64,
+    dense_paint_us: f64,
+    dense_cpu_ms: f64,
+    dense_gpu_ms: f64,
+    dense_total_ms: f64,
+    dense_fps: f64,
+}
+
+pub struct FullBenchSuite {
+    layout: LayoutBenchResults,
+    text: TextBenchResults,
+    sort: SortBenchResults,
+    metal: MetalGpuBenchResults,
+    pipeline: PipelineBenchResults,
+}
+
+// --- Median & Math Helpers ---
+
+fn median_f64(samples: &mut []f64) -> f64 {
+    n := samples.len
+    if n == 0 { return 0.0 }
+    for i in 1..n {
+        v := samples[i]
+        mut j := i - 1
+        while j >= 0 && samples[j] > v {
+            samples[j + 1] = samples[j]
+            j -= 1
+        }
+        samples[j + 1] = v
+    }
+    samples[n / 2]
+}
+
+fn fps_from_ms(ms: f64) -> f64 {
+    if ms <= 0.0001 { return 999999.0 }
+    1000.0 / ms
+}
+
+// --- 1. Flexbox & CSS Grid Layout Benchmarks ---
+
+fn build_flex_grid_tree(rows: i32, cols: i32) -> (arena.LayoutTree, id.NodeId) {
+    mut tree := arena.LayoutTree::new()
+    mut root_s := st.Style::default().flex_col().w(1440.0).h(900.0)
+    root_s.padding = geom.Edges::all(8.0)
+    root_s.row_gap = 4.0
+    root := tree.add_node(root_s)
+
+    mut row_s := st.Style::default().flex_row()
+    row_s.width = .Pct(100.0)
+    row_s.height = .Px(28.0)
+    row_s.col_gap = 4.0
+    row_s.align_items = .Center
+
+    mut cell_s := st.Style::default()
+    cell_s.flex_grow = 1.0
+    cell_s.height = .Px(24.0)
+    cell_s.padding = geom.Edges::xy(4.0, 2.0)
+
+    for _r in 0..rows {
+        row := tree.add_node(row_s)
+        tree.append_child(root, row)
+        for _c in 0..cols {
+            cell := tree.add_leaf(cell_s, geom.Size::new(32.0, 16.0))
+            tree.append_child(row, cell)
+        }
+    }
+    (move tree, root)
+}
+
+fn build_deep_grid_flex_dashboard() -> (arena.LayoutTree, id.NodeId) {
+    mut tree := arena.LayoutTree::new()
+    mut root_s := st.Style::default().flex_col()
+    root_s.width = .Pct(100.0)
+    root_s.height = .Pct(100.0)
+    root_s.padding = geom.Edges::all(10.0)
+    root_s.row_gap = 8.0
+    root := tree.add_node(root_s)
+
+    // Top Header Bar
+    mut hdr_s := st.Style::default().flex_row()
+    hdr_s.width = .Pct(100.0)
+    hdr_s.height = .Px(44.0)
+    hdr_s.col_gap = 8.0
+    hdr_s.align_items = .Center
+    hdr := tree.add_node(hdr_s)
+    tree.append_child(root, hdr)
+    mut btn_s := st.Style::default()
+    btn_s.height = .Px(28.0)
+    btn_s.padding = geom.Edges::xy(10.0, 4.0)
+    for _ in 0..10 {
+        b := tree.add_leaf(btn_s, geom.Size::new(64.0, 16.0))
+        tree.append_child(hdr, b)
+    }
+
+    // Main Split: Sidebar + 4-Column CSS Grid Dashboard
+    mut body_s := st.Style::default().flex_row()
+    body_s.width = .Pct(100.0)
+    body_s.flex_grow = 1.0
+    body_s.col_gap = 10.0
+    body := tree.add_node(body_s)
+    tree.append_child(root, body)
+
+    mut rail_s := st.Style::default().flex_col()
+    rail_s.width = .Px(220.0)
+    rail_s.row_gap = 4.0
+    rail := tree.add_node(rail_s)
+    tree.append_child(body, rail)
+    mut nav_s := st.Style::default().flex_row()
+    nav_s.width = .Pct(100.0)
+    nav_s.height = .Px(26.0)
+    nav_s.col_gap = 6.0
+    mut dot_s := st.Style::default().w(10.0).h(10.0)
+    mut lbl_s := st.Style::default()
+    lbl_s.flex_grow = 1.0
+    for _ in 0..24 {
+        nr := tree.add_node(nav_s)
+        tree.append_child(rail, nr)
+        d := tree.add_leaf(dot_s, geom.Size::new(10.0, 10.0))
+        tree.append_child(nr, d)
+        l := tree.add_leaf(lbl_s, geom.Size::new(90.0, 14.0))
+        tree.append_child(nr, l)
+    }
+
+    // CSS Grid Container with 4 tracks (1fr, 1fr, 1fr, 240px) & spanned cards
+    mut grid_s := st.Style::default().grid()
+    grid_s.flex_grow = 1.0
+    grid_s.grid_col_count = 4
+    grid_s.grid_cols[0] = .Fr(1.0)
+    grid_s.grid_cols[1] = .Fr(1.0)
+    grid_s.grid_cols[2] = .Fr(1.0)
+    grid_s.grid_cols[3] = .Px(240.0)
+    grid_s.row_gap = 8.0
+    grid_s.col_gap = 8.0
+    grid_node := tree.add_node(grid_s)
+    tree.append_child(body, grid_node)
+
+    mut card_s := st.Style::default().flex_col()
+    card_s.padding = geom.Edges::all(8.0)
+    card_s.row_gap = 4.0
+    mut mini_row_s := st.Style::default().flex_row()
+    mini_row_s.width = .Pct(100.0)
+    mini_row_s.justify_content = .SpaceBetween
+    mut leaf_s := st.Style::default()
+    leaf_s.height = .Px(16.0)
+
+    for ci in 0..32 {
+        mut cs := card_s
+        if ci % 5 == 0 { cs.grid_col_span = 2 }
+        card := tree.add_node(cs)
+        tree.append_child(grid_node, card)
+        for _ in 0..4 {
+            mr := tree.add_node(mini_row_s)
+            tree.append_child(card, mr)
+            l1 := tree.add_leaf(leaf_s, geom.Size::new(60.0, 14.0))
+            tree.append_child(mr, l1)
+            l2 := tree.add_leaf(leaf_s, geom.Size::new(40.0, 14.0))
+            tree.append_child(mr, l2)
+        }
+    }
+
+    (move tree, root)
+}
+
+pub fn bench_layout() -> LayoutBenchResults {
+    // 1a. Cold layout of 1,000+ nodes (20 rows x 50 cols = 1,021 nodes)
+    mut s1k: []f64 = []
+    mut n1k: i32 = 0
+    for _ in 0..7 {
+        (mut t, root) := build_flex_grid_tree(20, 50)
+        n1k = t.node_count()
+        t0 := clock.monotonic_ns()
+        t.compute_layout(root, geom.Size::new(1440.0, 900.0), 2.0)
+        t1 := clock.monotonic_ns()
+        s1k.push(f64(t1 - t0) / 1000.0)
+    }
+    cold_1k_us := median_f64(&mut s1k)
+
+    // 1b. Cold layout of 10,000+ nodes (100 rows x 100 cols = 10,101 nodes)
+    mut s10k: []f64 = []
+    mut n10k: i32 = 0
+    for _ in 0..5 {
+        (mut t, root) := build_flex_grid_tree(100, 100)
+        n10k = t.node_count()
+        t0 := clock.monotonic_ns()
+        t.compute_layout(root, geom.Size::new(1440.0, 900.0), 2.0)
+        t1 := clock.monotonic_ns()
+        s10k.push(f64(t1 - t0) / 1000.0)
+    }
+    cold_10k_us := median_f64(&mut s10k)
+
+    // 1c. Warm incremental cache hit on 10,000-node tree
+    (mut wt, wroot) := build_flex_grid_tree(100, 100)
+    wt.compute_layout(wroot, geom.Size::new(1440.0, 900.0), 2.0)
+    hits_before := wt.cache_hits
+    warm_iters: i32 = 2000
+    wt0 := clock.monotonic_ns()
+    for _ in 0..warm_iters {
+        wt.compute_layout(wroot, geom.Size::new(1440.0, 900.0), 2.0)
+    }
+    wt1 := clock.monotonic_ns()
+    warm_10k_hit_us := (f64(wt1 - wt0) / 1000.0) / f64(warm_iters)
+    warm_hits := wt.cache_hits - hits_before
+
+    // 1d. Deep nested Flexbox + CSS Grid full reflow (~500 nodes alternating viewport size)
+    (mut dt, droot) := build_deep_grid_flex_dashboard()
+    dn := dt.node_count()
+    dt.compute_layout(droot, geom.Size::new(1440.0, 900.0), 2.0)
+    mut sref: []f64 = []
+    for iter in 0..15 {
+        w := if iter % 2 == 0 { f32(1280.0) } else { f32(1440.0) }
+        h := if iter % 2 == 0 { f32(800.0) } else { f32(900.0) }
+        t0 := clock.monotonic_ns()
+        dt.compute_layout(droot, geom.Size::new(w, h), 2.0)
+        t1 := clock.monotonic_ns()
+        sref.push(f64(t1 - t0) / 1000.0)
+    }
+    reflow_us := median_f64(&mut sref)
+
+    LayoutBenchResults {
+        cold_1k_us: cold_1k_us,
+        cold_1k_nodes: n1k,
+        cold_10k_us: cold_10k_us,
+        cold_10k_nodes: n10k,
+        warm_10k_hit_us: warm_10k_hit_us,
+        warm_10k_cache_hits: warm_hits,
+        grid_flex_reflow_us: reflow_us,
+        grid_flex_nodes: dn,
+    }
+}
+
+// --- 2. CoreText Typography & ASCII Fast-Path Benchmarks ---
+
+pub fn bench_text(r: &mut mren.MetalRenderer) -> TextBenchResults {
+    // 100-byte printable ASCII benchmark line
+    line100 := "Stilrent Metal 120Hz GUI: Layout=0.28ms, GPU=0.41ms, 64 VUs @ 1200 RPS (p50=24.1ms p99=74.2ms) [OK!]"
+    assert(line100.len == 100)
+
+    // Warm up font face & ASCII glyph caches once
+    _ := r.measure_text(ct.FONT_UI_REGULAR, 13.0, &line100)
+    mut warm_sc := sc.GpuScene::new(1440.0, 900.0, 2.0)
+    _ := r.push_text(&mut warm_sc, &line100, 10.0, 10.0, ct.FONT_UI_REGULAR, 13.0, color.Color::white(), 1.0)
+
+    // 2a. Measure 100,000 ASCII characters (1,000 x 100 chars)
+    mut sm: []f64 = []
+    mut sink_w: f32 = 0.0
+    for _ in 0..7 {
+        t0 := clock.monotonic_ns()
+        for _ in 0..1000 {
+            sink_w += r.measure_text(ct.FONT_UI_REGULAR, 13.0, &line100)
+        }
+        t1 := clock.monotonic_ns()
+        sm.push(f64(t1 - t0) / 1000.0)
+    }
+    _ := sink_w
+    meas_us := median_f64(&mut sm)
+    meas_mchars := if meas_us > 0.001 { 100_000.0 / meas_us } else { 0.0 } // chars/us == M chars/sec
+
+    // 2b. Emit 20,000 glyphs via MetalRenderer.push_text (200 lines x 100 chars)
+    mut emit_sc := sc.GpuScene::new(1440.0, 900.0, 2.0)
+    mut se: []f64 = []
+    mut last_cnt: i32 = 0
+    for _ in 0..7 {
+        emit_sc.clear(1440.0, 900.0, 2.0, 0.0)
+        t0 := clock.monotonic_ns()
+        for li in 0..200 {
+            y := f32((li % 40) * 20) + 10.0
+            _ := r.push_text(&mut emit_sc, &line100, 10.0, y, ct.FONT_UI_REGULAR, 13.0, color.Color::white(), 1.0)
+        }
+        t1 := clock.monotonic_ns()
+        last_cnt = emit_sc.instance_count()
+        se.push(f64(t1 - t0) / 1000.0)
+    }
+    emit_us := median_f64(&mut se)
+    emit_mglyphs := if emit_us > 0.001 { 20_000.0 / emit_us } else { 0.0 }
+
+    TextBenchResults {
+        measure_100k_us: meas_us,
+        measure_100k_mchars_s: meas_mchars,
+        emit_20k_us: emit_us,
+        emit_20k_mglyphs_s: emit_mglyphs,
+        emitted_glyph_count: last_cnt,
+    }
+}
+
+// --- 3. GpuScene Z-Layer Sort Benchmark (50,000 Heavily Interleaved Instances) ---
+
+pub fn bench_scene_sort_50k() -> SortBenchResults {
+    n: i32 = 50_000
+    mut s_ms: []f64 = []
+    mut ok := true
+    mut scene := sc.GpuScene::new(1920.0, 1080.0, 1.0)
+
+    // Run 3 iterations (if O(N^2) is still present this stays reasonable; once O(N log N) it's ~1ms!)
+    for iter in 0..3 {
+        scene.clear(1920.0, 1080.0, 1.0, 0.0)
+        // Heavily interleaved z-layers cycling descending across 16 layers
+        for i in 0..n {
+            layer := 15 - (i % 16)
+            scene.set_layer(layer)
+            x := f32((i % 250) * 7)
+            y := f32(((i / 250) % 200) * 5)
+            scene.push_rect(
+                geom.Rect::new(x, y, 6.0, 4.0),
+                geom.CornerRadii::all(1.0),
+                color.Color::hex(0x38BDF8),
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+        t0 := clock.monotonic_ns()
+        scene.sort_by_layer()
+        t1 := clock.monotonic_ns()
+        ms := f64(t1 - t0) / 1_000_000.0
+        s_ms.push(ms)
+
+        // Verify sorted order
+        for i in 1..scene.instances.len {
+            if scene.instances[i].z_layer < scene.instances[i - 1].z_layer {
+                ok = false
+                break
+            }
+        }
+        // Guard: if unoptimized O(N^2) took >200ms on first iter, don't stall for 3 rounds
+        if iter == 0 && ms > 200.0 {
+            break
+        }
+    }
+    med_ms := median_f64(&mut s_ms)
+    minst_s := if med_ms > 0.0001 { (f64(n) / 1_000_000.0) / (med_ms / 1000.0) } else { 0.0 }
+
+    SortBenchResults {
+        sort_50k_ms: med_ms,
+        sort_50k_minst_s: minst_s,
+        sorted_ok: ok,
+    }
+}
+
+// --- 4. Real Apple Silicon Metal GPU Throughput Benchmarks ---
+
+fn populate_sdf_grid(scene: &mut sc.GpuScene, count: i32) {
+    scene.clear(1280.0, 720.0, 1.0, 0.0)
+    cols: i32 = 200
+    cell_w: f32 = 1280.0 / f32(cols)
+    rows := if count / cols > 0 { count / cols } else { 1 }
+    cell_h: f32 = 720.0 / f32(rows)
+    rw := if cell_w > 2.0 { cell_w - 1.0 } else { 1.5 }
+    rh := if cell_h > 2.0 { cell_h - 1.0 } else { 1.5 }
+
+    c0 := color.Color::hex(0x38BDF8)
+    c1 := color.Color::hex(0x34D399)
+    c2 := color.Color::hex(0xF59E0B)
+    c3 := color.Color::hex(0xA78BFA)
+
+    for i in 0..count {
+        cx := i % cols
+        cy := (i / cols) % rows
+        c := if i % 4 == 0 { c0 } else if i % 4 == 1 { c1 } else if i % 4 == 2 { c2 } else { c3 }
+        scene.push_squircle(
+            geom.Rect::new(f32(cx) * cell_w, f32(cy) * cell_h, rw, rh),
+            geom.CornerRadii::all(2.5),
+            4.0,
+            c,
+            0.0,
+            color.Color::transparent(),
+            1.0,
+        )
+    }
+}
+
+fn time_metal_sdf(r: &mut mren.MetalRenderer, count: i32, bgra: &mut []u8) -> (f64, f64, f64) {
+    mut scene := sc.GpuScene::new(1280.0, 720.0, 1.0)
+    populate_sdf_grid(&mut scene, count)
+    clear := color.Color::hex(0x0D1117)
+
+    // Warmup frame
+    _ := r.render_headless_bgra(&mut scene, clear, bgra)
+
+    mut samples: []f64 = []
+    mut enc_samples: []f64 = []
+    mut gpu_samples: []f64 = []
+    for _ in 0..5 {
+        t0 := clock.monotonic_ns()
+        _ := r.render_headless_bgra(&mut scene, clear, bgra)
+        t1 := clock.monotonic_ns()
+        samples.push(f64(t1 - t0) / 1_000_000.0)
+        enc_samples.push(r.last_encode_us)
+        gpu_samples.push(r.last_gpu_submit_us)
+    }
+    (median_f64(&mut samples), median_f64(&mut enc_samples), median_f64(&mut gpu_samples))
+}
+
+fn time_metal_liquid_glass_1080p(r: &mut mren.MetalRenderer, bgra: &mut []u8) -> (f64, f64, f64) {
+    mut scene := sc.GpuScene::new(1920.0, 1080.0, 1.0)
+    clear := color.Color::hex(0x0A0E14)
+
+    // Colorful aurora circles behind frosted glass panels
+    scene.push_circle(geom.Vec2::new(420.0, 340.0), 260.0, color.Color::hex(0xF43F5E), 0.0, color.Color::transparent(), 0.9)
+    scene.push_circle(geom.Vec2::new(980.0, 520.0), 300.0, color.Color::hex(0x38BDF8), 0.0, color.Color::transparent(), 0.9)
+    scene.push_circle(geom.Vec2::new(1460.0, 680.0), 280.0, color.Color::hex(0xA855F7), 0.0, color.Color::transparent(), 0.9)
+    scene.push_circle(geom.Vec2::new(720.0, 820.0), 240.0, color.Color::hex(0x34D399), 0.0, color.Color::transparent(), 0.85)
+
+    glass := st.Glass {
+        enabled: true,
+        blur_sigma: 18.0,
+        saturation: 1.35,
+        refraction: 0.25,
+        dispersion: 0.12,
+        tint: color.Color::rgba(0.95, 0.97, 1.0, 0.18),
+        rim: color.Color::rgba(1.0, 1.0, 1.0, 0.45),
+    }
+
+    // 4 frosted Liquid Glass cards triggering the 2-pass Metal compute Gaussian blur + refraction pass
+    scene.push_glass(geom.Rect::new(120.0, 120.0, 520.0, 380.0), geom.CornerRadii::all(24.0), 4.5, glass, 1.5, color.Color::rgba(1.0, 1.0, 1.0, 0.45), 1.0)
+    scene.push_glass(geom.Rect::new(700.0, 180.0, 560.0, 420.0), geom.CornerRadii::all(24.0), 4.5, glass, 1.5, color.Color::rgba(1.0, 1.0, 1.0, 0.45), 1.0)
+    scene.push_glass(geom.Rect::new(1310.0, 140.0, 490.0, 460.0), geom.CornerRadii::all(24.0), 4.5, glass, 1.5, color.Color::rgba(1.0, 1.0, 1.0, 0.45), 1.0)
+    scene.push_glass(geom.Rect::new(260.0, 580.0, 1400.0, 380.0), geom.CornerRadii::all(28.0), 4.5, glass, 1.5, color.Color::rgba(1.0, 1.0, 1.0, 0.45), 1.0)
+
+    // Warmup
+    _ := r.render_headless_bgra(&mut scene, clear, bgra)
+
+    mut samples: []f64 = []
+    mut enc_samples: []f64 = []
+    mut gpu_samples: []f64 = []
+    for _ in 0..5 {
+        t0 := clock.monotonic_ns()
+        _ := r.render_headless_bgra(&mut scene, clear, bgra)
+        t1 := clock.monotonic_ns()
+        samples.push(f64(t1 - t0) / 1_000_000.0)
+        enc_samples.push(r.last_encode_us)
+        gpu_samples.push(r.last_gpu_submit_us)
+    }
+    (median_f64(&mut samples), median_f64(&mut enc_samples), median_f64(&mut gpu_samples))
+}
+
+pub fn bench_metal_gpu(r: &mut mren.MetalRenderer) -> MetalGpuBenchResults {
+    mut bgra: []u8 = []
+    (m1k, e1k, g1k) := time_metal_sdf(r, 1_000, &mut bgra)
+    (m10k, e10k, g10k) := time_metal_sdf(r, 10_000, &mut bgra)
+    (m50k, e50k, g50k) := time_metal_sdf(r, 50_000, &mut bgra)
+    (m100k, e100k, g100k) := time_metal_sdf(r, 100_000, &mut bgra)
+    (mglass, eglass, gglass) := time_metal_liquid_glass_1080p(r, &mut bgra)
+
+    MetalGpuBenchResults {
+        sdf_1k_ms: m1k,
+        sdf_1k_encode_us: e1k,
+        sdf_1k_gpu_us: g1k,
+        sdf_10k_ms: m10k,
+        sdf_10k_encode_us: e10k,
+        sdf_10k_gpu_us: g10k,
+        sdf_50k_ms: m50k,
+        sdf_50k_encode_us: e50k,
+        sdf_50k_gpu_us: g50k,
+        sdf_100k_ms: m100k,
+        sdf_100k_encode_us: e100k,
+        sdf_100k_gpu_us: g100k,
+        glass_1080p_ms: mglass,
+        glass_1080p_encode_us: eglass,
+        glass_1080p_gpu_us: gglass,
+        sdf_1k_fps: fps_from_ms(m1k),
+        sdf_10k_fps: fps_from_ms(m10k),
+        sdf_50k_fps: fps_from_ms(m50k),
+        sdf_100k_fps: fps_from_ms(m100k),
+        glass_1080p_fps: fps_from_ms(mglass),
+    }
+}
+
+// --- 5. Full End-to-End HeadlessApp Pipeline Benchmarks ---
+
+fn build_simple_50_node_gui(th: &theme.Theme, search: &inputs.TextInputState) -> ui.Node {
+    search_node := inputs.search_bar_pro(th, search, 100, 101, "4/4", false, 0, "⌘K", 240.0)
+
+    mut grid := ui.row().w_pct(100.0).flex_1().gap(12.0)
+    titles := ["Flexbox", "CSS Grid", "Metal SDF", "CoreText"]
+    vals := ["0.18 ms", "0.24 ms", "120 Hz", "94M ch/s"]
+    for i in 0..4 {
+        grid.push_child(
+            ui.col()
+                .flex_1()
+                .p(14.0)
+                .gap(8.0)
+                .rounded(10.0)
+                .squircle(4.2)
+                .bg(th.bg_surface)
+                .border(1.0, th.border_default)
+                .child(ui.text(titles[i].clone()).font_size(12.0).bold().text_color(th.text_secondary).no_wrap())
+                .child(ui.text(vals[i].clone()).font_size(22.0).mono().bold().text_color(th.text_primary).no_wrap())
+                .child(ctrl.progress_bar(th, 0.35 + f32(i) * 0.18, 180.0, 6.0, .Accent))
+                .child(
+                    ui.row().gap(6.0).items(.Center)
+                        .child(ctrl.badge(th, "READY", .Success))
+                        .child(ctrl.button_sized(th, "Run", .Secondary, .Sm, u64(200 + i)))
+                )
+        )
+    }
+
+    ui.col()
+        .size_full()
+        .p(16.0)
+        .gap(12.0)
+        .bg(th.bg_base)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .h(44.0)
+                .px_py(12.0, 0.0)
+                .gap(10.0)
+                .items(.Center)
+                .rounded(10.0)
+                .bg(th.bg_surface)
+                .border(1.0, th.border_default)
+                .child(ui.text("Stilrent Simple GUI Bench").font_size(14.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(move search_node)
+                .child(ctrl.button_sized(th, "Primary", .Primary, .Sm, 300))
+                .child(ctrl.button_sized(th, "Ghost", .Ghost, .Sm, 301))
+        )
+        .child(move grid)
+}
+
+fn build_dense_600_node_gui(th: &theme.Theme, search: &inputs.TextInputState) -> ui.Node {
+    search_node := inputs.search_bar_pro(th, search, 500, 501, "96", false, 0, "⌘F", 220.0)
+
+    // Left sidebar with 24 nav items
+    mut nav := ui.col().w(210.0).h_pct(100.0).p(8.0).gap(3.0).rounded(8.0).bg(th.bg_surface).border(1.0, th.border_default)
+    nav.push_child(ui.text("WORKSPACE").font_size(10.0).mono().bold().text_color(th.text_muted).no_wrap())
+    for i in 0..24 {
+        nav.push_child(
+            ui.row().w_pct(100.0).h(22.0).px_py(6.0, 0.0).gap(6.0).items(.Center).rounded(4.0)
+                .bg(if i == 0 { th.bg_selected } else { color.Color::transparent() })
+                .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(if i % 2 == 0 { th.accent } else { th.success }))
+                .child(ui.text(f"Module #{i + 1}").font_size(11.0).text_color(th.text_primary).no_wrap())
+        )
+    }
+
+    // Main dense 80-row telemetry table (~500 nodes)
+    mut table := ui.scroll_y(900).w_pct(100.0).flex_1().p(6.0).gap(2.0).rounded(8.0).bg(th.bg_surface).border(1.0, th.border_default)
+    for r in 0..80 {
+        table.push_child(
+            ui.row().w_pct(100.0).h(24.0).px_py(8.0, 0.0).gap(10.0).items(.Center).rounded(4.0)
+                .bg(if r % 2 == 0 { th.bg_elevated } else { color.Color::transparent() })
+                .child(ui.text(f"#{1000 + r}").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+                .child(ui.text(f"service-node-eu-{r % 12}").font_size(11.0).bold().text_color(th.text_primary).flex_1())
+                .child(ui.text(f"{18 + (r * 7) % 60} ms").font_size(10.5).mono().text_color(th.success).no_wrap())
+                .child(ui.text(f"{94 + r % 6}%").font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+                .child(ui.div().w(44.0).h(16.0).rounded(4.0).bg(th.accent.with_alpha(0.18)).items(.Center).justify(.Center)
+                    .child(ui.text("OK").font_size(9.5).mono().bold().text_color(th.accent).no_wrap()))
+        )
+    }
+
+    ui.col()
+        .size_full()
+        .p(10.0)
+        .gap(8.0)
+        .bg(th.bg_base)
+        .child(
+            ui.row().w_pct(100.0).h(42.0).px_py(10.0, 0.0).gap(8.0).items(.Center).rounded(8.0).bg(th.bg_surface).border(1.0, th.border_default)
+                .child(ui.text("Stilrent Pro 600-Node Bench").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(move search_node)
+                .child(ctrl.button_sized(th, "Deploy", .Primary, .Sm, 600))
+        )
+        .child(
+            ui.row().w_pct(100.0).flex_1().gap(8.0)
+                .child(move nav)
+                .child(move table)
+        )
+}
+
+pub fn bench_pipeline() -> Result<PipelineBenchResults, string> {
+    // 1280x800 @ 1x headless offscreen pipeline benchmark (measures full layout + prepaint + paint + Metal GPU)
+    mut app := hd.HeadlessApp::new(1280.0, 800.0, 1.0)?
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+    search := inputs.TextInputState::new("", "Filter...")
+
+    // 5a. Simple ~50-node GUI full frame
+    mut s_lay: []f64 = []
+    mut s_pre: []f64 = []
+    mut s_pnt: []f64 = []
+    mut s_cpu: []f64 = []
+    mut s_gpu: []f64 = []
+    mut s_tot: []f64 = []
+    mut s_nodes: i32 = 0
+    mut s_insts: i32 = 0
+
+    // Warmup 2 frames
+    for _ in 0..2 {
+        root := build_simple_50_node_gui(&th, &search)
+        app.render_frame(&root)?
+    }
+    for _ in 0..9 {
+        root := build_simple_50_node_gui(&th, &search)
+        t0 := clock.monotonic_ns()
+        app.render_frame(&root)?
+        t1 := clock.monotonic_ns()
+        tm := app.last_timings()
+        s_lay.push(tm.layout_us)
+        s_pre.push(tm.prepaint_us)
+        s_pnt.push(tm.paint_us)
+        s_cpu.push(tm.frame_us / 1000.0)
+        s_gpu.push(tm.gpu_us / 1000.0)
+        s_tot.push(f64(t1 - t0) / 1_000_000.0)
+        s_nodes = tm.node_count
+        s_insts = tm.instance_count
+    }
+
+    // 5b. Dense ~600-node Pro GUI full frame
+    mut d_lay: []f64 = []
+    mut d_pre: []f64 = []
+    mut d_pnt: []f64 = []
+    mut d_cpu: []f64 = []
+    mut d_gpu: []f64 = []
+    mut d_tot: []f64 = []
+    mut d_nodes: i32 = 0
+    mut d_insts: i32 = 0
+
+    for _ in 0..2 {
+        root := build_dense_600_node_gui(&th, &search)
+        app.render_frame(&root)?
+    }
+    for _ in 0..9 {
+        root := build_dense_600_node_gui(&th, &search)
+        t0 := clock.monotonic_ns()
+        app.render_frame(&root)?
+        t1 := clock.monotonic_ns()
+        tm := app.last_timings()
+        d_lay.push(tm.layout_us)
+        d_pre.push(tm.prepaint_us)
+        d_pnt.push(tm.paint_us)
+        d_cpu.push(tm.frame_us / 1000.0)
+        d_gpu.push(tm.gpu_us / 1000.0)
+        d_tot.push(f64(t1 - t0) / 1_000_000.0)
+        d_nodes = tm.node_count
+        d_insts = tm.instance_count
+    }
+
+    scpu := median_f64(&mut s_cpu)
+    sgpu := median_f64(&mut s_gpu)
+    stot := median_f64(&mut s_tot)
+    dcpu := median_f64(&mut d_cpu)
+    dgpu := median_f64(&mut d_gpu)
+    dtot := median_f64(&mut d_tot)
+
+    .Ok(PipelineBenchResults {
+        simple_nodes: s_nodes,
+        simple_instances: s_insts,
+        simple_layout_us: median_f64(&mut s_lay),
+        simple_prepaint_us: median_f64(&mut s_pre),
+        simple_paint_us: median_f64(&mut s_pnt),
+        simple_cpu_ms: scpu,
+        simple_gpu_ms: sgpu,
+        simple_total_ms: stot,
+        simple_fps: fps_from_ms(stot),
+        dense_nodes: d_nodes,
+        dense_instances: d_insts,
+        dense_layout_us: median_f64(&mut d_lay),
+        dense_prepaint_us: median_f64(&mut d_pre),
+        dense_paint_us: median_f64(&mut d_pnt),
+        dense_cpu_ms: dcpu,
+        dense_gpu_ms: dgpu,
+        dense_total_ms: dtot,
+        dense_fps: fps_from_ms(dtot),
+    })
+}
+
+pub fn run_all() -> Result<FullBenchSuite, string> {
+    lay := bench_layout()
+    mut r := mren.MetalRenderer::new()?
+    defer { r.dispose() }
+    txt := bench_text(&mut r)
+    srt := bench_scene_sort_50k()
+    mtl := bench_metal_gpu(&mut r)
+    pip := bench_pipeline()?
+
+    .Ok(FullBenchSuite {
+        layout: lay,
+        text: txt,
+        sort: srt,
+        metal: mtl,
+        pipeline: pip,
+    })
+}

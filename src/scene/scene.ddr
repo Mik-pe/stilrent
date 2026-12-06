@@ -12,6 +12,11 @@ struct ClipEntry {
     radius: f32,
 }
 
+struct SortKey {
+    z_layer: i32,
+    idx: i32,
+}
+
 pub struct GpuScene {
     viewport_w: f32,
     viewport_h: f32,
@@ -24,6 +29,50 @@ pub struct GpuScene {
     extras: []f32, // always a multiple of 4 floats (float4-aligned)
     cell_grids: []ty.CellGridDraw,
     cells: []ty.CellGridEntry,
+    sort_scratch: []ty.SdfInstance,
+    sort_keys_a: []SortKey,
+    sort_keys_b: []SortKey,
+}
+
+fn merge_key_pass(src: &[]SortKey, dst: &mut []SortKey, n: i32, width: i32) {
+    mut left: i32 = 0
+    step := width * 2
+    while left < n {
+        mid := if left + width < n { left + width } else { n }
+        right := if left + step < n { left + step } else { n }
+        if mid >= right || src[mid - 1].z_layer <= src[mid].z_layer {
+            mut k := left
+            while k < right {
+                dst[k] = src[k]
+                k += 1
+            }
+        } else {
+            mut i := left
+            mut j := mid
+            mut k := left
+            while i < mid && j < right {
+                if src[i].z_layer <= src[j].z_layer {
+                    dst[k] = src[i]
+                    i += 1
+                } else {
+                    dst[k] = src[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                dst[k] = src[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                dst[k] = src[j]
+                j += 1
+                k += 1
+            }
+        }
+        left += step
+    }
 }
 
 fn angle_cos_sin(deg: f32) -> (f32, f32) {
@@ -55,6 +104,9 @@ impl GpuScene {
             extras: [],
             cell_grids: [],
             cells: [],
+            sort_scratch: [],
+            sort_keys_a: [],
+            sort_keys_b: [],
         }
         scene.clip_stack.push(ClipEntry {
             rect: geom.Rect::new(0.0, 0.0, viewport_w, viewport_h),
@@ -761,27 +813,121 @@ impl GpuScene {
         })
     }
 
-    // Stable insertion-friendly z-layer sort (fast O(n) when layers are already ordered)
+    // Ultra-fast stable z-layer sort:
+    // 1. O(N) already-sorted fast path (zero copies)
+    // 2. O(N) L1-resident stable counting sort when z-span <= 1024 (1 scatter pass vs log N passes!)
+    // 3. O(N log N) bottom-up stable merge sort over compact 8-byte (z, idx) keys + single gather pass
+    // All scratch buffers are persistent across frames (zero heap churn after warmup).
     pub fn sort_by_layer(&mut self) {
         n := self.instances.len
         if n <= 1 { return }
         mut sorted := true
+        mut min_z := self.instances[0].z_layer
+        mut max_z := min_z
+        mut prev_z := min_z
         for i in 1..n {
-            if self.instances[i].z_layer < self.instances[i - 1].z_layer {
-                sorted = false
-                break
-            }
+            z := self.instances[i].z_layer
+            if z < prev_z { sorted = false }
+            if z < min_z { min_z = z }
+            if z > max_z { max_z = z }
+            prev_z = z
         }
         if sorted { return }
-        // Stable insertion sort preserves exact paint order within each z_layer
-        for i in 1..n {
-            cur := self.instances[i]
-            mut j := i - 1
-            while j >= 0 && self.instances[j].z_layer > cur.z_layer {
-                self.instances[j + 1] = self.instances[j]
-                j -= 1
+
+        if n <= 32 {
+            for i in 1..n {
+                cur := self.instances[i]
+                cur_z := cur.z_layer
+                mut j := i - 1
+                while j >= 0 && self.instances[j].z_layer > cur_z {
+                    self.instances[j + 1] = self.instances[j]
+                    j -= 1
+                }
+                self.instances[j + 1] = cur
             }
-            self.instances[j + 1] = cur
+            return
+        }
+
+        // Grow persistent 144-byte instance scratch once (zero alloc on subsequent frames)
+        while self.sort_scratch.len < n {
+            self.sort_scratch.push(self.instances[self.sort_scratch.len])
+        }
+
+        span := i64(max_z) - i64(min_z)
+        if span <= 1024 {
+            // O(N) strictly stable counting sort (single scatter + copy back!)
+            buckets := i32(span) + 1
+            mut offsets: [i32; 1026] = [0; 1026]
+            for i in 0..n {
+                b := self.instances[i].z_layer - min_z
+                offsets[b + 1] += 1
+            }
+            for b in 1..buckets {
+                offsets[b] += offsets[b - 1]
+            }
+            for i in 0..n {
+                inst := self.instances[i]
+                b := inst.z_layer - min_z
+                dst_idx := offsets[b]
+                offsets[b] = dst_idx + 1
+                self.sort_scratch[dst_idx] = inst
+            }
+            for i in 0..n {
+                self.instances[i] = self.sort_scratch[i]
+            }
+            return
+        }
+
+        // Wide z_layer range (>1024): O(N log N) bottom-up stable merge sort on 8-byte keys!
+        self.sort_keys_a.clear()
+        for i in 0..n {
+            self.sort_keys_a.push(SortKey { z_layer: self.instances[i].z_layer, idx: i })
+        }
+        while self.sort_keys_b.len < n {
+            self.sort_keys_b.push(SortKey { z_layer: 0, idx: 0 })
+        }
+
+        run: i32 = 32
+        mut start: i32 = 0
+        while start < n {
+            end := if start + run < n { start + run } else { n }
+            mut i := start + 1
+            while i < end {
+                cur := self.sort_keys_a[i]
+                mut j := i - 1
+                while j >= start && self.sort_keys_a[j].z_layer > cur.z_layer {
+                    self.sort_keys_a[j + 1] = self.sort_keys_a[j]
+                    j -= 1
+                }
+                self.sort_keys_a[j + 1] = cur
+                i += 1
+            }
+            start += run
+        }
+
+        mut width := run
+        mut src_is_a := true
+        while width < n {
+            if src_is_a {
+                merge_key_pass(&self.sort_keys_a, &mut self.sort_keys_b, n, width)
+            } else {
+                merge_key_pass(&self.sort_keys_b, &mut self.sort_keys_a, n, width)
+            }
+            src_is_a = !src_is_a
+            width *= 2
+        }
+
+        if src_is_a {
+            for i in 0..n {
+                self.sort_scratch[i] = self.instances[self.sort_keys_a[i].idx]
+            }
+        } else {
+            for i in 0..n {
+                self.sort_scratch[i] = self.instances[self.sort_keys_b[i].idx]
+            }
+        }
+        for i in 0..n {
+            self.instances[i] = self.sort_scratch[i]
         }
     }
 }

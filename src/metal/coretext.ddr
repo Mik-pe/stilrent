@@ -39,18 +39,27 @@ struct CachedFont {
     size_q: i32, // size_pt * 4 rounded
     ct_font: *mut mffi.CTFont,
     metrics: FontMetrics,
+    ascii_adv: [f32; 128],
+    ascii_gid: [u16; 128],
 }
 
 struct CachedAdvance {
-    key: u64,
+    key: u64, // 0 = empty slot in open-addressing hash table
     advance: f32,
     glyph_id: u16,
 }
 
+const ADV_TABLE_CAP: i32 = 4096 // power of 2
+const ADV_TABLE_MASK: i32 = 4095
+
 pub struct FontSystem {
     faces: []CachedFont,
     custom_names: []string,
+    last_face_idx: i32,
+    last_family_id: u32,
+    last_size_q: i32,
     adv_cache: []CachedAdvance,
+    adv_count: i32,
 }
 
 fn hash_adv_key(family_id: u32, size_q: i32, codepoint: u32) -> u64 {
@@ -58,7 +67,7 @@ fn hash_adv_key(family_id: u32, size_q: i32, codepoint: u32) -> u64 {
     h = h.bit_xor(u64(family_id)).wrapping_mul(1099511628211)
     h = h.bit_xor(u64(u32(size_q))).wrapping_mul(1099511628211)
     h = h.bit_xor(u64(codepoint)).wrapping_mul(1099511628211)
-    h
+    if h == 0 { u64(1) } else { h }
 }
 
 unsafe fn make_cfstring(name: string) -> *mut mffi.CFString {
@@ -184,7 +193,11 @@ impl FontSystem {
         Self {
             faces: [],
             custom_names: [],
+            last_face_idx: -1,
+            last_family_id: 0,
+            last_size_q: -1,
             adv_cache: [],
+            adv_count: 0,
         }
     }
 
@@ -197,7 +210,10 @@ impl FontSystem {
             }
         }
         self.faces.clear()
+        self.last_face_idx = -1
+        self.last_size_q = -1
         self.adv_cache.clear()
+        self.adv_count = 0
     }
 
     pub fn register_font_name(&mut self, postscript_name: string) -> u32 {
@@ -214,12 +230,19 @@ impl FontSystem {
     fn ensure_face(&mut self, family_id: u32, size_pt: f32) -> i32 {
         clamped: f32 = if size_pt < 4.0 { 4.0 } else if size_pt > 256.0 { 256.0 } else { size_pt }
         size_q := i32((clamped * 4.0).round_ties_even())
+        if self.last_face_idx >= 0 && self.last_family_id == family_id && self.last_size_q == size_q {
+            return self.last_face_idx
+        }
         for i in 0..self.faces.len {
             if self.faces[i].family_id == family_id && self.faces[i].size_q == size_q {
+                self.last_face_idx = i
+                self.last_family_id = family_id
+                self.last_size_q = size_q
                 return i
             }
         }
         actual_pt := f64(size_q) / 4.0
+        pt_f := f32(actual_pt)
         unsafe {
             ct := create_ctfont_for_family(family_id, &self.custom_names, actual_pt)
             ascent := if !ct.is_null() { f32(mffi.CTFontGetAscent(ct)) } else { clamped * 0.8 }
@@ -235,15 +258,58 @@ impl FontSystem {
                 line_height: if lh < clamped { clamped } else { lh },
                 x_height: x_h,
                 cap_height: cap_h,
-                size: f32(actual_pt),
+                size: pt_f,
             }
+
+            // Eagerly populate flat 128-entry ASCII glyph-id & advance lookup table in ONE batch CoreText call!
+            mut ascii_adv: [f32; 128] = [0.0; 128]
+            mut ascii_gid: [u16; 128] = [0; 128]
+            if ct.is_null() {
+                for c in 0..128 {
+                    ascii_adv[c] = pt_f * 0.6
+                }
+            } else {
+                mut chars: [u16; 128] = [0; 128]
+                for c in 0..128 {
+                    chars[c] = u16(c)
+                }
+                _ := mffi.CTFontGetGlyphsForCharacters(
+                    ct,
+                    addr_of(&chars[0]),
+                    addr_of(&mut ascii_gid[0]),
+                    128,
+                )
+                mut advs: [objc.CGSize; 128] = ffi.zeroed<[objc.CGSize; 128]>()
+                _ := mffi.CTFontGetAdvancesForGlyphs(
+                    ct,
+                    mffi.CT_FONT_ORIENTATION_DEFAULT,
+                    addr_of(&ascii_gid[0]),
+                    addr_of(&mut advs[0]),
+                    128,
+                )
+                for c in 0..128 {
+                    if ascii_gid[c] != 0 {
+                        ascii_adv[c] = f32(advs[c].width)
+                    } else if c == 32 || c == 9 {
+                        ascii_adv[c] = pt_f * 0.35
+                    } else {
+                        ascii_adv[c] = pt_f * 0.55
+                    }
+                }
+            }
+
             idx := self.faces.len
             self.faces.push(CachedFont {
                 family_id: family_id,
                 size_q: size_q,
                 ct_font: ct,
                 metrics: metrics,
+                ascii_adv: ascii_adv,
+                ascii_gid: ascii_gid,
             })
+            self.last_face_idx = idx
+            self.last_family_id = family_id
+            self.last_size_q = size_q
             idx
         }
     }
@@ -253,14 +319,30 @@ impl FontSystem {
         self.faces[idx].metrics
     }
 
-    pub fn lookup_glyph_and_advance(&mut self, family_id: u32, size_pt: f32, codepoint: u32) -> (u16, f32) {
-        idx := self.ensure_face(family_id, size_pt)
+    fn ensure_adv_table(&mut self) {
+        if self.adv_cache.len == ADV_TABLE_CAP { return }
+        self.adv_cache.clear()
+        empty := CachedAdvance { key: 0, advance: 0.0, glyph_id: 0 }
+        for _ in 0..ADV_TABLE_CAP {
+            self.adv_cache.push(empty)
+        }
+        self.adv_count = 0
+    }
+
+    fn lookup_non_ascii_face(&mut self, idx: i32, family_id: u32, size_pt: f32, codepoint: u32) -> (u16, f32) {
         size_q := self.faces[idx].size_q
         key := hash_adv_key(family_id, size_q, codepoint)
-        // Small linear probe / direct scan over cache (fast for typical <2048 unique glyphs)
-        for i in 0..self.adv_cache.len {
-            if self.adv_cache[i].key == key {
-                return (self.adv_cache[i].glyph_id, self.adv_cache[i].advance)
+        if self.adv_cache.len == ADV_TABLE_CAP {
+            mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
+            for _ in 0..32 {
+                entry := self.adv_cache[slot]
+                if entry.key == key {
+                    return (entry.glyph_id, entry.advance)
+                }
+                if entry.key == 0 {
+                    break
+                }
+                slot = (slot + 1).bit_and(ADV_TABLE_MASK)
             }
         }
         ct := self.faces[idx].ct_font
@@ -298,28 +380,71 @@ impl FontSystem {
                     1,
                 )
                 adv_pt = f32(total)
-            } else if codepoint == 32 || codepoint == 9 {
-                adv_pt = size_pt * 0.35
             } else {
                 adv_pt = size_pt * 0.55
             }
-            if self.adv_cache.len < 4096 {
-                self.adv_cache.push(CachedAdvance { key: key, advance: adv_pt, glyph_id: gid })
+            self.ensure_adv_table()
+            if self.adv_count < 3072 {
+                mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
+                for _ in 0..32 {
+                    if self.adv_cache[slot].key == 0 || self.adv_cache[slot].key == key {
+                        if self.adv_cache[slot].key == 0 {
+                            self.adv_count += 1
+                        }
+                        self.adv_cache[slot] = CachedAdvance { key: key, advance: adv_pt, glyph_id: gid }
+                        break
+                    }
+                    slot = (slot + 1).bit_and(ADV_TABLE_MASK)
+                }
             }
             (gid, adv_pt)
         }
     }
 
-    pub fn measure_text(&mut self, family_id: u32, size_pt: f32, text: &string) -> f32 {
+    pub fn lookup_glyph_and_advance(&mut self, family_id: u32, size_pt: f32, codepoint: u32) -> (u16, f32) {
+        idx := self.ensure_face(family_id, size_pt)
+        if codepoint < 128 {
+            c := i32(codepoint)
+            return (self.faces[idx].ascii_gid[c], self.faces[idx].ascii_adv[c])
+        }
+        self.lookup_non_ascii_face(idx, family_id, size_pt, codepoint)
+    }
+
+    // O(1)-per-byte ASCII fast path (zero hashing, zero per-char FFI) with seamless UTF-8 fallback
+    pub fn measure_ascii(&mut self, family_id: u32, size_pt: f32, text: &string) -> f32 {
+        n := text.len
+        if n == 0 { return 0.0 }
+        idx := self.ensure_face(family_id, size_pt)
         mut width: f32 = 0.0
         mut pos: i32 = 0
-        while pos < text.len {
-            cp := decode_utf8_next(text, &mut pos)
-            if cp == 0 { break }
-            (_gid, adv) := self.lookup_glyph_and_advance(family_id, size_pt, cp)
-            width += adv
+        {
+            adv := &self.faces[idx].ascii_adv
+            while pos < n {
+                b := i32(text[pos])
+                if b >= 128 { break }
+                if b == 0 { return width }
+                width += adv[b]
+                pos += 1
+            }
+        }
+        while pos < n {
+            b := i32(text[pos])
+            if b < 128 {
+                if b == 0 { break }
+                width += self.faces[idx].ascii_adv[b]
+                pos += 1
+            } else {
+                cp := decode_utf8_next(text, &mut pos)
+                if cp == 0 { break }
+                (_gid, adv) := self.lookup_non_ascii_face(idx, family_id, size_pt, cp)
+                width += adv
+            }
         }
         width
+    }
+
+    pub fn measure_text(&mut self, family_id: u32, size_pt: f32, text: &string) -> f32 {
+        self.measure_ascii(family_id, size_pt, text)
     }
 
     // Rasterize a single glyph at physical pixel size (size_pt * scale) into an 8-bit grayscale bitmap

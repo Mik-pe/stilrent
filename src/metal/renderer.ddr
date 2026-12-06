@@ -1,5 +1,6 @@
 capability filesystem, unsafe
 
+import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
 import ..core.id as id
@@ -19,6 +20,78 @@ const UBER_SHADERS_MSL: string = @embed_file("src/metal/shaders.metal")
 
 const RING_SLOTS: i32 = 3
 
+struct MetalSels {
+    rpd_cls: objc.Id,
+    command_buffer: objc.Sel,
+    commit: objc.Sel,
+    wait_until_completed: objc.Sel,
+    present_drawable: objc.Sel,
+    drawable_texture: objc.Sel,
+    buf_contents: objc.Sel,
+    compute_encoder: objc.Sel,
+    set_compute_pso: objc.Sel,
+    set_tex_at_index: objc.Sel,
+    dispatch_tg: objc.Sel,
+    end_encoding: objc.Sel,
+    rpd_new: objc.Sel,
+    color_attachments: objc.Sel,
+    obj_at_idx: objc.Sel,
+    set_texture: objc.Sel,
+    set_load_action: objc.Sel,
+    set_store_action: objc.Sel,
+    set_clear_color: objc.Sel,
+    render_encoder: objc.Sel,
+    set_viewport: objc.Sel,
+    set_render_pso: objc.Sel,
+    set_vbuf: objc.Sel,
+    set_vbytes: objc.Sel,
+    set_fbuf: objc.Sel,
+    set_fbytes: objc.Sel,
+    set_ftex: objc.Sel,
+    set_fsampler: objc.Sel,
+    draw_prim: objc.Sel,
+    draw_prim_inst: objc.Sel,
+    draw_prim_inst_base: objc.Sel,
+    tex_get_bytes: objc.Sel,
+}
+
+unsafe fn init_metal_sels() -> MetalSels {
+    MetalSels {
+        rpd_cls: objc.cls(c"MTLRenderPassDescriptor"),
+        command_buffer: objc.sel(c"commandBuffer"),
+        commit: objc.sel(c"commit"),
+        wait_until_completed: objc.sel(c"waitUntilCompleted"),
+        present_drawable: objc.sel(c"presentDrawable:"),
+        drawable_texture: objc.sel(c"texture"),
+        buf_contents: objc.sel(c"contents"),
+        compute_encoder: objc.sel(c"computeCommandEncoder"),
+        set_compute_pso: objc.sel(c"setComputePipelineState:"),
+        set_tex_at_index: objc.sel(c"setTexture:atIndex:"),
+        dispatch_tg: objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+        end_encoding: objc.sel(c"endEncoding"),
+        rpd_new: objc.sel(c"renderPassDescriptor"),
+        color_attachments: objc.sel(c"colorAttachments"),
+        obj_at_idx: objc.sel(c"objectAtIndexedSubscript:"),
+        set_texture: objc.sel(c"setTexture:"),
+        set_load_action: objc.sel(c"setLoadAction:"),
+        set_store_action: objc.sel(c"setStoreAction:"),
+        set_clear_color: objc.sel(c"setClearColor:"),
+        render_encoder: objc.sel(c"renderCommandEncoderWithDescriptor:"),
+        set_viewport: objc.sel(c"setViewport:"),
+        set_render_pso: objc.sel(c"setRenderPipelineState:"),
+        set_vbuf: objc.sel(c"setVertexBuffer:offset:atIndex:"),
+        set_vbytes: objc.sel(c"setVertexBytes:length:atIndex:"),
+        set_fbuf: objc.sel(c"setFragmentBuffer:offset:atIndex:"),
+        set_fbytes: objc.sel(c"setFragmentBytes:length:atIndex:"),
+        set_ftex: objc.sel(c"setFragmentTexture:atIndex:"),
+        set_fsampler: objc.sel(c"setFragmentSamplerState:atIndex:"),
+        draw_prim: objc.sel(c"drawPrimitives:vertexStart:vertexCount:"),
+        draw_prim_inst: objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+        draw_prim_inst_base: objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+        tex_get_bytes: objc.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+    }
+}
+
 pub struct MetalRenderer {
     device: objc.Id,
     queue: objc.Id,
@@ -30,8 +103,9 @@ pub struct MetalRenderer {
     blur_v_cpso: objc.Id,
     linear_sampler: objc.Id,
     nearest_sampler: objc.Id,
+    sels: MetalSels,
 
-    // 3-slot upload buffer ring pool
+    // 3-slot upload buffer ring pool (geometric power-of-2 growth)
     inst_ring: [objc.Id; 3],
     inst_cap: [usize; 3],
     extra_ring: [objc.Id; 3],
@@ -39,6 +113,15 @@ pub struct MetalRenderer {
     cell_ring: [objc.Id; 3],
     cell_cap: [usize; 3],
     frame_slot: i32,
+
+    // Persistent per-frame scratch buffers (zero heap churn after warmup)
+    grid_order_scratch: []i32,
+    readback_scratch: []u8,
+
+    // High-precision per-frame GPU/encode timing telemetry (microseconds)
+    last_encode_us: f64,
+    last_gpu_submit_us: f64,
+    last_readback_us: f64,
 
     // Offscreen render & blur targets (lazily sized to physical pixels)
     canvas_tex: objc.Id,
@@ -65,7 +148,7 @@ fn ensure_ring_buffer(
     if !buf.is_null() && cap >= req {
         return true
     }
-    mut new_cap := if cap > 0 { cap } else { 4096 }
+    mut new_cap: usize = if cap > 0 { cap } else { 65536 }
     while new_cap < req {
         new_cap = new_cap * 2
     }
@@ -179,6 +262,7 @@ impl MetalRenderer {
                 blur_v_cpso: blur_v_cpso,
                 linear_sampler: linear_sampler,
                 nearest_sampler: nearest_sampler,
+                sels: init_metal_sels(),
                 inst_ring: [nil, nil, nil],
                 inst_cap: [0, 0, 0],
                 extra_ring: [nil, nil, nil],
@@ -186,6 +270,11 @@ impl MetalRenderer {
                 cell_ring: [nil, nil, nil],
                 cell_cap: [0, 0, 0],
                 frame_slot: 0,
+                grid_order_scratch: [],
+                readback_scratch: [],
+                last_encode_us: 0.0,
+                last_gpu_submit_us: 0.0,
+                last_readback_us: 0.0,
                 canvas_tex: nil,
                 canvas_w: 0,
                 canvas_h: 0,
@@ -231,6 +320,9 @@ impl MetalRenderer {
 
     pub fn device(&self) -> objc.Id { self.device }
     pub fn command_queue(&self) -> objc.Id { self.queue }
+    pub fn last_encode_us(&self) -> f64 { self.last_encode_us }
+    pub fn last_gpu_submit_us(&self) -> f64 { self.last_gpu_submit_us }
+    pub fn last_readback_us(&self) -> f64 { self.last_readback_us }
 
     // Load & GPU-upload any JPEG, compressed PNG, WebP, HEIC, GIF, or TIFF via native macOS ImageIO (path-cached O(1)).
     @requires(filesystem)
@@ -252,9 +344,13 @@ impl MetalRenderer {
         custom_shader.CustomShaderPipeline::new(self.device, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM)
     }
 
-    // Measure UTF-8 string width in logical points via CoreText
+    // Measure UTF-8 string width in logical points via CoreText (O(1) ASCII fast path)
     pub fn measure_text(&mut self, family_id: u32, size_pt: f32, text: &string) -> f32 {
         self.fonts.measure_text(family_id, size_pt, text)
+    }
+
+    pub fn measure_ascii(&mut self, family_id: u32, size_pt: f32, text: &string) -> f32 {
+        self.fonts.measure_ascii(family_id, size_pt, text)
     }
 
     pub fn font_metrics(&mut self, family_id: u32, size_pt: f32) -> ct.FontMetrics {
@@ -289,27 +385,68 @@ impl MetalRenderer {
         tint: color.Color,
         opacity: f32,
     ) -> f32 {
+        n := text.len
+        if n == 0 { return 0.0 }
+        if opacity <= 0.0 || tint.is_transparent() {
+            return self.fonts.measure_ascii(family_id, size_pt, text)
+        }
         scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
         inv_scale := 1.0 / scale
+        baseline_px := (baseline_y * scale).round_ties_even()
+        mut page_idx := self.atlas.ensure_ascii_page(family_id, size_pt, scale)
+        mut gen := self.atlas.generation
         mut pen_x := x
         mut pos: i32 = 0
-        while pos < text.len {
-            cp := ct.decode_utf8_next(text, &mut pos)
-            if cp == 0 { break }
-            g := self.atlas.get_or_rasterize(&mut self.fonts, family_id, size_pt, scale, cp)
-            if g.valid {
-                gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
-                gy := ((baseline_y * scale).round_ties_even() - g.bearing_y_px) * inv_scale
-                gw := f32(g.width_px) * inv_scale
-                gh := f32(g.height_px) * inv_scale
-                sc.push_glyph(
-                    geom.Rect::new(gx, gy, gw, gh),
-                    [g.u0, g.v0, g.u1, g.v1],
-                    tint,
-                    opacity,
-                )
+        while pos < n {
+            b := i32(text[pos])
+            if b < 128 {
+                if b == 0 { break }
+                pos += 1
+                g := if self.atlas.ascii_pages[page_idx].present[b] {
+                    self.atlas.ascii_pages[page_idx].glyphs[b]
+                } else {
+                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, size_pt, scale, u32(b))
+                    if self.atlas.generation != gen {
+                        gen = self.atlas.generation
+                        page_idx = self.atlas.ensure_ascii_page(family_id, size_pt, scale)
+                    }
+                    gg
+                }
+                if g.valid {
+                    gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
+                    gy := (baseline_px - g.bearing_y_px) * inv_scale
+                    gw := f32(g.width_px) * inv_scale
+                    gh := f32(g.height_px) * inv_scale
+                    sc.push_glyph(
+                        geom.Rect::new(gx, gy, gw, gh),
+                        [g.u0, g.v0, g.u1, g.v1],
+                        tint,
+                        opacity,
+                    )
+                }
+                pen_x += g.advance_pt
+            } else {
+                cp := ct.decode_utf8_next(text, &mut pos)
+                if cp == 0 { break }
+                g := self.atlas.get_or_rasterize(&mut self.fonts, family_id, size_pt, scale, cp)
+                if self.atlas.generation != gen {
+                    gen = self.atlas.generation
+                    page_idx = self.atlas.ensure_ascii_page(family_id, size_pt, scale)
+                }
+                if g.valid {
+                    gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
+                    gy := (baseline_px - g.bearing_y_px) * inv_scale
+                    gw := f32(g.width_px) * inv_scale
+                    gh := f32(g.height_px) * inv_scale
+                    sc.push_glyph(
+                        geom.Rect::new(gx, gy, gw, gh),
+                        [g.u0, g.v0, g.u1, g.v1],
+                        tint,
+                        opacity,
+                    )
+                }
+                pen_x += g.advance_pt
             }
-            pen_x += g.advance_pt
         }
         pen_x - x
     }
@@ -365,7 +502,7 @@ impl MetalRenderer {
 
     unsafe fn encode_backdrop_blur(&self, cmd: objc.Id, src_canvas: objc.Id) {
         if self.blur_a.is_null() || self.blur_b.is_null() || src_canvas.is_null() { return }
-        cenc := objc.msg_ptr(cmd, objc.sel(c"computeCommandEncoder"))
+        cenc := objc.msg_ptr(cmd, self.sels.compute_encoder)
         if cenc.is_null() { return }
 
         tg := mffi.MTLSize { width: 16, height: 16, depth: 1 }
@@ -374,25 +511,25 @@ impl MetalRenderer {
         groups := mffi.MTLSize { width: gx, height: gy, depth: 1 }
 
         // 1. Reduce full-res canvas -> half-res blur_a
-        objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.reduce_cpso)
-        mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), src_canvas, 0)
-        mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.blur_a, 1)
-        mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), groups, tg)
+        objc.msg_set_ptr(cenc, self.sels.set_compute_pso, self.reduce_cpso)
+        mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, src_canvas, 0)
+        mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_a, 1)
+        mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
 
         // 2. Two separable Gaussian passes (H then V) for smooth frosted glass
         for _ in 0..2 {
-            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.blur_h_cpso)
-            mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.blur_a, 0)
-            mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.blur_b, 1)
-            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), groups, tg)
+            objc.msg_set_ptr(cenc, self.sels.set_compute_pso, self.blur_h_cpso)
+            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_a, 0)
+            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_b, 1)
+            mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
 
-            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.blur_v_cpso)
-            mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.blur_b, 0)
-            mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.blur_a, 1)
-            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), groups, tg)
+            objc.msg_set_ptr(cenc, self.sels.set_compute_pso, self.blur_v_cpso)
+            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_b, 0)
+            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_a, 1)
+            mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
         }
 
-        objc.msg_void(cenc, objc.sel(c"endEncoding"))
+        objc.msg_void(cenc, self.sels.end_encoding)
     }
 
     unsafe fn begin_pass(
@@ -404,23 +541,23 @@ impl MetalRenderer {
         do_clear: bool,
         clear: color.Color,
     ) -> objc.Id {
-        rpd := objc.msg_ptr(objc.cls(c"MTLRenderPassDescriptor"), objc.sel(c"renderPassDescriptor"))
-        atts := objc.msg_ptr(rpd, objc.sel(c"colorAttachments"))
-        c0 := objc.msg_ptr_usize(atts, objc.sel(c"objectAtIndexedSubscript:"), 0)
-        objc.msg_set_ptr(c0, objc.sel(c"setTexture:"), target_tex)
-        objc.msg_set_usize(c0, objc.sel(c"setLoadAction:"), if do_clear { mffi.MTL_LOAD_ACTION_CLEAR } else { mffi.MTL_LOAD_ACTION_LOAD })
-        objc.msg_set_usize(c0, objc.sel(c"setStoreAction:"), mffi.MTL_STORE_ACTION_STORE)
+        rpd := objc.msg_ptr(self.sels.rpd_cls, self.sels.rpd_new)
+        atts := objc.msg_ptr(rpd, self.sels.color_attachments)
+        c0 := objc.msg_ptr_usize(atts, self.sels.obj_at_idx, 0)
+        objc.msg_set_ptr(c0, self.sels.set_texture, target_tex)
+        objc.msg_set_usize(c0, self.sels.set_load_action, if do_clear { mffi.MTL_LOAD_ACTION_CLEAR } else { mffi.MTL_LOAD_ACTION_LOAD })
+        objc.msg_set_usize(c0, self.sels.set_store_action, mffi.MTL_STORE_ACTION_STORE)
         if do_clear {
-            mffi.msg_set_clear_color(c0, objc.sel(c"setClearColor:"), mffi.MTLClearColor {
+            mffi.msg_set_clear_color(c0, self.sels.set_clear_color, mffi.MTLClearColor {
                 red: f64(clear.r),
                 green: f64(clear.g),
                 blue: f64(clear.b),
                 alpha: f64(clear.a),
             })
         }
-        enc := objc.msg_ptr_ptr(cmd, objc.sel(c"renderCommandEncoderWithDescriptor:"), rpd)
+        enc := objc.msg_ptr_ptr(cmd, self.sels.render_encoder, rpd)
         if !enc.is_null() {
-            mffi.msg_set_viewport(enc, objc.sel(c"setViewport:"), mffi.MTLViewport {
+            mffi.msg_set_viewport(enc, self.sels.set_viewport, mffi.MTLViewport {
                 origin_x: 0.0,
                 origin_y: 0.0,
                 width: f64(w_px),
@@ -440,21 +577,21 @@ impl MetalRenderer {
         uniforms: stypes.SceneUniforms,
         backdrop_tex: objc.Id,
     ) {
-        objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.sdf_pso)
-        mffi.msg_bind_buffer(enc, objc.sel(c"setVertexBuffer:offset:atIndex:"), inst_buf, 0, 0)
-        mffi.msg_bind_buffer(enc, objc.sel(c"setVertexBuffer:offset:atIndex:"), extra_buf, 0, 1)
-        mffi.msg_bind_bytes(enc, objc.sel(c"setVertexBytes:length:atIndex:"), addr_of(&uniforms).cast<ffi.c_void>(), size_of(stypes.SceneUniforms), 2)
+        objc.msg_set_ptr(enc, self.sels.set_render_pso, self.sdf_pso)
+        mffi.msg_bind_buffer(enc, self.sels.set_vbuf, inst_buf, 0, 0)
+        mffi.msg_bind_buffer(enc, self.sels.set_vbuf, extra_buf, 0, 1)
+        mffi.msg_bind_bytes(enc, self.sels.set_vbytes, addr_of(&uniforms).cast<ffi.c_void>(), size_of(stypes.SceneUniforms), 2)
 
-        mffi.msg_bind_buffer(enc, objc.sel(c"setFragmentBuffer:offset:atIndex:"), inst_buf, 0, 0)
-        mffi.msg_bind_buffer(enc, objc.sel(c"setFragmentBuffer:offset:atIndex:"), extra_buf, 0, 1)
-        mffi.msg_bind_bytes(enc, objc.sel(c"setFragmentBytes:length:atIndex:"), addr_of(&uniforms).cast<ffi.c_void>(), size_of(stypes.SceneUniforms), 2)
+        mffi.msg_bind_buffer(enc, self.sels.set_fbuf, inst_buf, 0, 0)
+        mffi.msg_bind_buffer(enc, self.sels.set_fbuf, extra_buf, 0, 1)
+        mffi.msg_bind_bytes(enc, self.sels.set_fbytes, addr_of(&uniforms).cast<ffi.c_void>(), size_of(stypes.SceneUniforms), 2)
 
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.atlas.texture, 0)
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.images.fallback(), 1)
+        mffi.msg_bind_res(enc, self.sels.set_ftex, self.atlas.texture, 0)
+        mffi.msg_bind_res(enc, self.sels.set_ftex, self.images.fallback(), 1)
         bd := if !backdrop_tex.is_null() { backdrop_tex } else { self.images.fallback() }
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), bd, 2)
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.linear_sampler, 0)
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.nearest_sampler, 1)
+        mffi.msg_bind_res(enc, self.sels.set_ftex, bd, 2)
+        mffi.msg_bind_res(enc, self.sels.set_fsampler, self.linear_sampler, 0)
+        mffi.msg_bind_res(enc, self.sels.set_fsampler, self.nearest_sampler, 1)
     }
 
     unsafe fn emit_cell_grid_range(
@@ -462,20 +599,19 @@ impl MetalRenderer {
         enc: objc.Id,
         sc: &scene.GpuScene,
         cell_buf: objc.Id,
-        grid_order: &[]i32,
         grid_cursor: &mut i32,
         max_z: i32,
         check_max: bool,
     ) -> bool {
-        if grid_cursor >= grid_order.len { return false }
-        if check_max && sc.cell_grids[grid_order[grid_cursor]].z_layer > max_z {
+        if grid_cursor >= self.grid_order_scratch.len { return false }
+        if check_max && sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer > max_z {
             return false
         }
-        objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.cell_pso)
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.atlas.texture, 0)
-        mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.linear_sampler, 0)
-        while grid_cursor < grid_order.len {
-            gd := sc.cell_grids[grid_order[grid_cursor]]
+        objc.msg_set_ptr(enc, self.sels.set_render_pso, self.cell_pso)
+        mffi.msg_bind_res(enc, self.sels.set_ftex, self.atlas.texture, 0)
+        mffi.msg_bind_res(enc, self.sels.set_fsampler, self.linear_sampler, 0)
+        while grid_cursor < self.grid_order_scratch.len {
+            gd := sc.cell_grids[self.grid_order_scratch[grid_cursor]]
             if check_max && gd.z_layer > max_z { break }
             grid_cursor += 1
             if gd.cell_count <= 0 { continue }
@@ -494,12 +630,12 @@ impl MetalRenderer {
                 viewport_h: sc.viewport_h,
             }
             cell_byte_off := usize(gd.first_cell) * size_of(stypes.CellGridEntry)
-            mffi.msg_bind_buffer(enc, objc.sel(c"setFragmentBuffer:offset:atIndex:"), cell_buf, cell_byte_off, 0)
-            mffi.msg_bind_bytes(enc, objc.sel(c"setVertexBytes:length:atIndex:"), addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
-            mffi.msg_bind_bytes(enc, objc.sel(c"setFragmentBytes:length:atIndex:"), addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
+            mffi.msg_bind_buffer(enc, self.sels.set_fbuf, cell_buf, cell_byte_off, 0)
+            mffi.msg_bind_bytes(enc, self.sels.set_vbytes, addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
+            mffi.msg_bind_bytes(enc, self.sels.set_fbytes, addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
             mffi.msg_draw_primitives_instanced(
                 enc,
-                objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+                self.sels.draw_prim_inst,
                 mffi.MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP,
                 0,
                 4,
@@ -530,7 +666,7 @@ impl MetalRenderer {
             return .Err("failed to grow Metal instance ring buffer")
         }
         if inst_count > 0 {
-            dst := mffi.msg_buf_contents(self.inst_ring[slot], objc.sel(c"contents"))
+            dst := mffi.msg_buf_contents(self.inst_ring[slot], self.sels.buf_contents)
             _ := mffi.memcpy(dst, addr_of(&sc.instances[0]).cast<ffi.c_void>(), inst_bytes)
         }
 
@@ -539,7 +675,7 @@ impl MetalRenderer {
             return .Err("failed to grow Metal extra ring buffer")
         }
         if sc.extras.len > 0 {
-            dst := mffi.msg_buf_contents(self.extra_ring[slot], objc.sel(c"contents"))
+            dst := mffi.msg_buf_contents(self.extra_ring[slot], self.sels.buf_contents)
             _ := mffi.memcpy(dst, addr_of(&sc.extras[0]).cast<ffi.c_void>(), extra_bytes)
         }
 
@@ -548,22 +684,25 @@ impl MetalRenderer {
             return .Err("failed to grow Metal cell-grid ring buffer")
         }
         if sc.cells.len > 0 {
-            dst := mffi.msg_buf_contents(self.cell_ring[slot], objc.sel(c"contents"))
+            dst := mffi.msg_buf_contents(self.cell_ring[slot], self.sels.buf_contents)
             _ := mffi.memcpy(dst, addr_of(&sc.cells[0]).cast<ffi.c_void>(), cell_bytes)
         }
 
-        // Stable z_layer ordering of GPU CellGrids so z_layer=0 terminals never paint over z_layer>0 modals/palettes!
-        mut grid_order: []i32 = []
-        for gi in 0..sc.cell_grids.len { grid_order.push(gi) }
-        for gi in 1..grid_order.len {
-            cur_idx := grid_order[gi]
-            cur_z := sc.cell_grids[cur_idx].z_layer
-            mut j := gi - 1
-            while j >= 0 && sc.cell_grids[grid_order[j]].z_layer > cur_z {
-                grid_order[j + 1] = grid_order[j]
-                j -= 1
+        // Stable z_layer ordering of GPU CellGrids reusing persistent scratch slice (zero per-frame alloc!)
+        self.grid_order_scratch.clear()
+        grid_count := sc.cell_grids.len
+        if grid_count > 0 {
+            for gi in 0..grid_count { self.grid_order_scratch.push(gi) }
+            for gi in 1..grid_count {
+                cur_idx := self.grid_order_scratch[gi]
+                cur_z := sc.cell_grids[cur_idx].z_layer
+                mut j := gi - 1
+                while j >= 0 && sc.cell_grids[self.grid_order_scratch[j]].z_layer > cur_z {
+                    self.grid_order_scratch[j + 1] = self.grid_order_scratch[j]
+                    j -= 1
+                }
+                self.grid_order_scratch[j + 1] = cur_idx
             }
-            grid_order[j + 1] = cur_idx
         }
         mut grid_cursor: i32 = 0
 
@@ -595,15 +734,17 @@ impl MetalRenderer {
         while idx < inst_count {
             inst_z := sc.instances[idx].z_layer
             // Emit any CellGrids whose z_layer is strictly below this SDF batch (so modals/overlays paint ON TOP!)
-            if self.emit_cell_grid_range(enc, sc, cell_buf, &grid_order, &mut grid_cursor, inst_z - 1, true) {
+            if grid_cursor < grid_count && self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z - 1, true) {
                 self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
                 bound_tex_id = 0
             }
 
             if has_glass && is_glass_inst(&sc.instances[idx]) {
                 // Also flush any CellGrids at this same z_layer before blurring so glass blurs terminals cleanly!
-                _ := self.emit_cell_grid_range(enc, sc, cell_buf, &grid_order, &mut grid_cursor, inst_z, true)
-                objc.msg_void(enc, objc.sel(c"endEncoding"))
+                if grid_cursor < grid_count {
+                    _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z, true)
+                }
+                objc.msg_void(enc, self.sels.end_encoding)
                 self.encode_backdrop_blur(cmd, target_tex)
                 cur_backdrop = self.blur_a
                 enc = self.begin_pass(cmd, target_tex, w_px, h_px, false, clear)
@@ -618,7 +759,7 @@ impl MetalRenderer {
                 }
                 mffi.msg_draw_primitives_instanced_base(
                     enc,
-                    objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+                    self.sels.draw_prim_inst_base,
                     mffi.MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP,
                     0,
                     4,
@@ -631,20 +772,21 @@ impl MetalRenderer {
 
             tid := inst_tex_id(&sc.instances[idx])
             if tid != bound_tex_id {
-                mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.images.lookup(tid), 1)
+                mffi.msg_bind_res(enc, self.sels.set_ftex, self.images.lookup(tid), 1)
                 bound_tex_id = tid
             }
-            next_grid_z := if grid_cursor < grid_order.len { sc.cell_grids[grid_order[grid_cursor]].z_layer } else { 0x7fff_ffff }
+            has_pending_grids := grid_cursor < grid_count
+            next_grid_z := if has_pending_grids { sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer } else { 0x7fff_ffff }
             mut batch_end := idx + 1
             while batch_end < inst_count {
                 if has_glass && is_glass_inst(&sc.instances[batch_end]) { break }
                 if inst_tex_id(&sc.instances[batch_end]) != tid { break }
-                if grid_cursor < grid_order.len && sc.instances[batch_end].z_layer > next_grid_z { break }
+                if has_pending_grids && sc.instances[batch_end].z_layer > next_grid_z { break }
                 batch_end += 1
             }
             mffi.msg_draw_primitives_instanced_base(
                 enc,
-                objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+                self.sels.draw_prim_inst_base,
                 mffi.MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP,
                 0,
                 4,
@@ -655,18 +797,18 @@ impl MetalRenderer {
         }
 
         // 3. Emit any remaining CellGrids (z_layer >= last SDF instance)
-        _ := self.emit_cell_grid_range(enc, sc, cell_buf, &grid_order, &mut grid_cursor, 0, false)
+        if grid_cursor < grid_count {
+            _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, 0, false)
+        }
 
-        objc.msg_void(enc, objc.sel(c"endEncoding"))
+        objc.msg_void(enc, self.sels.end_encoding)
         .Ok(())
     }
 
-    // Headless offscreen Metal render -> BGRA8 pixel buffer (physical pixels = viewport * scale_factor)
-    pub fn render_headless_bgra(
+    fn render_headless_to_canvas(
         &mut self,
         sc: &mut scene.GpuScene,
         clear: color.Color,
-        out_bgra: &mut []u8,
     ) -> Result<(i32, i32), string> {
         scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
         w_px := i32((sc.viewport_w * scale).round_ties_even())
@@ -681,19 +823,59 @@ impl MetalRenderer {
             pool := objc.pool_push()
             defer { objc.pool_pop(pool) }
 
-            cmd := objc.msg_ptr(self.queue, objc.sel(c"commandBuffer"))
+            t_enc0 := clock.monotonic_ns()
+            cmd := objc.msg_ptr(self.queue, self.sels.command_buffer)
             if cmd.is_null() { return .Err("failed to create MTLCommandBuffer") }
 
             match self.encode_scene(cmd, sc, self.canvas_tex, w_px, h_px, clear, true) {
                 .Ok(_) => {},
                 .Err(e) => { return .Err(e) },
             }
+            t_enc1 := clock.monotonic_ns()
+            self.last_encode_us = f64(t_enc1 - t_enc0) / 1000.0
 
-            objc.msg_void(cmd, objc.sel(c"commit"))
-            objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+            objc.msg_void(cmd, self.sels.commit)
+            objc.msg_void(cmd, self.sels.wait_until_completed)
+            t_gpu1 := clock.monotonic_ns()
+            self.last_gpu_submit_us = f64(t_gpu1 - t_enc1) / 1000.0
+        }
+        .Ok((w_px, h_px))
+    }
 
+    unsafe fn readback_canvas_bgra(&self, w_px: i32, h_px: i32, out_bgra: &mut []u8) {
+        stride := w_px * 4
+        total := stride * h_px
+        if out_bgra.len == total && total > 0 {
+            region := mffi.MTLRegion {
+                origin: mffi.MTLOrigin { x: 0, y: 0, z: 0 },
+                size: mffi.MTLSize { width: usize(w_px), height: usize(h_px), depth: 1 },
+            }
+            mffi.msg_tex_get_bytes(
+                self.canvas_tex,
+                self.sels.tex_get_bytes,
+                addr_of(&mut out_bgra[0]).cast<ffi.c_void>(),
+                usize(stride),
+                region,
+                0,
+            )
+        } else {
             mffi.readback_texture_2d(self.canvas_tex, w_px, h_px, 4, &mut out_bgra)
         }
+    }
+
+    // Headless offscreen Metal render -> BGRA8 pixel buffer (physical pixels = viewport * scale_factor)
+    pub fn render_headless_bgra(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        out_bgra: &mut []u8,
+    ) -> Result<(i32, i32), string> {
+        (w_px, h_px) := self.render_headless_to_canvas(sc, clear)?
+        t_rb0 := clock.monotonic_ns()
+        unsafe {
+            self.readback_canvas_bgra(w_px, h_px, &mut out_bgra)
+        }
+        self.last_readback_us = f64(clock.monotonic_ns() - t_rb0) / 1000.0
         .Ok((w_px, h_px))
     }
 
@@ -704,19 +886,39 @@ impl MetalRenderer {
         clear: color.Color,
         out_rgba: &mut []u8,
     ) -> Result<(i32, i32), string> {
-        mut bgra: []u8 = []
-        (w, h) := match self.render_headless_bgra(sc, clear, &mut bgra) {
-            .Ok(dims) => dims,
-            .Err(e) => { return .Err(e) },
+        (w, h) := self.render_headless_to_canvas(sc, clear)?
+        t_rb0 := clock.monotonic_ns()
+        total := w * h * 4
+        unsafe {
+            if self.readback_scratch.len == total && total > 0 {
+                region := mffi.MTLRegion {
+                    origin: mffi.MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: mffi.MTLSize { width: usize(w), height: usize(h), depth: 1 },
+                }
+                mffi.msg_tex_get_bytes(
+                    self.canvas_tex,
+                    self.sels.tex_get_bytes,
+                    addr_of(&mut self.readback_scratch[0]).cast<ffi.c_void>(),
+                    usize(w * 4),
+                    region,
+                    0,
+                )
+            } else {
+                mffi.readback_texture_2d(self.canvas_tex, w, h, 4, &mut self.readback_scratch)
+            }
         }
-        out_rgba.clear()
-        bytes.pad(&mut out_rgba, bgra.len)
+        self.last_readback_us = f64(clock.monotonic_ns() - t_rb0) / 1000.0
+        if out_rgba.len != self.readback_scratch.len {
+            out_rgba.clear()
+            bytes.pad(&mut out_rgba, self.readback_scratch.len)
+        }
         mut i: i32 = 0
-        while i + 3 < bgra.len {
-            out_rgba[i] = bgra[i + 2]
-            out_rgba[i + 1] = bgra[i + 1]
-            out_rgba[i + 2] = bgra[i]
-            out_rgba[i + 3] = bgra[i + 3]
+        n := self.readback_scratch.len
+        while i + 3 < n {
+            out_rgba[i] = self.readback_scratch[i + 2]
+            out_rgba[i + 1] = self.readback_scratch[i + 1]
+            out_rgba[i + 2] = self.readback_scratch[i]
+            out_rgba[i + 3] = self.readback_scratch[i + 3]
             i += 4
         }
         .Ok((w, h))
@@ -729,12 +931,29 @@ impl MetalRenderer {
         clear: color.Color,
         out_path: string,
     ) -> Result<(i32, i32), string> {
-        mut bgra: []u8 = []
-        (w, h) := match self.render_headless_bgra(sc, clear, &mut bgra) {
-            .Ok(dims) => dims,
-            .Err(e) => { return .Err(e) },
+        (w, h) := self.render_headless_to_canvas(sc, clear)?
+        t_rb0 := clock.monotonic_ns()
+        total := w * h * 4
+        unsafe {
+            if self.readback_scratch.len == total && total > 0 {
+                region := mffi.MTLRegion {
+                    origin: mffi.MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: mffi.MTLSize { width: usize(w), height: usize(h), depth: 1 },
+                }
+                mffi.msg_tex_get_bytes(
+                    self.canvas_tex,
+                    self.sels.tex_get_bytes,
+                    addr_of(&mut self.readback_scratch[0]).cast<ffi.c_void>(),
+                    usize(w * 4),
+                    region,
+                    0,
+                )
+            } else {
+                mffi.readback_texture_2d(self.canvas_tex, w, h, 4, &mut self.readback_scratch)
+            }
         }
-        match png.write_bgra_file(out_path, w, h, &bgra) {
+        self.last_readback_us = f64(clock.monotonic_ns() - t_rb0) / 1000.0
+        match png.write_bgra_file(out_path, w, h, &self.readback_scratch) {
             .Ok(_) => .Ok((w, h)),
             .Err(e) => .Err(e),
         }
@@ -756,10 +975,11 @@ impl MetalRenderer {
             pool := objc.pool_push()
             defer { objc.pool_pop(pool) }
 
-            draw_tex := objc.msg_ptr(drawable, objc.sel(c"texture"))
+            t_enc0 := clock.monotonic_ns()
+            draw_tex := objc.msg_ptr(drawable, self.sels.drawable_texture)
             if draw_tex.is_null() { return .Err("CAMetalDrawable.texture is null") }
 
-            cmd := objc.msg_ptr(self.queue, objc.sel(c"commandBuffer"))
+            cmd := objc.msg_ptr(self.queue, self.sels.command_buffer)
             if cmd.is_null() { return .Err("failed to create MTLCommandBuffer") }
 
             if sc.has_glass() {
@@ -773,11 +993,11 @@ impl MetalRenderer {
                 }
                 enc := self.begin_pass(cmd, draw_tex, width_px, height_px, false, clear)
                 if enc.is_null() { return .Err("failed to create present blit encoder") }
-                objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.present_pso)
-                mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.canvas_tex, 0)
-                mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.nearest_sampler, 0)
-                mffi.msg_draw_primitives(enc, objc.sel(c"drawPrimitives:vertexStart:vertexCount:"), mffi.MTL_PRIMITIVE_TYPE_TRIANGLE, 0, 3)
-                objc.msg_void(enc, objc.sel(c"endEncoding"))
+                objc.msg_set_ptr(enc, self.sels.set_render_pso, self.present_pso)
+                mffi.msg_bind_res(enc, self.sels.set_ftex, self.canvas_tex, 0)
+                mffi.msg_bind_res(enc, self.sels.set_fsampler, self.nearest_sampler, 0)
+                mffi.msg_draw_primitives(enc, self.sels.draw_prim, mffi.MTL_PRIMITIVE_TYPE_TRIANGLE, 0, 3)
+                objc.msg_void(enc, self.sels.end_encoding)
             } else {
                 // Direct zero-copy render straight into the CAMetalLayer drawable
                 match self.encode_scene(cmd, sc, draw_tex, width_px, height_px, clear, false) {
@@ -785,9 +1005,13 @@ impl MetalRenderer {
                     .Err(e) => { return .Err(e) },
                 }
             }
+            t_enc1 := clock.monotonic_ns()
+            self.last_encode_us = f64(t_enc1 - t_enc0) / 1000.0
 
-            objc.msg_set_ptr(cmd, objc.sel(c"presentDrawable:"), drawable)
-            objc.msg_void(cmd, objc.sel(c"commit"))
+            objc.msg_set_ptr(cmd, self.sels.present_drawable, drawable)
+            objc.msg_void(cmd, self.sels.commit)
+            self.last_gpu_submit_us = f64(clock.monotonic_ns() - t_enc1) / 1000.0
+            self.last_readback_us = 0.0
         }
         .Ok(())
     }

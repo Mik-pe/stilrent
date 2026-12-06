@@ -18,6 +18,8 @@ import .node as ui
 import .pipeline as pipe
 import .reconciler as rec
 
+pub type FrameTimings = pipe.FrameTimings
+
 pub struct WindowedConfig {
     title: string,
     width: f32,
@@ -60,6 +62,10 @@ pub struct WindowedApp {
     contexts: []string,
     start_ns: i64,
     last_frame_ms: f64,
+    frame_count: u64,
+    last_timings: FrameTimings,
+    raw_events_scratch: []input.InputEvent,
+    ui_events_scratch: []ui.UiEvent,
     running: bool,
     dirty: bool,
 }
@@ -84,9 +90,9 @@ impl WindowedApp {
         app.activate()
 
         display_link := match app.create_display_link() {
-            .Ok(mut link) => {
+            .Ok(link) => {
                 _ := link.set_display(window.display_id())
-                _ := link.start()
+                // Keep DisplayLink stopped when idle (0% CPU); started automatically on dirty/animation
                 .Some(move link)
             },
             .Err(_) => .None,
@@ -107,6 +113,10 @@ impl WindowedApp {
             contexts: [],
             start_ns: now_ns,
             last_frame_ms: 0.0,
+            frame_count: 0,
+            last_timings: pipe.FrameTimings::zero(),
+            raw_events_scratch: [],
+            ui_events_scratch: [],
             running: true,
             dirty: true,
         })
@@ -139,11 +149,28 @@ impl WindowedApp {
     }
     pub fn request_redraw(&mut self) { self.dirty = true }
     pub fn needs_redraw(&self) -> bool { self.dirty }
+    pub fn frame_count(&self) -> u64 { self.frame_count }
+    pub fn last_timings(&self) -> FrameTimings { self.last_timings }
     pub fn quit(&mut self) { self.running = false }
     pub fn is_running(&self) -> bool { self.running && !self.window.is_closed() }
 
     pub fn elapsed_ms(&self) -> f64 {
         f64(clock.monotonic_ns() - self.start_ns) / 1_000_000.0
+    }
+
+    // Start CVDisplayLink for 120Hz ProMotion vsync during active animations/redraws;
+    // stop cleanly when idle so AppKit wait_window_events sleeps at 0% CPU.
+    fn sync_display_link(&mut self, active: bool) {
+        match &mut self.display_link {
+            .Some(link) => {
+                if active {
+                    if !link.is_running() { _ := link.start() }
+                } else {
+                    if link.is_running() { _ := link.stop() }
+                }
+            },
+            .None => {},
+        }
     }
 
     // Split event-pump + render API: lets apps run 100% `unsafe`-free with normal `while` loops
@@ -155,17 +182,20 @@ impl WindowedApp {
             return .Ok(false)
         }
 
-        mut raw_events: []input.InputEvent = []
-        animating := self.surface.motion.is_active() || self.dirty
-        timeout := if animating { 0.004 } else { 0.25 }
-        self.app.wait_window_events(timeout, &mut self.window, &mut raw_events)
+        self.raw_events_scratch.clear()
+        animating := self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
+        self.sync_display_link(animating)
+        // When idle, sleep indefinitely (-1.0) at 0% CPU; wakes instantly on pointer/key/scroll/resize/WakeHandle!
+        // When animating or dirty, wake at 120Hz ProMotion vsync (8ms ceiling).
+        timeout := if animating { 0.008 } else { -1.0 }
+        self.app.wait_window_events(timeout, &mut self.window, &mut self.raw_events_scratch)
 
         now_ms := self.elapsed_ms()
         dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
         self.last_frame_ms = now_ms
 
-        for i in 0..raw_events.len {
-            ev := &raw_events[i]
+        for i in 0..self.raw_events_scratch.len {
+            ev := &self.raw_events_scratch[i]
             self.dirty = true
             match ev {
                 .Close => {
@@ -217,6 +247,7 @@ impl WindowedApp {
         }
         self.dirty = false
         now_ms := self.last_frame_ms
+        t0 := clock.monotonic_ns()
         self.pipeline.run_frame(
             root,
             self.window.width(),
@@ -229,10 +260,32 @@ impl WindowedApp {
             &mut self.scene,
             paint_hook,
         )
+        t1 := clock.monotonic_ns()
         drawable := self.window.next_drawable()
         if !drawable.is_null() {
             (pw, ph) := self.window.pixel_size()
             self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
+        }
+        t2 := clock.monotonic_ns()
+        self.frame_count += 1
+        frame_us := f64(t1 - t0) / 1000.0
+        gpu_us := f64(t2 - t1) / 1000.0
+        total_us := f64(t2 - t0) / 1000.0
+        inst_n := self.scene.instance_count()
+        node_n := self.pipeline.node_count()
+        fps := pipe.compute_smoothed_fps(self.last_timings.fps, total_us)
+        self.last_timings = pipe.FrameTimings {
+            layout_us: self.pipeline.last_layout_us(),
+            prepaint_us: self.pipeline.last_prepaint_us(),
+            paint_us: self.pipeline.last_paint_us(),
+            gpu_us: gpu_us,
+            total_us: total_us,
+            frame_us: frame_us,
+            instance_count: inst_n,
+            node_count: node_n,
+            instances: inst_n,
+            nodes: node_n,
+            fps: fps,
         }
         .Ok
     }
@@ -258,18 +311,19 @@ impl WindowedApp {
             return .Ok(false)
         }
 
-        mut raw_events: []input.InputEvent = []
-        animating := self.surface.motion.is_active() || self.dirty
-        timeout := if animating { 0.004 } else { 0.25 }
-        self.app.wait_window_events(timeout, &mut self.window, &mut raw_events)
+        self.raw_events_scratch.clear()
+        self.ui_events_scratch.clear()
+        animating := self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
+        self.sync_display_link(animating)
+        timeout := if animating { 0.008 } else { -1.0 }
+        self.app.wait_window_events(timeout, &mut self.window, &mut self.raw_events_scratch)
 
         now_ms := self.elapsed_ms()
         dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
         self.last_frame_ms = now_ms
 
-        mut ui_events: []ui.UiEvent = []
-        for i in 0..raw_events.len {
-            ev := &raw_events[i]
+        for i in 0..self.raw_events_scratch.len {
+            ev := &self.raw_events_scratch[i]
             self.dirty = true
             match ev {
                 .Close => {
@@ -277,10 +331,10 @@ impl WindowedApp {
                     return .Ok(false)
                 },
                 .Resize(w, h) => {
-                    ui_events.push(.Resize(geom.Size::new(w, h), self.window.scale()))
+                    self.ui_events_scratch.push(.Resize(geom.Size::new(w, h), self.window.scale()))
                 },
                 .ScaleChange(s) => {
-                    ui_events.push(.Resize(self.window.logical_size(), s))
+                    self.ui_events_scratch.push(.Resize(self.window.logical_size(), s))
                 },
                 .KeyDown(code, vk, _, mods, _) => {
                     match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
@@ -289,22 +343,22 @@ impl WindowedApp {
                                 self.running = false
                                 return .Ok(false)
                             }
-                            ui_events.push(.Action(move act))
+                            self.ui_events_scratch.push(.Action(move act))
                         },
                         .None => {},
                     }
                 },
                 _ => {},
             }
-            self.interaction.process_input(ev, &mut self.surface, now_ms, &mut ui_events)
+            self.interaction.process_input(ev, &mut self.surface, now_ms, &mut self.ui_events_scratch)
         }
 
         if self.surface.motion.step(now_ms) { self.dirty = true }
         if self.surface.step_scroll_glide(dt_secs) { self.dirty = true }
 
         // Dispatch translated UiEvents + cursor sync
-        for i in 0..ui_events.len {
-            on_event(&ui_events[i])
+        for i in 0..self.ui_events_scratch.len {
+            on_event(&self.ui_events_scratch[i])
         }
         on_event(&ui.UiEvent.Tick(now_ms))
         self.window.set_cursor(self.interaction.active_cursor())
@@ -312,6 +366,7 @@ impl WindowedApp {
         if self.dirty {
             self.dirty = false
             root := build_tree(now_ms)
+            t0 := clock.monotonic_ns()
             self.pipeline.run_frame(
                 &root,
                 self.window.width(),
@@ -324,10 +379,32 @@ impl WindowedApp {
                 &mut self.scene,
                 paint_hook,
             )
+            t1 := clock.monotonic_ns()
             drawable := self.window.next_drawable()
             if !drawable.is_null() {
                 (pw, ph) := self.window.pixel_size()
                 self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
+            }
+            t2 := clock.monotonic_ns()
+            self.frame_count += 1
+            frame_us := f64(t1 - t0) / 1000.0
+            gpu_us := f64(t2 - t1) / 1000.0
+            total_us := f64(t2 - t0) / 1000.0
+            inst_n := self.scene.instance_count()
+            node_n := self.pipeline.node_count()
+            fps := pipe.compute_smoothed_fps(self.last_timings.fps, total_us)
+            self.last_timings = pipe.FrameTimings {
+                layout_us: self.pipeline.last_layout_us(),
+                prepaint_us: self.pipeline.last_prepaint_us(),
+                paint_us: self.pipeline.last_paint_us(),
+                gpu_us: gpu_us,
+                total_us: total_us,
+                frame_us: frame_us,
+                instance_count: inst_n,
+                node_count: node_n,
+                instances: inst_n,
+                nodes: node_n,
+                fps: fps,
             }
         }
         .Ok(true)

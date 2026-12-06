@@ -2,6 +2,7 @@
 
 capability unsafe
 
+import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
 import ..core.id as id
@@ -17,6 +18,49 @@ import .node as ui
 import .reconciler as rec
 import std.json as json
 
+pub struct FrameTimings {
+    layout_us: f64,
+    prepaint_us: f64,
+    paint_us: f64,
+    gpu_us: f64,
+    total_us: f64,
+    frame_us: f64,
+    instance_count: i32,
+    node_count: i32,
+    instances: i32,
+    nodes: i32,
+    fps: f64,
+}
+
+impl FrameTimings {
+    pub fn zero() -> Self {
+        Self {
+            layout_us: 0.0,
+            prepaint_us: 0.0,
+            paint_us: 0.0,
+            gpu_us: 0.0,
+            total_us: 0.0,
+            frame_us: 0.0,
+            instance_count: 0,
+            node_count: 0,
+            instances: 0,
+            nodes: 0,
+            fps: 0.0,
+        }
+    }
+}
+
+pub fn compute_smoothed_fps(prev_fps: f64, total_us: f64) -> f64 {
+    if total_us <= 1.0 { return if prev_fps > 0.0 { prev_fps } else { 120.0 } }
+    inst := 1_000_000.0 / total_us
+    clamped := if inst > 10000.0 { 10000.0 } else { inst }
+    if prev_fps <= 0.0 {
+        clamped
+    } else {
+        prev_fps * 0.85 + clamped * 0.15
+    }
+}
+
 struct FlatNodeInfo {
     layout_id: id.NodeId,
     stable_key: u64,
@@ -28,7 +72,9 @@ struct FlatNodeInfo {
     clip_rect: geom.Rect,
     clip_radius: f32,
     scroll_offset: geom.Vec2,
-    kind_tag: string,
+    fast_text_baseline: f32,
+    is_scrollable: bool,
+    kind_code: u8,
 }
 
 pub struct FramePipeline {
@@ -37,6 +83,9 @@ pub struct FramePipeline {
     viewport: geom.Rect,
     scale: f32,
     order_counter: i32,
+    last_layout_us: f64,
+    last_prepaint_us: f64,
+    last_paint_us: f64,
 }
 
 fn resolve_font_family(spec: ts.FontSpec) -> u32 {
@@ -51,20 +100,59 @@ fn resolve_font_family(spec: ts.FontSpec) -> u32 {
     base
 }
 
-fn kind_name(kind: &ui.NodeKind) -> string {
+fn kind_code_of(kind: &ui.NodeKind) -> u8 {
     match kind {
-        .Div => "Div",
-        .Text(_) => "Text",
-        .RichText(_) => "RichText",
-        .Scroll(_) => "Scroll",
-        .Canvas(_) => "Canvas",
-        .Image(_) => "Image",
-        .TextureTarget(_) => "TextureTarget",
-        .Glass(_) => "Glass",
-        .CellGrid(_) => "CellGrid",
-        .Anchored(_) => "Anchored",
-        .Modal(_) => "Modal",
-        .Spacer => "Spacer",
+        .Div => u8(0),
+        .Text(_) => u8(1),
+        .RichText(_) => u8(2),
+        .Scroll(_) => u8(3),
+        .Canvas(_) => u8(4),
+        .Image(_) => u8(5),
+        .TextureTarget(_) => u8(6),
+        .Glass(_) => u8(7),
+        .CellGrid(_) => u8(8),
+        .Anchored(_) => u8(9),
+        .Modal(_) => u8(10),
+        .Spacer => u8(11),
+    }
+}
+
+fn kind_code_name(code: u8) -> string {
+    match code {
+        0 => "Div",
+        1 => "Text",
+        2 => "RichText",
+        3 => "Scroll",
+        4 => "Canvas",
+        5 => "Image",
+        6 => "TextureTarget",
+        7 => "Glass",
+        8 => "CellGrid",
+        9 => "Anchored",
+        10 => "Modal",
+        _ => "Spacer",
+    }
+}
+
+fn has_newline(s: &string) -> bool {
+    for i in 0..s.len {
+        b := s[i]
+        if b == u8(10) || b == u8(13) { return true }
+    }
+    false
+}
+
+fn is_fast_single_line_text(tp: &ui.TextPayload) -> bool {
+    tp.wrap == .NoWrap && tp.overflow == .Clip && tp.align == .Left && tp.max_lines == 0 && !has_newline(&tp.content)
+}
+
+fn is_node_scrollable(node: &ui.Node) -> bool {
+    if node.scroll_id != 0 || node.style.overflow_x != .Visible || node.style.overflow_y != .Visible {
+        return true
+    }
+    match &node.kind {
+        .Scroll(_) => true,
+        _ => false,
     }
 }
 
@@ -80,10 +168,16 @@ impl FramePipeline {
             viewport: geom.Rect::new(0.0, 0.0, 800.0, 600.0),
             scale: 1.0,
             order_counter: 0,
+            last_layout_us: 0.0,
+            last_prepaint_us: 0.0,
+            last_paint_us: 0.0,
         }
     }
 
     pub fn node_count(&self) -> i32 { self.flat.len }
+    pub fn last_layout_us(&self) -> f64 { self.last_layout_us }
+    pub fn last_prepaint_us(&self) -> f64 { self.last_prepaint_us }
+    pub fn last_paint_us(&self) -> f64 { self.last_paint_us }
 
     // Phase 1: Build LayoutTree & compute Flexbox/Grid/Absolute/Text layout
     fn build_layout_rec(
@@ -96,11 +190,15 @@ impl FramePipeline {
         inherited_z: i32,
         surface: &mut rec.SurfaceTree,
         interaction: &inter.InteractionState,
+        measurer: ts.TextMeasurer,
         setter: &ts.TextSetter,
         avail_w: f32,
     ) -> i32 {
         stable_key := surface.compute_key(parent_key, sibling_idx, node.key_hash)
-        surface.touch(stable_key, node.key.clone())
+        scrollable := is_node_scrollable(node) || surface.has_entry(stable_key)
+        if scrollable {
+            surface.touch(stable_key, if node.key.len > 0 { node.key.clone() } else { "" })
+        }
 
         // Resolve interactive style overrides (hover/active/focus)
         mut eff_style := node.style
@@ -115,26 +213,42 @@ impl FramePipeline {
         }
 
         mut lid := id.NodeId::invalid()
+        mut fast_base: f32 = -1.0
         match &node.kind {
             .Text(tp) => {
-                mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
-                    .with_align(tp.align)
-                    .with_wrap(tp.wrap)
-                    .with_overflow(tp.overflow)
-                    .with_line_height(tp.line_height_mult)
-                if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
-                // Use explicit width if set on node, else available width for wrapping
-                mw := match eff_style.width.resolve(avail_w) {
-                    .Some(w) => w - eff_style.padding.horizontal() - eff_style.border_width.horizontal(),
-                    .None => if tp.wrap == .NoWrap { 0.0 } else { avail_w },
+                if is_fast_single_line_text(tp) {
+                    base_m := measurer.metrics(tp.font)
+                    line_h := if tp.line_height_mult > 0.0 {
+                        tp.font.size * tp.line_height_mult
+                    } else {
+                        base_m.line_height
+                    }
+                    tw := if tp.content.len > 0 { measurer.measure(tp.content.as_str(), tp.font) } else { 0.0 }
+                    fast_base = base_m.ascent
+                    lid = self.layout_tree.add_leaf_with_baseline(
+                        eff_style,
+                        geom.Size::new(tw, line_h),
+                        base_m.ascent,
+                    )
+                } else {
+                    mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
+                        .with_align(tp.align)
+                        .with_wrap(tp.wrap)
+                        .with_overflow(tp.overflow)
+                        .with_line_height(tp.line_height_mult)
+                    if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
+                    mw := match eff_style.width.resolve(avail_w) {
+                        .Some(w) => w - eff_style.padding.horizontal() - eff_style.border_width.horizontal(),
+                        .None => if tp.wrap == .NoWrap { 0.0 } else { avail_w },
+                    }
+                    if mw > 0.0 { opts = opts.with_max_width(mw) }
+                    para := setter.layout(tp.content.clone(), opts)
+                    lid = self.layout_tree.add_leaf_with_baseline(
+                        eff_style,
+                        para.size,
+                        para.first_baseline(),
+                    )
                 }
-                if mw > 0.0 { opts = opts.with_max_width(mw) }
-                para := setter.layout(tp.content.clone(), opts)
-                lid = self.layout_tree.add_leaf_with_baseline(
-                    eff_style,
-                    para.size,
-                    para.first_baseline(),
-                )
             },
             .RichText(rp) => {
                 mut opts := ts.ParagraphOptions::default(rp.font, rp.color)
@@ -164,8 +278,8 @@ impl FramePipeline {
             },
         }
 
-        // Restore persisted scroll offset onto LayoutTree node
-        scroll_off := surface.scroll_offset(stable_key)
+        // Restore persisted scroll offset onto LayoutTree node (only for scrollable nodes)
+        scroll_off := if scrollable { surface.scroll_offset(stable_key) } else { geom.Vec2::zero() }
         if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
             self.layout_tree.set_scroll_offset(lid, scroll_off)
         }
@@ -180,14 +294,16 @@ impl FramePipeline {
             layout_id: lid,
             stable_key: stable_key,
             explicit_key_hash: node.key_hash,
-            key_name: node.key.clone(),
+            key_name: if node.key.len > 0 { node.key.clone() } else { "" },
             parent_flat: parent_flat,
             z_layer: eff_z,
             effective_rect: geom.Rect::zero(),
             clip_rect: self.viewport,
             clip_radius: 0.0,
             scroll_offset: scroll_off,
-            kind_tag: kind_name(&node.kind),
+            fast_text_baseline: fast_base,
+            is_scrollable: scrollable,
+            kind_code: kind_code_of(&node.kind),
         })
 
         child_avail_w := match eff_style.width.resolve(avail_w) {
@@ -208,6 +324,7 @@ impl FramePipeline {
                 eff_z,
                 surface,
                 interaction,
+                measurer,
                 setter,
                 child_avail_w,
             )
@@ -275,14 +392,18 @@ impl FramePipeline {
         self.flat[fi].clip_rect = let_clip
         self.flat[fi].clip_radius = let_clip_r
 
-        surface.record_layout(stable_key, explicit_hash, rect, content_sz)
-        scroll_off := surface.scroll_offset(stable_key)
-        self.flat[fi].scroll_offset = scroll_off
-        if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
-            child_extra_shift = child_extra_shift.sub(scroll_off)
+        if self.flat[fi].is_scrollable {
+            surface.record_layout(stable_key, explicit_hash, rect, content_sz)
+            scroll_off := surface.scroll_offset(stable_key)
+            self.flat[fi].scroll_offset = scroll_off
+            if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
+                child_extra_shift = child_extra_shift.sub(scroll_off)
+            }
+        } else if explicit_hash != 0 {
+            surface.record_key_rect(explicit_hash, rect)
         }
 
-        // Register hitbox if interactive or modal backdrop
+        // Register hitbox if interactive or modal backdrop (skip completely clipped-out offscreen nodes)
         mut click_id := node.click_id
         mut blocks := false
         match &node.kind {
@@ -295,24 +416,27 @@ impl FramePipeline {
         is_interactive := click_id != 0 || node.drag_id != 0 || node.scroll_id != 0 ||
             node.hover_id != 0 || node.focusable || node.cursor != .Arrow || blocks
         if is_interactive {
-            self.order_counter += 1
-            interaction.push_hitbox(inter.Hitbox {
-                stable_key: stable_key,
-                key_name: node.key.clone(),
-                rect: rect,
-                clip_rect: let_clip,
-                z_layer: eff_z,
-                order: self.order_counter,
-                click_id: click_id,
-                drag_id: node.drag_id,
-                scroll_id: node.scroll_id,
-                hover_id: node.hover_id,
-                focus_id: if node.focus_id != 0 { node.focus_id } else { stable_key },
-                focusable: node.focusable,
-                tab_index: node.tab_index,
-                cursor: node.cursor,
-                blocks_pointer: blocks,
-            })
+            vis := rect.intersect(let_clip)
+            if blocks || (vis.w > 0.0 && vis.h > 0.0) {
+                self.order_counter += 1
+                interaction.push_hitbox(inter.Hitbox {
+                    stable_key: stable_key,
+                    key_name: "",
+                    rect: rect,
+                    clip_rect: let_clip,
+                    z_layer: eff_z,
+                    order: self.order_counter,
+                    click_id: click_id,
+                    drag_id: node.drag_id,
+                    scroll_id: node.scroll_id,
+                    hover_id: node.hover_id,
+                    focus_id: if node.focus_id != 0 { node.focus_id } else { stable_key },
+                    focusable: node.focusable,
+                    tab_index: node.tab_index,
+                    cursor: node.cursor,
+                    blocks_pointer: blocks,
+                })
+            }
         }
 
         // Compute child clip
@@ -430,35 +554,52 @@ impl FramePipeline {
 
         // Kind-specific content painting
         content_rect := rect.inset(node.style.padding).inset(node.style.border_width)
+        fast_base := self.flat[fi].fast_text_baseline
         match &node.kind {
             .Text(tp) => {
-                mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
-                    .with_align(tp.align)
-                    .with_wrap(tp.wrap)
-                    .with_overflow(tp.overflow)
-                    .with_line_height(tp.line_height_mult)
-                if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
-                if content_rect.w > 0.0 { opts = opts.with_max_width(content_rect.w) }
-                para := setter.layout(tp.content.clone(), opts)
-                fam := resolve_font_family(tp.font)
-                for li in 0..para.lines.len {
-                    ln := &para.lines[li]
-                    for ri in ln.run_start..ln.run_end {
-                        pr := &para.runs[ri]
-                        run_txt := if pr.is_ellipsis { "…" }
-                            else if pr.end > pr.start { para.text[pr.start..pr.end] }
-                            else { "" }
-                        if run_txt.len > 0 {
-                            _ := renderer.push_text_baseline(
-                                gpu_scene,
-                                &run_txt,
-                                content_rect.x + pr.x,
-                                content_rect.y + ln.baseline,
-                                fam,
-                                tp.font.size,
-                                pr.color,
-                                op,
-                            )
+                if fast_base >= 0.0 {
+                    if tp.content.len > 0 {
+                        fam := resolve_font_family(tp.font)
+                        _ := renderer.push_text_baseline(
+                            gpu_scene,
+                            &tp.content,
+                            content_rect.x,
+                            content_rect.y + fast_base,
+                            fam,
+                            tp.font.size,
+                            tp.color,
+                            op,
+                        )
+                    }
+                } else {
+                    mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
+                        .with_align(tp.align)
+                        .with_wrap(tp.wrap)
+                        .with_overflow(tp.overflow)
+                        .with_line_height(tp.line_height_mult)
+                    if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
+                    if content_rect.w > 0.0 { opts = opts.with_max_width(content_rect.w) }
+                    para := setter.layout(tp.content.clone(), opts)
+                    fam := resolve_font_family(tp.font)
+                    for li in 0..para.lines.len {
+                        ln := &para.lines[li]
+                        for ri in ln.run_start..ln.run_end {
+                            pr := &para.runs[ri]
+                            run_txt := if pr.is_ellipsis { "…" }
+                                else if pr.end > pr.start { para.text[pr.start..pr.end] }
+                                else { "" }
+                            if run_txt.len > 0 {
+                                _ := renderer.push_text_baseline(
+                                    gpu_scene,
+                                    &run_txt,
+                                    content_rect.x + pr.x,
+                                    content_rect.y + ln.baseline,
+                                    fam,
+                                    tp.font.size,
+                                    pr.color,
+                                    op,
+                                )
+                            }
                         }
                     }
                 }
@@ -708,9 +849,10 @@ impl FramePipeline {
         gpu_scene: &mut sc.GpuScene,
         hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) {
+        t0 := clock.monotonic_ns()
         self.viewport = geom.Rect::new(0.0, 0.0, viewport_w, viewport_h)
         self.scale = if scale > 0.0 { scale } else { 1.0 }
-        self.layout_tree.clear()
+        self.layout_tree.reset_keep_capacity()
         self.flat.clear()
         self.order_counter = 0
 
@@ -721,28 +863,35 @@ impl FramePipeline {
         setter := ts.TextSetter::new(measurer)
 
         // Phase 1: Layout
-        _ := self.build_layout_rec(root, id.NodeId::invalid(), -1, u64(0x517cc1b727220a95), 0, 0, surface, interaction, &setter, viewport_w)
+        _ := self.build_layout_rec(root, id.NodeId::invalid(), -1, u64(0x517cc1b727220a95), 0, 0, surface, interaction, measurer, &setter, viewport_w)
         if self.flat.len > 0 {
             self.layout_tree.compute_layout(self.flat[0].layout_id, geom.Size::new(viewport_w, viewport_h), self.scale)
         }
+        t1 := clock.monotonic_ns()
 
         // Phase 2: Prepaint
         mut prepaint_cursor := 0
         self.prepaint_rec(root, &mut prepaint_cursor, self.viewport, 0.0, geom.Vec2::zero(), surface, interaction)
         surface.end_frame_prune()
+        t2 := clock.monotonic_ns()
 
         // Phase 3: Paint
         gpu_scene.clear(viewport_w, viewport_h, self.scale, time_secs)
         mut paint_cursor := 0
         self.paint_rec(root, &mut paint_cursor, 1.0, interaction, &setter, renderer, gpu_scene, hook)
         gpu_scene.sort_by_layer()
+        t3 := clock.monotonic_ns()
+
+        self.last_layout_us = f64(t1 - t0) / 1000.0
+        self.last_prepaint_us = f64(t2 - t1) / 1000.0
+        self.last_paint_us = f64(t3 - t2) / 1000.0
     }
 
     pub fn check_layout_invariants(&self) -> Result<(), string> {
         for i in 0..self.flat.len {
             r := self.flat[i].effective_rect
             if !is_finite_rect(r) {
-                return .Err(f"node {i} ({self.flat[i].kind_tag} '{self.flat[i].key_name}') has invalid rect: {r.x},{r.y},{r.w},{r.h}")
+                return .Err(f"node {i} ({kind_code_name(self.flat[i].kind_code)} '{self.flat[i].key_name}') has invalid rect: {r.x},{r.y},{r.w},{r.h}")
             }
         }
         .Ok
@@ -764,7 +913,7 @@ impl FramePipeline {
             w.object()
             w.key("index"); w.integer(i64(i))
             w.key("parent"); w.integer(i64(n.parent_flat))
-            w.key("kind"); w.string(n.kind_tag.clone())
+            w.key("kind"); w.string(kind_code_name(n.kind_code))
             w.key("key"); w.string(n.key_name.clone())
             w.key("z"); w.integer(i64(n.z_layer))
             w.key("x"); w.decimal(f64(n.effective_rect.x))

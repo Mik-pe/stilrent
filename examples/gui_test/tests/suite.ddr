@@ -1,0 +1,219 @@
+// Headless verification suite for Stilrent GUI Lab (`examples/gui_test/`).
+// Verifies:
+//   1. Live Flexbox Playground mutations (gap, padding, justify, align, direction) move computed layout rects
+//   2. Every interactive control (buttons, toggles, checkboxes, sliders, knob, v2 text_input/search/number/textarea, modal, toast, ImageIO)
+//   3. 120Hz Stress Engine up to 50,000+ GPU SDF instances on real Apple Silicon Metal
+//   4. Layout invariants + 2880x1800 2x Retina PNG snapshots of ALL 3 tabs (Layouts, Controls, 120Hz Stress)
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import ..src.app as gapp
+
+fn render_with_stress(h: &mut hd.HeadlessApp, state: &mut gapp.GuiLabApp) {
+    h.set_clear_color(state.current_theme().bg_base)
+    tree := state.view()
+    sn := state.stress_count()
+    sp := state.stress_phase
+    sd := state.theme_mode == .Dark
+    mut hook := fn[sn, sp, sd](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+        if pid == gapp.ID_STRESS_STAGE {
+            gapp.emit_stress_stage_raw(sn, sp, sd, rect, s)
+        }
+    }
+    match h.render_frame_with_hook(&tree, &mut hook) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "render_frame_with_hook failed: " + e)
+    }
+    t := h.last_timings()
+    state.record_timings(t.layout_us, t.prepaint_us, t.paint_us, t.frame_us, t.gpu_us, t.instance_count, t.node_count)
+}
+
+fn load_test_media(h: &mut hd.HeadlessApp, state: &mut gapp.GuiLabApp) {
+    prefixes: [string; 3] = ["docs/assets/", "../../docs/assets/", "/Users/mikpe/dev/stilrent/docs/assets/"]
+    mut photo_ok := false
+    for i in 0..3 {
+        match h.load_image_file(prefixes[i].clone() + "nordic_fjord.jpg") {
+            .Ok((tex, w, hh)) => {
+                if tex.is_valid() && w > 0 && hh > 0 {
+                    state.set_photo(tex, w, hh)
+                    photo_ok = true
+                    break
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    mut avatar_ok := false
+    for i in 0..3 {
+        match h.load_image_file(prefixes[i].clone() + "avatar_linnea.jpg") {
+            .Ok((tex, w, hh)) => {
+                if tex.is_valid() && w > 0 && hh > 0 {
+                    state.set_avatar(tex, w, hh)
+                    avatar_ok = true
+                    break
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    assert(photo_ok && avatar_ok, "expected ImageIO nordic_fjord.jpg and avatar_linnea.jpg to load")
+}
+
+@test
+fn test_layouts_tab_flexbox_mutations_change_computed_rects() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := gapp.GuiLabApp::new()
+    render_with_stress(&mut h, &mut state)
+    assert(h.assert_layout_invariants().is_ok(), "initial Layouts tab invariants")
+
+    // Capture item 0 and item 1 rects in Row + SpaceBetween mode
+    r0_between := h.rect_of("flex-item-0").unwrap()
+    r1_between := h.rect_of("flex-item-1").unwrap()
+    gap_between := r1_between.x - r0_between.right()
+
+    // Switch Justify -> Start (index 0) and verify gap shrinks to exact `flex_gap` (12px)
+    ev_start := ui.UiEvent.Click(gapp.ID_JUSTIFY_BASE, .Left, 1)
+    state.handle_event(&ev_start)
+    render_with_stress(&mut h, &mut state)
+    assert(h.assert_layout_invariants().is_ok(), "Justify Start invariants")
+
+    r0_start := h.rect_of("flex-item-0").unwrap()
+    r1_start := h.rect_of("flex-item-1").unwrap()
+    gap_start := r1_start.x - r0_start.right()
+    assert(gap_start < gap_between - 5.0, "switching SpaceBetween -> Start must bring flex items closer")
+    assert((gap_start - state.flex_gap).abs() < 2.0, "Start gap must match flex_gap slider value")
+
+    // Switch Direction -> Col (ID_DIR_BASE + 1) and verify vertical stacking!
+    ev_col := ui.UiEvent.Click(gapp.ID_DIR_BASE + 1, .Left, 1)
+    state.handle_event(&ev_col)
+    render_with_stress(&mut h, &mut state)
+    assert(h.assert_layout_invariants().is_ok(), "Column direction invariants")
+
+    r0_col := h.rect_of("flex-item-0").unwrap()
+    r1_col := h.rect_of("flex-item-1").unwrap()
+    assert(r1_col.y > r0_col.y + 30.0, "Column direction must stack flex-item-1 below flex-item-0")
+}
+
+@test
+fn test_controls_tab_all_widgets_inputs_and_modal() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := gapp.GuiLabApp::new()
+    load_test_media(&mut h, &mut state)
+
+    // Switch to Controls tab
+    ev_tab := ui.UiEvent.Click(gapp.ID_TAB_BASE + 1, .Left, 1)
+    state.handle_event(&ev_tab)
+    assert(state.active_tab == .Controls, "should be on Controls tab")
+
+    // Exercise button, toggle, checkbox, slider drag, number stepper, text input, modal
+    e_btn := ui.UiEvent.Click(gapp.ID_BTN_PRIMARY, .Left, 1)
+    e_tog := ui.UiEvent.Click(gapp.ID_TOGGLE_NOTIFY, .Left, 1)
+    e_chk := ui.UiEvent.Click(gapp.ID_CHECK_AA, .Left, 1)
+    e_inc := ui.UiEvent.Click(gapp.ID_INPUT_NUM_INC, .Left, 1)
+    state.handle_event(&e_btn)
+    state.handle_event(&e_tog)
+    state.handle_event(&e_chk)
+    state.handle_event(&e_inc)
+    assert(state.click_count == 1, "primary button increments counter")
+    assert(!state.toggle_notify, "toggle switch flips state")
+    assert(!state.check_aa, "checkbox flips state")
+    assert(state.number_input.value == 130.0, "number stepper increments 120 -> 130 Hz")
+
+    // Drag volume slider right
+    vol_before := state.volume_01
+    e_ds := ui.UiEvent.DragStart(gapp.ID_SLIDER_VOL, geom.Vec2::new(100.0, 100.0))
+    e_dm := ui.UiEvent.DragMove(gapp.ID_SLIDER_VOL, geom.Vec2::new(144.0, 100.0), geom.Vec2::new(44.0, 0.0))
+    state.handle_event(&e_ds)
+    state.handle_event(&e_dm)
+    assert(state.volume_01 > vol_before + 0.1, "slider drag must increase volume")
+
+    // Focus & type into v2 TextInput
+    e_tf := ui.UiEvent.Click(gapp.ID_INPUT_TEXT, .Left, 1)
+    e_tt := ui.UiEvent.Text("!")
+    state.handle_event(&e_tf)
+    state.handle_event(&e_tt)
+    assert(state.text_input.focused && state.text_input.value == "Stilrent v2 Metal Engine!", "text input should append text")
+
+    // Open & render Modal dialog + layout invariants
+    e_mod := ui.UiEvent.Click(gapp.ID_BTN_MODAL_OPEN, .Left, 1)
+    state.handle_event(&e_mod)
+    assert(state.modal_open, "modal should open")
+    render_with_stress(&mut h, &mut state)
+    assert(h.assert_layout_invariants().is_ok(), "modal overlay layout invariants")
+
+    e_cls := ui.UiEvent.Click(gapp.ID_BTN_MODAL_CLOSE, .Left, 1)
+    state.handle_event(&e_cls)
+    assert(!state.modal_open, "modal should close")
+}
+
+@test
+fn test_stress_tab_50k_gpu_instances_and_all_3_retina_snapshots() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := gapp.GuiLabApp::new()
+    load_test_media(&mut h, &mut state)
+
+    // 1. Snapshot Tab 1: Layouts (Light Scandinavian Minimalist — warm up 3 frames for steady-state telemetry)
+    for _ in 0..3 { render_with_stress(&mut h, &mut state) }
+    assert(h.assert_layout_invariants().is_ok(), "Layouts snapshot invariants")
+    match h.snapshot_png("/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/gui_test_layouts.png") {
+        .Ok((pw, ph)) => assert(pw == 2880 && ph == 1800, "Layouts PNG 2880x1800")
+        .Err(e) => assert(false, e)
+    }
+
+    // 2. Snapshot Tab 2: Controls (with focused v2 TextInput halo + ImageIO + AreaSlice)
+    ev_c := ui.UiEvent.Click(gapp.ID_TAB_BASE + 1, .Left, 1)
+    state.handle_event(&ev_c)
+    state.text_input.focused = true
+    for _ in 0..3 { render_with_stress(&mut h, &mut state) }
+    assert(h.assert_layout_invariants().is_ok(), "Controls snapshot invariants")
+    match h.snapshot_png("/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/gui_test_controls.png") {
+        .Ok((pw, ph)) => assert(pw == 2880 && ph == 1800, "Controls PNG 2880x1800")
+        .Err(e) => assert(false, e)
+    }
+
+    // 3. Snapshot Tab 3: 120Hz Stress with 50,000 animated GPU SDF instances!
+    ev_s := ui.UiEvent.Click(gapp.ID_TAB_BASE + 2, .Left, 1)
+    ev_50k := ui.UiEvent.Click(gapp.ID_STRESS_COUNT_BASE + 3, .Left, 1)
+    state.handle_event(&ev_s)
+    state.handle_event(&ev_50k)
+    assert(state.stress_count() == 50000, "tier 3 should select 50,000 GPU instances")
+
+    for _ in 0..5 {
+        _ := state.tick_animation(0.016)
+        render_with_stress(&mut h, &mut state)
+    }
+    assert(h.assert_layout_invariants().is_ok(), "Stress 50k invariants")
+    t := h.last_timings()
+    assert(t.instance_count >= 50000, "expected >=50,000 rendered Metal GPU instances")
+    match h.snapshot_png("/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/gui_test_stress.png") {
+        .Ok((pw, ph)) => assert(pw == 2880 && ph == 1800, "Stress PNG 2880x1800")
+        .Err(e) => assert(false, e)
+    }
+
+    // 4. Verify Glass theme invariants too!
+    ev_g := ui.UiEvent.Click(gapp.ID_THEME_BASE + 2, .Left, 1)
+    ev_l := ui.UiEvent.Click(gapp.ID_TAB_BASE, .Left, 1)
+    state.handle_event(&ev_g)
+    state.handle_event(&ev_l)
+    render_with_stress(&mut h, &mut state)
+    assert(h.assert_layout_invariants().is_ok(), "Glass theme invariants")
+}

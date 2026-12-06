@@ -114,6 +114,7 @@ TOTAL_TESTS_PASSED=0
 TOTAL_APPS_CHECKED=0
 TOTAL_APPS_PASSED=0
 TOTAL_SNAPSHOTS_OK=0
+TOTAL_SNAPSHOTS_EXPECTED=0
 
 echo "================================================================================"
 echo "  Stilrent — Pure-Dunder Metal GUI Framework & Flagship App Verification Suite"
@@ -244,21 +245,26 @@ for manifest in "$ROOT_DIR"/examples/*/dunder.toml; do
         ERR_DETAIL="${ERR_DETAIL:+$ERR_DETAIL$'\n'}$TEST_OUT"
     fi
 
-    # 3d. Optional Retina PNG snapshot
+    # 3d. Optional Retina PNG snapshot (skip CLI-only benchmarks without --headless-snapshot)
     SNAP_COL="-"
     if [[ -n "$SNAPSHOT_DIR" ]]; then
-        SNAP_FILE="$SNAPSHOT_DIR/${APP_NAME}.png"
-        rm -f "$SNAP_FILE"
-        SNAP_OUT="$( (cd "$APP_DIR" && dunder run -- --headless-snapshot "$SNAP_FILE") 2>&1 )"
-        SNAP_RC=$?
-        if [[ "$SNAP_RC" -eq 0 && -s "$SNAP_FILE" ]]; then
-            SNAP_SZ="$(du -h "$SNAP_FILE" | awk '{print $1}')"
-            SNAP_COL="OK ($SNAP_SZ)"
-            TOTAL_SNAPSHOTS_OK=$((TOTAL_SNAPSHOTS_OK + 1))
+        if ! grep -q -- '--headless-snapshot' "$APP_DIR/src/main.ddr" 2>/dev/null; then
+            SNAP_COL="N/A (CLI)"
         else
-            SNAP_COL="FAIL"
-            APP_OK=0
-            ERR_DETAIL="${ERR_DETAIL:+$ERR_DETAIL$'\n'}$SNAP_OUT"
+            TOTAL_SNAPSHOTS_EXPECTED=$((TOTAL_SNAPSHOTS_EXPECTED + 1))
+            SNAP_FILE="$SNAPSHOT_DIR/${APP_NAME}.png"
+            rm -f "$SNAP_FILE"
+            SNAP_OUT="$( (cd "$APP_DIR" && dunder run -- --headless-snapshot "$SNAP_FILE") 2>&1 )"
+            SNAP_RC=$?
+            if [[ "$SNAP_RC" -eq 0 && -s "$SNAP_FILE" ]]; then
+                SNAP_SZ="$(du -h "$SNAP_FILE" | awk '{print $1}')"
+                SNAP_COL="OK ($SNAP_SZ)"
+                TOTAL_SNAPSHOTS_OK=$((TOTAL_SNAPSHOTS_OK + 1))
+            else
+                SNAP_COL="FAIL"
+                APP_OK=0
+                ERR_DETAIL="${ERR_DETAIL:+$ERR_DETAIL$'\n'}$SNAP_OUT"
+            fi
         fi
     fi
 
@@ -276,7 +282,7 @@ echo
 echo "================================================================================"
 echo "  Summary: Apps $TOTAL_APPS_PASSED/$TOTAL_APPS_CHECKED passed | Total tests passed: $TOTAL_TESTS_PASSED | Failures: $FAILURES"
 if [[ -n "$SNAPSHOT_DIR" ]]; then
-    echo "  Retina Snapshots: $TOTAL_SNAPSHOTS_OK/$TOTAL_APPS_CHECKED rendered to $SNAPSHOT_DIR"
+    echo "  Retina Snapshots: $TOTAL_SNAPSHOTS_OK/$TOTAL_SNAPSHOTS_EXPECTED rendered to $SNAPSHOT_DIR"
 fi
 echo "================================================================================"
 

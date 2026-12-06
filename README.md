@@ -8,7 +8,7 @@ Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely i
 - **Pure-Dunder macOS ImageIO Hardware Media Pipeline (`src/metal/imageio.ddr`)**: Zero-shim native JPEG, compressed PNG, WebP, HEIC, GIF, and TIFF decoding directly into path-cached Metal textures (`HeadlessApp.load_image_file` / `WindowedApp.load_image_file`), paired with aspect-preserving `ui.image_cover` / `ui.image_contain` and `.image_border(...)`, showcased with bundled photography & artwork in `docs/assets/`.
 - **Pro Input Fields (`src/kit/inputs.ddr`) & Pro Data Visualization (`src/extra/charts.ddr`, `src/kit/data.ddr`)**: Recessed `InnerShadow` + 2px outer Focus Halo `text_input_pro` (8 crisp vector icons, validation states, password masking, horizontal scroll clipping, word/line navigation), `search_bar_pro` (`Aa` toggle, match badges, keycaps), multiline `text_area`, and tabular `number_input` steppers — alongside `NiceScale` + Catmull-Rom `LineAreaChart` (silky `AreaSlice` fills + floating Crosshair Tooltips), grouped `BarChartPro`, GPU `Arc` `DonutChart`, and `HistogramPro` (dashed `p50`/`p95`/`p99` percentile pills).
 - **Zero-AppKit Headless Mode**: Offscreen `MTLTexture` rendering, `HeadlessApp` automation driver, layout invariant checks, pixel queries, and 2× Retina PNG snapshots run cleanly in CI/SSH with zero WindowServer dependency.
-- **Blazing Dunder 2.0 Compile Speed**: Full 98-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~66 ms**; all 22 flagship apps average **~45 ms** (`34–64 ms`) across **194 `.ddr` files (104,271 LOC)** and **196/196 passing headless tests**.
+- **Blazing Dunder 2.0 Compile Speed**: Full 98-module framework root (`src/lib.ddr`, 16 subsystems) type-checks in **~66 ms**; all 24 examples (`22 flagship apps + gui_test + perf_bench`) average **~45 ms** (`29–64 ms`) across **200 `.ddr` files (108,126 LOC)** and **205/205 passing headless tests**.
 - **22 Bespoke Concept-Art Themes (`docs/concept-art/`)**: Every flagship app ships with a distinct, curated visual design system paired with its reference concept art in `docs/concept-art/<app>.jpg` — spanning Light Architectural Studio, Scandinavian Daylight Ivory, Warm Cream Atelier, Prussian Blueprint, Teenage Engineering Anodized Aluminum & Graphite, Apple Liquid Glass Arctic Frost, Volcanic Obsidian, Deep Forest Slate, Espresso Atelier, and Institutional Obsidian.
 - **100% `unsafe`-Free Application Code**: Declarative GPUI/Tailwind-like `Node` DSL and split `WindowedApp.pump_events` / `render_tree` loop let flagship apps run native 120Hz Metal windows without a single `unsafe` block.
 
@@ -116,9 +116,47 @@ fn main() {
 
 ---
 
+## Simple GUI Lab & Real-Hardware Apple Silicon Benchmarks
+
+Want a clean, uncluttered GUI & layout playground or live hardware benchmarks? Launch directly from the repo root:
+
+```bash
+# Clean 3-tab GUI Lab (Layouts, Controls, 120Hz 100k-Instance GPU Stress)
+dunder run --example gui_test
+
+# Export 2880x1800 2x Retina snapshots of any GUI Lab tab
+dunder run --example gui_test -- --headless-snapshot /tmp/gui_layouts.png --tab layouts
+dunder run --example gui_test -- --headless-snapshot /tmp/gui_controls.png --tab controls
+dunder run --example gui_test -- --headless-snapshot /tmp/gui_stress.png --tab stress --count 50000
+
+# Run the real Apple Silicon Metal + CoreText + Flexbox/Grid benchmark suite
+dunder run --example perf_bench
+```
+
+### Verified Apple Silicon Performance (`dunder run --example perf_bench`)
+
+| Benchmark | Median | Throughput | Notes |
+| :--- | ---: | ---: | :--- |
+| **Layout: Cold Flex (1,021 nodes)** | **204 µs** | **5.00 M nodes/s** | 20×50 nested Flexbox |
+| **Layout: Cold Flex (10,101 nodes)** | **1.96 ms** | **5.15 M nodes/s** | 100×100 nested Flexbox |
+| **Layout: Warm 10k Subtree Cache Hit** | **0.05 µs** | **O(1) skip** | 2,000 cache hits verified |
+| **Layout: Flex + CSS Grid Reflow (503 nodes)** | **217 µs** | **2.32 M nodes/s** | 4-col CSS Grid + spans |
+| **CoreText: Measure 100k ASCII chars** | **162 µs** | **615 M chars/s** | O(1) 128-entry ASCII advance table |
+| **CoreText: Emit 20k Glyphs (`push_text`)** | **948 µs** | **21.1 M glyphs/s** | O(1) 128-entry `AsciiGlyphPage` |
+| **`GpuScene`: Sort 50,000 Z-Layers** | **0.98 ms** | **51.0 M inst/s** | 16 interleaved layers, strictly stable |
+| **Metal GPU: 1,000 SDF Squircles** | **1.87 ms** | **535 FPS** | `enc 17 µs`, incl. BGRA readback |
+| **Metal GPU: 10,000 SDF Squircles** | **1.95 ms** | **513 FPS** | `enc 112 µs`, incl. BGRA readback |
+| **Metal GPU: 50,000 SDF Squircles** | **2.92 ms** | **343 FPS** | `enc 390 µs`, incl. BGRA readback |
+| **Metal GPU: 100,000 SDF Squircles** | **4.31 ms** | **232 FPS** | `enc 906 µs`, incl. BGRA readback |
+| **Metal GPU: Liquid Glass Blur (1080p)** | **1.80 ms** | **557 FPS** | 2-pass compute frosted backdrop |
+| **E2E `HeadlessApp`: Simple GUI (53 nodes)** | **4.33 ms** | **231 FPS** | Layout `47 µs`, Paint `17 µs` |
+| **E2E `HeadlessApp`: Dense Pro GUI (650 nodes)** | **5.61 ms** | **178 FPS** | Layout `471 µs`, Paint `202 µs` |
+
+---
+
 ## Running & Verifying Everything
 
-Run the complete pure-Dunder verification harness across root framework + all 22 flagship apps (verified: **0 shims**, **194 `.ddr` files / 104,271 LOC**, **16/16 root suites + 22/22 flagship apps = 196/196 tests passing**, **22/22 2880×1800 2× Retina PNGs**):
+Run the complete pure-Dunder verification harness across root framework + all 24 examples (`22 flagship apps + gui_test + perf_bench`; verified: **0 shims**, **200 `.ddr` files / 108,126 LOC**, **16/16 root suites + 24/24 examples = 205/205 tests passing**):
 
 ```bash
 # Verify zero C/ObjC/Rust shims + type-check + run all root & flagship test suites

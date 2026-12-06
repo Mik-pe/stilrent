@@ -58,12 +58,28 @@ pub fn resolve_max(len: st.Length, basis: f32) -> f32 {
 }
 
 pub fn clamp_axis(value: f32, min_len: st.Length, max_len: st.Length, basis: f32) -> f32 {
-    lo := resolve_min(min_len, basis)
-    hi := resolve_max(max_len, basis)
     mut r := value
-    if r > hi { r = hi }
-    if r < lo { r = lo }
-    max_f32(0.0, r)
+    match max_len {
+        .Auto | .Fr(_) => {},
+        .Px(v) => { if r > v { r = v } },
+        .Pct(p) => {
+            if is_constrained(basis) {
+                hi := basis * (p * 0.01)
+                if r > hi { r = hi }
+            }
+        },
+    }
+    match min_len {
+        .Auto | .Fr(_) => {},
+        .Px(v) => { if v > 0.0 && r < v { r = v } },
+        .Pct(p) => {
+            if is_constrained(basis) {
+                lo := basis * (p * 0.01)
+                if lo > 0.0 && r < lo { r = lo }
+            }
+        },
+    }
+    if r > 0.0 { r } else { 0.0 }
 }
 
 fn length_eq(a: st.Length, b: st.Length) -> bool {
@@ -174,6 +190,13 @@ pub struct LayoutNode {
     cached_min_content: geom.Size,
     cached_max_content: geom.Size,
 
+    // 1-slot (avail_w, avail_h) intrinsic measurement cache to prevent O(2^d) nested auto-flex blowup
+    has_cached_meas: bool,
+    cached_meas_aw: f32,
+    cached_meas_ah: f32,
+    cached_meas_size: geom.Size,
+
+    has_abs_child: bool,
     alive: bool,
     generation: u32,
 }
@@ -199,6 +222,11 @@ impl LayoutNode {
             max_content_dirty: true,
             cached_min_content: geom.Size::zero(),
             cached_max_content: geom.Size::zero(),
+            has_cached_meas: false,
+            cached_meas_aw: 0.0,
+            cached_meas_ah: 0.0,
+            cached_meas_size: geom.Size::zero(),
+            has_abs_child: false,
             alive: true,
             generation: generation,
         }
@@ -208,6 +236,8 @@ impl LayoutNode {
 pub struct LayoutTree {
     nodes: []LayoutNode,
     free_list: []i32,
+    recycled_children: [][]id.NodeId,
+    any_cached: bool,
     layout_passes: u64,
     cache_hits: u64,
 }
@@ -217,14 +247,40 @@ impl LayoutTree {
         Self {
             nodes: [],
             free_list: [],
+            recycled_children: [],
+            any_cached: false,
             layout_passes: 0,
             cache_hits: 0,
+        }
+    }
+
+    pub fn reserve(&mut self, additional: i32) {
+        if additional > 0 {
+            self.nodes.reserve(additional)
         }
     }
 
     pub fn clear(&mut self) {
         self.nodes.clear()
         self.free_list.clear()
+        self.any_cached = false
+        self.layout_passes = 0
+        self.cache_hits = 0
+    }
+
+    // Zero-churn frame reset: recycles child-list buffers and keeps `nodes` backing capacity
+    pub fn reset_keep_capacity(&mut self) {
+        while self.nodes.len > 0 {
+            mut n := self.nodes.pop()
+            if n.children.len > 0 {
+                n.children.clear()
+                if self.recycled_children.len < 4096 {
+                    self.recycled_children.push(move n.children)
+                }
+            }
+        }
+        self.free_list.clear()
+        self.any_cached = false
         self.layout_passes = 0
         self.cache_hits = 0
     }
@@ -292,24 +348,36 @@ impl LayoutTree {
     pub fn append_child(&mut self, parent: id.NodeId, child: id.NodeId) {
         if !self.is_alive(parent) || !self.is_alive(child) { return }
         if parent == child { return }
-        old_parent := self.nodes[child.index()].parent
-        if self.is_alive(old_parent) {
+        cidx := child.index()
+        pidx := parent.index()
+        old_parent := self.nodes[cidx].parent
+        if old_parent.is_valid() && self.is_alive(old_parent) {
             self.remove_child(old_parent, child)
         }
-        self.nodes[child.index()].parent = parent
-        self.nodes[parent.index()].children.push(child)
+        self.nodes[cidx].parent = parent
+        if self.nodes[pidx].children.len == 0 && self.recycled_children.len > 0 {
+            self.nodes[pidx].children = self.recycled_children.pop()
+        }
+        self.nodes[pidx].children.push(child)
+        if self.nodes[cidx].style.position == .Absolute {
+            self.nodes[pidx].has_abs_child = true
+        }
         self.mark_dirty(parent)
     }
 
     pub fn insert_child(&mut self, parent: id.NodeId, index: i32, child: id.NodeId) {
         if !self.is_alive(parent) || !self.is_alive(child) { return }
         if parent == child { return }
-        old_parent := self.nodes[child.index()].parent
-        if self.is_alive(old_parent) {
+        cidx := child.index()
+        pidx := parent.index()
+        old_parent := self.nodes[cidx].parent
+        if old_parent.is_valid() && self.is_alive(old_parent) {
             self.remove_child(old_parent, child)
         }
-        self.nodes[child.index()].parent = parent
-        pidx := parent.index()
+        self.nodes[cidx].parent = parent
+        if self.nodes[pidx].children.len == 0 && self.recycled_children.len > 0 {
+            self.nodes[pidx].children = self.recycled_children.pop()
+        }
         clamped := if index < 0 { 0 } else if index > self.nodes[pidx].children.len { self.nodes[pidx].children.len } else { index }
         self.nodes[pidx].children.push(child)
         // Shift right into target slot
@@ -319,6 +387,9 @@ impl LayoutTree {
             pos -= 1
         }
         self.nodes[pidx].children[clamped] = child
+        if self.nodes[cidx].style.position == .Absolute {
+            self.nodes[pidx].has_abs_child = true
+        }
         self.mark_dirty(parent)
     }
 
@@ -360,6 +431,12 @@ impl LayoutTree {
         idx := node.index()
         layout_same := same_layout_style(&self.nodes[idx].style, &style)
         self.nodes[idx].style = style
+        if style.position == .Absolute {
+            p := self.nodes[idx].parent
+            if p.is_valid() && self.is_alive(p) {
+                self.nodes[p.index()].has_abs_child = true
+            }
+        }
         if !layout_same {
             self.mark_dirty(node)
         }
@@ -415,6 +492,8 @@ impl LayoutTree {
     }
 
     pub fn mark_dirty(&mut self, node: id.NodeId) {
+        // During initial tree construction before any layout/measure pass, every node is already dirty.
+        if !self.any_cached { return }
         mut cur := node
         while self.is_alive(cur) {
             idx := cur.index()
@@ -422,6 +501,7 @@ impl LayoutTree {
             self.nodes[idx].min_content_dirty = true
             self.nodes[idx].max_content_dirty = true
             self.nodes[idx].has_cached_layout = false
+            self.nodes[idx].has_cached_meas = false
             cur = self.nodes[idx].parent
         }
     }
@@ -543,6 +623,12 @@ impl LayoutTree {
         if !is_constrained(avail_w) && !is_constrained(avail_h) && !self.nodes[idx].max_content_dirty {
             return self.nodes[idx].cached_max_content
         }
+        // Check 1-slot exact (avail_w, avail_h) cache to prevent repeated subtree measurements
+        if self.nodes[idx].has_cached_meas &&
+            self.nodes[idx].cached_meas_aw == avail_w &&
+            self.nodes[idx].cached_meas_ah == avail_h {
+            return self.nodes[idx].cached_meas_size
+        }
 
         inner_avail_w := match ew {
             .Some(v) => max_f32(0.0, clamp_axis(v, style.min_width, style.max_width, avail_w) - pad_h),
@@ -571,6 +657,11 @@ impl LayoutTree {
             clamp_axis(w, style.min_width, style.max_width, avail_w),
             clamp_axis(h, style.min_height, style.max_height, avail_h),
         )
+        self.nodes[idx].has_cached_meas = true
+        self.nodes[idx].cached_meas_aw = avail_w
+        self.nodes[idx].cached_meas_ah = avail_h
+        self.nodes[idx].cached_meas_size = result
+        self.any_cached = true
         if !is_constrained(avail_w) && !is_constrained(avail_h) {
             self.nodes[idx].cached_max_content = result
             self.nodes[idx].max_content_dirty = false
@@ -587,6 +678,7 @@ impl LayoutTree {
         s := self.measure_intrinsic(node, 0.0, 0.0)
         self.nodes[idx].cached_min_content = s
         self.nodes[idx].min_content_dirty = false
+        self.any_cached = true
         s
     }
 
@@ -616,6 +708,7 @@ impl LayoutTree {
             .None => clamp_axis(available.h, style.min_height, style.max_height, available.h),
         }
         root_rect := geom.Rect::new(0.0, 0.0, rw, rh)
+        self.any_cached = true
         self.layout_node_at(root, root_rect, 0.0, 0.0, eff_scale)
     }
 
@@ -701,8 +794,10 @@ impl LayoutTree {
             _ => flexbox.layout_flex_children(self, node, local, abs_raw.x, abs_raw.y, scale),
         }
 
-        // Position::Absolute children relative to this container's padding box
-        self.layout_absolute_children(node, local, abs_raw.x, abs_raw.y, scale)
+        // Position::Absolute children relative to this container's padding box (O(1) skip when none)
+        if self.nodes[idx].has_abs_child {
+            self.layout_absolute_children(node, local, abs_raw.x, abs_raw.y, scale)
+        }
 
         self.nodes[idx].content_size = content
         // Clamp existing scroll offset to updated bounds

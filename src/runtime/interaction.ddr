@@ -31,6 +31,10 @@ impl Hitbox {
 
 pub struct InteractionState {
     hitboxes: []Hitbox,
+    scroll_hitboxes: []i32,
+    focusables_scratch: []i32,
+    max_z_seen: i32,
+    min_z_seen: i32,
     mouse_pos: geom.Vec2,
     mouse_down_pos: geom.Vec2,
     mouse_down_active: bool,
@@ -64,6 +68,10 @@ impl InteractionState {
     pub fn new() -> Self {
         Self {
             hitboxes: [],
+            scroll_hitboxes: [],
+            focusables_scratch: [],
+            max_z_seen: -2_000_000_000,
+            min_z_seen: 2_000_000_000,
             mouse_pos: geom.Vec2::zero(),
             mouse_down_pos: geom.Vec2::zero(),
             mouse_down_active: false,
@@ -89,12 +97,25 @@ impl InteractionState {
 
     pub fn begin_prepaint(&mut self) {
         self.hitboxes.clear()
+        self.scroll_hitboxes.clear()
+        self.max_z_seen = -2_000_000_000
+        self.min_z_seen = 2_000_000_000
         self.modal_trap_z = -1_000_000
     }
 
     pub fn push_hitbox(&mut self, move hb: Hitbox) {
+        z := hb.z_layer
+        if z > self.max_z_seen { self.max_z_seen = z }
+        if z < self.min_z_seen { self.min_z_seen = z }
+        idx := self.hitboxes.len
+        is_scroll := hb.scroll_id != 0
         self.hitboxes.push(move hb)
+        if is_scroll {
+            self.scroll_hitboxes.push(idx)
+        }
     }
+
+    pub fn hitbox_count(&self) -> i32 { self.hitboxes.len }
 
     pub fn set_modal_trap(&mut self, z_layer: i32) {
         if z_layer > self.modal_trap_z {
@@ -124,23 +145,36 @@ impl InteractionState {
         out.push(.FocusChanged(focus_id))
     }
 
-    // Returns index of topmost hitbox containing `p` (highest z_layer, then highest paint order)
+    // Returns index of topmost hitbox containing `p` (highest z_layer, then highest paint order).
+    // Scans backwards so first hit on `max_z_seen` (the common case) exits in O(1)!
     pub fn hit_test_index(&self, p: geom.Vec2) -> i32 {
         mut best_idx := -1
         mut best_z := -2_000_000_000
         mut best_order := -1
-        for i in 0..self.hitboxes.len {
+        mut i := self.hitboxes.len - 1
+        while i >= 0 {
             hb := &self.hitboxes[i]
-            if hb.z_layer < self.modal_trap_z { continue }
-            if !hb.contains(p) { continue }
-            interactive := hb.click_id != 0 || hb.drag_id != 0 || hb.hover_id != 0 ||
-                hb.focusable || hb.blocks_pointer || hb.cursor != .Arrow
-            if !interactive { continue }
-            if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
-                best_idx = i
-                best_z = hb.z_layer
-                best_order = hb.order
+            if hb.z_layer >= self.modal_trap_z && hb.z_layer >= best_z {
+                if p.x >= hb.rect.x && p.x <= hb.rect.x + hb.rect.w &&
+                    p.y >= hb.rect.y && p.y <= hb.rect.y + hb.rect.h &&
+                    p.x >= hb.clip_rect.x && p.x <= hb.clip_rect.x + hb.clip_rect.w &&
+                    p.y >= hb.clip_rect.y && p.y <= hb.clip_rect.y + hb.clip_rect.h {
+                    interactive := hb.click_id != 0 || hb.drag_id != 0 || hb.hover_id != 0 ||
+                        hb.focusable || hb.blocks_pointer || hb.cursor != .Arrow
+                    if interactive {
+                        if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
+                            best_idx = i
+                            best_z = hb.z_layer
+                            best_order = hb.order
+                            // Scanning in reverse paint order: hitting max_z_seen is strictly unbeatable
+                            if best_z == self.max_z_seen {
+                                return best_idx
+                            }
+                        }
+                    }
+                }
             }
+            i -= 1
         }
         best_idx
     }
@@ -149,61 +183,65 @@ impl InteractionState {
         mut best_idx := -1
         mut best_z := -2_000_000_000
         mut best_order := -1
-        for i in 0..self.hitboxes.len {
-            hb := &self.hitboxes[i]
-            if hb.z_layer < self.modal_trap_z { continue }
-            if hb.scroll_id == 0 || !hb.contains(p) { continue }
-            if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
-                best_idx = i
-                best_z = hb.z_layer
-                best_order = hb.order
+        mut si := self.scroll_hitboxes.len - 1
+        while si >= 0 {
+            idx := self.scroll_hitboxes[si]
+            hb := &self.hitboxes[idx]
+            if hb.z_layer >= self.modal_trap_z && hb.z_layer >= best_z && hb.contains(p) {
+                if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
+                    best_idx = idx
+                    best_z = hb.z_layer
+                    best_order = hb.order
+                }
             }
+            si -= 1
         }
         best_idx
     }
 
     pub fn cycle_focus(&mut self, reverse: bool, out: &mut []ui.UiEvent) {
-        mut focusables: []i32 = []
+        self.focusables_scratch.clear()
         for i in 0..self.hitboxes.len {
             hb := &self.hitboxes[i]
             if hb.focusable && hb.z_layer >= self.modal_trap_z {
-                focusables.push(i)
+                self.focusables_scratch.push(i)
             }
         }
-        if focusables.len == 0 { return }
+        n := self.focusables_scratch.len
+        if n == 0 { return }
         // Sort by (tab_index, order)
-        for i in 1..focusables.len {
-            idx := focusables[i]
+        for i in 1..n {
+            idx := self.focusables_scratch[i]
             mut j := i - 1
             while j >= 0 {
-                prev := &self.hitboxes[focusables[j]]
+                prev := &self.hitboxes[self.focusables_scratch[j]]
                 cur := &self.hitboxes[idx]
                 if prev.tab_index > cur.tab_index ||
                     (prev.tab_index == cur.tab_index && prev.order > cur.order) {
-                    focusables[j + 1] = focusables[j]
+                    self.focusables_scratch[j + 1] = self.focusables_scratch[j]
                     j -= 1
                 } else {
                     break
                 }
             }
-            focusables[j + 1] = idx
+            self.focusables_scratch[j + 1] = idx
         }
         mut cur_pos := -1
-        for i in 0..focusables.len {
-            if self.hitboxes[focusables[i]].stable_key == self.focused_key {
+        for i in 0..n {
+            if self.hitboxes[self.focusables_scratch[i]].stable_key == self.focused_key {
                 cur_pos = i
                 break
             }
         }
         next_pos := if cur_pos < 0 {
-            if reverse { focusables.len - 1 } else { 0 }
+            if reverse { n - 1 } else { 0 }
         } else if reverse {
-            if cur_pos == 0 { focusables.len - 1 } else { cur_pos - 1 }
+            if cur_pos == 0 { n - 1 } else { cur_pos - 1 }
         } else {
-            (cur_pos + 1) % focusables.len
+            (cur_pos + 1) % n
         }
-        t_key := self.hitboxes[focusables[next_pos]].stable_key
-        t_fid := self.hitboxes[focusables[next_pos]].focus_id
+        t_key := self.hitboxes[self.focusables_scratch[next_pos]].stable_key
+        t_fid := self.hitboxes[self.focusables_scratch[next_pos]].focus_id
         self.set_focus(t_key, t_fid, &mut out)
     }
 
