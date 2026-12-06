@@ -1,0 +1,775 @@
+// Krets — Schematic CAD Model, Orthogonal Manhattan Wire Router, Junction Detector,
+// Real-Time Combinational + Clocked Sequential Digital Logic Simulator,
+// Multi-Channel Logic Analyzer Waveform Recorder, and Netlist/BOM Generator.
+// 100% Pure Dunder, zero unsafe.
+
+import stilrent.core.geom as geom
+
+pub const GRID_STEP: f32 = 20.0
+pub const WAVE_MAX_SAMPLES: i32 = 64
+
+@derive(Eq, Hash, Display)
+pub enum GateKind {
+    Clock,
+    ToggleIn,
+    And,
+    Or,
+    Xor,
+    Not,
+    Nand,
+    DFlipFlop,
+    Adder,
+    Mux2,
+    Led,
+    SevenSeg,
+}
+
+impl GateKind {
+    pub fn name(&self) -> string {
+        match self {
+            .Clock => "CLOCK",
+            .ToggleIn => "SWITCH",
+            .And => "AND",
+            .Or => "OR",
+            .Xor => "XOR",
+            .Not => "NOT",
+            .Nand => "NAND",
+            .DFlipFlop => "D-FF",
+            .Adder => "FULL ADD",
+            .Mux2 => "MUX 2:1",
+            .Led => "LED",
+            .SevenSeg => "7-SEG",
+        }
+    }
+
+    pub fn part_number(&self) -> string {
+        match self {
+            .Clock => "OSC-10MHz",
+            .ToggleIn => "SW-SPDT",
+            .And => "74HC08",
+            .Or => "74HC32",
+            .Xor => "74HC86",
+            .Not => "74HC04",
+            .Nand => "74HC00",
+            .DFlipFlop => "74HC74",
+            .Adder => "74HC283",
+            .Mux2 => "74HC157",
+            .Led => "LED-5MM",
+            .SevenSeg => "HEX-7SEG",
+        }
+    }
+
+    pub fn input_count(&self) -> i32 {
+        match self {
+            .Clock => 0,
+            .ToggleIn => 0,
+            .And => 2,
+            .Or => 2,
+            .Xor => 2,
+            .Not => 1,
+            .Nand => 2,
+            .DFlipFlop => 2, // 0=D, 1=CLK
+            .Adder => 3,     // 0=A, 1=B, 2=CIN
+            .Mux2 => 3,      // 0=D0, 1=D1, 2=SEL
+            .Led => 1,
+            .SevenSeg => 4,  // 0=B0..3=B3
+        }
+    }
+
+    pub fn output_count(&self) -> i32 {
+        match self {
+            .Clock => 1,
+            .ToggleIn => 1,
+            .And => 1,
+            .Or => 1,
+            .Xor => 1,
+            .Not => 1,
+            .Nand => 1,
+            .DFlipFlop => 2, // 0=Q, 1=Q_N
+            .Adder => 2,     // 0=SUM, 1=COUT
+            .Mux2 => 1,
+            .Led => 0,
+            .SevenSeg => 0,
+        }
+    }
+
+    pub fn default_size(&self) -> (f32, f32) {
+        match self {
+            .Clock => (80.0, 44.0),
+            .ToggleIn => (76.0, 40.0),
+            .And => (72.0, 48.0),
+            .Or => (72.0, 48.0),
+            .Xor => (76.0, 48.0),
+            .Not => (64.0, 40.0),
+            .Nand => (76.0, 48.0),
+            .DFlipFlop => (84.0, 68.0),
+            .Adder => (88.0, 76.0),
+            .Mux2 => (80.0, 72.0),
+            .Led => (48.0, 44.0),
+            .SevenSeg => (96.0, 120.0),
+        }
+    }
+
+    pub fn input_pin_label(&self, idx: i32) -> string {
+        match self {
+            .DFlipFlop => if idx == 0 { "D" } else { ">" },
+            .Adder => if idx == 0 { "A" } else if idx == 1 { "B" } else { "CI" },
+            .Mux2 => if idx == 0 { "0" } else if idx == 1 { "1" } else { "S" },
+            .SevenSeg => if idx == 0 { "B0" } else if idx == 1 { "B1" } else if idx == 2 { "B2" } else { "B3" },
+            .Not => "A",
+            .Led => "IN",
+            _ => if idx == 0 { "A" } else { "B" },
+        }
+    }
+
+    pub fn output_pin_label(&self, idx: i32) -> string {
+        match self {
+            .DFlipFlop => if idx == 0 { "Q" } else { "Q̄" },
+            .Adder => if idx == 0 { "S" } else { "CO" },
+            .Clock => "CLK",
+            .ToggleIn => "OUT",
+            _ => "Y",
+        }
+    }
+}
+
+pub fn snap_to_grid(v: f32) -> f32 {
+    (v / GRID_STEP).round() * GRID_STEP
+}
+
+pub struct Component {
+    id: i32,
+    refdes: string,
+    label: string,
+    kind: GateKind,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    in_vals: [bool; 4],
+    out_vals: [bool; 4],
+    state_q: bool,
+    prev_clk: bool,
+    selected: bool,
+}
+
+impl Component {
+    pub fn bounds(&self) -> geom.Rect {
+        geom.Rect::new(self.x, self.y, self.w, self.h)
+    }
+
+    pub fn input_pin_pos(&self, pin: i32) -> geom.Vec2 {
+        n := self.kind.input_count()
+        if n <= 1 {
+            return geom.Vec2::new(self.x, self.y + self.h * 0.5)
+        }
+        pad: f32 = 14.0
+        span := if self.h > pad * 2.0 { self.h - pad * 2.0 } else { self.h }
+        t := f32(pin) / f32(n - 1)
+        geom.Vec2::new(self.x, self.y + pad + span * t)
+    }
+
+    pub fn output_pin_pos(&self, pin: i32) -> geom.Vec2 {
+        n := self.kind.output_count()
+        if n <= 1 {
+            return geom.Vec2::new(self.x + self.w, self.y + self.h * 0.5)
+        }
+        pad: f32 = 16.0
+        span := if self.h > pad * 2.0 { self.h - pad * 2.0 } else { self.h }
+        t := f32(pin) / f32(n - 1)
+        geom.Vec2::new(self.x + self.w, self.y + pad + span * t)
+    }
+
+    // Decodes 4-bit input into hex digit 0..15 for SevenSeg display.
+    pub fn hex_value(&self) -> i32 {
+        mut v: i32 = 0
+        if self.in_vals[0] { v += 1 }
+        if self.in_vals[1] { v += 2 }
+        if self.in_vals[2] { v += 4 }
+        if self.in_vals[3] { v += 8 }
+        v
+    }
+}
+
+// Returns 7-segment bitmask (bit 0=a top, 1=b top-right, 2=c bot-right, 3=d bottom, 4=e bot-left, 5=f top-left, 6=g mid).
+pub fn seven_seg_mask(hex_val: i32) -> u8 {
+    lut: [u8; 16] = [
+        0x3f, // 0
+        0x06, // 1
+        0x5b, // 2
+        0x4f, // 3
+        0x66, // 4
+        0x6d, // 5
+        0x7d, // 6
+        0x07, // 7
+        0x7f, // 8
+        0x6f, // 9
+        0x77, // A
+        0x7c, // b
+        0x39, // C
+        0x5e, // d
+        0x79, // E
+        0x71, // F
+    ]
+    idx := hex_val.bit_and(15)
+    lut[idx]
+}
+
+pub fn hex_char(v: i32) -> string {
+    chars: [string; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    chars[v.bit_and(15)].clone()
+}
+
+pub struct Wire {
+    id: i32,
+    from_comp: i32,
+    from_pin: i32,
+    to_comp: i32,
+    to_pin: i32,
+    net_name: string,
+    waypoints: []geom.Vec2,
+    high: bool,
+}
+
+pub struct Junction {
+    pos: geom.Vec2,
+    high: bool,
+}
+
+pub struct WaveChannel {
+    name: string,
+    comp_id: i32,
+    pin_idx: i32,
+    is_input: bool,
+    samples: []u8, // 0 or 1
+}
+
+pub struct BomRow {
+    part: string,
+    kind_name: string,
+    count: i32,
+    refs: string,
+}
+
+pub struct NetlistRow {
+    net_name: string,
+    driver: string,
+    loads: string,
+    high: bool,
+}
+
+// Orthogonal Manhattan wire router producing clean 90-degree schematic traces.
+pub fn route_manhattan(p0: geom.Vec2, p1: geom.Vec2, route_offset: f32) -> []geom.Vec2 {
+    mut pts: []geom.Vec2 = []
+    pts.push(p0)
+
+    if (p0.y - p1.y).abs() < 1.0 && p1.x >= p0.x {
+        pts.push(p1)
+        return pts
+    }
+
+    if p1.x >= p0.x + 20.0 {
+        mid_x := snap_to_grid((p0.x + p1.x) * 0.5 + route_offset)
+        clamped_mid := if mid_x < p0.x + 12.0 {
+            p0.x + 12.0
+        } else if mid_x > p1.x - 12.0 {
+            p1.x - 12.0
+        } else {
+            mid_x
+        }
+        pts.push(geom.Vec2::new(clamped_mid, p0.y))
+        pts.push(geom.Vec2::new(clamped_mid, p1.y))
+        pts.push(p1)
+        return pts
+    }
+
+    // Wrap-around 5-segment orthogonal path when destination is left of source
+    stub_out := p0.x + 18.0
+    stub_in := p1.x - 18.0
+    mid_y := snap_to_grid((p0.y + p1.y) * 0.5 + route_offset)
+    pts.push(geom.Vec2::new(stub_out, p0.y))
+    pts.push(geom.Vec2::new(stub_out, mid_y))
+    pts.push(geom.Vec2::new(stub_in, mid_y))
+    pts.push(geom.Vec2::new(stub_in, p1.y))
+    pts.push(p1)
+    pts
+}
+
+pub struct Circuit {
+    components: []Component,
+    wires: []Wire,
+    junctions: []Junction,
+    channels: []WaveChannel,
+    next_comp_id: i32,
+    next_wire_id: i32,
+    clock_tick: i64,
+    clock_high: bool,
+    selected_comp: i32,
+}
+
+impl Circuit {
+    pub fn empty() -> Self {
+        Self {
+            components: [],
+            wires: [],
+            junctions: [],
+            channels: [],
+            next_comp_id: 1,
+            next_wire_id: 1,
+            clock_tick: 0,
+            clock_high: false,
+            selected_comp: -1,
+        }
+    }
+
+    pub fn add_component(&mut self, kind: GateKind, refdes: string, label: string, x: f32, y: f32) -> i32 {
+        (w, h) := kind.default_size()
+        cid := self.next_comp_id
+        self.next_comp_id += 1
+        self.components.push(Component {
+            id: cid,
+            refdes: refdes.clone(),
+            label: label.clone(),
+            kind: kind,
+            x: snap_to_grid(x),
+            y: snap_to_grid(y),
+            w: w,
+            h: h,
+            in_vals: [false; 4],
+            out_vals: [false; 4],
+            state_q: false,
+            prev_clk: false,
+            selected: false,
+        })
+        cid
+    }
+
+    pub fn find_comp_index(&self, cid: i32) -> i32 {
+        for i in 0..self.components.len {
+            if self.components[i].id == cid { return i }
+        }
+        -1
+    }
+
+    pub fn connect(&mut self, from_comp: i32, from_pin: i32, to_comp: i32, to_pin: i32, net_name: string) -> i32 {
+        fi := self.find_comp_index(from_comp)
+        ti := self.find_comp_index(to_comp)
+        if fi < 0 || ti < 0 { return -1 }
+        // Prevent duplicate wire to the same input pin
+        for i in 0..self.wires.len {
+            if self.wires[i].to_comp == to_comp && self.wires[i].to_pin == to_pin {
+                _ := self.wires.remove(i)
+                break
+            }
+        }
+        wid := self.next_wire_id
+        self.next_wire_id += 1
+        self.wires.push(Wire {
+            id: wid,
+            from_comp: from_comp,
+            from_pin: from_pin,
+            to_comp: to_comp,
+            to_pin: to_pin,
+            net_name: net_name.clone(),
+            waypoints: [],
+            high: false,
+        })
+        self.reroute_all_wires()
+        self.evaluate()
+        wid
+    }
+
+    pub fn toggle_input(&mut self, comp_id: i32) -> bool {
+        idx := self.find_comp_index(comp_id)
+        if idx < 0 { return false }
+        if self.components[idx].kind == .ToggleIn {
+            self.components[idx].state_q = !self.components[idx].state_q
+            self.evaluate()
+            return true
+        }
+        false
+    }
+
+    pub fn move_component(&mut self, comp_id: i32, new_x: f32, new_y: f32) {
+        idx := self.find_comp_index(comp_id)
+        if idx < 0 { return }
+        self.components[idx].x = snap_to_grid(new_x)
+        self.components[idx].y = snap_to_grid(new_y)
+        self.reroute_all_wires()
+    }
+
+    pub fn reroute_all_wires(&mut self) {
+        // Count outgoing wires per source pin so fan-out branches stagger slightly and create clean junctions!
+        for i in 0..self.wires.len {
+            fi := self.find_comp_index(self.wires[i].from_comp)
+            ti := self.find_comp_index(self.wires[i].to_comp)
+            if fi < 0 || ti < 0 { continue }
+            p0 := self.components[fi].output_pin_pos(self.wires[i].from_pin)
+            p1 := self.components[ti].input_pin_pos(self.wires[i].to_pin)
+            mut fan_idx: i32 = 0
+            for j in 0..i {
+                if self.wires[j].from_comp == self.wires[i].from_comp && self.wires[j].from_pin == self.wires[i].from_pin {
+                    fan_idx += 1
+                }
+            }
+            offset := f32((fan_idx % 3) - 1) * 14.0
+            self.wires[i].waypoints = route_manhattan(p0, p1, offset)
+        }
+        self.recompute_junctions()
+    }
+
+    fn recompute_junctions(&mut self) {
+        self.junctions.clear()
+        // Any output pin driving >= 2 wires gets a crisp junction dot at its first branch point!
+        for i in 0..self.wires.len {
+            mut count: i32 = 0
+            mut first_match := true
+            for j in 0..self.wires.len {
+                if self.wires[j].from_comp == self.wires[i].from_comp && self.wires[j].from_pin == self.wires[i].from_pin {
+                    count += 1
+                    if j < i { first_match = false }
+                }
+            }
+            if count >= 2 && first_match && self.wires[i].waypoints.len >= 2 {
+                // Place junction at branch elbow / tap point
+                jpt := self.wires[i].waypoints[1]
+                self.junctions.push(Junction { pos: jpt, high: self.wires[i].high })
+            }
+        }
+    }
+
+    // Evaluates combinational propagation to convergence + updates wire & junction signal states.
+    pub fn evaluate(&mut self) {
+        for _iter in 0..12 {
+            // 1. Update outputs of all combinational gates + sources + current DFF Q/Q̄
+            for i in 0..self.components.len {
+                k := self.components[i].kind
+                a := self.components[i].in_vals[0]
+                b := self.components[i].in_vals[1]
+                c := self.components[i].in_vals[2]
+                match k {
+                    .Clock => { self.components[i].out_vals[0] = self.clock_high },
+                    .ToggleIn => { self.components[i].out_vals[0] = self.components[i].state_q },
+                    .And => { self.components[i].out_vals[0] = a && b },
+                    .Or => { self.components[i].out_vals[0] = a || b },
+                    .Xor => { self.components[i].out_vals[0] = a != b },
+                    .Not => { self.components[i].out_vals[0] = !a },
+                    .Nand => { self.components[i].out_vals[0] = !(a && b) },
+                    .DFlipFlop => {
+                        q := self.components[i].state_q
+                        self.components[i].out_vals[0] = q
+                        self.components[i].out_vals[1] = !q
+                    },
+                    .Adder => {
+                        sum := (a != b) != c
+                        cout := (a && b) || (c && (a != b))
+                        self.components[i].out_vals[0] = sum
+                        self.components[i].out_vals[1] = cout
+                    },
+                    .Mux2 => {
+                        self.components[i].out_vals[0] = if c { b } else { a }
+                    },
+                    .Led => {},
+                    .SevenSeg => {},
+                }
+            }
+
+            // 2. Clear inputs and propagate along all wires
+            for i in 0..self.components.len {
+                self.components[i].in_vals = [false; 4]
+            }
+            for i in 0..self.wires.len {
+                fi := self.find_comp_index(self.wires[i].from_comp)
+                ti := self.find_comp_index(self.wires[i].to_comp)
+                if fi < 0 || ti < 0 { continue }
+                fp := self.wires[i].from_pin
+                tp := self.wires[i].to_pin
+                sig := if fp >= 0 && fp < 4 { self.components[fi].out_vals[fp] } else { false }
+                self.wires[i].high = sig
+                if tp >= 0 && tp < 4 {
+                    self.components[ti].in_vals[tp] = sig
+                }
+            }
+        }
+        self.recompute_junctions()
+    }
+
+    // Advances the global clock by one half-cycle, latching rising-edge D-FlipFlops synchronously!
+    pub fn step_half_clock(&mut self) {
+        self.clock_high = !self.clock_high
+        self.clock_tick += 1
+
+        // Capture D inputs BEFORE rising edge so synchronous counters shift cleanly!
+        mut next_q: []bool = []
+        mut latch_mask: []bool = []
+        for i in 0..self.components.len {
+            mut nq := self.components[i].state_q
+            mut do_latch := false
+            if self.components[i].kind == .DFlipFlop {
+                // Check if this DFF's CLK input is driven by the rising clock edge
+                // Propagate clock first to detect edge accurately
+                nq = self.components[i].in_vals[0]
+                do_latch = true
+            }
+            next_q.push(nq)
+            latch_mask.push(do_latch)
+        }
+
+        // Propagate new clock level
+        self.evaluate()
+
+        // Latch DFFs that experienced a rising edge (prev_clk == false && cur_clk == true)
+        for i in 0..self.components.len {
+            if self.components[i].kind == .DFlipFlop {
+                cur_clk := self.components[i].in_vals[1]
+                if !self.components[i].prev_clk && cur_clk && latch_mask[i] {
+                    self.components[i].state_q = next_q[i]
+                }
+                self.components[i].prev_clk = cur_clk
+            }
+        }
+
+        self.evaluate()
+        self.record_waveform_sample()
+    }
+
+    // Steps a full clock cycle (rising edge + falling edge) and records both edges to oscilloscope!
+    pub fn step_full_cycle(&mut self) {
+        if self.clock_high {
+            self.step_half_clock() // falling
+            self.step_half_clock() // rising
+        } else {
+            self.step_half_clock() // rising
+            self.step_half_clock() // falling
+        }
+    }
+
+    pub fn add_probe_channel(&mut self, name: string, comp_id: i32, pin_idx: i32, is_input: bool) {
+        self.channels.push(WaveChannel {
+            name: name.clone(),
+            comp_id: comp_id,
+            pin_idx: pin_idx,
+            is_input: is_input,
+            samples: [],
+        })
+    }
+
+    pub fn record_waveform_sample(&mut self) {
+        for i in 0..self.channels.len {
+            ci := self.find_comp_index(self.channels[i].comp_id)
+            mut v: u8 = 0
+            if ci >= 0 {
+                p := self.channels[i].pin_idx
+                if p >= 0 && p < 4 {
+                    b := if self.channels[i].is_input {
+                        self.components[ci].in_vals[p]
+                    } else {
+                        self.components[ci].out_vals[p]
+                    }
+                    v = if b { 1 } else { 0 }
+                }
+            }
+            self.channels[i].samples.push(v)
+            if self.channels[i].samples.len > WAVE_MAX_SAMPLES {
+                _ := self.channels[i].samples.remove(0)
+            }
+        }
+    }
+
+    pub fn generate_bom(&self) -> []BomRow {
+        mut rows: []BomRow = []
+        for i in 0..self.components.len {
+            c := &self.components[i]
+            part := c.kind.part_number()
+            mut found := -1
+            for r in 0..rows.len {
+                if rows[r].part == part { found = r; break }
+            }
+            if found >= 0 {
+                rows[found].count += 1
+                rows[found].refs = rows[found].refs + ", " + c.refdes.clone()
+            } else {
+                rows.push(BomRow {
+                    part: part,
+                    kind_name: c.kind.name(),
+                    count: 1,
+                    refs: c.refdes.clone(),
+                })
+            }
+        }
+        rows
+    }
+
+    pub fn generate_netlist(&self) -> []NetlistRow {
+        mut rows: []NetlistRow = []
+        for i in 0..self.wires.len {
+            w := &self.wires[i]
+            fi := self.find_comp_index(w.from_comp)
+            ti := self.find_comp_index(w.to_comp)
+            if fi < 0 || ti < 0 { continue }
+            drv := self.components[fi].refdes + "." + self.components[fi].kind.output_pin_label(w.from_pin)
+            load := self.components[ti].refdes + "." + self.components[ti].kind.input_pin_label(w.to_pin)
+            mut found := -1
+            for r in 0..rows.len {
+                if rows[r].net_name == w.net_name { found = r; break }
+            }
+            if found >= 0 {
+                rows[found].loads = rows[found].loads + ", " + load
+            } else {
+                rows.push(NetlistRow {
+                    net_name: w.net_name.clone(),
+                    driver: drv,
+                    loads: load,
+                    high: w.high,
+                })
+            }
+        }
+        rows
+    }
+
+    // Finds the nearest input or output port within `radius` world pixels.
+    // Returns (comp_id, pin_idx, is_output) or (-1, 0, false).
+    pub fn find_nearest_port(&self, world_pt: geom.Vec2, radius: f32) -> (i32, i32, bool) {
+        mut best_d := radius
+        mut best_c: i32 = -1
+        mut best_p: i32 = 0
+        mut best_out := false
+        for i in 0..self.components.len {
+            c := &self.components[i]
+            nin := c.kind.input_count()
+            for p in 0..nin {
+                d := c.input_pin_pos(p).dist(world_pt)
+                if d < best_d {
+                    best_d = d
+                    best_c = c.id
+                    best_p = p
+                    best_out = false
+                }
+            }
+            nout := c.kind.output_count()
+            for p in 0..nout {
+                d := c.output_pin_pos(p).dist(world_pt)
+                if d < best_d {
+                    best_d = d
+                    best_c = c.id
+                    best_p = p
+                    best_out = true
+                }
+            }
+        }
+        (best_c, best_p, best_out)
+    }
+
+    // Pre-loads a working 4-bit Synchronous Binary Counter + Parity XOR + Carry Detector + 7-Segment Display!
+    pub fn build_counter_demo() -> Self {
+        mut c := Self::empty()
+
+        // Column 0: Clock & Enable Switch
+        clk := c.add_component(.Clock, "CLK1", "SYS_CLK", 40.0, 40.0)
+        en := c.add_component(.ToggleIn, "SW1", "ENABLE", 40.0, 140.0)
+        c.components[c.find_comp_index(en)].state_q = true
+
+        // Stage 0 (LSB Q0): D0 = Q0 XOR EN
+        xor0 := c.add_component(.Xor, "U1", "XOR0", 180.0, 120.0)
+        dff0 := c.add_component(.DFlipFlop, "FF0", "BIT0", 300.0, 100.0)
+
+        // Stage 1 (Q1): C1 = EN & Q0, D1 = Q1 XOR C1
+        and1 := c.add_component(.And, "U2", "C1", 180.0, 220.0)
+        xor1 := c.add_component(.Xor, "U3", "XOR1", 300.0, 220.0)
+        dff1 := c.add_component(.DFlipFlop, "FF1", "BIT1", 420.0, 200.0)
+
+        // Stage 2 (Q2): C2 = C1 & Q1, D2 = Q2 XOR C2
+        and2 := c.add_component(.And, "U4", "C2", 300.0, 320.0)
+        xor2 := c.add_component(.Xor, "U5", "XOR2", 420.0, 320.0)
+        dff2 := c.add_component(.DFlipFlop, "FF2", "BIT2", 540.0, 300.0)
+
+        // Stage 3 (MSB Q3): C3 = C2 & Q2, D3 = Q3 XOR C3
+        and3 := c.add_component(.And, "U6", "C3", 420.0, 420.0)
+        xor3 := c.add_component(.Xor, "U7", "XOR3", 540.0, 420.0)
+        dff3 := c.add_component(.DFlipFlop, "FF3", "BIT3", 660.0, 400.0)
+
+        // Output Telemetry: Parity XOR(Q0, Q1) + Carry AND(C3, Q3) + 2 LEDs + 7-Segment Display
+        par_xor := c.add_component(.Xor, "U8", "PARITY", 660.0, 80.0)
+        carry_and := c.add_component(.And, "U9", "CARRY", 660.0, 200.0)
+
+        led_par := c.add_component(.Led, "LED0", "PAR", 800.0, 80.0)
+        led_car := c.add_component(.Led, "LED1", "OVF", 800.0, 200.0)
+        disp := c.add_component(.SevenSeg, "DISP1", "HEX OUT", 800.0, 300.0)
+
+        // Wire Clock to all 4 DFFs
+        _ := c.connect(clk, 0, dff0, 1, "SYS_CLK")
+        _ := c.connect(clk, 0, dff1, 1, "SYS_CLK")
+        _ := c.connect(clk, 0, dff2, 1, "SYS_CLK")
+        _ := c.connect(clk, 0, dff3, 1, "SYS_CLK")
+
+        // Stage 0
+        _ := c.connect(en, 0, xor0, 0, "ENABLE")
+        _ := c.connect(dff0, 0, xor0, 1, "Q0")
+        _ := c.connect(xor0, 0, dff0, 0, "D0")
+
+        // Stage 1
+        _ := c.connect(en, 0, and1, 0, "ENABLE")
+        _ := c.connect(dff0, 0, and1, 1, "Q0")
+        _ := c.connect(and1, 0, xor1, 0, "C1")
+        _ := c.connect(dff1, 0, xor1, 1, "Q1")
+        _ := c.connect(xor1, 0, dff1, 0, "D1")
+
+        // Stage 2
+        _ := c.connect(and1, 0, and2, 0, "C1")
+        _ := c.connect(dff1, 0, and2, 1, "Q1")
+        _ := c.connect(and2, 0, xor2, 0, "C2")
+        _ := c.connect(dff2, 0, xor2, 1, "Q2")
+        _ := c.connect(xor2, 0, dff2, 0, "D2")
+
+        // Stage 3
+        _ := c.connect(and2, 0, and3, 0, "C2")
+        _ := c.connect(dff2, 0, and3, 1, "Q2")
+        _ := c.connect(and3, 0, xor3, 0, "C3")
+        _ := c.connect(dff3, 0, xor3, 1, "Q3")
+        _ := c.connect(xor3, 0, dff3, 0, "D3")
+
+        // Parity, Carry & 7-Segment Display
+        _ := c.connect(dff0, 0, par_xor, 0, "Q0")
+        _ := c.connect(dff1, 0, par_xor, 1, "Q1")
+        _ := c.connect(par_xor, 0, led_par, 0, "PARITY")
+
+        _ := c.connect(and3, 0, carry_and, 0, "C3")
+        _ := c.connect(dff3, 0, carry_and, 1, "Q3")
+        _ := c.connect(carry_and, 0, led_car, 0, "CARRY")
+
+        _ := c.connect(dff0, 0, disp, 0, "Q0")
+        _ := c.connect(dff1, 0, disp, 1, "Q1")
+        _ := c.connect(dff2, 0, disp, 2, "Q2")
+        _ := c.connect(dff3, 0, disp, 3, "Q3")
+
+        // Register 7 Logic Analyzer oscilloscope channels
+        c.add_probe_channel("CLK", clk, 0, false)
+        c.add_probe_channel("Q0", dff0, 0, false)
+        c.add_probe_channel("Q1", dff1, 0, false)
+        c.add_probe_channel("Q2", dff2, 0, false)
+        c.add_probe_channel("Q3", dff3, 0, false)
+        c.add_probe_channel("PARITY", par_xor, 0, false)
+        c.add_probe_channel("CARRY", carry_and, 0, false)
+
+        c.selected_comp = disp
+        c.evaluate()
+        c.record_waveform_sample()
+        // Pre-step 42 full clock cycles (42 % 16 == 10 == 0xA) so:
+        // - The 7-segment display shows glowing 'A' (10, binary 1010)
+        // - The 64-sample Logic Analyzer is 100% filled edge-to-edge with binary counter
+        //   frequency dividers (CLK, Q0..Q3), live PARITY, AND real CARRY rollover pulses!
+        for _ in 0..42 {
+            c.step_full_cycle()
+        }
+        c
+    }
+
+    pub fn counter_value(&self) -> i32 {
+        for i in 0..self.components.len {
+            if self.components[i].kind == .SevenSeg {
+                return self.components[i].hex_value()
+            }
+        }
+        0
+    }
+}

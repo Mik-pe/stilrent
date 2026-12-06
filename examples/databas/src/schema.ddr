@@ -1,0 +1,575 @@
+// Databas Relational Schema Engine: real `libsqlite3` seeding, live introspection
+// (`sqlite_master`, `PRAGMA table_info`, `PRAGMA foreign_key_list`), and ER-Diagram model.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.extra.sqlite as sqlite
+import stilrent.pro.world_canvas as wc
+
+pub struct ColumnMeta {
+    name: string,
+    col_type: string,
+    not_null: bool,
+    is_pk: bool,
+    is_fk: bool,
+    fk_table: string,
+    fk_col: string,
+}
+
+pub struct ForeignKeyMeta {
+    from_table: string,
+    from_col: string,
+    to_table: string,
+    to_col: string,
+}
+
+pub struct TableMeta {
+    name: string,
+    row_count: i64,
+    columns: []ColumnMeta,
+    fks: []ForeignKeyMeta,
+    ddl: string,
+}
+
+pub struct SchemaObjectMeta {
+    kind: string, // "view" | "index" | "trigger"
+    name: string,
+    table_name: string,
+    ddl: string,
+}
+
+pub struct DatabaseSchema {
+    db_label: string,
+    tables: []TableMeta,
+    views: []SchemaObjectMeta,
+    indexes: []SchemaObjectMeta,
+    triggers: []SchemaObjectMeta,
+    all_fks: []ForeignKeyMeta,
+    total_rows: i64,
+}
+
+impl DatabaseSchema {
+    pub fn empty(label: string) -> Self {
+        Self {
+            db_label: label.clone(),
+            tables: [],
+            views: [],
+            indexes: [],
+            triggers: [],
+            all_fks: [],
+            total_rows: 0,
+        }
+    }
+
+    pub fn table_index(&self, name: &str) -> i32 {
+        for i in 0..self.tables.len {
+            if self.tables[i].name.as_str() == name {
+                return i
+            }
+        }
+        -1
+    }
+}
+
+pub fn introspect_schema(db: &sqlite.SqliteDb, label: string) -> Result<DatabaseSchema, string> {
+    mut sc := DatabaseSchema::empty(label)
+
+    // 1. Tables + DDL from sqlite_master
+    t_res := db.query("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;")?
+    for i in 0..t_res.rows.len {
+        r := &t_res.rows[i]
+        if r.len < 2 { continue }
+        tname := r[0].to_display()
+        ddl := r[1].to_display()
+
+        // Row count
+        mut rcount: i64 = 0
+        match db.query("SELECT COUNT(*) FROM \"" + tname + "\";") {
+            .Ok(cr) => {
+                if cr.rows.len > 0 && cr.rows[0].len > 0 {
+                    match &cr.rows[0][0] { .Int(v) => { rcount = v }, _ => {} }
+                }
+            }
+            .Err(_) => {}
+        }
+
+        // Foreign keys via PRAGMA foreign_key_list
+        mut fks: []ForeignKeyMeta = []
+        match db.query("PRAGMA foreign_key_list(\"" + tname + "\");") {
+            .Ok(fkr) => {
+                for j in 0..fkr.rows.len {
+                    fr := &fkr.rows[j]
+                    if fr.len >= 5 {
+                        to_t := fr[2].to_display()
+                        from_c := fr[3].to_display()
+                        to_c := fr[4].to_display()
+                        fk := ForeignKeyMeta {
+                            from_table: tname.clone(),
+                            from_col: from_c.clone(),
+                            to_table: to_t.clone(),
+                            to_col: if to_c.len > 0 { to_c } else { "id" },
+                        }
+                        sc.all_fks.push(ForeignKeyMeta {
+                            from_table: fk.from_table.clone(),
+                            from_col: fk.from_col.clone(),
+                            to_table: fk.to_table.clone(),
+                            to_col: fk.to_col.clone(),
+                        })
+                        fks.push(move fk)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+
+        // Columns via table_schema
+        raw_cols := db.table_schema(tname.clone())?
+        mut cols: []ColumnMeta = []
+        for j in 0..raw_cols.len {
+            rc := &raw_cols[j]
+            mut is_fk := false
+            mut fk_t := ""
+            mut fk_c := ""
+            for k in 0..fks.len {
+                if fks[k].from_col == rc.name {
+                    is_fk = true
+                    fk_t = fks[k].to_table.clone()
+                    fk_c = fks[k].to_col.clone()
+                    break
+                }
+            }
+            cols.push(ColumnMeta {
+                name: rc.name.clone(),
+                col_type: rc.col_type.clone(),
+                not_null: rc.not_null,
+                is_pk: rc.primary_key,
+                is_fk: is_fk,
+                fk_table: fk_t,
+                fk_col: fk_c,
+            })
+        }
+
+        sc.total_rows += rcount
+        sc.tables.push(TableMeta {
+            name: tname,
+            row_count: rcount,
+            columns: move cols,
+            fks: move fks,
+            ddl: ddl,
+        })
+    }
+
+    // 2. Views, Indexes, Triggers
+    obj_res := db.query("SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master WHERE type IN ('view', 'index', 'trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type, name;")?
+    for i in 0..obj_res.rows.len {
+        r := &obj_res.rows[i]
+        if r.len < 4 { continue }
+        kind := r[0].to_display()
+        obj := SchemaObjectMeta {
+            kind: kind.clone(),
+            name: r[1].to_display(),
+            table_name: r[2].to_display(),
+            ddl: r[3].to_display(),
+        }
+        if kind == "view" {
+            sc.views.push(move obj)
+        } else if kind == "index" {
+            sc.indexes.push(move obj)
+        } else if kind == "trigger" {
+            sc.triggers.push(move obj)
+        }
+    }
+
+    .Ok(move sc)
+}
+
+// --- Seed a rich multi-table relational database inside real libsqlite3 (~1,260 rows) ---
+
+pub fn seed_demo_database(db: &mut sqlite.SqliteDb) -> Result<(), string> {
+    ddl := r#"""
+PRAGMA foreign_keys = ON;
+BEGIN TRANSACTION;
+
+CREATE TABLE customers (
+    id INTEGER PRIMARY KEY,
+    company TEXT NOT NULL,
+    region TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    credit_limit REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE warehouses (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    city TEXT NOT NULL,
+    capacity INTEGER NOT NULL,
+    utilization_pct REAL NOT NULL
+);
+
+CREATE TABLE products (
+    id INTEGER PRIMARY KEY,
+    sku TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    unit_price REAL NOT NULL,
+    warehouse_id INTEGER NOT NULL REFERENCES warehouses(id)
+);
+
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    order_date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_usd REAL NOT NULL,
+    priority INTEGER NOT NULL
+);
+
+CREATE TABLE order_items (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    qty INTEGER NOT NULL,
+    unit_price REAL NOT NULL
+);
+
+CREATE TABLE shipments (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    warehouse_id INTEGER NOT NULL REFERENCES warehouses(id),
+    carrier TEXT NOT NULL,
+    tracking_no TEXT NOT NULL,
+    delivered INTEGER NOT NULL
+);
+
+CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    ts TEXT NOT NULL
+);
+
+CREATE INDEX idx_orders_customer ON orders(customer_id);
+CREATE INDEX idx_orders_status ON orders(status, priority);
+CREATE INDEX idx_items_order ON order_items(order_id);
+CREATE INDEX idx_items_product ON order_items(product_id);
+CREATE INDEX idx_shipments_order ON shipments(order_id);
+CREATE INDEX idx_audit_entity ON audit_log(entity, entity_id);
+
+CREATE VIEW v_customer_ltv AS
+SELECT c.id, c.company, c.region, c.tier,
+       COUNT(o.id) AS order_count,
+       ROUND(COALESCE(SUM(o.total_usd), 0), 2) AS lifetime_usd
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+GROUP BY c.id;
+
+CREATE VIEW v_warehouse_load AS
+SELECT w.code, w.city, w.utilization_pct,
+       COUNT(s.id) AS shipment_count
+FROM warehouses w
+LEFT JOIN shipments s ON s.warehouse_id = w.id
+GROUP BY w.id;
+
+CREATE TRIGGER trg_order_audit AFTER INSERT ON orders
+BEGIN
+    INSERT INTO audit_log(entity, entity_id, action, actor, ts)
+    VALUES ('orders', NEW.id, 'INSERT', 'system', NEW.order_date);
+END;
+
+INSERT INTO warehouses(id, code, city, capacity, utilization_pct) VALUES
+(1, 'ARN-01', 'Stockholm', 24000, 82.4),
+(2, 'GOT-02', 'Gothenburg', 18000, 74.1),
+(3, 'FRA-03', 'Frankfurt', 42000, 91.2),
+(4, 'IAD-04', 'Ashburn', 55000, 88.7),
+(5, 'SJC-05', 'San Jose', 38000, 79.5),
+(6, 'NRT-06', 'Tokyo', 29000, 67.8);
+
+COMMIT;
+"""#
+    db.exec(ddl)?
+
+    // Seed 40 customers, 30 products, 250 orders, 600 order_items, 220 shipments in one fast transaction
+    regions: [string; 5] = ["Nordics", "EU-West", "US-East", "US-West", "APAC"]
+    tiers: [string; 3] = ["Enterprise", "Scale", "Pro"]
+    prefixes: [string; 8] = ["Nordic", "Skandia", "Vektor", "Klara", "Polar", "Fjord", "Aether", "Boreal"]
+    suffixes: [string; 5] = ["Dynamics", "Systems", "Robotics", "Orbital", "Labs"]
+    cats: [string; 5] = ["Silicon", "Optics", "Sensors", "Actuators", "Compute"]
+    statuses: [string; 4] = ["SHIPPED", "PROCESSING", "DELIVERED", "PRIORITY"]
+    carriers: [string; 4] = ["DHL Express", "FedEx Air", "PostNord", "Maersk Air"]
+
+    db.exec("BEGIN TRANSACTION;")?
+
+    // 40 customers
+    mut sql_cust := "INSERT INTO customers(id, company, region, tier, credit_limit, created_at) VALUES "
+    for i in 1..41 {
+        if i > 1 { sql_cust = sql_cust + "," }
+        cname := prefixes[(i - 1) % 8].clone() + " " + suffixes[(i * 3) % 5].clone() + " " + i.to_string()
+        reg := regions[(i - 1) % 5].clone()
+        tier := tiers[(i - 1) % 3].clone()
+        lim := 25000 + ((i * 7500) % 180000)
+        day := 10 + (i % 18)
+        sql_cust = sql_cust + "(" + i.to_string() + ",'" + cname + "','" + reg + "','" + tier + "'," + lim.to_string() + ".0,'2026-01-" + day.to_string() + "')"
+    }
+    db.exec(sql_cust + ";")?
+
+    // 30 products
+    mut sql_prod := "INSERT INTO products(id, sku, name, category, unit_price, warehouse_id) VALUES "
+    for i in 1..31 {
+        if i > 1 { sql_prod = sql_prod + "," }
+        sku := "STL-" + (1000 + i * 7).to_string()
+        cat := cats[(i - 1) % 5].clone()
+        pname := cat.clone() + " Module Mk" + (1 + (i % 5)).to_string()
+        price := 140 + ((i * 85) % 2400)
+        wh := 1 + ((i - 1) % 6)
+        sql_prod = sql_prod + "(" + i.to_string() + ",'" + sku + "','" + pname + "','" + cat + "'," + price.to_string() + ".5," + wh.to_string() + ")"
+    }
+    db.exec(sql_prod + ";")?
+
+    // 250 orders (triggers trg_order_audit -> 250 audit_log rows automatically!)
+    mut sql_ord := "INSERT INTO orders(id, customer_id, order_date, status, total_usd, priority) VALUES "
+    for i in 1..251 {
+        if i > 1 { sql_ord = sql_ord + "," }
+        cid := 1 + ((i * 7) % 40)
+        month := 1 + (i % 9)
+        day := 10 + (i % 18)
+        st_s := statuses[(i * 3) % 4].clone()
+        tot := 1200 + ((i * 437) % 24800)
+        prio := 1 + (i % 3)
+        sql_ord = sql_ord + "(" + i.to_string() + "," + cid.to_string() + ",'2026-0" + month.to_string() + "-" + day.to_string() + "','" + st_s + "'," + tot.to_string() + ".0," + prio.to_string() + ")"
+    }
+    db.exec(sql_ord + ";")?
+
+    // 600 order_items (2..3 items per order)
+    mut sql_items := "INSERT INTO order_items(id, order_id, product_id, qty, unit_price) VALUES "
+    for i in 1..601 {
+        if i > 1 { sql_items = sql_items + "," }
+        oid := 1 + ((i - 1) % 250)
+        pid := 1 + ((i * 11) % 30)
+        qty := 1 + ((i * 5) % 14)
+        up := 140 + ((pid * 85) % 2400)
+        sql_items = sql_items + "(" + i.to_string() + "," + oid.to_string() + "," + pid.to_string() + "," + qty.to_string() + "," + up.to_string() + ".5)"
+    }
+    db.exec(sql_items + ";")?
+
+    // 220 shipments
+    mut sql_ship := "INSERT INTO shipments(id, order_id, warehouse_id, carrier, tracking_no, delivered) VALUES "
+    for i in 1..221 {
+        if i > 1 { sql_ship = sql_ship + "," }
+        wh := 1 + ((i * 5) % 6)
+        car := carriers[i % 4].clone()
+        trk := "TRK-" + (800000 + i * 19).to_string()
+        deliv := if (i % 5) == 0 { 0 } else { 1 }
+        sql_ship = sql_ship + "(" + i.to_string() + "," + i.to_string() + "," + wh.to_string() + ",'" + car + "','" + trk + "'," + deliv.to_string() + ")"
+    }
+    db.exec(sql_ship + ";")?
+
+    db.exec("COMMIT;")?
+    .Ok(())
+}
+
+// --- ER-Diagram Card Layout & WorldCanvas State ---
+
+pub struct ErCard {
+    table_idx: i32,
+    name: string,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    accent: color.Color,
+}
+
+pub struct ErDiagram {
+    camera: wc.WorldCanvas,
+    cards: []ErCard,
+    selected_card: i32,
+    dragging_card: i32,
+    drag_offset: geom.Vec2,
+    panning: bool,
+}
+
+fn er_table_color(idx: i32) -> color.Color {
+    m := idx % 7
+    if m == 0 { return color.Color::hex(0x38bdf8) } // sky
+    if m == 1 { return color.Color::hex(0x10b981) } // emerald
+    if m == 2 { return color.Color::hex(0xa855f7) } // violet
+    if m == 3 { return color.Color::hex(0xf59e0b) } // amber
+    if m == 4 { return color.Color::hex(0xec4899) } // pink
+    if m == 5 { return color.Color::hex(0x6366f1) } // indigo
+    color.Color::hex(0x14b8a6)                       // teal
+}
+
+impl ErDiagram {
+    pub fn build_from_schema(sc: &DatabaseSchema) -> Self {
+        mut cards: []ErCard = []
+        // Clean layered relational positions (left: customers/audit, mid: orders/shipments, right: order_items/products/warehouses)
+        for i in 0..sc.tables.len {
+            t := &sc.tables[i]
+            card_w: f32 = 178.0
+            card_h: f32 = 30.0 + f32(t.columns.len) * 20.0 + 8.0
+
+            // Named ergonomic coordinates for demo schema, grid fallback for arbitrary external .sqlite files
+            (px, py) := if t.name == "customers" {
+                (f32(24.0), f32(24.0))
+            } else if t.name == "orders" {
+                (f32(262.0), f32(24.0))
+            } else if t.name == "order_items" {
+                (f32(500.0), f32(24.0))
+            } else if t.name == "products" {
+                (f32(500.0), f32(218.0))
+            } else if t.name == "warehouses" {
+                (f32(262.0), f32(242.0))
+            } else if t.name == "shipments" {
+                (f32(24.0), f32(228.0))
+            } else if t.name == "audit_log" {
+                (f32(736.0), f32(120.0))
+            } else {
+                col := i % 3
+                row := i / 3
+                (f32(24.0) + f32(col) * 238.0, f32(24.0) + f32(row) * 204.0)
+            }
+
+            cards.push(ErCard {
+                table_idx: i,
+                name: t.name.clone(),
+                x: px,
+                y: py,
+                w: card_w,
+                h: card_h,
+                accent: er_table_color(i),
+            })
+        }
+
+        mut cam := wc.WorldCanvas::new(geom.Rect::new(0.0, 0.0, 640.0, 360.0))
+        cam.zoom = 0.84
+        cam.origin_x = -12.0
+        cam.origin_y = -8.0
+        Self {
+            camera: move cam,
+            cards: move cards,
+            selected_card: 1, // highlight `orders` hub
+            dragging_card: -1,
+            drag_offset: geom.Vec2::zero(),
+            panning: false,
+        }
+    }
+
+    pub fn card_for_table(&self, name: &str) -> i32 {
+        for i in 0..self.cards.len {
+            if self.cards[i].name.as_str() == name {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn hit_test_card(&self, screen_pt: geom.Vec2) -> i32 {
+        wp := self.camera.screen_to_world(screen_pt)
+        mut i := self.cards.len - 1
+        while i >= 0 {
+            c := &self.cards[i]
+            r := geom.Rect::new(c.x, c.y, c.w, c.h)
+            if r.contains(wp) { return i }
+            i -= 1
+        }
+        -1
+    }
+
+    pub fn zoom_to_fit(&mut self, viewport: geom.Size) {
+        if self.cards.len == 0 { return }
+        mut min_x := self.cards[0].x
+        mut min_y := self.cards[0].y
+        mut max_x := self.cards[0].x + self.cards[0].w
+        mut max_y := self.cards[0].y + self.cards[0].h
+        for i in 1..self.cards.len {
+            c := &self.cards[i]
+            if c.x < min_x { min_x = c.x }
+            if c.y < min_y { min_y = c.y }
+            if c.x + c.w > max_x { max_x = c.x + c.w }
+            if c.y + c.h > max_y { max_y = c.y + c.h }
+        }
+        self.camera.set_viewport(geom.Rect::new(0.0, 0.0, viewport.w, viewport.h))
+        bounds := geom.Rect::from_min_max(min_x, min_y, max_x, max_y)
+        self.camera.zoom_to_fit(bounds, 24.0)
+    }
+}
+
+// --- Saved Pro SQL Presets ---
+
+pub fn preset_sql(idx: i32) -> (string, string) {
+    if idx == 0 {
+        return (
+            "Top Enterprise LTV",
+            r#"""-- Enterprise Customer LTV & Fulfillment (Indexed 3-Table JOIN)
+SELECT
+    c.company,
+    c.region,
+    c.tier,
+    COUNT(DISTINCT o.id) AS orders,
+    SUM(oi.qty) AS total_units,
+    ROUND(SUM(oi.qty * oi.unit_price), 2) AS gross_revenue_usd,
+    ROUND(AVG(o.total_usd), 2) AS avg_order_usd
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+JOIN order_items oi ON oi.order_id = o.id
+WHERE o.status IN ('DELIVERED', 'SHIPPED', 'PRIORITY')
+GROUP BY c.id
+ORDER BY gross_revenue_usd DESC
+LIMIT 25;"""#,
+        )
+    }
+    if idx == 1 {
+        return (
+            "Warehouse Load",
+            r#"""-- Warehouse Capacity Utilization & Active Shipments
+SELECT
+    w.code,
+    w.city,
+    w.capacity,
+    w.utilization_pct,
+    COUNT(DISTINCT p.id) AS sku_count,
+    COUNT(DISTINCT s.id) AS shipments
+FROM warehouses w
+LEFT JOIN products p ON p.warehouse_id = w.id
+LEFT JOIN shipments s ON s.warehouse_id = w.id
+GROUP BY w.id
+ORDER BY w.utilization_pct DESC;"""#,
+        )
+    }
+    if idx == 2 {
+        return (
+            "Priority Queue",
+            r#"""-- High-Priority Orders Using Composite Index (idx_orders_status)
+SELECT
+    o.id AS order_id,
+    c.company,
+    c.region,
+    o.order_date,
+    o.status,
+    o.priority,
+    o.total_usd
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'PRIORITY' AND o.priority = 1
+ORDER BY o.total_usd DESC
+LIMIT 40;"""#,
+        )
+    }
+    (
+        "Audit Log",
+        r#"""-- Recent Trigger-Generated Audit Events (trg_order_audit)
+SELECT
+    a.id,
+    a.entity,
+    a.entity_id,
+    a.action,
+    a.actor,
+    a.ts
+FROM audit_log a
+ORDER BY a.id DESC
+LIMIT 30;"""#,
+    )
+}

@@ -1,0 +1,471 @@
+// Börs GPU-Batched Financial Chart Painters:
+// Main 50k-Candle Chart (Candlestick / Heikin-Ashi / Hollow, Volume, EMA20, EMA50, Bollinger Bands,
+// VWAP, Trendlines, Fibonacci Retracements, Crosshair), RSI(14), MACD(12,26,9), Depth Chart & Sparklines.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.extra.charts as charts
+import stilrent.scene.scene as sc
+import stilrent.style.theme as theme
+import .drawings as draw
+import .market as mkt
+
+pub const PRICE_HEIGHT_RATIO: f32 = 0.80
+
+pub struct ChartRenderOpts {
+    style: mkt.ChartStyle,
+    show_ema20: bool,
+    show_ema50: bool,
+    show_bb: bool,
+    show_vwap: bool,
+    start_bar: i32,
+    visible_count: i32,
+    crosshair_bar: i32,
+    crosshair_y: f32,
+    crosshair_valid: bool,
+    dark_mode: bool,
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn bar_to_x(rect: geom.Rect, bar_idx: i32, start_bar: i32, visible_count: i32) -> f32 {
+    if visible_count <= 0 { return rect.x }
+    slot_w := rect.w / f32(visible_count)
+    rect.x + (f32(bar_idx - start_bar) + 0.5) * slot_w
+}
+
+pub fn price_to_y(rect: geom.Rect, price: f64, min_p: f64, max_p: f64, price_h_ratio: f32) -> f32 {
+    span := if max_p - min_p > 1e-9 { max_p - min_p } else { 1.0 }
+    price_h := rect.h * price_h_ratio
+    rect.y + f32((max_p - price) / span) * price_h
+}
+
+pub fn paint_main_chart(
+    gpu_scene: &mut sc.GpuScene,
+    rect: geom.Rect,
+    series: &charts.CandlestickSeries,
+    ind: &mkt.IndicatorCache,
+    trendlines: &[]draw.TrendlineDrawing,
+    fibs: &[]draw.FibRetracement,
+    opts: &ChartRenderOpts,
+    th: &theme.Theme,
+) {
+    if rect.is_empty() || series.bars.len == 0 || opts.visible_count <= 0 { return }
+    s := clamp_i32(opts.start_bar, 0, series.bars.len - 1)
+    e := clamp_i32(s + opts.visible_count, s + 1, series.bars.len)
+    vis := opts.visible_count
+    (min_p, max_p) := series.visible_price_range(s, e - s)
+
+    bull := if opts.dark_mode { color.Color::hex(0x22c55e) } else { color.Color::hex(0x16a34a) }
+    bear := if opts.dark_mode { color.Color::hex(0xef4444) } else { color.Color::hex(0xdc2626) }
+    grid_c := if opts.dark_mode { color.Color::rgba(1.0, 1.0, 1.0, 0.055) } else { color.Color::rgba(0.06, 0.09, 0.16, 0.07) }
+    sep_c := if opts.dark_mode { color.Color::rgba(1.0, 1.0, 1.0, 0.10) } else { color.Color::rgba(0.06, 0.09, 0.16, 0.12) }
+
+    gpu_scene.push_clip(rect, 0.0)
+
+    // 1. Subtle horizontal & vertical price/time gridlines
+    price_h := rect.h * PRICE_HEIGHT_RATIO
+    for gi in 1..6 {
+        gy := rect.y + (f32(gi) / 6.0) * price_h
+        gpu_scene.push_line(geom.Vec2::new(rect.x, gy), geom.Vec2::new(rect.right(), gy), 1.0, grid_c, 1.0)
+    }
+    // Volume divider line
+    gpu_scene.push_line(geom.Vec2::new(rect.x, rect.y + price_h), geom.Vec2::new(rect.right(), rect.y + price_h), 1.0, sep_c, 1.0)
+    for vx in 1..8 {
+        gx := rect.x + (f32(vx) / 8.0) * rect.w
+        gpu_scene.push_line(geom.Vec2::new(gx, rect.y), geom.Vec2::new(gx, rect.bottom()), 1.0, grid_c, 1.0)
+    }
+
+    // 2. Fibonacci Retracement shaded bands & levels (drawn behind candles)
+    fib_colors: [color.Color; 7] = [
+        color.Color::hex(0x64748b),
+        color.Color::hex(0x38bdf8),
+        color.Color::hex(0x22c55e),
+        color.Color::hex(0xf59e0b),
+        color.Color::hex(0xc084fc),
+        color.Color::hex(0xf472b6),
+        color.Color::hex(0x64748b),
+    ]
+    for fi in 0..fibs.len {
+        f := &fibs[fi]
+        x0 := bar_to_x(rect, f.bar0, s, vis)
+        x1 := bar_to_x(rect, f.bar1, s, vis)
+        lx := if x0 < x1 { x0 } else { x1 }
+        rx := if x0 > x1 { x0 } else { x1 }
+        // Draw shaded zones between adjacent Fibonacci levels
+        for li in 0..6 {
+            p_a := draw.fib_level_price(f, draw.FIB_RATIOS[li])
+            p_b := draw.fib_level_price(f, draw.FIB_RATIOS[li + 1])
+            ya := price_to_y(rect, p_a, min_p, max_p, PRICE_HEIGHT_RATIO)
+            yb := price_to_y(rect, p_b, min_p, max_p, PRICE_HEIGHT_RATIO)
+            top_y := if ya < yb { ya } else { yb }
+            bh := (ya - yb).abs()
+            if bh > 0.5 && rx > lx {
+                gpu_scene.push_rect(
+                    geom.Rect::new(lx, top_y, rx - lx, bh),
+                    geom.CornerRadii::zero(),
+                    fib_colors[li + 1].with_alpha(if opts.dark_mode { 0.065 } else { 0.08 }),
+                    0.0,
+                    color.Color::transparent(),
+                    1.0,
+                )
+            }
+        }
+        // Horizontal Fibonacci level lines
+        for li in 0..7 {
+            p_l := draw.fib_level_price(f, draw.FIB_RATIOS[li])
+            yl := price_to_y(rect, p_l, min_p, max_p, PRICE_HEIGHT_RATIO)
+            gpu_scene.push_line(
+                geom.Vec2::new(lx, yl),
+                geom.Vec2::new(rx, yl),
+                if li == 3 || li == 4 { 1.4 } else { 1.0 },
+                fib_colors[li].with_alpha(0.75),
+                1.0,
+            )
+        }
+        // Anchor dots
+        y0 := price_to_y(rect, f.price0, min_p, max_p, PRICE_HEIGHT_RATIO)
+        y1 := price_to_y(rect, f.price1, min_p, max_p, PRICE_HEIGHT_RATIO)
+        gpu_scene.push_circle(geom.Vec2::new(x0, y0), 3.5, color.Color::hex(0xf59e0b), 0.0, color.Color::transparent(), 1.0)
+        gpu_scene.push_circle(geom.Vec2::new(x1, y1), 3.5, color.Color::hex(0xf59e0b), 0.0, color.Color::transparent(), 1.0)
+    }
+
+    // 3. Bollinger Band subtle translucent fill + Upper/Lower/Mid lines
+    if opts.show_bb && ind.bb.upper.len >= e {
+        bb_col := color.Color::hex(0x6366f1)
+        slot_w := rect.w / f32(vis)
+        for i in s..e {
+            yu := price_to_y(rect, ind.bb.upper[i], min_p, max_p, PRICE_HEIGHT_RATIO)
+            yl := price_to_y(rect, ind.bb.lower[i], min_p, max_p, PRICE_HEIGHT_RATIO)
+            bh := (yl - yu).abs()
+            if bh > 0.5 {
+                x := rect.x + f32(i - s) * slot_w
+                gpu_scene.push_rect(
+                    geom.Rect::new(x, yu, slot_w + 0.5, bh),
+                    geom.CornerRadii::zero(),
+                    bb_col.with_alpha(if opts.dark_mode { 0.075 } else { 0.08 }),
+                    0.0,
+                    color.Color::transparent(),
+                    1.0,
+                )
+            }
+        }
+        series.emit_overlay_line(gpu_scene, &ind.bb.upper, rect, s, vis, PRICE_HEIGHT_RATIO, 1.15, bb_col.with_alpha(0.65))
+        series.emit_overlay_line(gpu_scene, &ind.bb.lower, rect, s, vis, PRICE_HEIGHT_RATIO, 1.15, bb_col.with_alpha(0.65))
+        series.emit_overlay_line(gpu_scene, &ind.bb.middle, rect, s, vis, PRICE_HEIGHT_RATIO, 1.0, bb_col.with_alpha(0.35))
+    }
+
+    // 4. Candles + Volume Histogram (uses charts.CandlestickSeries.emit_to_scene directly for Candlestick & Heikin-Ashi!)
+    if opts.style == .Hollow {
+        emit_hollow_candles(gpu_scene, series, rect, s, vis, bull, bear)
+    } else {
+        cstyle := charts.CandleStyle {
+            bull_color: bull,
+            bear_color: bear,
+            wick_width: 1.25,
+            body_ratio: 0.68,
+            show_volume: true,
+            volume_height_ratio: 1.0 - PRICE_HEIGHT_RATIO,
+            volume_alpha: if opts.dark_mode { 0.30 } else { 0.28 },
+        }
+        _ := series.emit_to_scene(gpu_scene, rect, s, vis, cstyle)
+    }
+
+    // 5. Moving Average & VWAP Overlays (GPU batched via CandlestickSeries.emit_overlay_line)
+    if opts.show_ema20 && ind.ema20.len >= e {
+        series.emit_overlay_line(gpu_scene, &ind.ema20, rect, s, vis, PRICE_HEIGHT_RATIO, 1.6, color.Color::hex(0xf59e0b))
+    }
+    if opts.show_ema50 && ind.ema50.len >= e {
+        series.emit_overlay_line(gpu_scene, &ind.ema50, rect, s, vis, PRICE_HEIGHT_RATIO, 1.6, color.Color::hex(0x38bdf8))
+    }
+    if opts.show_vwap && ind.vwap.len >= e {
+        series.emit_overlay_line(gpu_scene, &ind.vwap, rect, s, vis, PRICE_HEIGHT_RATIO, 1.5, color.Color::hex(0xc084fc))
+    }
+
+    // 6. Trendline Drawings
+    for ti in 0..trendlines.len {
+        tl := &trendlines[ti]
+        p0 := geom.Vec2::new(
+            bar_to_x(rect, tl.bar0, s, vis),
+            price_to_y(rect, tl.price0, min_p, max_p, PRICE_HEIGHT_RATIO),
+        )
+        p1 := geom.Vec2::new(
+            bar_to_x(rect, tl.bar1, s, vis),
+            price_to_y(rect, tl.price1, min_p, max_p, PRICE_HEIGHT_RATIO),
+        )
+        tl_col := color.Color::hex(0x38bdf8)
+        gpu_scene.push_line(p0, p1, 2.0, tl_col, 1.0)
+        gpu_scene.push_circle(p0, 4.0, color.Color::white(), 1.5, tl_col, 1.0)
+        gpu_scene.push_circle(p1, 4.0, color.Color::white(), 1.5, tl_col, 1.0)
+    }
+
+    // 7. Live Last-Price horizontal reference line
+    last_bar := series.bars[series.bars.len - 1]
+    last_y := price_to_y(rect, last_bar.close, min_p, max_p, PRICE_HEIGHT_RATIO)
+    last_col := if last_bar.close >= last_bar.open { bull } else { bear }
+    if last_y >= rect.y && last_y <= rect.y + price_h {
+        gpu_scene.push_line(
+            geom.Vec2::new(rect.x, last_y),
+            geom.Vec2::new(rect.right(), last_y),
+            1.0,
+            last_col.with_alpha(0.55),
+            1.0,
+        )
+    }
+
+    // 8. Synchronized Crosshair (vertical + horizontal + snapped candle ring)
+    if opts.crosshair_valid && opts.crosshair_bar >= s && opts.crosshair_bar < e {
+        cx := bar_to_x(rect, opts.crosshair_bar, s, vis)
+        ch_col := th.accent.with_alpha(0.65)
+        gpu_scene.push_line(geom.Vec2::new(cx, rect.y), geom.Vec2::new(cx, rect.bottom()), 1.0, ch_col, 1.0)
+        cy := if opts.crosshair_y >= rect.y && opts.crosshair_y <= rect.y + price_h {
+            opts.crosshair_y
+        } else {
+            price_to_y(rect, series.bars[opts.crosshair_bar].close, min_p, max_p, PRICE_HEIGHT_RATIO)
+        }
+        gpu_scene.push_line(geom.Vec2::new(rect.x, cy), geom.Vec2::new(rect.right(), cy), 1.0, ch_col, 1.0)
+        snap_y := price_to_y(rect, series.bars[opts.crosshair_bar].close, min_p, max_p, PRICE_HEIGHT_RATIO)
+        gpu_scene.push_circle(geom.Vec2::new(cx, snap_y), 4.5, th.accent, 1.5, color.Color::white(), 1.0)
+    }
+
+    gpu_scene.pop_clip()
+}
+
+fn emit_hollow_candles(
+    gpu_scene: &mut sc.GpuScene,
+    series: &charts.CandlestickSeries,
+    rect: geom.Rect,
+    start_bar: i32,
+    visible_count: i32,
+    bull: color.Color,
+    bear: color.Color,
+) {
+    s := clamp_i32(start_bar, 0, series.bars.len - 1)
+    e := clamp_i32(s + visible_count, s + 1, series.bars.len)
+    (min_p, max_p) := series.visible_price_range(s, e - s)
+    price_h := rect.h * PRICE_HEIGHT_RATIO
+    vol_h := rect.h - price_h
+    mut max_vol: f64 = 1.0
+    for i in s..e {
+        if series.bars[i].volume > max_vol { max_vol = series.bars[i].volume }
+    }
+    slot_w := rect.w / f32(visible_count)
+    body_w := if slot_w * 0.68 > 1.5 { slot_w * 0.68 } else { 1.5 }
+    for i in s..e {
+        b := series.bars[i]
+        is_bull := b.close >= b.open
+        col := if is_bull { bull } else { bear }
+        cx := rect.x + (f32(i - s) + 0.5) * slot_w
+        y_hi := price_to_y(rect, b.high, min_p, max_p, PRICE_HEIGHT_RATIO)
+        y_lo := price_to_y(rect, b.low, min_p, max_p, PRICE_HEIGHT_RATIO)
+        y_op := price_to_y(rect, b.open, min_p, max_p, PRICE_HEIGHT_RATIO)
+        y_cl := price_to_y(rect, b.close, min_p, max_p, PRICE_HEIGHT_RATIO)
+        top_y := if y_op < y_cl { y_op } else { y_cl }
+        bot_y := if y_op > y_cl { y_op } else { y_cl }
+        body_h := if bot_y - top_y > 1.5 { bot_y - top_y } else { 1.5 }
+
+        // Upper & lower wicks outside hollow body
+        gpu_scene.push_line(geom.Vec2::new(cx, y_hi), geom.Vec2::new(cx, top_y), 1.2, col, 1.0)
+        gpu_scene.push_line(geom.Vec2::new(cx, bot_y), geom.Vec2::new(cx, y_lo), 1.2, col, 1.0)
+
+        if is_bull {
+            gpu_scene.push_rect(
+                geom.Rect::new(cx - body_w * 0.5, top_y, body_w, body_h),
+                geom.CornerRadii::all(1.0),
+                color.Color::transparent(),
+                1.35,
+                col,
+                1.0,
+            )
+        } else {
+            gpu_scene.push_rect(
+                geom.Rect::new(cx - body_w * 0.5, top_y, body_w, body_h),
+                geom.CornerRadii::all(1.0),
+                col,
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+        vh := f32(b.volume / max_vol) * vol_h
+        if vh > 0.5 {
+            gpu_scene.push_rect(
+                geom.Rect::new(cx - body_w * 0.5, rect.bottom() - vh, body_w, vh),
+                geom.CornerRadii::zero(),
+                col.with_alpha(0.28),
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+    }
+}
+
+// Synchronized RSI(14) Sub-Pane (with 30..70 channel & vertical crosshair).
+pub fn paint_rsi_pane(
+    gpu_scene: &mut sc.GpuScene,
+    rect: geom.Rect,
+    rsi: &[]f64,
+    opts: &ChartRenderOpts,
+    th: &theme.Theme,
+) {
+    if rect.is_empty() || rsi.len < 2 || opts.visible_count <= 1 { return }
+    s := clamp_i32(opts.start_bar, 0, rsi.len - 1)
+    e := clamp_i32(s + opts.visible_count, s + 1, rsi.len)
+    vis := opts.visible_count
+
+    gpu_scene.push_clip(rect, 0.0)
+
+    y70 := rect.y + rect.h * 0.30
+    y50 := rect.y + rect.h * 0.50
+    y30 := rect.y + rect.h * 0.70
+
+    // Shaded neutral 30..70 channel
+    band_col := color.Color::hex(0xa855f7)
+    gpu_scene.push_rect(
+        geom.Rect::new(rect.x, y70, rect.w, y30 - y70),
+        geom.CornerRadii::zero(),
+        band_col.with_alpha(if opts.dark_mode { 0.08 } else { 0.09 }),
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+    guide_c := if opts.dark_mode { color.Color::rgba(1.0, 1.0, 1.0, 0.14) } else { color.Color::rgba(0.06, 0.09, 0.16, 0.16) }
+    gpu_scene.push_line(geom.Vec2::new(rect.x, y70), geom.Vec2::new(rect.right(), y70), 1.0, color.Color::hex(0xef4444).with_alpha(0.45), 1.0)
+    gpu_scene.push_line(geom.Vec2::new(rect.x, y50), geom.Vec2::new(rect.right(), y50), 1.0, guide_c, 1.0)
+    gpu_scene.push_line(geom.Vec2::new(rect.x, y30), geom.Vec2::new(rect.right(), y30), 1.0, color.Color::hex(0x22c55e).with_alpha(0.45), 1.0)
+
+    // RSI curve
+    slot_w := rect.w / f32(vis)
+    rsi_col := color.Color::hex(0xc084fc)
+    mut prev_x := rect.x + 0.5 * slot_w
+    mut prev_y := rect.y + f32((100.0 - rsi[s]) / 100.0) * rect.h
+    for i in (s + 1)..e {
+        x := rect.x + (f32(i - s) + 0.5) * slot_w
+        y := rect.y + f32((100.0 - rsi[i]) / 100.0) * rect.h
+        gpu_scene.push_line(geom.Vec2::new(prev_x, prev_y), geom.Vec2::new(x, y), 1.6, rsi_col, 1.0)
+        prev_x = x
+        prev_y = y
+    }
+
+    // Synchronized vertical crosshair
+    if opts.crosshair_valid && opts.crosshair_bar >= s && opts.crosshair_bar < e {
+        cx := bar_to_x(rect, opts.crosshair_bar, s, vis)
+        gpu_scene.push_line(geom.Vec2::new(cx, rect.y), geom.Vec2::new(cx, rect.bottom()), 1.0, th.accent.with_alpha(0.65), 1.0)
+        ry := rect.y + f32((100.0 - rsi[opts.crosshair_bar]) / 100.0) * rect.h
+        gpu_scene.push_circle(geom.Vec2::new(cx, ry), 3.5, rsi_col, 1.0, color.Color::white(), 1.0)
+    }
+
+    gpu_scene.pop_clip()
+}
+
+// Synchronized MACD(12, 26, 9) Sub-Pane (zero line, histogram, MACD line, Signal line, crosshair).
+pub fn paint_macd_pane(
+    gpu_scene: &mut sc.GpuScene,
+    rect: geom.Rect,
+    macd: &[]f64,
+    signal: &[]f64,
+    hist: &[]f64,
+    opts: &ChartRenderOpts,
+    th: &theme.Theme,
+) {
+    if rect.is_empty() || macd.len < 2 || opts.visible_count <= 1 { return }
+    s := clamp_i32(opts.start_bar, 0, macd.len - 1)
+    e := clamp_i32(s + opts.visible_count, s + 1, macd.len)
+    vis := opts.visible_count
+
+    mut max_abs: f64 = 1e-5
+    for i in s..e {
+        a := macd[i].abs()
+        b := signal[i].abs()
+        c := hist[i].abs()
+        if a > max_abs { max_abs = a }
+        if b > max_abs { max_abs = b }
+        if c > max_abs { max_abs = c }
+    }
+    max_abs *= 1.15
+    mid_y := rect.y + rect.h * 0.5
+    half_h := rect.h * 0.46
+
+    gpu_scene.push_clip(rect, 0.0)
+
+    zero_c := if opts.dark_mode { color.Color::rgba(1.0, 1.0, 1.0, 0.16) } else { color.Color::rgba(0.06, 0.09, 0.16, 0.18) }
+    gpu_scene.push_line(geom.Vec2::new(rect.x, mid_y), geom.Vec2::new(rect.right(), mid_y), 1.0, zero_c, 1.0)
+
+    slot_w := rect.w / f32(vis)
+    bar_w := if slot_w * 0.62 > 1.0 { slot_w * 0.62 } else { 1.0 }
+    bull := color.Color::hex(0x22c55e)
+    bear := color.Color::hex(0xef4444)
+
+    // Momentum histogram bars
+    for i in s..e {
+        hv := hist[i]
+        cx := rect.x + (f32(i - s) + 0.5) * slot_w
+        h := f32((hv.abs() / max_abs)) * half_h
+        if h > 0.5 {
+            is_pos := hv >= 0.0
+            top_y := if is_pos { mid_y - h } else { mid_y }
+            col := if is_pos { bull.with_alpha(0.52) } else { bear.with_alpha(0.52) }
+            gpu_scene.push_rect(
+                geom.Rect::new(cx - bar_w * 0.5, top_y, bar_w, h),
+                geom.CornerRadii::zero(),
+                col,
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+    }
+
+    // MACD line (sky blue) & Signal line (amber)
+    macd_col := color.Color::hex(0x38bdf8)
+    sig_col := color.Color::hex(0xf59e0b)
+    mut pm_x := rect.x + 0.5 * slot_w
+    mut pm_y := mid_y - f32(macd[s] / max_abs) * half_h
+    mut ps_y := mid_y - f32(signal[s] / max_abs) * half_h
+    for i in (s + 1)..e {
+        x := rect.x + (f32(i - s) + 0.5) * slot_w
+        my := mid_y - f32(macd[i] / max_abs) * half_h
+        sy := mid_y - f32(signal[i] / max_abs) * half_h
+        gpu_scene.push_line(geom.Vec2::new(pm_x, pm_y), geom.Vec2::new(x, my), 1.5, macd_col, 1.0)
+        gpu_scene.push_line(geom.Vec2::new(pm_x, ps_y), geom.Vec2::new(x, sy), 1.35, sig_col, 1.0)
+        pm_x = x
+        pm_y = my
+        ps_y = sy
+    }
+
+    // Synchronized vertical crosshair
+    if opts.crosshair_valid && opts.crosshair_bar >= s && opts.crosshair_bar < e {
+        cx := bar_to_x(rect, opts.crosshair_bar, s, vis)
+        gpu_scene.push_line(geom.Vec2::new(cx, rect.y), geom.Vec2::new(cx, rect.bottom()), 1.0, th.accent.with_alpha(0.65), 1.0)
+    }
+
+    gpu_scene.pop_clip()
+}
+
+// Order-Book Cumulative Depth Chart via `stilrent.extra.charts.emit_depth_chart`.
+pub fn paint_depth_chart(
+    gpu_scene: &mut sc.GpuScene,
+    rect: geom.Rect,
+    book: &mkt.OrderBook,
+    dark_mode: bool,
+) {
+    if rect.is_empty() { return }
+    bid_c := if dark_mode { color.Color::hex(0x22c55e) } else { color.Color::hex(0x16a34a) }
+    ask_c := if dark_mode { color.Color::hex(0xef4444) } else { color.Color::hex(0xdc2626) }
+    inner := geom.Rect::new(rect.x + 2.0, rect.y + 4.0, rect.w - 4.0, rect.h - 6.0)
+    charts.emit_depth_chart(gpu_scene, &book.depth_bids, &book.depth_asks, inner, bid_c, ask_c)
+    // Center mid-price hairline
+    mid_x := rect.x + rect.w * 0.5
+    gpu_scene.push_line(
+        geom.Vec2::new(mid_x, rect.y + 2.0),
+        geom.Vec2::new(mid_x, rect.bottom() - 2.0),
+        1.0,
+        color.Color::rgba(1.0, 1.0, 1.0, 0.25),
+        1.0,
+    )
+}

@@ -1,0 +1,1351 @@
+// Hex — 100M-Row Binary Hex Editor, Struct Inspector & Mach-O Analyzer UI & State.
+
+capability filesystem
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as kin
+import stilrent.kit.overlays as kov
+import stilrent.pro.virtual_grid as vgrid
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.theme as theme
+import .buffer as buf
+import .parser as parser
+
+// --- Stable Interactive Element IDs ---
+
+pub const ID_SEARCH_INPUT: u64 = 1001
+pub const ID_BTN_SRC_100M: u64 = 1002
+pub const ID_BTN_SRC_REAL: u64 = 1003
+pub const ID_BTN_SRC_PNG: u64 = 1004
+pub const ID_BTN_JUMP_FAR: u64 = 1005
+pub const ID_BTN_JUMP_ZERO: u64 = 1006
+pub const ID_BTN_DIFF_MODE: u64 = 1007
+pub const ID_BTN_UNDO: u64 = 1008
+pub const ID_BTN_REDO: u64 = 1009
+pub const ID_BTN_SEARCH_NEXT: u64 = 1010
+pub const ID_BTN_PALETTE: u64 = 1011
+pub const ID_BTN_THEME: u64 = 1012
+pub const ID_BTN_ENDIAN_LE: u64 = 1013
+pub const ID_BTN_ENDIAN_BE: u64 = 1014
+pub const ID_BTN_EDIT_INC: u64 = 1020
+pub const ID_BTN_EDIT_DEC: u64 = 1021
+pub const ID_BTN_EDIT_ZERO: u64 = 1022
+pub const ID_BTN_EDIT_NOP: u64 = 1023
+pub const ID_BTN_EDIT_FF: u64 = 1024
+pub const ID_BTN_SCROLL_UP: u64 = 1025
+pub const ID_BTN_SCROLL_DOWN: u64 = 1026
+pub const ID_PALETTE_INPUT: u64 = 1030
+pub const ID_PALETTE_DISMISS: u64 = 1031
+pub const ID_PALETTE_ITEM_BASE: u64 = 1100
+pub const ID_TOAST_DISMISS_BASE: u64 = 1500
+pub const ID_HEX_CANVAS: u64 = 2001
+pub const ID_TREE_SCROLL: u64 = 2002
+pub const ID_INSPECTOR_SCROLL: u64 = 2003
+pub const ID_STRUCT_SELECT_BASE: u64 = 10000
+pub const ID_STRUCT_TOGGLE_BASE: u64 = 20000
+
+pub const ENTROPY_PAINT_ID: u64 = 9001
+
+// Command Palette IDs
+const CMD_JUMP_0: u64 = 1
+const CMD_JUMP_TEXT: u64 = 2
+const CMD_JUMP_DATA: u64 = 3
+const CMD_JUMP_SIG: u64 = 4
+const CMD_JUMP_FAR_100M: u64 = 5
+const CMD_TOGGLE_ENDIAN: u64 = 6
+const CMD_TOGGLE_DIFF: u64 = 7
+const CMD_LOAD_100M: u64 = 8
+const CMD_LOAD_DUNDER_BIN: u64 = 9
+const CMD_LOAD_PNG: u64 = 10
+const CMD_UNDO: u64 = 11
+const CMD_REDO: u64 = 12
+const CMD_TOGGLE_THEME: u64 = 13
+
+const HEX_ROW_H: f32 = 22.0
+const HEX_VIEW_W: f32 = 860.0
+const HEX_VIEW_H: f32 = 758.0
+
+pub struct HexApp {
+    buffer: buf.HexBuffer,
+    structure: parser.ParsedStructure,
+    grid: vgrid.VirtualGrid2D,
+    entropy_bins: []f32,
+    entropy_avg: f32,
+    entropy_max: f32,
+
+    cursor_offset: i64,
+    sel_start: i64,
+    sel_len: i64,
+    selected_region_idx: i32,
+    endian: buf.Endianness,
+    diff_mode: bool,
+    dark_mode: bool,
+
+    search_input: kin.TextInputState,
+    last_match_offset: i64,
+    last_match_len: i32,
+
+    palette_state: kov.CommandPaletteState,
+    palette_items: []kov.CommandItem,
+    toasts: []kov.Toast,
+    next_toast_id: u64,
+    real_file_path: string,
+}
+
+fn build_palette_commands() -> []kov.CommandItem {
+    [
+        kov.CommandItem::new(CMD_JUMP_0, "Jump to Start (0x00000000)", "Navigate", "Home"),
+        kov.CommandItem::new(CMD_JUMP_TEXT, "Jump to __TEXT Segment (0x00000300)", "Mach-O", "T"),
+        kov.CommandItem::new(CMD_JUMP_DATA, "Jump to __DATA Segment (0x00000800)", "Mach-O", "D"),
+        kov.CommandItem::new(CMD_JUMP_SIG, "Jump to LC_CODE_SIGNATURE (0x00000B00)", "Mach-O", "S"),
+        kov.CommandItem::new(CMD_JUMP_FAR_100M, "Jump to 100M-Row Offset (0x5F5E1000)", "100M Virtual", "G"),
+        kov.CommandItem::new(CMD_TOGGLE_ENDIAN, "Toggle Little-Endian / Big-Endian", "Inspector", "E"),
+        kov.CommandItem::new(CMD_TOGGLE_DIFF, "Toggle Binary Diff Comparison Mode", "Compare", "⇧D"),
+        kov.CommandItem::new(CMD_LOAD_100M, "Open 100M-Row Virtual ARM64 Mach-O (1.6 GB)", "Source", "1"),
+        kov.CommandItem::new(CMD_LOAD_DUNDER_BIN, "Open Real Local Binary (/Users/mikpe/.local/bin/dunder)", "Source", "2"),
+        kov.CommandItem::new(CMD_LOAD_PNG, "Open Embedded PNG Image (IHDR/IDAT/IEND)", "Source", "3"),
+        kov.CommandItem::new(CMD_UNDO, "Undo Last Byte Edit", "Edit", "⌘Z"),
+        kov.CommandItem::new(CMD_REDO, "Redo Byte Edit", "Edit", "⌘⇧Z"),
+        kov.CommandItem::new(CMD_TOGGLE_THEME, "Toggle Dark / Light Theme", "Appearance", "⇧T"),
+    ]
+}
+
+fn compute_entropy_stats(bins: &[]f32) -> (f32, f32) {
+    if bins.len == 0 { return (0.0, 0.0) }
+    mut sum: f32 = 0.0
+    mut mx: f32 = 0.0
+    for i in 0..bins.len {
+        sum += bins[i]
+        if bins[i] > mx { mx = bins[i] }
+    }
+    (sum / f32(bins.len), mx)
+}
+
+fn format_entropy_2dp(v: f32) -> string {
+    q := i32(v * 100.0 + 0.5)
+    whole := q / 100
+    frac := q % 100
+    fstr := if frac < 10 { f"0{frac}" } else { f"{frac}" }
+    f"{whole}.{fstr}"
+}
+
+fn format_size_human(sz: i64) -> string {
+    if sz >= 1_000_000_000 {
+        gb100 := sz / 10_000_000
+        return f"{gb100 / 100}.{gb100 % 100} GB"
+    }
+    if sz >= 1_048_576 {
+        mb10 := (sz * 10) / 1_048_576
+        return f"{mb10 / 10}.{mb10 % 10} MB"
+    }
+    if sz >= 1024 {
+        kb10 := (sz * 10) / 1024
+        return f"{kb10 / 10}.{kb10 % 10} KB"
+    }
+    f"{sz} B"
+}
+
+impl HexApp {
+    pub fn new_100m_macho() -> Self {
+        b := buf.HexBuffer::from_virtual_100m_macho()
+        Self::from_buffer(move b, "/Users/mikpe/.local/bin/dunder")
+    }
+
+    pub fn new_from_file(path: string) -> Result<Self, string> {
+        b := buf.HexBuffer::from_real_file(path.clone())?
+        .Ok(Self::from_buffer(move b, path))
+    }
+
+    pub fn new_embedded_png() -> Self {
+        b := buf.HexBuffer::from_embedded_png()
+        Self::from_buffer(move b, "/Users/mikpe/.local/bin/dunder")
+    }
+
+    fn from_buffer(move b: buf.HexBuffer, fallback_real_path: string) -> Self {
+        st_parsed := parser.auto_parse_structures(&b)
+        bins := b.compute_entropy_profile(48)
+        (avg_e, max_e) := compute_entropy_stats(&bins)
+
+        mut g := vgrid.VirtualGrid2D::new(b.row_count(), 16, 30.0, HEX_ROW_H)
+        g.set_viewport(HEX_VIEW_W, HEX_VIEW_H)
+
+        mut app := Self {
+            buffer: move b,
+            structure: move st_parsed,
+            grid: move g,
+            entropy_bins: move bins,
+            entropy_avg: avg_e,
+            entropy_max: max_e,
+            cursor_offset: 0,
+            sel_start: 0,
+            sel_len: 4,
+            selected_region_idx: 0,
+            endian: .Little,
+            diff_mode: false,
+            dark_mode: true,
+            search_input: kin.TextInputState::new("", "Search hex (CF FA ED FE) or ASCII..."),
+            last_match_offset: -1,
+            last_match_len: 0,
+            palette_state: kov.CommandPaletteState::new(),
+            palette_items: build_palette_commands(),
+            toasts: [],
+            next_toast_id: 1,
+            real_file_path: fallback_real_path.clone(),
+        }
+        app.palette_state.filter(&app.palette_items)
+        app
+    }
+
+    pub fn theme(&self) -> theme.Theme {
+        if !self.dark_mode {
+            return theme.Theme::light()
+        }
+        // Retro-Modern Amber Phosphor (#F5A623) & Smoked Carbon (#101012) aesthetic (docs/concept-art/hex.jpg)
+        mut th := theme.Theme::dark()
+        th.bg_base = color.Color::hex(0x101012)
+        th.bg_surface = color.Color::hex(0x161619)
+        th.bg_elevated = color.Color::hex(0x1d1d21)
+        th.bg_overlay = color.Color::hex(0x19191d)
+        th.bg_hover = color.Color::hex(0x26262c)
+        th.bg_active = color.Color::hex(0x303038)
+        th.bg_selected = color.Color::rgba(0.961, 0.651, 0.137, 0.16)
+        th.border_subtle = color.Color::hex(0x222228)
+        th.border_default = color.Color::hex(0x2e2e36)
+        th.border_strong = color.Color::hex(0x40404a)
+        th.border_focus = color.Color::hex(0xf5a623)
+        th.accent = color.Color::hex(0xf5a623)
+        th.accent_hover = color.Color::hex(0xfbbf24)
+        th.text_on_accent = color.Color::hex(0x101012)
+        th.text_primary = color.Color::hex(0xf3efe6)
+        th.text_secondary = color.Color::hex(0xc9c4b8)
+        th.text_muted = color.Color::hex(0x8a867e)
+        th.text_disabled = color.Color::hex(0x524f49)
+        th.info = color.Color::hex(0x38bdf8)
+        th.success = color.Color::hex(0x34d399)
+        th.warning = color.Color::hex(0xf5a623)
+        th.danger = color.Color::hex(0xfb7185)
+        th
+    }
+
+    pub fn push_toast(&mut self, title: string, message: string, tone: ctrl.BadgeTone) {
+        if self.toasts.len >= 3 {
+            mut kept: []kov.Toast = []
+            for i in 1..self.toasts.len {
+                kept.push(kov.Toast {
+                    id: self.toasts[i].id,
+                    title: self.toasts[i].title.clone(),
+                    message: self.toasts[i].message.clone(),
+                    tone: self.toasts[i].tone,
+                })
+            }
+            self.toasts = move kept
+        }
+        tid := self.next_toast_id
+        self.next_toast_id += 1
+        self.toasts.push(kov.Toast { id: tid, title: title.clone(), message: message.clone(), tone: tone })
+    }
+
+    pub fn jump_to_offset(&mut self, offset: i64, sel_len: i64) {
+        mut clamped := offset
+        if clamped < 0 { clamped = 0 }
+        if clamped >= self.buffer.size_bytes { clamped = self.buffer.size_bytes - 1 }
+        if clamped < 0 { clamped = 0 }
+
+        self.cursor_offset = clamped
+        self.sel_start = clamped
+        self.sel_len = if sel_len > 0 { sel_len } else { 1 }
+
+        row := clamped / 16
+        target_y := f64(row) * f64(HEX_ROW_H) - f64(HEX_ROW_H * 3.0)
+        self.grid.set_scroll(0.0, if target_y > 0.0 { target_y } else { 0.0 })
+    }
+
+    pub fn reload_buffer(&mut self, move new_buf: buf.HexBuffer) {
+        self.structure = parser.auto_parse_structures(&new_buf)
+        self.entropy_bins = new_buf.compute_entropy_profile(48)
+        (avg_e, max_e) := compute_entropy_stats(&self.entropy_bins)
+        self.entropy_avg = avg_e
+        self.entropy_max = max_e
+        mut g := vgrid.VirtualGrid2D::new(new_buf.row_count(), 16, 30.0, HEX_ROW_H)
+        g.set_viewport(HEX_VIEW_W, HEX_VIEW_H)
+        self.grid = move g
+        self.buffer = move new_buf
+        self.cursor_offset = 0
+        self.sel_start = 0
+        self.sel_len = if self.structure.regions.len > 0 { self.structure.regions[0].length } else { 16 }
+        self.selected_region_idx = 0
+        self.last_match_offset = -1
+        self.last_match_len = 0
+    }
+
+    pub fn run_search(&mut self) -> bool {
+        q := self.search_input.value.clone()
+        if q.len == 0 { return false }
+        start := if self.last_match_offset >= 0 { self.last_match_offset + 1 } else { i64(0) }
+        mut found := self.buffer.search_query(q.clone(), start)
+        match found {
+            .None => {
+                // Wrap around from offset 0
+                found = self.buffer.search_query(q.clone(), 0)
+            },
+            .Some(_) => {},
+        }
+        match found {
+            .Some((off, mlen)) => {
+                self.last_match_offset = off
+                self.last_match_len = mlen
+                self.jump_to_offset(off, i64(mlen))
+                self.push_toast("Match Found", f"0x{buf.format_hex_i64_8(off)} ({mlen} bytes)", .Success)
+                true
+            },
+            .None => {
+                self.push_toast("No Match", f"Pattern '{q}' not found", .Warning)
+                false
+            },
+        }
+    }
+
+    pub fn edit_cursor_byte(&mut self, new_val: u8) {
+        self.buffer.edit_byte(self.cursor_offset, new_val)
+        self.structure = parser.auto_parse_structures(&self.buffer)
+        self.entropy_bins = self.buffer.compute_entropy_profile(48)
+        (avg_e, max_e) := compute_entropy_stats(&self.entropy_bins)
+        self.entropy_avg = avg_e
+        self.entropy_max = max_e
+    }
+
+    pub fn undo_edit(&mut self) -> bool {
+        match self.buffer.undo() {
+            .Some(off) => {
+                self.jump_to_offset(off, 1)
+                self.structure = parser.auto_parse_structures(&self.buffer)
+                self.push_toast("Undo Edit", f"Restored byte at 0x{buf.format_hex_i64_8(off)}", .Info)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn redo_edit(&mut self) -> bool {
+        match self.buffer.redo() {
+            .Some(off) => {
+                self.jump_to_offset(off, 1)
+                self.structure = parser.auto_parse_structures(&self.buffer)
+                self.push_toast("Redo Edit", f"Re-applied byte at 0x{buf.format_hex_i64_8(off)}", .Info)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn execute_command(&mut self, cmd_id: u64) {
+        self.palette_state.open = false
+        if cmd_id == CMD_JUMP_0 {
+            self.jump_to_offset(0, 32)
+        } else if cmd_id == CMD_JUMP_TEXT {
+            self.jump_to_offset(0x300, 16)
+        } else if cmd_id == CMD_JUMP_DATA {
+            self.jump_to_offset(0x800, 16)
+        } else if cmd_id == CMD_JUMP_SIG {
+            self.jump_to_offset(0xB00, 16)
+        } else if cmd_id == CMD_JUMP_FAR_100M {
+            // 0x5F5E1000 = 1,600,000,000 (jump to final reachable page 0x5F5E0FF0 or 0x5F5E1000 clamped)
+            target := if self.buffer.size_bytes > 0x5F5E0FF0 { i64(0x5F5E0FF0) } else { self.buffer.size_bytes - 16 }
+            self.jump_to_offset(target, 16)
+            self.push_toast("100M-Row Jump", f"Row {target / 16} (0x{buf.format_hex_i64_8(target)})", .Accent)
+        } else if cmd_id == CMD_TOGGLE_ENDIAN {
+            self.endian = if self.endian == .Little { .Big } else { .Little }
+        } else if cmd_id == CMD_TOGGLE_DIFF {
+            self.diff_mode = !self.diff_mode
+        } else if cmd_id == CMD_LOAD_100M {
+            self.reload_buffer(buf.HexBuffer::from_virtual_100m_macho())
+            self.push_toast("100M Virtual Mach-O", "1.60 GB (100,000,000 rows)", .Info)
+        } else if cmd_id == CMD_LOAD_DUNDER_BIN {
+            match buf.HexBuffer::from_real_file(self.real_file_path.clone()) {
+                .Ok(b) => {
+                    t := b.title.clone()
+                    sz := b.size_bytes
+                    self.reload_buffer(move b)
+                    self.push_toast("Real Binary Loaded", f"{t} ({format_size_human(sz)})", .Success)
+                },
+                .Err(err) => {
+                    self.push_toast("Load Error", err, .Danger)
+                },
+            }
+        } else if cmd_id == CMD_LOAD_PNG {
+            self.reload_buffer(buf.HexBuffer::from_embedded_png())
+            self.push_toast("PNG Loaded", "Parsed IHDR / IDAT / IEND chunks", .Success)
+        } else if cmd_id == CMD_UNDO {
+            _ := self.undo_edit()
+        } else if cmd_id == CMD_REDO {
+            _ := self.redo_edit()
+        } else if cmd_id == CMD_TOGGLE_THEME {
+            self.dark_mode = !self.dark_mode
+        }
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        if self.palette_state.open {
+            match ev {
+                .Key(code, _, _) => {
+                    match code {
+                        .Escape => { self.palette_state.open = false; return },
+                        .Up => { self.palette_state.move_up(); return },
+                        .Down => { self.palette_state.move_down(); return },
+                        .Return => {
+                            match self.palette_state.selected_command_id(&self.palette_items) {
+                                .Some(cid) => self.execute_command(cid),
+                                .None => { self.palette_state.open = false },
+                            }
+                            return
+                        },
+                        .Backspace => {
+                            if self.palette_state.query.len > 0 {
+                                nq := self.palette_state.query[0..(self.palette_state.query.len - 1)]
+                                self.palette_state.set_query(nq, &self.palette_items)
+                            }
+                            return
+                        },
+                        _ => {},
+                    }
+                },
+                .Text(s) => {
+                    nq := self.palette_state.query.clone() + s.clone()
+                    self.palette_state.set_query(nq, &self.palette_items)
+                    return
+                },
+                .Click(cid, _, _) => {
+                    if cid == ID_PALETTE_DISMISS {
+                        self.palette_state.open = false
+                        return
+                    }
+                    if cid >= ID_PALETTE_ITEM_BASE && cid < ID_TOAST_DISMISS_BASE {
+                        self.execute_command(cid - ID_PALETTE_ITEM_BASE)
+                        return
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        if self.search_input.handle_event(ev, ID_SEARCH_INPUT) {
+            self.last_match_offset = -1
+        }
+
+        match ev {
+            .Action(act) => {
+                if act == "command_palette" {
+                    self.palette_state.toggle(&self.palette_items)
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                if mods.cmd() && raw_vk == input.KEY_K {
+                    self.palette_state.toggle(&self.palette_items)
+                    return
+                }
+                if mods.cmd() && raw_vk == input.KEY_F {
+                    self.search_input.focused = true
+                    return
+                }
+                if mods.cmd() && raw_vk == input.KEY_Z {
+                    if mods.shift() { _ := self.redo_edit() } else { _ := self.undo_edit() }
+                    return
+                }
+                if self.search_input.focused && code == .Return {
+                    _ := self.run_search()
+                    return
+                }
+                if !self.search_input.focused {
+                    if !mods.cmd() && raw_vk == input.KEY_E {
+                        self.endian = if self.endian == .Little { .Big } else { .Little }
+                    } else if code == .Right {
+                        self.jump_to_offset(self.cursor_offset + 1, 1)
+                    } else if code == .Left {
+                        self.jump_to_offset(self.cursor_offset - 1, 1)
+                    } else if code == .Down {
+                        self.jump_to_offset(self.cursor_offset + 16, 1)
+                    } else if code == .Up {
+                        self.jump_to_offset(self.cursor_offset - 16, 1)
+                    } else if code == .PageDown {
+                        self.grid.scroll_by(0.0, f64(HEX_ROW_H * 16.0))
+                    } else if code == .PageUp {
+                        self.grid.scroll_by(0.0, -f64(HEX_ROW_H * 16.0))
+                    }
+                }
+            },
+            .Scroll(sid, new_off) => {
+                if sid == ID_HEX_CANVAS {
+                    self.grid.set_scroll(0.0, f64(new_off.y))
+                }
+            },
+            .Click(cid, _, _) => {
+                if cid == ID_BTN_SRC_100M {
+                    self.execute_command(CMD_LOAD_100M)
+                } else if cid == ID_BTN_SRC_REAL {
+                    self.execute_command(CMD_LOAD_DUNDER_BIN)
+                } else if cid == ID_BTN_SRC_PNG {
+                    self.execute_command(CMD_LOAD_PNG)
+                } else if cid == ID_BTN_JUMP_FAR {
+                    self.execute_command(CMD_JUMP_FAR_100M)
+                } else if cid == ID_BTN_JUMP_ZERO {
+                    self.execute_command(CMD_JUMP_0)
+                } else if cid == ID_BTN_DIFF_MODE {
+                    self.diff_mode = !self.diff_mode
+                    self.push_toast(
+                        if self.diff_mode { "Binary Diff ON" } else { "Binary Diff OFF" },
+                        f"{self.buffer.count_diff_bytes()} differing bytes detected",
+                        if self.diff_mode { .Warning } else { .Neutral },
+                    )
+                } else if cid == ID_BTN_UNDO {
+                    _ := self.undo_edit()
+                } else if cid == ID_BTN_REDO {
+                    _ := self.redo_edit()
+                } else if cid == ID_BTN_SEARCH_NEXT {
+                    _ := self.run_search()
+                } else if cid == ID_BTN_PALETTE {
+                    self.palette_state.toggle(&self.palette_items)
+                } else if cid == ID_BTN_THEME {
+                    self.dark_mode = !self.dark_mode
+                } else if cid == ID_BTN_ENDIAN_LE {
+                    self.endian = .Little
+                } else if cid == ID_BTN_ENDIAN_BE {
+                    self.endian = .Big
+                } else if cid == ID_BTN_EDIT_INC {
+                    cur := self.buffer.byte_at(self.cursor_offset)
+                    self.edit_cursor_byte(u8((i32(cur) + 1) % 256))
+                } else if cid == ID_BTN_EDIT_DEC {
+                    cur := self.buffer.byte_at(self.cursor_offset)
+                    self.edit_cursor_byte(u8((i32(cur) + 255) % 256))
+                } else if cid == ID_BTN_EDIT_ZERO {
+                    self.edit_cursor_byte(u8(0x00))
+                } else if cid == ID_BTN_EDIT_NOP {
+                    self.edit_cursor_byte(u8(0x90))
+                } else if cid == ID_BTN_EDIT_FF {
+                    self.edit_cursor_byte(u8(0xFF))
+                } else if cid == ID_BTN_SCROLL_UP {
+                    self.grid.scroll_by(0.0, -f64(HEX_ROW_H * 8.0))
+                } else if cid == ID_BTN_SCROLL_DOWN {
+                    self.grid.scroll_by(0.0, f64(HEX_ROW_H * 8.0))
+                } else if cid >= ID_TOAST_DISMISS_BASE && cid < ID_TOAST_DISMISS_BASE + 500 {
+                    tid := cid - ID_TOAST_DISMISS_BASE
+                    mut kept: []kov.Toast = []
+                    for i in 0..self.toasts.len {
+                        if self.toasts[i].id != tid {
+                            kept.push(kov.Toast {
+                                id: self.toasts[i].id,
+                                title: self.toasts[i].title.clone(),
+                                message: self.toasts[i].message.clone(),
+                                tone: self.toasts[i].tone,
+                            })
+                        }
+                    }
+                    self.toasts = move kept
+                } else if cid >= ID_STRUCT_SELECT_BASE && cid < ID_STRUCT_TOGGLE_BASE {
+                    idx := i32(cid - ID_STRUCT_SELECT_BASE)
+                    if idx >= 0 && idx < self.structure.regions.len {
+                        self.selected_region_idx = idx
+                        st_off := self.structure.regions[idx].start
+                        st_len := self.structure.regions[idx].length
+                        self.jump_to_offset(st_off, st_len)
+                    }
+                } else if cid >= ID_STRUCT_TOGGLE_BASE && cid < ID_STRUCT_TOGGLE_BASE + 10000 {
+                    idx := i32(cid - ID_STRUCT_TOGGLE_BASE)
+                    if idx >= 0 && idx < self.structure.regions.len {
+                        self.structure.regions[idx].expanded = !self.structure.regions[idx].expanded
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Optional direct GpuScene paint hook calling stilrent.extra.charts.emit_sparkline
+    pub fn paint_hook(&self, paint_id: u64, rect: geom.Rect, gpu_scene: &mut sc.GpuScene) {
+        if paint_id == ENTROPY_PAINT_ID && self.entropy_bins.len >= 2 {
+            inset := rect.inset(geom.Edges::new(6.0, 6.0, 6.0, 6.0))
+            charts.emit_sparkline(gpu_scene, &self.entropy_bins, inset, 1.5, color.Color::rgba(1.0, 1.0, 1.0, 0.72))
+        }
+    }
+
+    // --- UI Construction ---
+
+    pub fn build_ui(&mut self) -> ui.Node {
+        th := self.theme()
+
+        mut root := ui.col()
+            .w_pct(100.0)
+            .h_pct(100.0)
+            .bg(th.bg_base)
+            .child(self.build_toolbar(&th))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .flex_1()
+                    .min_h(0.0)
+                    .child(self.build_structure_sidebar(&th))
+                    .child(self.build_hex_center_pane(&th))
+                    .child(self.build_inspector_sidebar(&th))
+            )
+            .child(self.build_status_bar(&th))
+
+        if self.toasts.len > 0 {
+            root.push_child(kov.toast_stack(&th, &self.toasts, ID_TOAST_DISMISS_BASE))
+        }
+        if self.palette_state.open {
+            root.push_child(kov.command_palette(
+                &th,
+                &self.palette_state,
+                &self.palette_items,
+                ID_PALETTE_INPUT,
+                ID_PALETTE_DISMISS,
+                ID_PALETTE_ITEM_BASE,
+            ))
+        }
+        root
+    }
+
+    fn build_logo_emblem(&self, th: &theme.Theme) -> ui.Node {
+        mut ops: []ui.CanvasOp = []
+        ops.push(.FillSquircle(
+            geom.Rect::new(0.0, 0.0, 24.0, 24.0),
+            geom.CornerRadii::all(6.5),
+            4.2,
+            if self.dark_mode { color.Color::hex(0x1d1710) } else { th.bg_elevated },
+        ))
+        ops.push(.StrokeRoundedRect(
+            geom.Rect::new(0.5, 0.5, 23.0, 23.0),
+            geom.CornerRadii::all(6.0),
+            1.2,
+            th.accent.with_alpha(0.85),
+        ))
+        ops.push(.Text(geom.Vec2::new(4.5, 5.5), "0x", 11.0, u32(4), th.accent))
+        ui.canvas(move ops).size(24.0, 24.0)
+    }
+
+    fn build_toolbar(&self, th: &theme.Theme) -> ui.Node {
+        diff_cnt := self.buffer.count_diff_bytes()
+        src_100m := self.buffer.source_kind == .Virtual100M
+        src_real := self.buffer.source_kind == .RealFile
+        src_png := self.buffer.source_kind == .EmbeddedPng
+
+        ui.row()
+            .w_pct(100.0)
+            .h(44.0)
+            .px_py(12.0, 6.0)
+            .gap(7.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(self.build_logo_emblem(th))
+            .child(ui.text("Hex").font_size(14.5).bold().text_color(th.text_primary).no_wrap())
+            .child(ui.div().w(1.0).h(18.0).bg(th.border_default))
+            // Source selector pill group
+            .child(
+                ui.row()
+                    .p(2.0)
+                    .gap(2.0)
+                    .rounded(6.0)
+                    .bg(th.bg_base)
+                    .border(1.0, th.border_subtle)
+                    .child(
+                        ui.row().px_py(7.0, 3.0).rounded(4.5)
+                            .bg(if src_100m { th.accent } else { color.Color::transparent() })
+                            .hover_bg(if src_100m { th.accent_hover } else { th.bg_hover })
+                            .cursor(.Pointer).on_click(ID_BTN_SRC_100M).key("btn-src-100m")
+                            .child(ui.text("100M Mach-O").font_size(11.0).bold().text_color(if src_100m { th.text_on_accent } else { th.text_muted }).no_wrap())
+                    )
+                    .child(
+                        ui.row().px_py(7.0, 3.0).rounded(4.5)
+                            .bg(if src_real { th.accent } else { color.Color::transparent() })
+                            .hover_bg(if src_real { th.accent_hover } else { th.bg_hover })
+                            .cursor(.Pointer).on_click(ID_BTN_SRC_REAL).key("btn-src-real")
+                            .child(ui.text("Real Binary").font_size(11.0).bold().text_color(if src_real { th.text_on_accent } else { th.text_muted }).no_wrap())
+                    )
+                    .child(
+                        ui.row().px_py(7.0, 3.0).rounded(4.5)
+                            .bg(if src_png { th.accent } else { color.Color::transparent() })
+                            .hover_bg(if src_png { th.accent_hover } else { th.bg_hover })
+                            .cursor(.Pointer).on_click(ID_BTN_SRC_PNG).key("btn-src-png")
+                            .child(ui.text("PNG").font_size(11.0).bold().text_color(if src_png { th.text_on_accent } else { th.text_muted }).no_wrap())
+                    )
+            )
+            // Quick Jump & Diff / Undo controls
+            .child(ctrl.button_sized(th, "0x0000", .Ghost, .Sm, ID_BTN_JUMP_ZERO).key("btn-jump-zero"))
+            .child(ctrl.button_sized(th, "Go 0x5F5E1000", .Secondary, .Sm, ID_BTN_JUMP_FAR).key("btn-jump-far"))
+            .child(
+                ui.row()
+                    .px_py(8.0, 4.0)
+                    .gap(5.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(if self.diff_mode { th.danger.with_alpha(0.22) } else { th.bg_elevated })
+                    .border(1.0, if self.diff_mode { th.danger.with_alpha(0.65) } else { th.border_default })
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_BTN_DIFF_MODE)
+                    .key("btn-diff-mode")
+                    .child(ui.text("Diff").font_size(11.0).bold().text_color(if self.diff_mode { th.danger } else { th.text_primary }).no_wrap())
+                    .child(ctrl.badge(th, f"{diff_cnt}", if self.diff_mode { .Danger } else { .Warning }))
+            )
+            .child(ctrl.button_full(th, "Undo", "", .Ghost, .Sm, !self.buffer.can_undo(), ID_BTN_UNDO).key("btn-undo"))
+            .child(ctrl.button_full(th, "Redo", "", .Ghost, .Sm, !self.buffer.can_redo(), ID_BTN_REDO).key("btn-redo"))
+            .child(ui.spacer())
+            // Hex / ASCII search input
+            .child(
+                ui.row()
+                    .w(218.0)
+                    .h(28.0)
+                    .px_py(8.0, 3.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .rounded(7.0)
+                    .bg(th.bg_base)
+                    .border(1.0, if self.search_input.focused { th.border_focus } else { th.border_default })
+                    .on_click(ID_SEARCH_INPUT)
+                    .focusable(ID_SEARCH_INPUT, 0)
+                    .key("hex-search-input")
+                    .child(ui.text("0x").font_size(10.5).mono().bold().text_color(th.accent_hover).no_wrap())
+                    .child(
+                        ui.text(if self.search_input.value.len > 0 { self.search_input.value.clone() } else { self.search_input.placeholder.clone() })
+                            .font_size(11.0)
+                            .mono()
+                            .text_color(if self.search_input.value.len > 0 { th.text_primary } else { th.text_muted })
+                            .ellipsis()
+                            .flex_1()
+                    )
+            )
+            .child(ctrl.button_sized(th, "Find", .Secondary, .Sm, ID_BTN_SEARCH_NEXT).key("btn-find"))
+            .child(ctrl.button_with_shortcut(th, "Cmds", "⌘K", .Secondary, ID_BTN_PALETTE).key("btn-palette"))
+            .child(ctrl.button_sized(th, if self.dark_mode { "Light" } else { "Dark" }, .Ghost, .Sm, ID_BTN_THEME).key("btn-theme"))
+    }
+
+    fn is_region_visible(&self, idx: i32) -> bool {
+        mut cur := self.structure.regions[idx].parent_idx
+        while cur >= 0 && cur < self.structure.regions.len {
+            if !self.structure.regions[cur].expanded { return false }
+            cur = self.structure.regions[cur].parent_idx
+        }
+        true
+    }
+
+    fn build_structure_sidebar(&self, th: &theme.Theme) -> ui.Node {
+        mut tree := ui.scroll_y(ID_TREE_SCROLL)
+            .w_pct(100.0)
+            .flex_1()
+            .min_h(0.0)
+            .p(6.0)
+            .gap(2.0)
+
+        for i in 0..self.structure.regions.len {
+            if !self.is_region_visible(i) { continue }
+            r := &self.structure.regions[i]
+            is_sel := i == self.selected_region_idx
+            rc := parser.region_palette_color(r.color_idx)
+            indent := f32(r.depth) * 14.0
+
+            mut row := ui.row()
+                .w_pct(100.0)
+                .px_py(6.0, 4.5)
+                .gap(5.0)
+                .items(.Center)
+                .rounded(5.0)
+                .bg(if is_sel { th.bg_selected } else { color.Color::transparent() })
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(ID_STRUCT_SELECT_BASE + u64(i))
+                .key(f"struct-node-{i}")
+
+            if indent > 0.0 {
+                row.push_child(ui.div().w(indent).h(1.0))
+            }
+            if r.has_children {
+                chev := if r.expanded { "v" } else { ">" }
+                row.push_child(
+                    ui.row()
+                        .w(14.0)
+                        .h(14.0)
+                        .items(.Center)
+                        .justify(.Center)
+                        .rounded(3.0)
+                        .hover_bg(th.bg_active)
+                        .on_click(ID_STRUCT_TOGGLE_BASE + u64(i))
+                        .child(ui.text(chev).font_size(9.5).mono().bold().text_color(th.text_muted).no_wrap())
+                )
+            } else {
+                row.push_child(ui.div().w(14.0).h(1.0))
+            }
+
+            row.push_child(ui.div().size(8.0, 8.0).rounded(4.0).bg(rc))
+            row.push_child(
+                ui.col()
+                    .flex_1()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        ui.row().w_pct(100.0).gap(4.0).items(.Center)
+                            .child(ui.text(r.name.clone()).font_size(11.0).mono().bold().text_color(if is_sel { th.text_primary } else { th.text_secondary }).ellipsis().flex_1())
+                            .child(ui.text(f"0x{buf.format_hex_i64_8(r.start)}").font_size(9.5).mono().text_color(th.text_disabled).no_wrap())
+                    )
+                    .child(ui.text(r.detail.clone()).font_size(9.5).mono().text_color(rc.with_alpha(0.9)).ellipsis())
+            )
+            tree.push_child(move row)
+        }
+
+        // Color overlay legend pinned at bottom of left panel
+        legend := ui.col()
+            .w_pct(100.0)
+            .p(10.0)
+            .gap(6.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .child(ui.text("BYTE OVERLAY LEGEND").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+            .child(
+                ui.row().w_pct(100.0).gap(8.0)
+                    .child(self.legend_chip(th, "Header", 0))
+                    .child(self.legend_chip(th, "LoadCmd", 1))
+                    .child(self.legend_chip(th, "__TEXT", 2))
+            )
+            .child(
+                ui.row().w_pct(100.0).gap(8.0)
+                    .child(self.legend_chip(th, "CodeSig", 3))
+                    .child(self.legend_chip(th, "__DATA", 4))
+                    .child(self.legend_chip(th, "Strings", 5))
+            )
+
+        ui.col()
+            .w(272.0)
+            .h_pct(100.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(34.0)
+                    .px_py(10.0, 0.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("STRUCTURE").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ctrl.badge(th, self.structure.format_name.clone(), .Accent))
+            )
+            .child(move tree)
+            .child(move legend)
+    }
+
+    fn legend_chip(&self, th: &theme.Theme, label: string, color_idx: i32) -> ui.Node {
+        c := parser.region_palette_color(color_idx)
+        ui.row()
+            .flex_1()
+            .gap(4.0)
+            .items(.Center)
+            .child(ui.div().size(8.0, 8.0).rounded(2.0).bg(c))
+            .child(ui.text(label).font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+    }
+
+    fn build_hex_center_pane(&mut self, th: &theme.Theme) -> ui.Node {
+        vis := self.grid.visible_range()
+        start_row := vis.row_start
+        end_row := if vis.row_end > start_row + 34 { start_row + 34 } else { vis.row_end }
+
+        mut ops: []ui.CanvasOp = []
+        off_x: f32 = 12.0
+        hex_x0: f32 = 104.0
+        byte_step: f32 = 30.0
+        group_gap: f32 = 12.0
+        ascii_x0: f32 = 636.0
+        ascii_step: f32 = 11.4
+
+        // Column group vertical dividers
+        grid_h := f32(if end_row > start_row { end_row - start_row } else { 1 }) * HEX_ROW_H
+        for g in 1..4 {
+            gx := hex_x0 + f32(g * 4) * byte_step + f32(g - 1) * group_gap + group_gap * 0.5 - 3.0
+            ops.push(.Line(geom.Vec2::new(gx, 0.0), geom.Vec2::new(gx, grid_h), 1.0, th.border_subtle))
+        }
+        ops.push(.Line(geom.Vec2::new(ascii_x0 - 12.0, 0.0), geom.Vec2::new(ascii_x0 - 12.0, grid_h), 1.0, th.border_default))
+
+        // Render ONLY visible rows from VirtualGrid2D (O(visible) for 100,000,000 rows!)
+        mut row := start_row
+        mut vi: i32 = 0
+        while row < end_row && row < self.buffer.row_count() {
+            y := f32(vi) * HEX_ROW_H
+            row_off := row * 16
+            is_cur_row := self.cursor_offset >= row_off && self.cursor_offset < row_off + 16
+
+            // Zebra striping & active row subtle band
+            if is_cur_row {
+                ops.push(.FillRect(geom.Rect::new(0.0, y, 854.0, HEX_ROW_H), th.bg_selected.with_alpha(0.32)))
+            } else if vi % 2 == 1 {
+                ops.push(.FillRect(geom.Rect::new(0.0, y, 854.0, HEX_ROW_H), th.bg_surface.with_alpha(0.45)))
+            }
+
+            // Offset column (8 hex digits)
+            off_str := buf.format_hex_i64_8(row_off)
+            off_c := if is_cur_row { th.accent_hover } else { th.text_muted }
+            ops.push(.Text(geom.Vec2::new(off_x, y + 4.0), off_str, 12.0, u32(4), off_c))
+
+            // 16 Hex Bytes + 16 ASCII Chars
+            for col in 0..16 {
+                boff := row_off + i64(col)
+                if boff >= self.buffer.size_bytes { break }
+                bv := self.buffer.byte_at(boff)
+
+                gx := hex_x0 + f32(col) * byte_step + f32(col / 4) * group_gap
+                ax := ascii_x0 + f32(col) * ascii_step
+
+                is_cursor := boff == self.cursor_offset
+                is_sel := boff >= self.sel_start && boff < self.sel_start + self.sel_len
+                is_dirty := self.buffer.is_dirty(boff)
+                is_diff := if self.diff_mode {
+                    match self.buffer.diff_byte_at(boff) { .Some(_) => true, .None => false }
+                } else { false }
+                ov_col_idx := parser.overlay_color_for_offset(&self.structure.regions, boff)
+
+                // Structural color-coded byte overlay band (continuous phosphor tint across BOTH Hex & ASCII!)
+                if ov_col_idx >= 0 {
+                    oc := parser.region_palette_color(ov_col_idx)
+                    alpha := if is_sel { f32(0.24) } else { f32(0.13) }
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(gx - 3.5, y + 1.5, 27.5, HEX_ROW_H - 3.0),
+                        geom.CornerRadii::all(3.0),
+                        oc.with_alpha(alpha),
+                    ))
+                    ops.push(.FillRect(
+                        geom.Rect::new(ax - 1.0, y + 1.5, ascii_step, HEX_ROW_H - 3.0),
+                        oc.with_alpha(if is_sel { f32(0.24) } else { f32(0.11) }),
+                    ))
+                } else if is_sel {
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(gx - 3.5, y + 1.5, 27.5, HEX_ROW_H - 3.0),
+                        geom.CornerRadii::all(3.0),
+                        th.accent.with_alpha(0.22),
+                    ))
+                }
+
+                // Diff mode crimson highlight
+                if is_diff {
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(gx - 3.0, y + 2.0, 25.0, HEX_ROW_H - 4.0),
+                        geom.CornerRadii::all(3.5),
+                        th.danger.with_alpha(0.32),
+                    ))
+                    ops.push(.StrokeRoundedRect(
+                        geom.Rect::new(gx - 3.0, y + 2.0, 25.0, HEX_ROW_H - 4.0),
+                        geom.CornerRadii::all(3.5),
+                        1.0,
+                        th.danger,
+                    ))
+                }
+
+                // Dirty edited byte amber border
+                if is_dirty {
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(gx - 3.0, y + 2.0, 25.0, HEX_ROW_H - 4.0),
+                        geom.CornerRadii::all(3.5),
+                        th.warning.with_alpha(0.28),
+                    ))
+                    ops.push(.StrokeRoundedRect(
+                        geom.Rect::new(gx - 3.0, y + 2.0, 25.0, HEX_ROW_H - 4.0),
+                        geom.CornerRadii::all(3.5),
+                        1.2,
+                        th.warning,
+                    ))
+                }
+
+                // Cursor active byte glowing Amber Phosphor box (in both Hex & ASCII!)
+                if is_cursor {
+                    // When 4-byte magic/word selected at start of cursor on same row, frame all 4 bytes in crisp glowing amber!
+                    frame_cols := if self.sel_start == boff && self.sel_len == 4 && (col + 4) <= 16 && (col % 4) == 0 { 4 } else { 1 }
+                    frame_w := if frame_cols == 4 { byte_step * 4.0 - 3.0 } else { 26.5 }
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(gx - 4.0, y + 1.0, frame_w, HEX_ROW_H - 2.0),
+                        geom.CornerRadii::all(4.5),
+                        th.accent.with_alpha(0.26),
+                    ))
+                    ops.push(.StrokeRoundedRect(
+                        geom.Rect::new(gx - 4.0, y + 1.0, frame_w, HEX_ROW_H - 2.0),
+                        geom.CornerRadii::all(4.5),
+                        1.8,
+                        th.accent,
+                    ))
+                    ops.push(.StrokeRoundedRect(
+                        geom.Rect::new(ax - 1.5, y + 1.5, ascii_step * f32(frame_cols) + 1.0, HEX_ROW_H - 3.0),
+                        geom.CornerRadii::all(3.0),
+                        1.3,
+                        th.accent,
+                    ))
+                }
+
+                // Hex text color: warm phosphor glow for cursor/selection/overlays, muted carbon for 0x00
+                hex_fg := if is_cursor || (is_sel && self.sel_len == 4) {
+                    if self.dark_mode { color.Color::hex(0xfef3c7) } else { th.text_primary }
+                } else if is_dirty {
+                    th.warning
+                } else if is_diff {
+                    th.danger
+                } else if bv == u8(0) {
+                    if ov_col_idx >= 0 {
+                        parser.region_palette_color(ov_col_idx).with_alpha(0.58)
+                    } else {
+                        th.text_disabled
+                    }
+                } else if ov_col_idx >= 0 {
+                    parser.region_palette_color(ov_col_idx).lighten(0.18)
+                } else {
+                    th.text_primary
+                }
+                ops.push(.Text(geom.Vec2::new(gx, y + 4.0), buf.format_hex_u8(bv), 12.0, u32(4), hex_fg))
+
+                // ASCII gutter char
+                printable := bv >= u8(32) && bv <= u8(126)
+                asc_fg := if is_cursor {
+                    color.Color::white()
+                } else if is_dirty {
+                    th.warning
+                } else if is_diff {
+                    th.danger
+                } else if printable {
+                    if ov_col_idx == 5 { color.Color::hex(0xfb7185) } else { th.text_primary }
+                } else {
+                    th.text_disabled
+                }
+                ops.push(.Text(geom.Vec2::new(ax, y + 4.0), buf.ascii_char_for_byte(bv), 12.0, u32(4), asc_fg))
+            }
+
+            row += 1
+            vi += 1
+        }
+
+        // Virtual 100M-row proportional scrollbar on right edge
+        max_sy := self.grid.max_scroll_y()
+        scroll_frac := if max_sy > 0.0 { f32(self.grid.scroll_y / max_sy) } else { f32(0.0) }
+        track_h: f32 = 720.0
+        thumb_h: f32 = 44.0
+        thumb_y := 6.0 + (track_h - thumb_h - 12.0) * scroll_frac
+        ops.push(.FillRoundedRect(geom.Rect::new(844.0, 4.0, 6.0, track_h - 8.0), geom.CornerRadii::all(3.0), th.bg_elevated))
+        ops.push(.FillRoundedRect(geom.Rect::new(844.0, thumb_y, 6.0, thumb_h), geom.CornerRadii::all(3.0), th.accent.with_alpha(0.75)))
+
+        // Column header strip aligned pixel-for-pixel with hex_x0 / ascii_x0
+        mut hdr_ops: []ui.CanvasOp = []
+        hdr_ops.push(.Text(geom.Vec2::new(off_x, 7.0), "OFFSET", 10.5, u32(4), th.text_muted))
+        for col in 0..16 {
+            gx := hex_x0 + f32(col) * byte_step + f32(col / 4) * group_gap
+            is_cur_col := (self.cursor_offset % 16) == i64(col)
+            hdr_ops.push(.Text(
+                geom.Vec2::new(gx, 7.0),
+                buf.format_hex_u8(u8(col)),
+                10.5,
+                u32(4),
+                if is_cur_col { th.accent_hover } else { th.text_muted },
+            ))
+        }
+        hdr_ops.push(.Text(geom.Vec2::new(ascii_x0, 7.0), "ASCII (UTF-8)", 10.5, u32(4), th.text_muted))
+
+        // Active struct breadcrumb for bottom quick-edit bar
+        sel_crumb := if self.selected_region_idx >= 0 && self.selected_region_idx < self.structure.regions.len {
+            sr := &self.structure.regions[self.selected_region_idx]
+            f"{sr.name} ({sr.length}B)"
+        } else {
+            f"0x{buf.format_hex_i64_8(self.cursor_offset)}"
+        }
+
+        ui.col()
+            .flex_1()
+            .h_pct(100.0)
+            .min_w(0.0)
+            .bg(th.bg_base)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(28.0)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.canvas(move hdr_ops).w(856.0).h(28.0))
+            )
+            .child(
+                ui.div()
+                    .w_pct(100.0)
+                    .flex_1()
+                    .min_h(0.0)
+                    .clip_rounded(0.0)
+                    .child(
+                        ui.canvas(move ops)
+                            .w(856.0)
+                            .h(HEX_VIEW_H)
+                            .key("hex-grid-canvas")
+                    )
+            )
+            // Bottom quick byte-edit & navigation bar
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(36.0)
+                    .px_py(10.0, 0.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .bg(th.bg_surface)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("PATCH BYTE").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                    .child(ctrl.button_sized(th, "+1", .Secondary, .Sm, ID_BTN_EDIT_INC).key("btn-byte-inc"))
+                    .child(ctrl.button_sized(th, "-1", .Secondary, .Sm, ID_BTN_EDIT_DEC).key("btn-byte-dec"))
+                    .child(ctrl.button_sized(th, "0x00", .Ghost, .Sm, ID_BTN_EDIT_ZERO).key("btn-byte-00"))
+                    .child(ctrl.button_sized(th, "0x90 NOP", .Ghost, .Sm, ID_BTN_EDIT_NOP).key("btn-byte-90"))
+                    .child(ctrl.button_sized(th, "0xFF", .Ghost, .Sm, ID_BTN_EDIT_FF).key("btn-byte-ff"))
+                    .child(ui.div().w(1.0).h(16.0).bg(th.border_default))
+                    .child(ctrl.button_sized(th, "PgUp", .Ghost, .Sm, ID_BTN_SCROLL_UP).key("btn-pgup"))
+                    .child(ctrl.button_sized(th, "PgDn", .Ghost, .Sm, ID_BTN_SCROLL_DOWN).key("btn-pgdn"))
+                    .child(ui.spacer())
+                    .child(ui.text(sel_crumb).font_size(10.5).mono().text_color(th.accent_hover).ellipsis())
+            )
+    }
+
+    fn build_inspector_row(&self, th: &theme.Theme, label: string, value: string, val_color: color.Color) -> ui.Node {
+        ui.row()
+            .w_pct(100.0)
+            .px_py(8.0, 4.5)
+            .items(.Center)
+            .border(1.0, th.border_subtle)
+            .child(ui.text(label).font_size(10.5).mono().text_color(th.text_muted).w(82.0).no_wrap())
+            .child(ui.text(value).font_size(11.0).mono().bold().text_color(val_color).ellipsis().flex_1())
+    }
+
+    fn entropy_bar_color(&self, idx: i32, total: i32, h: f32) -> color.Color {
+        // Phosphor oscilloscope spectrum (docs/concept-art/hex.jpg):
+        // Smooth structural sweep left-to-right: Amber Phosphor -> Jade Emerald -> Phosphor Cyan -> Orchid Violet
+        t := if total > 1 { f32(idx) / f32(total - 1) } else { f32(0.0) }
+        base := if t < 0.30 {
+            color.Color::hex(0xf5a623) // Warm Amber Phosphor
+        } else if t < 0.56 {
+            color.Color::hex(0x34d399) // Jade Emerald
+        } else if t < 0.78 {
+            color.Color::hex(0x38bdf8) // Phosphor Cyan
+        } else {
+            color.Color::hex(0xc084fc) // Orchid Violet
+        }
+        if h < 1.0 { return base.with_alpha(0.45) }
+        base
+    }
+
+    fn build_inspector_sidebar(&self, th: &theme.Theme) -> ui.Node {
+        off := self.cursor_offset
+        b0 := self.buffer.byte_at(off)
+        i8_v := self.buffer.read_i8(off)
+        u16_v := self.buffer.read_u16(off, self.endian)
+        i16_v := self.buffer.read_i16(off, self.endian)
+        u32_v := self.buffer.read_u32(off, self.endian)
+        i32_v := self.buffer.read_i32(off, self.endian)
+        u64_v := self.buffer.read_u64(off, self.endian)
+        f32_s := self.buffer.decode_f32_string(off, self.endian)
+        asc_s := self.buffer.read_ascii_preview(off, 12)
+        is_le := self.endian == .Little
+
+        // Interactive 8-bit binary bitflag tiles with bit indices (7..0) in glowing Amber Phosphor!
+        mut bits_row := ui.row().w_pct(100.0).gap(3.0).items(.Center)
+        mut bit := 7
+        while bit >= 0 {
+            is_one := (b0.shr(u8(bit))).bit_and(u8(1)) != u8(0)
+            bits_row.push_child(
+                ui.col()
+                    .flex_1()
+                    .gap(2.0)
+                    .items(.Center)
+                    .child(ui.text(f"{bit}").font_size(8.5).mono().text_color(th.text_muted).no_wrap())
+                    .child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .h(24.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(4.0)
+                            .bg(if is_one { th.accent.with_alpha(0.32) } else { th.bg_base })
+                            .border(1.2, if is_one { th.accent } else { th.border_default })
+                            .child(ui.text(if is_one { "1" } else { "0" }).font_size(11.0).mono().bold().text_color(if is_one { th.accent_hover } else { th.text_disabled }).no_wrap())
+                    )
+            )
+            bit -= 1
+        }
+
+        mut table := ui.col()
+            .w_pct(100.0)
+            .rounded(8.0)
+            .bg(th.bg_base)
+            .border(1.0, th.border_default)
+            .clip_rounded(8.0)
+            .child(self.build_inspector_row(th, "Offset", f"0x{buf.format_hex_i64_8(off)} ({off})", th.accent_hover))
+            .child(self.build_inspector_row(th, "u8 / i8", f"{b0} / {i8_v} (0x{buf.format_hex_u8(b0)})", th.text_primary))
+            .child(self.build_inspector_row(th, "u16 / i16", f"{u16_v} / {i16_v}", th.text_primary))
+            .child(self.build_inspector_row(th, "u32 / i32", f"{u32_v} / {i32_v}", color.Color::hex(0x38bdf8)))
+            .child(self.build_inspector_row(th, "u32 Hex", f"0x{buf.format_hex_u32(u32_v)}", color.Color::hex(0xa78bfa)))
+            .child(self.build_inspector_row(th, "u64 Hex", f"0x{buf.format_hex_u64(u64_v)}", color.Color::hex(0x34d399)))
+            .child(self.build_inspector_row(th, "f32 IEEE", f32_s, color.Color::hex(0xfbbf24)))
+            .child(self.build_inspector_row(th, "UTF-8", f"\"{asc_s}\"", color.Color::hex(0xfb7185)))
+
+        if self.diff_mode {
+            diff_str := match self.buffer.diff_byte_at(off) {
+                .Some(other) => f"0x{buf.format_hex_u8(b0)} != 0x{buf.format_hex_u8(other)} (XOR 0x{buf.format_hex_u8(b0.bit_xor(other))})",
+                .None => "Identical to compare buffer",
+            }
+            table.push_child(self.build_inspector_row(th, "Diff", diff_str, th.danger))
+        }
+
+        // Remove duplicate empty canvas_hook in entropy card -> let's build clean single entropy card!
+        ent_card := self.build_clean_entropy_card(th)
+
+        ui.col()
+            .w(292.0)
+            .h_pct(100.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(34.0)
+                    .px_py(10.0, 0.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("DATA INSPECTOR").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(
+                        ui.row().p(2.0).gap(2.0).rounded(5.0).bg(th.bg_base).border(1.0, th.border_subtle)
+                            .child(
+                                ui.row().px_py(7.0, 2.0).rounded(3.5)
+                                    .bg(if is_le { th.accent } else { color.Color::transparent() })
+                                    .cursor(.Pointer).on_click(ID_BTN_ENDIAN_LE).key("btn-endian-le")
+                                    .child(ui.text("LE").font_size(10.0).mono().bold().text_color(if is_le { th.text_on_accent } else { th.text_muted }).no_wrap())
+                            )
+                            .child(
+                                ui.row().px_py(7.0, 2.0).rounded(3.5)
+                                    .bg(if !is_le { th.accent } else { color.Color::transparent() })
+                                    .cursor(.Pointer).on_click(ID_BTN_ENDIAN_BE).key("btn-endian-be")
+                                    .child(ui.text("BE").font_size(10.0).mono().bold().text_color(if !is_le { th.text_on_accent } else { th.text_muted }).no_wrap())
+                            )
+                    )
+            )
+            .child(
+                ui.scroll_y(ID_INSPECTOR_SCROLL)
+                    .w_pct(100.0)
+                    .flex_1()
+                    .min_h(0.0)
+                    .p(10.0)
+                    .gap(10.0)
+                    .child(move table)
+                    .child(
+                        ui.col().w_pct(100.0).p(8.0).gap(6.0).rounded(8.0).bg(th.bg_elevated).border(1.0, th.border_subtle)
+                            .child(
+                                ui.row().w_pct(100.0).items(.Center)
+                                    .child(ui.text("BINARY BITFLAGS (MSB -> LSB)").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                                    .child(ui.spacer())
+                                    .child(ui.text(buf.format_binary_u8(b0)).font_size(10.0).mono().text_color(th.accent_hover).no_wrap())
+                            )
+                            .child(move bits_row)
+                    )
+                    .child(move ent_card)
+            )
+    }
+
+    fn build_clean_entropy_card(&self, th: &theme.Theme) -> ui.Node {
+        cw: f32 = 250.0
+        ch: f32 = 114.0
+        mut ops: []ui.CanvasOp = []
+
+        ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, cw, ch), geom.CornerRadii::all(6.0), if self.dark_mode { color.Color::hex(0x0c0c0f) } else { th.bg_base }))
+        y_mid := ch - (4.0 / 8.0) * (ch - 14.0) - 6.0
+        y_hi := ch - (7.5 / 8.0) * (ch - 14.0) - 6.0
+        ops.push(.Line(geom.Vec2::new(4.0, y_mid), geom.Vec2::new(cw - 4.0, y_mid), 1.0, th.border_subtle))
+        ops.push(.Line(geom.Vec2::new(4.0, y_hi), geom.Vec2::new(cw - 4.0, y_hi), 1.0, th.accent.with_alpha(0.28)))
+
+        n := self.entropy_bins.len
+        if n > 0 {
+            usable_w := cw - 12.0
+            step := usable_w / f32(n)
+            bw := if step > 2.2 { step - 1.2 } else { 1.5 }
+            for i in 0..n {
+                h_val := self.entropy_bins[i]
+                frac := if h_val < 0.0 { f32(0.0) } else if h_val > 8.0 { f32(1.0) } else { h_val / 8.0 }
+                bh := frac * (ch - 16.0)
+                if bh > 1.0 {
+                    bx := 6.0 + f32(i) * step
+                    by := ch - 6.0 - bh
+                    bc := self.entropy_bar_color(i, n, h_val)
+                    // Soft vertical phosphor bloom
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(bx - 0.5, by, bw + 1.0, bh),
+                        geom.CornerRadii::top(1.5),
+                        bc.with_alpha(0.28),
+                    ))
+                    // Crisp phosphor bar body
+                    ops.push(.FillRoundedRect(
+                        geom.Rect::new(bx, by, bw, bh),
+                        geom.CornerRadii::top(1.5),
+                        bc,
+                    ))
+                    // Bright glowing phosphor cap
+                    ops.push(.FillRect(
+                        geom.Rect::new(bx, by, bw, 2.0),
+                        bc.lighten(0.32),
+                    ))
+                }
+            }
+        }
+
+        span := if self.buffer.source_kind == .Virtual100M { i64(self.buffer.base_bytes.len) } else { self.buffer.size_bytes }
+        c_frac := if span > 0 && self.cursor_offset < span {
+            f32(f64(self.cursor_offset) / f64(span))
+        } else {
+            f32(0.98)
+        }
+        cx := 6.0 + (cw - 12.0) * c_frac
+        ops.push(.Line(geom.Vec2::new(cx, 4.0), geom.Vec2::new(cx, ch - 4.0), 1.5, color.Color::white().with_alpha(0.85)))
+
+        ui.col()
+            .w_pct(100.0)
+            .p(10.0)
+            .gap(7.0)
+            .rounded(8.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_default)
+            .child(
+                ui.row().w_pct(100.0).items(.Center)
+                    .child(ui.text("SHANNON ENTROPY").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ctrl.badge(th, f"H {format_entropy_2dp(self.entropy_avg)} b/B", .Info))
+            )
+            .child(ui.canvas(move ops).size(cw, ch).key("entropy-heatmap"))
+            .child(
+                ui.row().w_pct(100.0).items(.Center)
+                    .child(ui.text("0.0 Zero").font_size(9.5).mono().text_color(color.Color::hex(0x64748b)).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text("Code").font_size(9.5).mono().text_color(color.Color::hex(0x34d399)).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text(f"Peak {format_entropy_2dp(self.entropy_max)}").font_size(9.5).mono().text_color(color.Color::hex(0xfb7185)).no_wrap())
+            )
+    }
+
+    fn build_status_bar(&self, th: &theme.Theme) -> ui.Node {
+        end_lbl := if self.endian == .Little { "Little-Endian" } else { "Big-Endian" }
+        row := self.cursor_offset / 16
+        ui.row()
+            .w_pct(100.0)
+            .h(25.0)
+            .px_py(12.0, 0.0)
+            .gap(12.0)
+            .items(.Center)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .child(ui.text(self.structure.format_name.clone()).font_size(10.0).mono().bold().text_color(th.accent_hover).no_wrap())
+            .child(ui.text(f"{format_size_human(self.buffer.size_bytes)} · {self.buffer.row_count()} rows").font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+            .child(ui.text(f"Off 0x{buf.format_hex_i64_8(self.cursor_offset)} · Row {row}").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+            .child(ui.text(f"Dirty: {self.buffer.dirty_count()}").font_size(10.5).mono().text_color(if self.buffer.dirty_count() > 0 { th.warning } else { th.text_muted }).no_wrap())
+            .child(ui.spacer())
+            .child(ui.text(end_lbl).font_size(10.5).bold().text_color(th.text_primary).no_wrap())
+            .child(ui.text("⌘F Search · ⌘K Palette · ⌘Z Undo · E Endian").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+    }
+}

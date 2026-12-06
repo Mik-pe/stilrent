@@ -1,0 +1,152 @@
+// Nätverk Headless Functional, MSL Compilation & Visual Retina Snapshot Test Suite
+
+capability filesystem, unsafe
+
+import ..src.app as napp
+import ..src.codegen as cg
+import ..src.graph as gr
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.metal.renderer as mren
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+
+@test
+fn test_graph_topology_cycle_rejection_and_knife_cut() {
+    mut g := gr.ShaderGraph::new("CycleTest")
+    n_uv := g.add_node(.Uv, geom.Vec2::new(0.0, 0.0))
+    n_w1 := g.add_node(.Warp, geom.Vec2::new(220.0, 0.0))
+    n_w2 := g.add_node(.Warp, geom.Vec2::new(440.0, 0.0))
+    n_out := g.add_node(.Output, geom.Vec2::new(660.0, 0.0))
+
+    assert(g.connect(n_uv, 0, n_w1, 0).is_ok())
+    assert(g.connect(n_w1, 0, n_w2, 0).is_ok())
+    assert(g.connect(n_w2, 0, n_out, 0).is_ok())
+
+    // Closing a cycle (n_w2 -> n_w1) MUST be rejected!
+    assert(g.connect(n_w2, 0, n_w1, 0).is_err())
+    // Self-connection MUST be rejected!
+    assert(g.connect(n_w1, 0, n_w1, 0).is_err())
+
+    // Topological order must succeed
+    order := match g.topological_order() {
+        .Ok(o) => o,
+        .Err(_) => { assert(false); return },
+    }
+    assert(order.len == 4)
+
+    // Knife cut crossing the wire between n_w1 (x=398, y=42) and n_w2 (x=440, y=42)
+    cut := g.cut_wires_crossing(geom.Vec2::new(419.0, 0.0), geom.Vec2::new(419.0, 100.0))
+    assert(cut == 1 && g.wires.len == 2)
+}
+
+@test
+fn test_graph_json_roundtrip_and_undo_redo() {
+    g := gr.preset_liquid_sdf()
+    js := g.to_json()
+    back := match gr.ShaderGraph::from_json(js) {
+        .Ok(b) => b,
+        .Err(e) => { print(f"from_json failed: {e}"); assert(false); return },
+    }
+    assert(back.name == "Liquid Metal SDF")
+    assert(back.nodes.len == g.nodes.len)
+    assert(back.wires.len == g.wires.len)
+
+    mut studio := napp.NatverkApp::new(1440.0, 900.0)
+    defer { studio.dispose() }
+    orig_nodes := studio.graph.nodes.len
+    studio.handle_event(&ui.UiEvent.Click(napp.ID_LIB_ADD_BASE + u64(gr.node_kind_code(.SdfCircle)), .Left, 1))
+    assert(studio.graph.nodes.len == orig_nodes + 1)
+    assert(studio.undo())
+    assert(studio.graph.nodes.len == orig_nodes)
+    assert(studio.redo())
+    assert(studio.graph.nodes.len == orig_nodes + 1)
+}
+
+@test
+fn test_all_four_presets_generate_and_compile_live_msl_on_metal() {
+    mut r := match mren.MetalRenderer::new() {
+        .Ok(rr) => rr,
+        .Err(e) => { print(f"MetalRenderer::new failed: {e}"); assert(false); return },
+    }
+    defer { r.dispose() }
+
+    mut cs := r.create_custom_shader()
+    defer { cs.dispose() }
+
+    for pi in 0..4 {
+        g := gr.preset_by_index(pi)
+        res := match cg.generate_msl(&g) {
+            .Ok(c) => c,
+            .Err(e) => { print(f"preset {pi} codegen failed: {e}"); assert(false); return },
+        }
+        assert(res.line_count > 60)
+        match cs.compile_fragment(res.msl_source) {
+            .Ok(_) => {},
+            .Err(e) => { print(f"preset {pi} Metal compile failed: {e}"); assert(false); return },
+        }
+        assert(cs.is_ready())
+    }
+}
+
+@test
+fn test_natverk_headless_interaction_and_retina_snapshot() {
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(a) => a,
+        .Err(e) => { print(f"HeadlessApp::new failed: {e}"); assert(false); return },
+    }
+    defer { hd_app.dispose() }
+    hd_app.set_clear_color(color.Color::hex(0x111317))
+
+    mut studio := napp.NatverkApp::new(1440.0, 900.0)
+    defer { studio.dispose() }
+
+    // 1. Render initial Aurora Plasma graph + live GPU preview
+    studio.sync_gpu_preview(&mut hd_app.renderer)
+    assert(studio.compile_ok && studio.preview_tex_id.is_valid())
+    tree0 := studio.view()
+    assert(hd_app.render_frame(&tree0).is_ok())
+    assert(hd_app.assert_layout_invariants().is_ok())
+
+    // Save main 1440x900 2x Retina PNG snapshot for visual verification!
+    out_png := "/Users/mikpe/.gemini/antigravity/brain/48d519c2-8359-4b73-a4e3-fe1a149c7bae/scratch/natverk_showcase.png"
+    (pw, ph) := match hd_app.snapshot_png(out_png.clone()) {
+        .Ok(d) => d,
+        .Err(e) => { print(f"snapshot failed: {e}"); assert(false); return },
+    }
+    assert(pw == 2880 && ph == 1800)
+
+    // Verify live GPU preview region in top-right (around logical x=1230, y=180 -> physical 2460, 360) has vibrant non-flat plasma colors!
+    (pr1, pg1, pb1, pa1) := hd_app.pixel_at(2350, 340)
+    (pr2, pg2, pb2, _) := hd_app.pixel_at(2580, 460)
+    assert(pa1 == u8(255))
+    diff := (i32(pr1) - i32(pr2)).abs() + (i32(pg1) - i32(pg2)).abs() + (i32(pb1) - i32(pb2)).abs()
+    assert(diff > 10)
+
+    // 2. Test switching to Liquid Metal SDF preset + Generated MSL tab + Cmd+K palette + zoom
+    studio.handle_event(&ui.UiEvent.Click(napp.ID_PRESET_BASE + 1, .Left, 1))
+    assert(studio.active_preset == 1 && studio.graph.name == "Liquid Metal SDF")
+    studio.sync_gpu_preview(&mut hd_app.renderer)
+    assert(studio.compile_ok)
+
+    // Switch right panel to Generated MSL syntax-highlighted code editor
+    studio.handle_event(&ui.UiEvent.Click(napp.ID_RIGHT_TAB_BASE + 1, .Left, 1))
+    assert(studio.right_tab == 1)
+
+    // Pan & zoom camera
+    z_before := studio.camera.zoom
+    studio.handle_event(&ui.UiEvent.Scroll(napp.ID_CANVAS_SCROLL, geom.Vec2::new(0.0, 2.0)))
+    assert(studio.camera.zoom != z_before)
+
+    // Open Cmd+K fuzzy node-add palette & filter
+    studio.handle_event(&ui.UiEvent.Key(.Char(u16(107)), input.KEY_K, input.Modifiers { bits: input.MOD_CMD }))
+    assert(studio.palette.open)
+    studio.handle_event(&ui.UiEvent.Text("fbm"))
+    assert(studio.palette.ranked_indices.len >= 1)
+
+    tree1 := studio.view()
+    assert(hd_app.render_frame(&tree1).is_ok())
+    assert(hd_app.assert_layout_invariants().is_ok())
+    print(f"PASS Nätverk showcase rendered {pw}x{ph} -> {out_png} (preview diff={diff})")
+}

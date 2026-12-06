@@ -1,0 +1,233 @@
+// Smedja IDE — Comprehensive Headless Functional, Interaction & Retina Visual Test Suite.
+// Zero AppKit / WindowServer linkage!
+
+capability filesystem, process
+
+import stilrent.core.input as input
+import stilrent.edit.search as search
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.ids as ids
+import ..src.state as st_app
+import ..src.view as view
+
+fn dispatch_all(smedja: &mut st_app.SmedjaApp, move evs: []ui.UiEvent) {
+    for i in 0..evs.len {
+        smedja.handle_event(&evs[i])
+    }
+}
+
+@test
+fn smedja_workspace_tabs_splits_and_symbols() {
+    mut smedja := st_app.SmedjaApp::new("/Users/mikpe/dev/stilrent")
+
+    // Real workspace scanned with files and git branch
+    assert(smedja.tree.all_files.len >= 20)
+    assert(smedja.docs.len >= 5)
+    assert(smedja.dock_tree.leaf_count() == 2)
+
+    // Active doc (`renderer.ddr`) has live extracted symbols
+    di := smedja.active_doc_index()
+    assert(di >= 0)
+    assert(smedja.docs[di].title == "renderer.ddr")
+    assert(smedja.docs[di].symbols.len >= 5)
+
+    // Split active pane vertically -> now 3 panes
+    new_pane := smedja.split_active_pane(.Vertical)
+    assert(new_pane >= 0)
+    assert(smedja.dock_tree.leaf_count() == 3)
+
+    // Close active tab in the new split -> collapses back to 2 panes
+    assert(smedja.close_active_tab())
+    assert(smedja.dock_tree.leaf_count() == 2)
+
+    // Open a new file from workspace and verify tab activation
+    tid := smedja.open_file_by_rel("src/core/color.ddr")
+    assert(smedja.active_tab_id() == tid)
+    assert(smedja.docs[smedja.active_doc_index()].title == "color.ddr")
+}
+
+@test
+fn smedja_type_multicursor_cmd_d_and_undo_redo() {
+    mut smedja := st_app.SmedjaApp::new("/Users/mikpe/dev/stilrent")
+    tid := smedja.new_untitled_file()
+    assert(smedja.active_tab_id() == tid)
+
+    // Replace buffer content cleanly with repeated token for multi-cursor Cmd+D test
+    di := smedja.active_doc_index()
+    st_app.ed_select_all(&mut smedja.docs[di].editor)
+    smedja.handle_event(&ui.UiEvent.Text("alpha := 1\nalpha := 2\nalpha := 3\n"))
+    assert(smedja.docs[di].dirty)
+    assert(smedja.docs[di].editor.buffer.line_text(0) == "alpha := 1")
+
+    // Move cursor to byte 0 and invoke Cmd+D three times to select all 3 occurrences of "alpha"
+    smedja.docs[di].editor.cursors.set_single(0, 0)
+    cmd := input.Modifiers::none().with_cmd()
+    smedja.handle_event(&ui.UiEvent.Key(.Char(input.KEY_D), input.KEY_D, cmd))
+    smedja.handle_event(&ui.UiEvent.Key(.Char(input.KEY_D), input.KEY_D, cmd))
+    smedja.handle_event(&ui.UiEvent.Key(.Char(input.KEY_D), input.KEY_D, cmd))
+    assert(smedja.docs[di].editor.cursors.len() == 3)
+
+    // Type replacement across all 3 cursors atomically
+    smedja.handle_event(&ui.UiEvent.Text("omega"))
+    assert(smedja.docs[di].editor.buffer.line_text(0) == "omega := 1")
+    assert(smedja.docs[di].editor.buffer.line_text(1) == "omega := 2")
+    assert(smedja.docs[di].editor.buffer.line_text(2) == "omega := 3")
+
+    // Undo restores all 3 occurrences in one transaction, Redo reapplies
+    smedja.handle_event(&ui.UiEvent.Action("undo"))
+    assert(smedja.docs[di].editor.buffer.line_text(0) == "alpha := 1")
+    assert(smedja.docs[di].editor.buffer.line_text(2) == "alpha := 3")
+    smedja.handle_event(&ui.UiEvent.Action("redo"))
+    assert(smedja.docs[di].editor.buffer.line_text(0) == "omega := 1")
+}
+
+@test
+fn smedja_fuzzy_file_finder_and_command_palette() {
+    mut smedja := st_app.SmedjaApp::new("/Users/mikpe/dev/stilrent")
+
+    // 1. Open Fuzzy File Finder (Cmd+P) via keymap Action
+    smedja.handle_event(&ui.UiEvent.Action("quick_open"))
+    assert(smedja.finder_open)
+    assert(smedja.finder_results.len > 0)
+
+    // Filter for "pipeline" using edit.search.fuzzy_score
+    smedja.handle_event(&ui.UiEvent.Text("pipeline"))
+    assert(smedja.finder_results.len >= 1)
+    top_path := smedja.finder_results[0].rel_path.clone()
+    assert(search.fuzzy_score("pipeline", top_path.clone()).is_some())
+
+    // Press Return to open the matched file
+    smedja.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(!smedja.finder_open)
+    assert(smedja.docs[smedja.active_doc_index()].rel_path == top_path)
+
+    // 2. Open Command Palette (Cmd+Shift+P) and cycle theme to Light
+    smedja.handle_event(&ui.UiEvent.Action("command_palette"))
+    assert(smedja.palette.open)
+    assert(smedja.theme_mode == .Dark)
+    smedja.handle_event(&ui.UiEvent.Text("cycle theme"))
+    assert(smedja.palette.ranked_indices.len >= 1)
+    smedja.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(!smedja.palette.open)
+    assert(smedja.theme_mode == .Light)
+}
+
+@test
+fn smedja_find_replace_goto_line_and_bottom_drawers() {
+    mut smedja := st_app.SmedjaApp::new("/Users/mikpe/dev/stilrent")
+    _ := smedja.new_untitled_file()
+    di := smedja.active_doc_index()
+    st_app.ed_select_all(&mut smedja.docs[di].editor)
+    smedja.handle_event(&ui.UiEvent.Text("line1 foo\nline2 foo\nline3 bar\nline4 foo\n"))
+
+    // Open Find & Replace (Cmd+F)
+    smedja.handle_event(&ui.UiEvent.Action("find"))
+    assert(smedja.find_open)
+    smedja.handle_event(&ui.UiEvent.Text("foo"))
+    assert(smedja.docs[di].editor.search.match_count() == 3)
+
+    // Focus Replace input and Replace All
+    smedja.handle_event(&ui.UiEvent.Click(ids.ID_REPLACE_INPUT, .Left, 1))
+    smedja.handle_event(&ui.UiEvent.Text("baz"))
+    smedja.handle_event(&ui.UiEvent.Click(ids.ID_REPLACE_ALL, .Left, 1))
+    assert(smedja.docs[di].editor.buffer.line_text(0) == "line1 baz")
+    assert(smedja.docs[di].editor.buffer.line_text(3) == "line4 baz")
+
+    // Go-To-Line (Cmd+G) -> jump to line 3 (index 2)
+    smedja.open_goto_line()
+    assert(smedja.goto_open)
+    smedja.handle_event(&ui.UiEvent.Text("3"))
+    smedja.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(!smedja.goto_open)
+    (cur_line, _) := smedja.docs[di].editor.buffer.byte_to_line_col(smedja.docs[di].editor.cursors.primary_cursor().head)
+    assert(cur_line == 2)
+
+    // Switch bottom drawer tabs: Terminal (0) -> Problems (1) -> Build Output (2) -> toggle closed/open
+    assert(smedja.active_bottom_tab == 0)
+    smedja.handle_event(&ui.UiEvent.Click(ids.ID_BOTTOM_TAB_BASE + 1, .Left, 1))
+    assert(smedja.active_bottom_tab == 1)
+    assert(smedja.problems.len >= 2)
+    // Click first problem to jump to its file/line
+    smedja.handle_event(&ui.UiEvent.Click(ids.ID_PROBLEM_ITEM_BASE, .Left, 1))
+    assert(smedja.docs[smedja.active_doc_index()].rel_path == smedja.problems[0].rel_path)
+
+    // Toggle bottom drawer closed then open
+    smedja.handle_event(&ui.UiEvent.Click(ids.ID_TOOLBAR_TOGGLE_BOTTOM, .Left, 1))
+    assert(!smedja.dock_tree.sidebar(.Bottom).open)
+    smedja.handle_event(&ui.UiEvent.Click(ids.ID_TOOLBAR_TOGGLE_BOTTOM, .Left, 1))
+    assert(smedja.dock_tree.sidebar(.Bottom).open)
+}
+
+@test
+fn smedja_headless_retina_1440x900_render_and_snapshot() {
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(a) => a,
+        .Err(_) => { assert(false); return },
+    }
+    defer { hd_app.dispose() }
+
+    mut smedja := st_app.SmedjaApp::new("/Users/mikpe/dev/stilrent")
+    m_str := "M"
+    cw := hd_app.renderer.measure_text(4, smedja.theme.font_size_mono, &m_str)
+    smedja.set_mono_char_width(cw)
+    smedja.terminal.ensure_glyph_table(&mut hd_app.renderer, 2.0)
+    hd_app.set_clear_color(smedja.theme.bg_base)
+
+    // Render full 1440x900 2x Retina IDE workspace
+    root := view.render_smedja(&mut smedja, 1440.0, 900.0)
+    match hd_app.render_frame(&root) {
+        .Ok(_) => {},
+        .Err(_) => { assert(false); return },
+    }
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(_) => { assert(false); return },
+    }
+
+    // Verify key IDE regions exist with valid non-zero layout bounds
+    assert(hd_app.rect_of("smedja_header").is_some())
+    assert(hd_app.rect_of("smedja_explorer").is_some())
+    assert(hd_app.rect_of("smedja_outline").is_some())
+    assert(hd_app.rect_of("smedja_bottom_drawer").is_some())
+    assert(hd_app.rect_of("smedja_status_bar").is_some())
+    assert(hd_app.last_timings().instance_count > 100)
+
+    // Verify rendered pixels are non-blank across the 2880x1800 Retina framebuffer
+    mut non_zero_samples: i32 = 0
+    for gy in 0..8 {
+        for gx in 0..8 {
+            (r, g, b, a) := hd_app.pixel_at(160 + gx * 320, 100 + gy * 200)
+            if a > u8(0) && (r > u8(10) || g > u8(10) || b > u8(10)) {
+                non_zero_samples += 1
+            }
+        }
+    }
+    assert(non_zero_samples >= 40)
+
+    // Save flagship 2x Retina PNG snapshot
+    match hd_app.snapshot_png("/Users/mikpe/.gemini/antigravity/brain/a4007895-af25-4e64-a8d7-1993420f2394/scratch/smedja_snapshot.png") {
+        .Ok((pw, ph)) => {
+            assert(pw == 2880)
+            assert(ph == 1800)
+        },
+        .Err(_) => { assert(false) },
+    }
+
+    // Also test scripted HeadlessApp interaction: Cmd+P -> type -> render modal -> Escape!
+    cmd := input.Modifiers::none().with_cmd()
+    dispatch_all(&mut smedja, hd_app.key(.Char(input.KEY_P), input.KEY_P, cmd))
+    assert(smedja.finder_open)
+    dispatch_all(&mut smedja, hd_app.type_text("dock"))
+    root_modal := view.render_smedja(&mut smedja, 1440.0, 900.0)
+    match hd_app.render_frame(&root_modal) {
+        .Ok(_) => {},
+        .Err(_) => { assert(false); return },
+    }
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(_) => { assert(false); return },
+    }
+    dispatch_all(&mut smedja, hd_app.key(.Escape, input.KEY_ESCAPE, input.Modifiers::none()))
+    assert(!smedja.finder_open)
+}

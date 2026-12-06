@@ -1,0 +1,201 @@
+// Plan — Linear/Jira-Class Kanban, Gantt Roadmap & Sprint Analytics Suite (100% Pure Dunder, ZERO `unsafe`!).
+// Bespoke Swiss Editorial Daylight & Bauhaus High-Craft theme (plus Midnight Slate Dark toggle).
+// Supports BOTH:
+//   1. Native 120Hz ProMotion macOS Metal Window (`WindowedApp.pump_events` + `render_tree_with_hook`)
+//   2. Headless 2880x1800 2x Retina PNG snapshot (`--headless-snapshot <path.png> [--view overview|kanban|gantt|table] [--dark]`)
+
+capability filesystem, stdio
+
+import std.sys as sys
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.runtime.windowed as win
+import stilrent.scene.scene as sc
+import .gantt_charts as gcharts
+import .model as model
+import .panels as panels
+import .state as st_app
+
+@requires(filesystem, stdio)
+fn run_headless_snapshot(out_path: string, mode: model.ViewMode, dark: bool) -> i32 {
+    win_w: f32 = 1440.0
+    win_h: f32 = 900.0
+    mut plan := st_app.PlanState::new()
+    plan.view_mode = mode
+    plan.theme_dark = dark
+
+    mut app := match hd.HeadlessApp::new(win_w, win_h, 2.0) {
+        .Ok(a) => move a,
+        .Err(e) => {
+            _ := sys.eprint(f"plan: headless init failed: {e}")
+            return 1
+        },
+    }
+    defer { app.dispose() }
+    app.set_clear_color(plan.active_theme().bg_base)
+
+    // Pass 1: resolve exact laid-out Gantt viewport rect
+    root1 := panels.build_plan_root(&plan)
+    mut hook1 := fn[&plan](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == gcharts.GANTT_PAINT_HOOK_ID {
+            th := plan.active_theme()
+            gcharts.paint_gantt_canvas(&plan, &th, rect, gpu)
+        }
+    }
+    match app.render_frame_with_hook(&root1, &mut hook1) {
+        .Ok => {},
+        .Err(e) => {
+            _ := sys.eprint(f"plan: render pass 1 failed: {e}")
+            return 1
+        },
+    }
+
+    match app.rect_of("plan_gantt_viewport") {
+        .Some(r) => { plan.gantt_viewport = r },
+        .None => {},
+    }
+
+    // Pass 2: final crisp 2x Retina render with synced Gantt label coordinates
+    root2 := panels.build_plan_root(&plan)
+    mut hook2 := fn[&plan](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == gcharts.GANTT_PAINT_HOOK_ID {
+            th := plan.active_theme()
+            gcharts.paint_gantt_canvas(&plan, &th, rect, gpu)
+        }
+    }
+    match app.render_frame_with_hook(&root2, &mut hook2) {
+        .Ok => {},
+        .Err(e) => {
+            _ := sys.eprint(f"plan: render pass 2 failed: {e}")
+            return 1
+        },
+    }
+
+    match app.assert_layout_invariants() {
+        .Ok => {},
+        .Err(e) => {
+            _ := sys.eprint(f"plan: layout invariant error: {e}")
+            return 1
+        },
+    }
+
+    match app.snapshot_png(out_path.clone()) {
+        .Ok((pw, ph)) => {
+            t := app.last_timings()
+            print(f"Plan headless snapshot saved: {out_path} ({pw}x{ph} px, {t.node_count} UI nodes, {t.instance_count} GPU instances)")
+            0
+        },
+        .Err(e) => {
+            _ := sys.eprint(f"plan: snapshot_png failed: {e}")
+            1
+        },
+    }
+}
+
+@requires(filesystem, stdio)
+fn run_windowed(mode: model.ViewMode, dark: bool) -> i32 {
+    win_w: f32 = 1440.0
+    win_h: f32 = 900.0
+    mut plan := st_app.PlanState::new()
+    plan.view_mode = mode
+    plan.theme_dark = dark
+
+    mut cfg := win.WindowedConfig::default("Plan — Kanban, Gantt & Sprint Studio", win_w, win_h)
+    cfg.min_width = 1040.0
+    cfg.min_height = 680.0
+    cfg.clear_color = plan.active_theme().bg_base
+
+    mut wapp := match win.WindowedApp::new(&cfg) {
+        .Ok(w) => move w,
+        .Err(e) => {
+            _ := sys.eprint(f"plan: failed to open Metal window: {e}")
+            return 1
+        },
+    }
+    defer { wapp.dispose() }
+
+    mut events: []ui.UiEvent = []
+    mut board_rect := geom.Rect::new(10.0, 56.0, 1136.0, 480.0)
+    while wapp.is_running() {
+        cont := match wapp.pump_events(&mut events) {
+            .Ok(c) => c,
+            .Err(e) => {
+                _ := sys.eprint(f"plan: event error: {e}")
+                return 1
+            },
+        }
+        if !cont { break }
+
+        match wapp.surface.rect_of_key("plan_kanban_board") {
+            .Some(r) => { board_rect = r },
+            .None => {},
+        }
+        match wapp.surface.rect_of_key("plan_gantt_viewport") {
+            .Some(r) => { plan.gantt_viewport = r },
+            .None => {},
+        }
+
+        pointer_pos := wapp.interaction.mouse_pos
+        for i in 0..events.len {
+            panels.handle_plan_event(&mut plan, &events[i], pointer_pos, board_rect)
+        }
+        wapp.set_clear_color(plan.active_theme().bg_base)
+
+        if wapp.needs_redraw() {
+            root := panels.build_plan_root(&plan)
+            mut hook := fn[&plan](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+                if pid == gcharts.GANTT_PAINT_HOOK_ID {
+                    th := plan.active_theme()
+                    gcharts.paint_gantt_canvas(&plan, &th, rect, gpu)
+                }
+            }
+            match wapp.render_tree_with_hook(&root, &mut hook) {
+                .Ok => {},
+                .Err(e) => {
+                    _ := sys.eprint(f"plan: render error: {e}")
+                    return 1
+                },
+            }
+        }
+    }
+    0
+}
+
+@requires(filesystem, stdio)
+pub fn main() {
+    mut snapshot_path := ""
+    mut mode := model.ViewMode.Overview
+    mut dark := false
+
+    argc := sys.arg_count()
+    mut i: i32 = 1
+    while i < argc {
+        arg := sys.arg(i)
+        if arg == "--headless-snapshot" && i + 1 < argc {
+            snapshot_path = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if arg == "--view" && i + 1 < argc {
+            v := sys.arg(i + 1)
+            if v == "kanban" { mode = .Kanban }
+            else if v == "gantt" { mode = .Gantt }
+            else if v == "table" { mode = .Table }
+            else { mode = .Overview }
+            i += 2
+            continue
+        }
+        if arg == "--dark" {
+            dark = true
+        }
+        i += 1
+    }
+
+    if snapshot_path.len > 0 {
+        _ := run_headless_snapshot(snapshot_path, mode, dark)
+        return
+    }
+    _ := run_windowed(mode, dark)
+}

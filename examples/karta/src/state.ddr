@@ -1,0 +1,1031 @@
+// Karta — Dual-Pane File Manager, Squarified Disk Treemap & Quick-Look State Engine.
+// 100% pure Dunder, ZERO unsafe.
+
+capability filesystem
+
+import std.sys as sys
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.edit.search as search
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as overlays
+import stilrent.metal.renderer as mren
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .fs_ops as fops
+import .ids as ids
+
+@derive(Eq, Hash, Display)
+pub enum PaneViewMode {
+    DetailList,
+    MillerColumns,
+}
+
+pub struct PaneTab {
+    title: string,
+    path: string,
+}
+
+pub struct PaneState {
+    tabs: []PaneTab,
+    active_tab: i32,
+    view_mode: PaneViewMode,
+    sort_key: fops.SortKey,
+    sort_asc: bool,
+    filter_input: inputs.TextInputState,
+    items: []fops.FileItem,
+    filtered_indices: []i32,
+    selected_idx: i32,
+    // Parent directory listing for Miller Columns left rail
+    parent_items: []fops.FileItem,
+    total_size_bytes: i64,
+}
+
+pub struct KartaApp {
+    theme_mode: theme.ThemeMode,
+    theme: theme.Theme,
+    show_hidden: bool,
+    show_treemap: bool,
+    show_preview: bool,
+    preview_force_hex: bool,
+
+    // Dual independent panes (0 = Left, 1 = Right)
+    panes: []PaneState,
+    active_pane: i32,
+
+    // Interactive Squarified Disk-Usage Treemap
+    treemap_root: string,
+    treemap_nodes: []fops.DiskNode,
+    treemap_total_bytes: i64,
+    treemap_layout: charts.SquarifiedTreemap,
+    treemap_bounds: geom.Rect,
+    treemap_selected_idx: i32,
+
+    // Multi-format Quick-Look Previewer
+    preview: fops.QuickPreviewData,
+
+    // Batch Rename Modal
+    rename_open: bool,
+    rename_find: inputs.TextInputState,
+    rename_replace: inputs.TextInputState,
+    rename_prefix: inputs.TextInputState,
+    rename_suffix: inputs.TextInputState,
+    rename_rows: []fops.RenamePreviewRow,
+
+    // New Folder Modal
+    mkdir_open: bool,
+    mkdir_input: inputs.TextInputState,
+
+    // Context Menu
+    ctx_open: bool,
+    ctx_pos: geom.Vec2,
+
+    // Command Palette (Cmd+K) & Toasts
+    palette: overlays.CommandPaletteState,
+    commands: []overlays.CommandItem,
+    toasts: []overlays.Toast,
+    next_toast_id: u64,
+
+    viewport_w: f32,
+    viewport_h: f32,
+}
+
+fn build_karta_commands() -> []overlays.CommandItem {
+    mut cmds: []overlays.CommandItem = []
+    cmds.push(overlays.CommandItem::new(ids.CMD_SWITCH_PANE, "Switch Active Pane (Left / Right)", "Navigation", "Tab"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_VIEW_MODE, "Toggle List / Miller Columns View", "View", "⌘2"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_TREEMAP, "Toggle Squarified Disk Treemap", "View", "⌘T"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_PREVIEW, "Toggle Quick-Look Side Previewer", "View", "Space"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SYNC_TREEMAP, "Analyze Active Directory in Treemap", "Disk", ""))
+    cmds.push(overlays.CommandItem::new(ids.CMD_COPY_OTHER, "Copy Selected File to Other Pane", "File", "F5"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_MOVE_OTHER, "Move Selected File to Other Pane", "File", "F6"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_BATCH_RENAME, "Batch Rename Files in Pane...", "File", "⌘R"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_NEW_FOLDER, "Create New Folder...", "File", "⌘⇧N"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_NEW_TAB, "Open New Folder Tab", "Tab", ""))
+    cmds.push(overlays.CommandItem::new(ids.CMD_CLOSE_TAB, "Close Active Folder Tab", "Tab", "⌘W"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SORT_NAME, "Sort Active Pane by Name", "Sort", ""))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SORT_SIZE, "Sort Active Pane by Size", "Sort", ""))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SORT_KIND, "Sort Active Pane by Kind", "Sort", ""))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_HIDDEN, "Toggle Hidden Dotfiles", "View", "⌘."))
+    cmds.push(overlays.CommandItem::new(ids.CMD_CYCLE_THEME, "Cycle Theme (Dark / Light / HC)", "Theme", ""))
+    cmds
+}
+
+impl PaneState {
+    pub fn new(initial_path: string, extra_tab_path: string, show_hidden: bool) -> Self {
+        mut tabs: []PaneTab = []
+        tabs.push(PaneTab { title: fops.basename_of(&initial_path), path: initial_path.clone() })
+        if extra_tab_path.len > 0 && extra_tab_path != initial_path {
+            tabs.push(PaneTab { title: fops.basename_of(&extra_tab_path), path: extra_tab_path.clone() })
+        }
+        mut p := Self {
+            tabs: move tabs,
+            active_tab: 0,
+            view_mode: .DetailList,
+            sort_key: .Name,
+            sort_asc: true,
+            filter_input: inputs.TextInputState::new("", "Fuzzy filter..."),
+            items: [],
+            filtered_indices: [],
+            selected_idx: 0,
+            parent_items: [],
+            total_size_bytes: 0,
+        }
+        p.reload(show_hidden)
+        p
+    }
+
+    pub fn current_path(&self) -> string {
+        if self.active_tab >= 0 && self.active_tab < self.tabs.len {
+            return self.tabs[self.active_tab].path.clone()
+        }
+        "/"
+    }
+
+    pub fn navigate_to(&mut self, dir_path: string, show_hidden: bool) {
+        if self.active_tab >= 0 && self.active_tab < self.tabs.len {
+            self.tabs[self.active_tab].path = dir_path.clone()
+            self.tabs[self.active_tab].title = fops.basename_of(&dir_path)
+        }
+        self.filter_input.clear()
+        self.selected_idx = 0
+        self.reload(show_hidden)
+    }
+
+    pub fn reload(&mut self, show_hidden: bool) {
+        cur := self.current_path()
+        self.items = fops.scan_directory(cur.clone(), show_hidden, self.sort_key, self.sort_asc)
+        mut total: i64 = 0
+        for i in 0..self.items.len {
+            total += self.items[i].size
+        }
+        self.total_size_bytes = total
+        par := fops.parent_of(&cur)
+        self.parent_items = if par != cur {
+            fops.scan_directory(par, show_hidden, .Name, true)
+        } else {
+            []
+        }
+        self.apply_filter()
+    }
+
+    pub fn apply_filter(&mut self) {
+        self.filtered_indices.clear()
+        q := self.filter_input.value.clone()
+        if q.len == 0 {
+            for i in 0..self.items.len {
+                self.filtered_indices.push(i)
+            }
+        } else {
+            mut scores: []i32 = []
+            for i in 0..self.items.len {
+                match search.fuzzy_score(q.clone(), self.items[i].name.clone()) {
+                    .Some(m) => {
+                        self.filtered_indices.push(i)
+                        scores.push(m.score)
+                    },
+                    .None => {},
+                }
+            }
+            // Sort filtered indices by descending fuzzy score
+            for i in 1..self.filtered_indices.len {
+                idx_v := self.filtered_indices[i]
+                sc_v := scores[i]
+                mut j := i - 1
+                while j >= 0 && scores[j] < sc_v {
+                    self.filtered_indices[j + 1] = self.filtered_indices[j]
+                    scores[j + 1] = scores[j]
+                    j -= 1
+                }
+                self.filtered_indices[j + 1] = idx_v
+                scores[j + 1] = sc_v
+            }
+        }
+        if self.filtered_indices.len == 0 {
+            self.selected_idx = -1
+        } else if self.selected_idx < 0 || self.selected_idx >= self.filtered_indices.len {
+            self.selected_idx = 0
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<&fops.FileItem> {
+        if self.selected_idx < 0 || self.selected_idx >= self.filtered_indices.len {
+            return .None
+        }
+        raw_i := self.filtered_indices[self.selected_idx]
+        if raw_i < 0 || raw_i >= self.items.len { return .None }
+        .Some(&self.items[raw_i])
+    }
+
+    pub fn select_by_name(&mut self, target_name: &string) -> bool {
+        for fi in 0..self.filtered_indices.len {
+            ri := self.filtered_indices[fi]
+            if self.items[ri].name == target_name {
+                self.selected_idx = fi
+                return true
+            }
+        }
+        false
+    }
+}
+
+pub fn nordic_alabaster_theme() -> theme.Theme {
+    mut th := theme.Theme::light()
+    th.bg_base = color.Color::hex(0xffffff)
+    th.bg_surface = color.Color::hex(0xf5f6f8)
+    th.bg_elevated = color.Color::hex(0xf0f2f6)
+    th.bg_overlay = color.Color::hexa(0xfffffff4)
+    th.bg_hover = color.Color::hex(0xedf0f6)
+    th.bg_active = color.Color::hex(0xe2e7f0)
+    th.bg_selected = color.Color::hex(0xdceaff)
+
+    th.border_subtle = color.Color::hex(0xe5e8ef)
+    th.border_default = color.Color::hex(0xd6dbe6)
+    th.border_strong = color.Color::hex(0xbcc4d4)
+    th.border_focus = color.Color::hex(0x1e6eeb)
+
+    th.text_primary = color.Color::hex(0x111827)
+    th.text_secondary = color.Color::hex(0x475569)
+    th.text_muted = color.Color::hex(0x64748b)
+    th.text_disabled = color.Color::hex(0x94a3b8)
+    th.text_on_accent = color.Color::hex(0xffffff)
+
+    th.accent = color.Color::hex(0x1e6eeb)
+    th.accent_hover = color.Color::hex(0x185bc7)
+    th.accent_muted = color.Color::rgba(0.118, 0.431, 0.922, 0.12)
+    th.success = color.Color::hex(0x16a36e)
+    th.warning = color.Color::hex(0xd98a16)
+    th.danger = color.Color::hex(0xe5484d)
+    th.info = color.Color::hex(0x2563eb)
+    th.shadow_color = color.Color::rgba(0.06, 0.09, 0.16, 0.08)
+    th
+}
+
+impl KartaApp {
+    pub fn new(left_dir: string, right_dir: string) -> Self {
+        ldir := if left_dir.len > 0 { left_dir.clone() } else { "/Users/mikpe/dev/stilrent/src" }
+        rdir := if right_dir.len > 0 { right_dir.clone() } else { "/Users/mikpe/dev/stilrent/src/metal" }
+
+        // Extra tabs for instant multi-tab exploration
+        alt_left := fops.parent_of(&ldir)
+        alt_right := fops.join_path(&alt_left, &"examples")
+        alt_right_ok := sys.metadata(alt_right.clone()).is_dir
+
+        mut panes: []PaneState = []
+        panes.push(PaneState::new(ldir.clone(), alt_left, false))
+        panes.push(PaneState::new(rdir.clone(), if alt_right_ok { alt_right } else { ldir.clone() }, false))
+
+        // Select a vivid file in the right pane (`shaders.metal` or `renderer.ddr`) and make right pane active
+        // so Quick-Look immediately showcases syntax-highlighted Metal/Dunder source code!
+        _ := panes[0].select_by_name(&"lib.ddr")
+        if !panes[1].select_by_name(&"renderer.ddr") {
+            _ := panes[1].select_by_name(&"shaders.metal")
+        }
+
+        mut app := Self {
+            theme_mode: .Light,
+            theme: nordic_alabaster_theme(),
+            show_hidden: false,
+            show_treemap: true,
+            show_preview: true,
+            preview_force_hex: false,
+
+            panes: move panes,
+            active_pane: 1,
+
+            treemap_root: ldir.clone(),
+            treemap_nodes: [],
+            treemap_total_bytes: 0,
+            treemap_layout: charts.SquarifiedTreemap::layout(&[], geom.Rect::zero()),
+            treemap_bounds: geom.Rect::new(0.0, 0.0, 1050.0, 184.0),
+            treemap_selected_idx: 0,
+
+            preview: fops.empty_preview(),
+
+            rename_open: false,
+            rename_find: inputs.TextInputState::new(".ddr", "Find text..."),
+            rename_replace: inputs.TextInputState::new(".v2.ddr", "Replace with..."),
+            rename_prefix: inputs.TextInputState::new("", "Prefix..."),
+            rename_suffix: inputs.TextInputState::new("", "Suffix..."),
+            rename_rows: [],
+
+            mkdir_open: false,
+            mkdir_input: inputs.TextInputState::new("new_module", "Folder name..."),
+
+            ctx_open: false,
+            ctx_pos: geom.Vec2::new(360.0, 220.0),
+
+            palette: overlays.CommandPaletteState::new(),
+            commands: build_karta_commands(),
+            toasts: [],
+            next_toast_id: 1,
+
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+        }
+        app.reload_treemap(ldir)
+        app.refresh_quick_preview()
+        app
+    }
+
+    pub fn set_theme_mode(&mut self, mode: theme.ThemeMode) {
+        self.theme_mode = mode
+        self.theme = match mode {
+            .Dark => theme.Theme::dark(),
+            .Light => nordic_alabaster_theme(),
+            .HighContrast => theme.Theme::high_contrast(),
+        }
+    }
+
+    pub fn cycle_theme(&mut self) {
+        next := match self.theme_mode {
+            .Light => theme.ThemeMode.Dark,
+            .Dark => theme.ThemeMode.HighContrast,
+            .HighContrast => theme.ThemeMode.Light,
+        }
+        self.set_theme_mode(next)
+    }
+
+    pub fn theme_label(&self) -> string {
+        match self.theme_mode {
+            .Dark => "Dark",
+            .Light => "Light",
+            .HighContrast => "High Contrast",
+        }
+    }
+
+    pub fn push_toast(&mut self, title: string, message: string, tone: ctrl.BadgeTone) {
+        tid := self.next_toast_id
+        self.next_toast_id += 1
+        if self.toasts.len >= 3 { _ := self.toasts.remove(0) }
+        self.toasts.push(overlays.Toast {
+            id: tid,
+            title: title.clone(),
+            message: message.clone(),
+            tone: tone,
+        })
+    }
+
+    pub fn other_pane(&self) -> i32 {
+        if self.active_pane == 0 { 1 } else { 0 }
+    }
+
+    pub fn reload_treemap(&mut self, dir_path: string) {
+        self.treemap_root = dir_path.clone()
+        (nodes, total_b) := fops.scan_disk_usage(dir_path)
+        self.treemap_nodes = move nodes
+        self.treemap_total_bytes = total_b
+        self.treemap_selected_idx = if self.treemap_nodes.len > 0 { 0 } else { -1 }
+        self.relayout_treemap(self.treemap_bounds)
+    }
+
+    pub fn relayout_treemap(&mut self, bounds: geom.Rect) {
+        if bounds.w < 40.0 || bounds.h < 40.0 { return }
+        self.treemap_bounds = bounds
+        items := fops.build_treemap_items(&self.treemap_nodes)
+        self.treemap_layout = charts.SquarifiedTreemap::layout(&items, bounds)
+    }
+
+    pub fn drill_treemap_tile(&mut self, tile_idx: i32) -> bool {
+        if tile_idx < 0 || tile_idx >= self.treemap_layout.tiles.len { return false }
+        node_idx := i32(self.treemap_layout.tiles[tile_idx].id)
+        if node_idx < 0 || node_idx >= self.treemap_nodes.len { return false }
+        self.treemap_selected_idx = tile_idx
+        is_dir := self.treemap_nodes[node_idx].is_dir
+        target_path := self.treemap_nodes[node_idx].full_path.clone()
+        target_name := self.treemap_nodes[node_idx].name.clone()
+        if is_dir {
+            self.reload_treemap(target_path.clone())
+            self.panes[self.active_pane].navigate_to(target_path, self.show_hidden)
+            self.refresh_quick_preview()
+            true
+        } else {
+            // Focus and preview the clicked file!
+            parent := fops.parent_of(&target_path)
+            if self.panes[self.active_pane].current_path() != parent {
+                self.panes[self.active_pane].navigate_to(parent, self.show_hidden)
+            }
+            _ := self.panes[self.active_pane].select_by_name(&target_name)
+            self.refresh_quick_preview()
+            true
+        }
+    }
+
+    pub fn refresh_quick_preview(&mut self) {
+        p := &self.panes[self.active_pane]
+        match p.selected_item() {
+            .Some(item) => {
+                self.preview = fops.load_quick_preview(item, self.preview_force_hex)
+            },
+            .None => {
+                self.preview = fops.empty_preview()
+            },
+        }
+    }
+
+    // Upload decoded PNG preview texture to Metal ImageCache before rendering
+    pub fn sync_gpu_preview(&mut self, renderer: &mut mren.MetalRenderer) {
+        if self.preview.kind == .PngImage && self.preview.png_needs_upload && self.preview.png_rgba.len > 0 {
+            match renderer.images.upload_rgba8(self.preview.png_width, self.preview.png_height, &self.preview.png_rgba) {
+                .Ok(tid) => {
+                    self.preview.png_tex_id = tid
+                    self.preview.png_needs_upload = false
+                },
+                .Err(_) => {
+                    self.preview.png_needs_upload = false
+                },
+            }
+        }
+    }
+
+    pub fn open_batch_rename(&mut self) {
+        self.palette.open = false
+        self.mkdir_open = false
+        self.ctx_open = false
+        self.rename_open = true
+        self.rename_find.focused = true
+        self.rename_replace.focused = false
+        self.rename_prefix.focused = false
+        self.rename_suffix.focused = false
+        self.refresh_rename_preview()
+    }
+
+    pub fn refresh_rename_preview(&mut self) {
+        self.rename_rows = fops.compute_batch_rename_preview(
+            &self.panes[self.active_pane].items,
+            &self.rename_find.value,
+            &self.rename_replace.value,
+            &self.rename_prefix.value,
+            &self.rename_suffix.value,
+        )
+    }
+
+    pub fn apply_batch_rename(&mut self) -> i32 {
+        mut renamed: i32 = 0
+        dir := self.panes[self.active_pane].current_path()
+        for i in 0..self.rename_rows.len {
+            r := &self.rename_rows[i]
+            if r.changed && r.new_name.len > 0 {
+                dst := fops.join_path(&dir, &r.new_name)
+                if sys.rename(r.full_path.clone(), dst).ok {
+                    renamed += 1
+                }
+            }
+        }
+        self.rename_open = false
+        self.panes[self.active_pane].reload(self.show_hidden)
+        self.refresh_quick_preview()
+        if renamed > 0 {
+            self.push_toast("Batch Rename", f"Renamed {renamed} files", .Success)
+        } else {
+            self.push_toast("Batch Rename", "No files changed", .Neutral)
+        }
+        renamed
+    }
+
+    pub fn copy_selected_to_other_pane(&mut self) {
+        other := self.other_pane()
+        dst_dir := self.panes[other].current_path()
+        mut src := ""
+        mut is_dir := false
+        match self.panes[self.active_pane].selected_item() {
+            .Some(it) => { src = it.full_path.clone(); is_dir = it.is_dir },
+            .None => return,
+        }
+        if is_dir {
+            self.push_toast("Copy", "Select a file to copy", .Warning)
+            return
+        }
+        match fops.copy_file_to_dir(src, dst_dir) {
+            .Ok(dst) => {
+                self.panes[other].reload(self.show_hidden)
+                self.push_toast("Copied File", fops.basename_of(&dst), .Success)
+            },
+            .Err(e) => {
+                self.push_toast("Copy Failed", e, .Danger)
+            },
+        }
+    }
+
+    pub fn move_selected_to_other_pane(&mut self) {
+        other := self.other_pane()
+        dst_dir := self.panes[other].current_path()
+        mut src := ""
+        match self.panes[self.active_pane].selected_item() {
+            .Some(it) => { src = it.full_path.clone() },
+            .None => return,
+        }
+        match fops.move_file_to_dir(src, dst_dir) {
+            .Ok(dst) => {
+                self.panes[self.active_pane].reload(self.show_hidden)
+                self.panes[other].reload(self.show_hidden)
+                self.refresh_quick_preview()
+                self.push_toast("Moved Item", fops.basename_of(&dst), .Success)
+            },
+            .Err(e) => {
+                self.push_toast("Move Failed", e, .Danger)
+            },
+        }
+    }
+
+    pub fn open_selected_in_pane(&mut self, pane_idx: i32) {
+        self.active_pane = pane_idx
+        mut target_dir := ""
+        mut is_dir := false
+        match self.panes[pane_idx].selected_item() {
+            .Some(it) => { target_dir = it.full_path.clone(); is_dir = it.is_dir },
+            .None => return,
+        }
+        if is_dir {
+            self.panes[pane_idx].navigate_to(target_dir, self.show_hidden)
+            self.refresh_quick_preview()
+        } else {
+            self.show_preview = true
+            self.refresh_quick_preview()
+        }
+    }
+
+    pub fn execute_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        if cmd_id == ids.CMD_SWITCH_PANE {
+            self.active_pane = self.other_pane()
+            self.refresh_quick_preview()
+        } else if cmd_id == ids.CMD_TOGGLE_VIEW_MODE {
+            cur := self.panes[self.active_pane].view_mode
+            self.panes[self.active_pane].view_mode = if cur == .DetailList { .MillerColumns } else { .DetailList }
+        } else if cmd_id == ids.CMD_TOGGLE_TREEMAP {
+            self.show_treemap = !self.show_treemap
+        } else if cmd_id == ids.CMD_TOGGLE_PREVIEW {
+            self.show_preview = !self.show_preview
+        } else if cmd_id == ids.CMD_SYNC_TREEMAP {
+            self.show_treemap = true
+            p := self.panes[self.active_pane].current_path()
+            self.reload_treemap(p)
+        } else if cmd_id == ids.CMD_COPY_OTHER {
+            self.copy_selected_to_other_pane()
+        } else if cmd_id == ids.CMD_MOVE_OTHER {
+            self.move_selected_to_other_pane()
+        } else if cmd_id == ids.CMD_BATCH_RENAME {
+            self.open_batch_rename()
+        } else if cmd_id == ids.CMD_NEW_FOLDER {
+            self.mkdir_open = true
+            self.mkdir_input.focused = true
+        } else if cmd_id == ids.CMD_NEW_TAB {
+            p := self.panes[self.active_pane].current_path()
+            self.panes[self.active_pane].tabs.push(PaneTab { title: fops.basename_of(&p), path: p })
+            self.panes[self.active_pane].active_tab = self.panes[self.active_pane].tabs.len - 1
+        } else if cmd_id == ids.CMD_CLOSE_TAB {
+            pi := self.active_pane
+            if self.panes[pi].tabs.len > 1 {
+                at := self.panes[pi].active_tab
+                _ := self.panes[pi].tabs.remove(at)
+                if self.panes[pi].active_tab >= self.panes[pi].tabs.len {
+                    self.panes[pi].active_tab = self.panes[pi].tabs.len - 1
+                }
+                self.panes[pi].reload(self.show_hidden)
+                self.refresh_quick_preview()
+            }
+        } else if cmd_id == ids.CMD_SORT_NAME {
+            self.set_pane_sort(self.active_pane, .Name)
+        } else if cmd_id == ids.CMD_SORT_SIZE {
+            self.set_pane_sort(self.active_pane, .Size)
+        } else if cmd_id == ids.CMD_SORT_KIND {
+            self.set_pane_sort(self.active_pane, .Kind)
+        } else if cmd_id == ids.CMD_TOGGLE_HIDDEN {
+            self.show_hidden = !self.show_hidden
+            self.panes[0].reload(self.show_hidden)
+            self.panes[1].reload(self.show_hidden)
+            self.refresh_quick_preview()
+        } else if cmd_id == ids.CMD_CYCLE_THEME {
+            self.cycle_theme()
+        }
+    }
+
+    pub fn set_pane_sort(&mut self, pane_idx: i32, key: fops.SortKey) {
+        if self.panes[pane_idx].sort_key == key {
+            self.panes[pane_idx].sort_asc = !self.panes[pane_idx].sort_asc
+        } else {
+            self.panes[pane_idx].sort_key = key
+            self.panes[pane_idx].sort_asc = key != .Size
+        }
+        self.panes[pane_idx].reload(self.show_hidden)
+        self.refresh_quick_preview()
+    }
+
+    // --- Event Dispatcher ---
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        match ev {
+            .Resize(sz, _) => {
+                self.viewport_w = sz.w
+                self.viewport_h = sz.h
+                return
+            },
+            .Action(act) => {
+                if act == "command_palette" {
+                    self.rename_open = false
+                    self.mkdir_open = false
+                    self.ctx_open = false
+                    self.palette.toggle(&self.commands)
+                    return
+                }
+                if act == "find" {
+                    self.panes[self.active_pane].filter_input.focused = true
+                    self.panes[self.other_pane()].filter_input.focused = false
+                    return
+                }
+                if act == "close_tab" {
+                    self.execute_command(ids.CMD_CLOSE_TAB)
+                    return
+                }
+            },
+            _ => {},
+        }
+
+        // 1. Active modals capture events first
+        if self.palette.open {
+            if self.handle_palette_event(ev) { return }
+        }
+        if self.rename_open {
+            if self.handle_rename_event(ev) { return }
+        }
+        if self.mkdir_open {
+            if self.handle_mkdir_event(ev) { return }
+        }
+
+        // 2. Pane fuzzy filter input events
+        for pi in 0..2 {
+            fid := ids.pane_id(pi, ids.PANE_OFF_FILTER)
+            if self.panes[pi].filter_input.handle_event(ev, fid) {
+                self.active_pane = pi
+                self.panes[pi].apply_filter()
+                self.refresh_quick_preview()
+                return
+            }
+        }
+
+        // 3. Clicks, Focus, Keyboard
+        match ev {
+            .Click(cid, btn, clicks) => {
+                self.handle_click(cid, btn, clicks)
+            },
+            .FocusChanged(fid) => {
+                for pi in 0..2 {
+                    self.panes[pi].filter_input.focused = fid == ids.pane_id(pi, ids.PANE_OFF_FILTER)
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                self.handle_key(code, raw_vk, mods)
+            },
+            _ => {},
+        }
+    }
+
+    fn handle_palette_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ids.ID_PALETTE_DISMISS { self.palette.open = false; return true }
+                if cid >= ids.ID_PALETTE_ITEM_BASE && cid < ids.ID_PALETTE_ITEM_BASE + 1000 {
+                    self.execute_command(cid - ids.ID_PALETTE_ITEM_BASE)
+                    return true
+                }
+                false
+            },
+            .Text(s) => {
+                q := self.palette.query.clone() + s.clone()
+                self.palette.set_query(q, &self.commands)
+                true
+            },
+            .Key(code, _, _) => {
+                match code {
+                    .Escape => { self.palette.open = false; true },
+                    .Up => { self.palette.move_up(); true },
+                    .Down => { self.palette.move_down(); true },
+                    .Backspace => {
+                        if self.palette.query.len > 0 {
+                            nq := self.palette.query[0..(self.palette.query.len - 1)]
+                            self.palette.set_query(nq, &self.commands)
+                        }
+                        true
+                    },
+                    .Return => {
+                        match self.palette.selected_command_id(&self.commands) {
+                            .Some(cid) => self.execute_command(cid),
+                            .None => { self.palette.open = false },
+                        }
+                        true
+                    },
+                    _ => true,
+                }
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_rename_event(&mut self, ev: &ui.UiEvent) -> bool {
+        if self.rename_find.handle_event(ev, ids.ID_RENAME_FIND) ||
+            self.rename_replace.handle_event(ev, ids.ID_RENAME_REPLACE) ||
+            self.rename_prefix.handle_event(ev, ids.ID_RENAME_PREFIX) ||
+            self.rename_suffix.handle_event(ev, ids.ID_RENAME_SUFFIX) {
+            self.refresh_rename_preview()
+            return true
+        }
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ids.ID_RENAME_DISMISS { self.rename_open = false; return true }
+                if cid == ids.ID_RENAME_APPLY { _ := self.apply_batch_rename(); return true }
+                if cid == ids.ID_RENAME_FIND || cid == ids.ID_RENAME_REPLACE ||
+                    cid == ids.ID_RENAME_PREFIX || cid == ids.ID_RENAME_SUFFIX {
+                    self.rename_find.focused = cid == ids.ID_RENAME_FIND
+                    self.rename_replace.focused = cid == ids.ID_RENAME_REPLACE
+                    self.rename_prefix.focused = cid == ids.ID_RENAME_PREFIX
+                    self.rename_suffix.focused = cid == ids.ID_RENAME_SUFFIX
+                    return true
+                }
+                false
+            },
+            .Key(code, _, _) => {
+                if code == .Escape { self.rename_open = false; return true }
+                if code == .Return { _ := self.apply_batch_rename(); return true }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_mkdir_event(&mut self, ev: &ui.UiEvent) -> bool {
+        if self.mkdir_input.handle_event(ev, ids.ID_MKDIR_INPUT) { return true }
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ids.ID_MKDIR_DISMISS { self.mkdir_open = false; return true }
+                if cid == ids.ID_MKDIR_APPLY {
+                    dir := self.panes[self.active_pane].current_path()
+                    nm := self.mkdir_input.value.clone()
+                    self.mkdir_open = false
+                    match fops.create_folder_in(dir, nm.clone()) {
+                        .Ok(_) => {
+                            self.panes[self.active_pane].reload(self.show_hidden)
+                            self.push_toast("Folder Created", nm, .Success)
+                        },
+                        .Err(e) => self.push_toast("New Folder Failed", e, .Danger),
+                    }
+                    return true
+                }
+                false
+            },
+            .Key(code, _, _) => {
+                if code == .Escape { self.mkdir_open = false; return true }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_click(&mut self, cid: u64, btn: input.MouseButton, clicks: i32) {
+        if self.ctx_open && (cid < ids.ID_CTX_OPEN || cid > ids.ID_CTX_DISMISS) {
+            self.ctx_open = false
+        }
+
+        // Toolbar
+        if cid == ids.ID_TB_VIEW_LIST { self.panes[self.active_pane].view_mode = .DetailList; return }
+        if cid == ids.ID_TB_VIEW_MILLER { self.panes[self.active_pane].view_mode = .MillerColumns; return }
+        if cid == ids.ID_TB_COPY { self.copy_selected_to_other_pane(); return }
+        if cid == ids.ID_TB_MOVE { self.move_selected_to_other_pane(); return }
+        if cid == ids.ID_TB_RENAME { self.open_batch_rename(); return }
+        if cid == ids.ID_TB_NEW_FOLDER { self.mkdir_open = true; self.mkdir_input.focused = true; return }
+        if cid == ids.ID_TB_TOGGLE_TREEMAP { self.show_treemap = !self.show_treemap; return }
+        if cid == ids.ID_TB_TOGGLE_PREVIEW { self.show_preview = !self.show_preview; return }
+        if cid == ids.ID_TB_TOGGLE_HIDDEN { self.execute_command(ids.CMD_TOGGLE_HIDDEN); return }
+        if cid == ids.ID_TB_CMD_PALETTE { self.palette.toggle(&self.commands); return }
+        if cid == ids.ID_TB_THEME || cid == ids.ID_STATUS_THEME { self.cycle_theme(); return }
+        if cid == ids.ID_TB_REFRESH {
+            self.panes[0].reload(self.show_hidden)
+            self.panes[1].reload(self.show_hidden)
+            p := self.treemap_root.clone()
+            self.reload_treemap(p)
+            self.refresh_quick_preview()
+            return
+        }
+
+        // Context Menu
+        if cid == ids.ID_CTX_OPEN { self.ctx_open = false; self.open_selected_in_pane(self.active_pane); return }
+        if cid == ids.ID_CTX_COPY { self.ctx_open = false; self.copy_selected_to_other_pane(); return }
+        if cid == ids.ID_CTX_MOVE { self.ctx_open = false; self.move_selected_to_other_pane(); return }
+        if cid == ids.ID_CTX_RENAME { self.ctx_open = false; self.open_batch_rename(); return }
+        if cid == ids.ID_CTX_TREEMAP { self.ctx_open = false; self.execute_command(ids.CMD_SYNC_TREEMAP); return }
+        if cid == ids.ID_CTX_HEX {
+            self.ctx_open = false
+            self.preview_force_hex = !self.preview_force_hex
+            self.refresh_quick_preview()
+            return
+        }
+
+        // Preview controls
+        if cid == ids.ID_PREVIEW_MODE_AUTO {
+            self.preview_force_hex = false
+            self.refresh_quick_preview()
+            return
+        }
+        if cid == ids.ID_PREVIEW_MODE_HEX {
+            self.preview_force_hex = true
+            self.refresh_quick_preview()
+            return
+        }
+        if cid == ids.ID_PREVIEW_DRILL_TREE {
+            self.execute_command(ids.CMD_SYNC_TREEMAP)
+            return
+        }
+
+        // Treemap controls
+        if cid == ids.ID_TREEMAP_UP {
+            par := fops.parent_of(&self.treemap_root)
+            if par != self.treemap_root { self.reload_treemap(par) }
+            return
+        }
+        if cid == ids.ID_TREEMAP_SYNC_PANE {
+            p := self.panes[self.active_pane].current_path()
+            self.reload_treemap(p)
+            return
+        }
+        if cid >= ids.ID_TREEMAP_CRUMB_BASE && cid < ids.ID_TREEMAP_CRUMB_BASE + 16 {
+            ci := i32(cid - ids.ID_TREEMAP_CRUMB_BASE)
+            (_, paths) := fops.path_breadcrumbs(&self.treemap_root)
+            if ci >= 0 && ci < paths.len {
+                self.reload_treemap(paths[ci].clone())
+            }
+            return
+        }
+        if cid >= ids.ID_TREEMAP_TILE_BASE && cid < ids.ID_TREEMAP_TILE_BASE + 256 {
+            ti := i32(cid - ids.ID_TREEMAP_TILE_BASE)
+            _ := self.drill_treemap_tile(ti)
+            return
+        }
+
+        // Toasts
+        if cid >= ids.ID_TOAST_DISMISS_BASE && cid < ids.ID_TOAST_DISMISS_BASE + 10000 {
+            tid := cid - ids.ID_TOAST_DISMISS_BASE
+            for i in 0..self.toasts.len {
+                if self.toasts[i].id == tid { _ := self.toasts.remove(i); return }
+            }
+        }
+
+        // Dual Pane interactions (Pane 0 or Pane 1)
+        if cid >= ids.PANE_BASE && cid < ids.PANE_BASE + ids.PANE_STRIDE * 2 {
+            rel := cid - ids.PANE_BASE
+            pi := i32(rel / ids.PANE_STRIDE)
+            off := rel % ids.PANE_STRIDE
+            self.active_pane = pi
+
+            if off == ids.PANE_OFF_UP {
+                cur := self.panes[pi].current_path()
+                par := fops.parent_of(&cur)
+                if par != cur {
+                    self.panes[pi].navigate_to(par, self.show_hidden)
+                    self.refresh_quick_preview()
+                }
+                return
+            }
+            if off == ids.PANE_OFF_NEW_TAB {
+                p := self.panes[pi].current_path()
+                self.panes[pi].tabs.push(PaneTab { title: fops.basename_of(&p), path: p })
+                self.panes[pi].active_tab = self.panes[pi].tabs.len - 1
+                return
+            }
+            if off == ids.PANE_OFF_FILTER {
+                self.panes[pi].filter_input.focused = true
+                self.panes[self.other_pane()].filter_input.focused = false
+                return
+            }
+            if off == ids.PANE_OFF_FILTER_CLEAR {
+                self.panes[pi].filter_input.clear()
+                self.panes[pi].apply_filter()
+                self.refresh_quick_preview()
+                return
+            }
+            if off >= ids.PANE_OFF_TAB_BASE && off < ids.PANE_OFF_TAB_CLOSE_BASE {
+                ti := i32(off - ids.PANE_OFF_TAB_BASE)
+                if ti >= 0 && ti < self.panes[pi].tabs.len {
+                    self.panes[pi].active_tab = ti
+                    self.panes[pi].filter_input.clear()
+                    self.panes[pi].selected_idx = 0
+                    self.panes[pi].reload(self.show_hidden)
+                    self.refresh_quick_preview()
+                }
+                return
+            }
+            if off >= ids.PANE_OFF_TAB_CLOSE_BASE && off < ids.PANE_OFF_CRUMB_BASE {
+                ti := i32(off - ids.PANE_OFF_TAB_CLOSE_BASE)
+                if self.panes[pi].tabs.len > 1 && ti >= 0 && ti < self.panes[pi].tabs.len {
+                    _ := self.panes[pi].tabs.remove(ti)
+                    if self.panes[pi].active_tab >= self.panes[pi].tabs.len {
+                        self.panes[pi].active_tab = self.panes[pi].tabs.len - 1
+                    }
+                    self.panes[pi].reload(self.show_hidden)
+                    self.refresh_quick_preview()
+                }
+                return
+            }
+            if off >= ids.PANE_OFF_CRUMB_BASE && off < ids.PANE_OFF_SORT_BASE {
+                ci := i32(off - ids.PANE_OFF_CRUMB_BASE)
+                cur := self.panes[pi].current_path()
+                (_, paths) := fops.path_breadcrumbs(&cur)
+                if ci >= 0 && ci < paths.len {
+                    self.panes[pi].navigate_to(paths[ci].clone(), self.show_hidden)
+                    self.refresh_quick_preview()
+                }
+                return
+            }
+            if off >= ids.PANE_OFF_SORT_BASE && off < ids.PANE_OFF_ROW_BASE {
+                si := i32(off - ids.PANE_OFF_SORT_BASE)
+                sk := if si == 0 { fops.SortKey.Name } else if si == 1 { fops.SortKey.Kind } else if si == 2 { fops.SortKey.Size } else { fops.SortKey.Modified }
+                self.set_pane_sort(pi, sk)
+                return
+            }
+            if off >= ids.PANE_OFF_MILLER_PARENT && off < ids.PANE_OFF_MILLER_PARENT + 512 {
+                idx := i32(off - ids.PANE_OFF_MILLER_PARENT)
+                if idx >= 0 && idx < self.panes[pi].parent_items.len && self.panes[pi].parent_items[idx].is_dir {
+                    p := self.panes[pi].parent_items[idx].full_path.clone()
+                    self.panes[pi].navigate_to(p, self.show_hidden)
+                    self.refresh_quick_preview()
+                }
+                return
+            }
+            if off >= ids.PANE_OFF_ROW_BASE && off < ids.PANE_OFF_MILLER_PARENT {
+                fi := i32(off - ids.PANE_OFF_ROW_BASE)
+                if fi >= 0 && fi < self.panes[pi].filtered_indices.len {
+                    self.panes[pi].selected_idx = fi
+                    self.panes[pi].filter_input.focused = false
+                    self.refresh_quick_preview()
+                    if btn == .Right {
+                        self.ctx_open = true
+                        self.ctx_pos = geom.Vec2::new(if pi == 0 { 260.0 } else { 720.0 }, 240.0)
+                    } else if clicks >= 2 {
+                        self.open_selected_in_pane(pi)
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        // Ignore navigation keys while typing inside filter box (except Escape/Return)
+        if self.panes[self.active_pane].filter_input.focused {
+            if code == .Escape || code == .Return {
+                self.panes[self.active_pane].filter_input.focused = false
+            }
+            return
+        }
+
+        if mods.cmd() {
+            if raw_vk == input.KEY_R { self.open_batch_rename(); return }
+            if raw_vk == input.KEY_T { self.show_treemap = !self.show_treemap; return }
+            if raw_vk == input.KEY_2 { self.execute_command(ids.CMD_TOGGLE_VIEW_MODE); return }
+            if raw_vk == input.KEY_PERIOD { self.execute_command(ids.CMD_TOGGLE_HIDDEN); return }
+        }
+
+        match code {
+            .Tab => {
+                self.active_pane = self.other_pane()
+                self.refresh_quick_preview()
+            },
+            .Up => {
+                pi := self.active_pane
+                if self.panes[pi].filtered_indices.len > 0 && self.panes[pi].selected_idx > 0 {
+                    self.panes[pi].selected_idx -= 1
+                    self.refresh_quick_preview()
+                }
+            },
+            .Down => {
+                pi := self.active_pane
+                n := self.panes[pi].filtered_indices.len
+                if n > 0 && self.panes[pi].selected_idx + 1 < n {
+                    self.panes[pi].selected_idx += 1
+                    self.refresh_quick_preview()
+                }
+            },
+            .Return => {
+                self.open_selected_in_pane(self.active_pane)
+            },
+            .Backspace => {
+                pi := self.active_pane
+                cur := self.panes[pi].current_path()
+                par := fops.parent_of(&cur)
+                if par != cur {
+                    self.panes[pi].navigate_to(par, self.show_hidden)
+                    self.refresh_quick_preview()
+                }
+            },
+            .Space => {
+                self.show_preview = !self.show_preview
+            },
+            .Escape => {
+                self.ctx_open = false
+            },
+            _ => {},
+        }
+    }
+}

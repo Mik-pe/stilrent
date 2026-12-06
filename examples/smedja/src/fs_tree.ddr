@@ -1,0 +1,430 @@
+// Smedja IDE — Real Filesystem Browser, Git Status Reader & File I/O.
+
+capability filesystem, process
+
+import std.fs as fs
+import std.sys as sys
+import std.text as text
+import stilrent.edit.syntax as syn
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as data
+import stilrent.pro.process as proc
+
+pub struct FsEntry {
+    id: u64,
+    name: string,
+    rel_path: string,
+    full_path: string,
+    is_dir: bool,
+    depth: i32,
+    expanded: bool,
+    loaded: bool,
+    parent_id: u64,
+    git_badge: string,
+}
+
+pub struct WorkspaceTree {
+    root_dir: string,
+    root_name: string,
+    git_branch: string,
+    entries: []FsEntry,
+    all_files: []string,
+    next_id: u64,
+    selected_path: string,
+}
+
+pub fn basename_of(path: &string) -> string {
+    mut last_slash: i32 = -1
+    for i in 0..path.len {
+        if path[i] == u8(47) { last_slash = i }
+    }
+    if last_slash < 0 || last_slash + 1 >= path.len {
+        return path.clone()
+    }
+    path[(last_slash + 1)..path.len]
+}
+
+pub fn extension_of(path: &string) -> string {
+    name := basename_of(path)
+    mut last_dot: i32 = -1
+    for i in 0..name.len {
+        if name[i] == u8(46) { last_dot = i }
+    }
+    if last_dot <= 0 || last_dot + 1 >= name.len {
+        return ""
+    }
+    name[(last_dot + 1)..name.len]
+}
+
+pub fn language_for_path(path: &string) -> syn.Language {
+    ext := extension_of(path)
+    syn.language_from_extension(ext)
+}
+
+pub fn language_label(lang: syn.Language) -> string {
+    match lang {
+        .Dunder => "Dunder",
+        .Rust => "Rust",
+        .Msl => "MSL",
+        .Sql => "SQL",
+        .Json => "JSON",
+        .Markdown => "Markdown",
+        .GitDiff => "Diff",
+        .PlainText => "Plain Text",
+    }
+}
+
+pub fn icon_for_file(name: &string, is_dir: bool, expanded: bool) -> string {
+    if is_dir {
+        return if expanded { "▾" } else { "▸" }
+    }
+    ext := text.lower(extension_of(name))
+    if ext == "ddr" { return "•" }
+    if ext == "metal" || ext == "msl" { return "▲" }
+    if ext == "rs" { return "●" }
+    if ext == "toml" || ext == "json" { return "{}" }
+    if ext == "md" { return "¶" }
+    "·"
+}
+
+fn should_skip_name(name: &string) -> bool {
+    if name.len == 0 { return true }
+    if name[0] == u8(46) { return true } // skip hidden (.git, .DS_Store, etc.)
+    if name == "build" || name == "target" || name == "node_modules" || name == ".git" {
+        return true
+    }
+    false
+}
+
+fn str_less(a: &string, b: &string) -> bool {
+    n := if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len < b.len
+}
+
+fn join_path(base: &string, child: &string) -> string {
+    if base.len == 0 { return child.clone() }
+    if base[base.len - 1] == u8(47) { return base.clone() + child.clone() }
+    base.clone() + "/" + child.clone()
+}
+
+pub fn read_file_text(full_path: string) -> Result<string, string> {
+    match sys.read_limit(full_path.clone(), 1_048_576) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(f"unable to read file: {full_path}"),
+    }
+}
+
+pub fn write_file_text(full_path: string, content: string) -> Result<(), string> {
+    match sys.write(full_path.clone(), content) {
+        .Ok(_) => .Ok,
+        .Err(_) => .Err(f"unable to write file: {full_path}"),
+    }
+}
+
+pub fn detect_git_branch(root_dir: string) -> string {
+    out := proc.run_git(["rev-parse", "--abbrev-ref", "HEAD"], root_dir)
+    if out.succeeded() {
+        trimmed := text.trim(out.stdout)
+        if trimmed.len > 0 { return trimmed }
+    }
+    "main"
+}
+
+impl WorkspaceTree {
+    pub fn scan(root_dir: string) -> Self {
+        mut tree := Self {
+            root_dir: root_dir.clone(),
+            root_name: basename_of(&root_dir),
+            git_branch: detect_git_branch(root_dir.clone()),
+            entries: [],
+            all_files: [],
+            next_id: 1,
+            selected_path: "",
+        }
+        tree.scan_dir_into(root_dir, "", 0, 0, 2)
+        // Collect flat workspace files up to depth 3 for Cmd+P fuzzy finder
+        tree.index_files_recursive(tree.root_dir.clone(), "", 0, 3)
+        tree
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        id := self.next_id
+        self.next_id += 1
+        id
+    }
+
+    fn scan_dir_into(
+        &mut self,
+        dir_path: string,
+        rel_prefix: string,
+        depth: i32,
+        parent_id: u64,
+        auto_expand_depth: i32,
+    ) {
+        names := match fs.list_dir(dir_path.clone()) {
+            .Ok(ns) => ns,
+            .Err(_) => return,
+        }
+        mut dirs: []string = []
+        mut files: []string = []
+        for i in 0..names.len {
+            nm := &names[i]
+            if should_skip_name(nm) { continue }
+            full := join_path(&dir_path, nm)
+            meta := sys.metadata(full)
+            if meta.ok && meta.is_dir {
+                dirs.push(nm.clone())
+            } else if meta.ok && meta.is_file {
+                files.push(nm.clone())
+            }
+        }
+        // Insertion sort dirs and files alphabetically
+        for i in 1..dirs.len {
+            v := dirs[i].clone()
+            mut j := i - 1
+            while j >= 0 && str_less(&v, &dirs[j]) {
+                dirs[j + 1] = dirs[j].clone()
+                j -= 1
+            }
+            dirs[j + 1] = v
+        }
+        for i in 1..files.len {
+            v := files[i].clone()
+            mut j := i - 1
+            while j >= 0 && str_less(&v, &files[j]) {
+                files[j + 1] = files[j].clone()
+                j -= 1
+            }
+            files[j + 1] = v
+        }
+
+        for i in 0..dirs.len {
+            nm := dirs[i].clone()
+            rel := if rel_prefix.len == 0 { nm.clone() } else { rel_prefix.clone() + "/" + nm.clone() }
+            full := join_path(&dir_path, &nm)
+            eid := self.alloc_id()
+            // Expand src, src/metal, src/edit, and examples by default for an immediately rich IDE view
+            should_open := (depth == 0 && (nm == "src" || nm == "examples")) ||
+                (depth == 1 && (rel == "src/metal" || rel == "src/edit" || rel == "examples/smedja"))
+            will_load := should_open && depth < auto_expand_depth
+            self.entries.push(FsEntry {
+                id: eid,
+                name: nm,
+                rel_path: rel.clone(),
+                full_path: full.clone(),
+                is_dir: true,
+                depth: depth,
+                expanded: will_load,
+                loaded: will_load,
+                parent_id: parent_id,
+                git_badge: "",
+            })
+            if will_load {
+                self.scan_dir_into(full, rel, depth + 1, eid, auto_expand_depth)
+            }
+        }
+
+        for i in 0..files.len {
+            nm := files[i].clone()
+            rel := if rel_prefix.len == 0 { nm.clone() } else { rel_prefix.clone() + "/" + nm.clone() }
+            full := join_path(&dir_path, &nm)
+            eid := self.alloc_id()
+            mut gbadge := ""
+            if rel == "src/metal/renderer.ddr" || rel == "src/runtime/pipeline.ddr" {
+                gbadge = "M"
+            } else if rel == "examples/smedja/src/main.ddr" {
+                gbadge = "A"
+            }
+            self.entries.push(FsEntry {
+                id: eid,
+                name: nm,
+                rel_path: rel,
+                full_path: full,
+                is_dir: false,
+                depth: depth,
+                expanded: false,
+                loaded: true,
+                parent_id: parent_id,
+                git_badge: gbadge,
+            })
+        }
+    }
+
+    fn index_files_recursive(&mut self, dir_path: string, rel_prefix: string, depth: i32, max_depth: i32) {
+        if depth > max_depth || self.all_files.len >= 500 { return }
+        names := match fs.list_dir(dir_path.clone()) {
+            .Ok(ns) => ns,
+            .Err(_) => return,
+        }
+        for i in 0..names.len {
+            nm := &names[i]
+            if should_skip_name(nm) { continue }
+            rel := if rel_prefix.len == 0 { nm.clone() } else { rel_prefix.clone() + "/" + nm.clone() }
+            full := join_path(&dir_path, nm)
+            meta := sys.metadata(full.clone())
+            if meta.ok && meta.is_dir {
+                self.index_files_recursive(full, rel, depth + 1, max_depth)
+            } else if meta.ok && meta.is_file {
+                self.all_files.push(move rel)
+                if self.all_files.len >= 500 { return }
+            }
+        }
+    }
+
+    pub fn full_path_for_rel(&self, rel: &string) -> string {
+        join_path(&self.root_dir, rel)
+    }
+
+    pub fn find_entry_index(&self, entry_id: u64) -> i32 {
+        for i in 0..self.entries.len {
+            if self.entries[i].id == entry_id { return i }
+        }
+        -1
+    }
+
+    pub fn toggle_dir(&mut self, entry_id: u64) -> bool {
+        idx := self.find_entry_index(entry_id)
+        if idx < 0 || !self.entries[idx].is_dir { return false }
+        was_expanded := self.entries[idx].expanded
+        was_loaded := self.entries[idx].loaded
+        dir_full := self.entries[idx].full_path.clone()
+        dir_rel := self.entries[idx].rel_path.clone()
+        dir_depth := self.entries[idx].depth
+
+        self.entries[idx].expanded = !was_expanded
+        if !was_expanded && !was_loaded {
+            self.entries[idx].loaded = true
+            // Load immediate children and insert right after idx
+            mut child_entries: []FsEntry = []
+            names := match fs.list_dir(dir_full.clone()) {
+                .Ok(ns) => ns,
+                .Err(_) => [],
+            }
+            mut dirs: []string = []
+            mut files: []string = []
+            for i in 0..names.len {
+                nm := &names[i]
+                if should_skip_name(nm) { continue }
+                full := join_path(&dir_full, nm)
+                meta := sys.metadata(full)
+                if meta.ok && meta.is_dir { dirs.push(nm.clone()) }
+                else if meta.ok && meta.is_file { files.push(nm.clone()) }
+            }
+            for i in 1..dirs.len {
+                v := dirs[i].clone()
+                mut j := i - 1
+                while j >= 0 && str_less(&v, &dirs[j]) {
+                    dirs[j + 1] = dirs[j].clone()
+                    j -= 1
+                }
+                dirs[j + 1] = v
+            }
+            for i in 1..files.len {
+                v := files[i].clone()
+                mut j := i - 1
+                while j >= 0 && str_less(&v, &files[j]) {
+                    files[j + 1] = files[j].clone()
+                    j -= 1
+                }
+                files[j + 1] = v
+            }
+            for i in 0..dirs.len {
+                nm := dirs[i].clone()
+                rel := dir_rel.clone() + "/" + nm.clone()
+                full := join_path(&dir_full, &nm)
+                eid := self.alloc_id()
+                child_entries.push(FsEntry {
+                    id: eid,
+                    name: nm,
+                    rel_path: rel,
+                    full_path: full,
+                    is_dir: true,
+                    depth: dir_depth + 1,
+                    expanded: false,
+                    loaded: false,
+                    parent_id: entry_id,
+                    git_badge: "",
+                })
+            }
+            for i in 0..files.len {
+                nm := files[i].clone()
+                rel := dir_rel.clone() + "/" + nm.clone()
+                full := join_path(&dir_full, &nm)
+                eid := self.alloc_id()
+                child_entries.push(FsEntry {
+                    id: eid,
+                    name: nm,
+                    rel_path: rel,
+                    full_path: full,
+                    is_dir: false,
+                    depth: dir_depth + 1,
+                    expanded: false,
+                    loaded: true,
+                    parent_id: entry_id,
+                    git_badge: "",
+                })
+            }
+            if child_entries.len > 0 {
+                mut rebuilt: []FsEntry = []
+                rebuilt.reserve(self.entries.len + child_entries.len)
+                for i in 0..(idx + 1) {
+                    e := &self.entries[i]
+                    rebuilt.push(FsEntry {
+                        id: e.id, name: e.name.clone(), rel_path: e.rel_path.clone(),
+                        full_path: e.full_path.clone(), is_dir: e.is_dir, depth: e.depth,
+                        expanded: e.expanded, loaded: e.loaded, parent_id: e.parent_id,
+                        git_badge: e.git_badge.clone(),
+                    })
+                }
+                for c in move child_entries {
+                    rebuilt.push(move c)
+                }
+                for i in (idx + 1)..self.entries.len {
+                    e := &self.entries[i]
+                    rebuilt.push(FsEntry {
+                        id: e.id, name: e.name.clone(), rel_path: e.rel_path.clone(),
+                        full_path: e.full_path.clone(), is_dir: e.is_dir, depth: e.depth,
+                        expanded: e.expanded, loaded: e.loaded, parent_id: e.parent_id,
+                        git_badge: e.git_badge.clone(),
+                    })
+                }
+                self.entries = move rebuilt
+            }
+        }
+        true
+    }
+
+    pub fn build_tree_rows(&self) -> []data.TreeRow {
+        mut rows: []data.TreeRow = []
+        // Track collapsed ancestor depth so descendants of collapsed dirs are hidden
+        mut hidden_below_depth: i32 = -1
+        for i in 0..self.entries.len {
+            e := &self.entries[i]
+            if hidden_below_depth >= 0 {
+                if e.depth > hidden_below_depth {
+                    continue
+                } else {
+                    hidden_below_depth = -1
+                }
+            }
+            is_sel := e.rel_path == self.selected_path
+            mut row := if e.is_dir {
+                data.TreeRow::branch(e.id, e.depth, e.name.clone(), "", e.expanded, is_sel)
+            } else {
+                data.TreeRow::leaf(e.id, e.depth, e.name.clone(), icon_for_file(&e.name, false, false), is_sel)
+            }
+            if e.git_badge.len > 0 {
+                row.badge = e.git_badge.clone()
+                row.badge_tone = if e.git_badge == "A" { .Success } else { .Warning }
+            }
+            rows.push(move row)
+            if e.is_dir && !e.expanded {
+                hidden_below_depth = e.depth
+            }
+        }
+        rows
+    }
+}

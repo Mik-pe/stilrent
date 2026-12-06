@@ -1,0 +1,587 @@
+// Diff Parser, Side-by-Side Alignment, Inline Word-Level Diff (LCS),
+// and Syntax-Colored + Word-Highlighted Rich TextRun Builder for Smed.
+
+import std.text as text
+import stilrent.core.color as color
+import stilrent.edit.syntax as syn
+import stilrent.layout.text_setter as ts
+import stilrent.style.theme as theme
+import .model as model
+
+pub struct ByteRange {
+    start: i32,
+    end: i32,
+}
+
+pub struct SplitCell {
+    present: bool,
+    kind: model.DiffLineKind,
+    line_no: i32,
+    text: string,
+    word_ranges: []ByteRange,
+}
+
+impl SplitCell {
+    pub fn empty() -> Self {
+        Self {
+            present: false,
+            kind: .Context,
+            line_no: 0,
+            text: "",
+            word_ranges: [],
+        }
+    }
+
+    pub fn from_line(ln: &model.DiffLine, is_right: bool, move ranges: []ByteRange) -> Self {
+        Self {
+            present: true,
+            kind: ln.kind,
+            line_no: if is_right { ln.new_line } else { ln.old_line },
+            text: ln.text.clone(),
+            word_ranges: move ranges,
+        }
+    }
+}
+
+pub struct SplitRow {
+    left: SplitCell,
+    right: SplitCell,
+}
+
+// --- Unified Diff Parser (parses real `git show` / `git diff` output) ---
+
+fn parse_int_prefix(s: string, start: i32) -> (i32, i32) {
+    mut i := start
+    mut val := 0
+    mut any := false
+    while i < s.len {
+        b := s[i]
+        if b >= u8(48) && b <= u8(57) {
+            val = val * 10 + i32(b - u8(48))
+            any = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if !any { return (0, start) }
+    (val, i)
+}
+
+fn parse_hunk_header(line: string) -> (i32, i32, i32, i32, string) {
+    // Format: @@ -old_start,old_count +new_start,new_count @@ optional_ctx
+    mut old_start := 1
+    mut old_count := 1
+    mut new_start := 1
+    mut new_count := 1
+    mut ctx := ""
+
+    mut i := 0
+    while i < line.len && line[i] != u8(45) { i += 1 } // '-'
+    if i < line.len {
+        i += 1
+        (os, p1) := parse_int_prefix(line.clone(), i)
+        old_start = os
+        i = p1
+        if i < line.len && line[i] == u8(44) { // ','
+            i += 1
+            (oc, p2) := parse_int_prefix(line.clone(), i)
+            old_count = oc
+            i = p2
+        }
+    }
+    while i < line.len && line[i] != u8(43) { i += 1 } // '+'
+    if i < line.len {
+        i += 1
+        (ns, p3) := parse_int_prefix(line.clone(), i)
+        new_start = ns
+        i = p3
+        if i < line.len && line[i] == u8(44) { // ','
+            i += 1
+            (nc, p4) := parse_int_prefix(line.clone(), i)
+            new_count = nc
+            i = p4
+        }
+    }
+    // Find closing "@@"
+    mut j := i
+    while j + 1 < line.len {
+        if line[j] == u8(64) && line[j + 1] == u8(64) {
+            j += 2
+            while j < line.len && line[j] == u8(32) { j += 1 }
+            if j < line.len {
+                ctx = line[j..line.len]
+            }
+            break
+        }
+        j += 1
+    }
+    (old_start, old_count, new_start, new_count, ctx)
+}
+
+fn extract_b_path(diff_git_line: string) -> string {
+    // "diff --git a/foo/bar.ddr b/foo/bar.ddr"
+    mut idx := diff_git_line.len - 1
+    while idx >= 2 {
+        if diff_git_line[idx - 2] == u8(32) && diff_git_line[idx - 1] == u8(98) && diff_git_line[idx] == u8(47) {
+            return diff_git_line[(idx + 1)..diff_git_line.len]
+        }
+        idx -= 1
+    }
+    diff_git_line.clone()
+}
+
+fn split_lines(raw: string) -> []string {
+    mut out: []string = []
+    mut start := 0
+    mut i := 0
+    while i < raw.len {
+        if raw[i] == u8(10) {
+            end := if i > start && raw[i - 1] == u8(13) { i - 1 } else { i }
+            out.push(if end > start { raw[start..end] } else { "" })
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len {
+        out.push(raw[start..raw.len])
+    }
+    out
+}
+
+pub fn parse_unified_diff(raw: string, base_hunk_id: u64) -> []model.FileDiff {
+    lines := split_lines(raw)
+    mut files: []model.FileDiff = []
+    mut next_hunk_id: u64 = if base_hunk_id > 0 { base_hunk_id } else { 1 }
+    mut cur_old_ln := 0
+    mut cur_new_ln := 0
+
+    for li in 0..lines.len {
+        ln := &lines[li]
+        if text.starts_with(ln.clone(), "diff --git ") {
+            p := extract_b_path(ln.clone())
+            files.push(model.FileDiff {
+                path: p.clone(),
+                old_path: p,
+                status: .Modified,
+                insertions: 0,
+                deletions: 0,
+                hunks: [],
+                collapsed: false,
+            })
+            continue
+        }
+        if files.len == 0 { continue }
+        fidx := files.len - 1
+
+        if text.starts_with(ln.clone(), "new file mode") {
+            files[fidx].status = .Added
+            continue
+        }
+        if text.starts_with(ln.clone(), "deleted file mode") {
+            files[fidx].status = .Deleted
+            continue
+        }
+        if text.starts_with(ln.clone(), "rename from ") {
+            files[fidx].status = .Renamed
+            files[fidx].old_path = ln[12..ln.len]
+            continue
+        }
+        if text.starts_with(ln.clone(), "rename to ") {
+            files[fidx].path = ln[10..ln.len]
+            continue
+        }
+        if text.starts_with(ln.clone(), "+++ b/") {
+            files[fidx].path = ln[6..ln.len]
+            continue
+        }
+        if text.starts_with(ln.clone(), "--- ") || text.starts_with(ln.clone(), "+++ ") ||
+            text.starts_with(ln.clone(), "index ") || text.starts_with(ln.clone(), "similarity ") ||
+            text.starts_with(ln.clone(), "Binary files ") {
+            continue
+        }
+        if text.starts_with(ln.clone(), "@@ ") {
+            (os, oc, ns, nc, ctx_fn) := parse_hunk_header(ln.clone())
+            cur_old_ln = os
+            cur_new_ln = ns
+            files[fidx].hunks.push(model.DiffHunk {
+                id: next_hunk_id,
+                header: ln.clone(),
+                old_start: os,
+                old_count: oc,
+                new_start: ns,
+                new_count: nc,
+                context_fn: ctx_fn,
+                lines: [],
+                staged: false,
+                collapsed: false,
+            })
+            next_hunk_id += 1
+            continue
+        }
+        if files[fidx].hunks.len == 0 { continue }
+        hidx := files[fidx].hunks.len - 1
+        if text.starts_with(ln.clone(), "\\ No newline") { continue }
+
+        if ln.len == 0 {
+            files[fidx].hunks[hidx].lines.push(model.DiffLine::ctx(cur_old_ln, cur_new_ln, ""))
+            cur_old_ln += 1
+            cur_new_ln += 1
+        } else {
+            b0 := ln[0]
+            body := if ln.len > 1 { ln[1..ln.len] } else { "" }
+            if b0 == u8(43) { // '+'
+                files[fidx].hunks[hidx].lines.push(model.DiffLine::add(cur_new_ln, body))
+                cur_new_ln += 1
+            } else if b0 == u8(45) { // '-'
+                files[fidx].hunks[hidx].lines.push(model.DiffLine::del(cur_old_ln, body))
+                cur_old_ln += 1
+            } else {
+                files[fidx].hunks[hidx].lines.push(model.DiffLine::ctx(cur_old_ln, cur_new_ln, body))
+                cur_old_ln += 1
+                cur_new_ln += 1
+            }
+        }
+    }
+
+    for i in 0..files.len {
+        files[i].recompute_stats()
+    }
+    files
+}
+
+// --- Inline Word-Level Diff Engine (Tokenizer + LCS DP) ---
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= u8(65) && b <= u8(90)) ||
+        (b >= u8(97) && b <= u8(122)) ||
+        (b >= u8(48) && b <= u8(57)) ||
+        b == u8(95)
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == u8(32) || b == u8(9)
+}
+
+fn tokenize_words(s: &string) -> []ByteRange {
+    mut out: []ByteRange = []
+    mut i := 0
+    while i < s.len {
+        start := i
+        b := s[i]
+        if is_word_byte(b) {
+            while i < s.len && is_word_byte(s[i]) { i += 1 }
+        } else if is_space_byte(b) {
+            while i < s.len && is_space_byte(s[i]) { i += 1 }
+        } else {
+            i += 1
+        }
+        out.push(ByteRange { start: start, end: i })
+    }
+    out
+}
+
+fn merge_adjacent_ranges(ranges: &[]ByteRange) -> []ByteRange {
+    mut out: []ByteRange = []
+    for i in 0..ranges.len {
+        r := ranges[i]
+        if r.end <= r.start { continue }
+        if out.len > 0 && out[out.len - 1].end == r.start {
+            out[out.len - 1].end = r.end
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+pub fn compute_word_diff_ranges(old_line: &string, new_line: &string) -> ([]ByteRange, []ByteRange) {
+    if old_line.len == 0 && new_line.len == 0 {
+        return ([], [])
+    }
+    if old_line.len == 0 {
+        mut nr: []ByteRange = []
+        nr.push(ByteRange { start: 0, end: new_line.len })
+        return ([], move nr)
+    }
+    if new_line.len == 0 {
+        mut or: []ByteRange = []
+        or.push(ByteRange { start: 0, end: old_line.len })
+        return (move or, [])
+    }
+
+    a := tokenize_words(old_line)
+    b := tokenize_words(new_line)
+    na := a.len
+    nb := b.len
+
+    // Trim common prefix & suffix tokens for speed
+    mut pre := 0
+    while pre < na && pre < nb {
+        sa := old_line[a[pre].start..a[pre].end]
+        sb := new_line[b[pre].start..b[pre].end]
+        if sa == sb { pre += 1 } else { break }
+    }
+    mut suf := 0
+    while suf < (na - pre) && suf < (nb - pre) {
+        ia := na - 1 - suf
+        ib := nb - 1 - suf
+        sa := old_line[a[ia].start..a[ia].end]
+        sb := new_line[b[ib].start..b[ib].end]
+        if sa == sb { suf += 1 } else { break }
+    }
+
+    ma := na - pre - suf
+    mb := nb - pre - suf
+    if ma <= 0 && mb <= 0 {
+        return ([], [])
+    }
+
+    // Fallback if huge minified line
+    if ma * mb > 4096 {
+        mut or_big: []ByteRange = []
+        mut nr_big: []ByteRange = []
+        if ma > 0 {
+            or_big.push(ByteRange { start: a[pre].start, end: a[na - suf - 1].end })
+        }
+        if mb > 0 {
+            nr_big.push(ByteRange { start: b[pre].start, end: b[nb - suf - 1].end })
+        }
+        return (move or_big, move nr_big)
+    }
+
+    // LCS DP table over the middle [0..ma] x [0..mb]
+    cols := mb + 1
+    mut dp: []i32 = []
+    for _ in 0..((ma + 1) * cols) { dp.push(0) }
+
+    mut i := ma - 1
+    while i >= 0 {
+        mut j := mb - 1
+        while j >= 0 {
+            sa := old_line[a[pre + i].start..a[pre + i].end]
+            sb := new_line[b[pre + j].start..b[pre + j].end]
+            if sa == sb {
+                dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                d1 := dp[(i + 1) * cols + j]
+                d2 := dp[i * cols + (j + 1)]
+                dp[i * cols + j] = if d1 >= d2 { d1 } else { d2 }
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+
+    mut old_changed: []ByteRange = []
+    mut new_changed: []ByteRange = []
+    mut ci := 0
+    mut cj := 0
+    while ci < ma && cj < mb {
+        sa := old_line[a[pre + ci].start..a[pre + ci].end]
+        sb := new_line[b[pre + cj].start..b[pre + cj].end]
+        if sa == sb {
+            ci += 1
+            cj += 1
+        } else if dp[(ci + 1) * cols + cj] >= dp[ci * cols + (cj + 1)] {
+            old_changed.push(a[pre + ci])
+            ci += 1
+        } else {
+            new_changed.push(b[pre + cj])
+            cj += 1
+        }
+    }
+    while ci < ma {
+        old_changed.push(a[pre + ci])
+        ci += 1
+    }
+    while cj < mb {
+        new_changed.push(b[pre + cj])
+        cj += 1
+    }
+
+    (merge_adjacent_ranges(&old_changed), merge_adjacent_ranges(&new_changed))
+}
+
+// --- Side-by-Side Split Alignment ---
+
+pub fn build_split_rows(hunk: &model.DiffHunk) -> []SplitRow {
+    mut rows: []SplitRow = []
+    mut i := 0
+    n := hunk.lines.len
+    while i < n {
+        if hunk.lines[i].kind == .Context {
+            rows.push(SplitRow {
+                left: SplitCell::from_line(&hunk.lines[i], false, []),
+                right: SplitCell::from_line(&hunk.lines[i], true, []),
+            })
+            i += 1
+            continue
+        }
+        // Collect consecutive Del run followed by consecutive Add run
+        del_start := i
+        while i < n && hunk.lines[i].kind == .Del { i += 1 }
+        del_end := i
+        add_start := i
+        while i < n && hunk.lines[i].kind == .Add { i += 1 }
+        add_end := i
+
+        del_count := del_end - del_start
+        add_count := add_end - add_start
+        pair_max := if del_count > add_count { del_count } else { add_count }
+
+        for k in 0..pair_max {
+            has_l := k < del_count
+            has_r := k < add_count
+            if has_l && has_r {
+                dl := &hunk.lines[del_start + k]
+                al := &hunk.lines[add_start + k]
+                (lr, rr) := compute_word_diff_ranges(&dl.text, &al.text)
+                rows.push(SplitRow {
+                    left: SplitCell::from_line(dl, false, move lr),
+                    right: SplitCell::from_line(al, true, move rr),
+                })
+            } else if has_l {
+                dl := &hunk.lines[del_start + k]
+                rows.push(SplitRow {
+                    left: SplitCell::from_line(dl, false, []),
+                    right: SplitCell::empty(),
+                })
+            } else {
+                al := &hunk.lines[add_start + k]
+                rows.push(SplitRow {
+                    left: SplitCell::empty(),
+                    right: SplitCell::from_line(al, true, []),
+                })
+            }
+        }
+    }
+    rows
+}
+
+// Compute inline word ranges for unified diff lines by pairing Del/Add runs in-place
+pub fn compute_unified_word_ranges(hunk: &model.DiffHunk) -> [][]ByteRange {
+    mut out: [][]ByteRange = []
+    for _ in 0..hunk.lines.len {
+        out.push([])
+    }
+    mut i := 0
+    n := hunk.lines.len
+    while i < n {
+        if hunk.lines[i].kind == .Context {
+            i += 1
+            continue
+        }
+        del_start := i
+        while i < n && hunk.lines[i].kind == .Del { i += 1 }
+        del_end := i
+        add_start := i
+        while i < n && hunk.lines[i].kind == .Add { i += 1 }
+        add_end := i
+
+        paired := if (del_end - del_start) < (add_end - add_start) {
+            del_end - del_start
+        } else {
+            add_end - add_start
+        }
+        for k in 0..paired {
+            (lr, rr) := compute_word_diff_ranges(&hunk.lines[del_start + k].text, &hunk.lines[add_start + k].text)
+            out[del_start + k] = move lr
+            out[add_start + k] = move rr
+        }
+    }
+    out
+}
+
+// --- Language Inference & Merged Syntax + Word-Diff TextRuns ---
+
+pub fn language_for_path(path: string) -> syn.Language {
+    mut dot := path.len - 1
+    while dot >= 0 {
+        if path[dot] == u8(46) { // '.'
+            if dot + 1 < path.len {
+                return syn.language_from_extension(path[(dot + 1)..path.len])
+            }
+            break
+        }
+        if path[dot] == u8(47) { break } // '/'
+        dot -= 1
+    }
+    .PlainText
+}
+
+fn is_pos_highlighted(pos: i32, ranges: &[]ByteRange) -> bool {
+    for i in 0..ranges.len {
+        if pos >= ranges[i].start && pos < ranges[i].end {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_highlighted_runs(
+    line: string,
+    lang: syn.Language,
+    word_ranges: &[]ByteRange,
+    word_hl_bg: color.Color,
+    font_size: f32,
+    th: &theme.Theme,
+) -> []ts.TextRun {
+    mut runs: []ts.TextRun = []
+    if line.len == 0 { return runs }
+
+    (spans, _) := syn.tokenize_line(line.clone(), lang, .Normal)
+    mono_font := ts.FontSpec::mono(font_size)
+
+    if word_ranges.len == 0 {
+        for i in 0..spans.len {
+            sp := &spans[i]
+            if sp.end <= sp.start { continue }
+            c := syn.token_color(sp.kind, th)
+            runs.push(ts.TextRun::styled(sp.start, sp.end, c).with_font(mono_font))
+        }
+        return runs
+    }
+
+    // Collect sorted split boundaries from syntax spans + word highlight ranges
+    mut pts: []i32 = [0, line.len]
+    for i in 0..spans.len {
+        pts.push(spans[i].start)
+        pts.push(spans[i].end)
+    }
+    for i in 0..word_ranges.len {
+        pts.push(word_ranges[i].start)
+        pts.push(word_ranges[i].end)
+    }
+    // Insertion sort ascending
+    for i in 1..pts.len {
+        v := pts[i]
+        mut j := i - 1
+        while j >= 0 && pts[j] > v {
+            pts[j + 1] = pts[j]
+            j -= 1
+        }
+        pts[j + 1] = v
+    }
+
+    // Emit merged sub-runs
+    for i in 0..(pts.len - 1) {
+        a := pts[i]
+        b := pts[i + 1]
+        if b <= a || a < 0 || b > line.len { continue }
+        // Lookup syntax color covering `a`
+        mut fg := th.text_primary
+        for si in 0..spans.len {
+            if a >= spans[si].start && a < spans[si].end {
+                fg = syn.token_color(spans[si].kind, th)
+                break
+            }
+        }
+        mut run := ts.TextRun::styled(a, b, fg).with_font(mono_font)
+        if is_pos_highlighted(a, word_ranges) {
+            run = run.with_bg(word_hl_bg)
+        }
+        runs.push(run)
+    }
+    runs
+}

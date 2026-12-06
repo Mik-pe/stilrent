@@ -1,0 +1,876 @@
+// Plan — Swiss Editorial Daylight & Bauhaus High-Craft UI Panels:
+// - Top Bar: Bauhaus Plan Mark, Overview/Kanban/Gantt/Table tabs, Swimlane switcher,
+//   Priority filters, Search, Undo/Redo, Inspector toggle, Cmd+K, Light/Dark theme.
+// - Kanban Board (Backlog / In Progress / In Review / Done) with WIP limit badges,
+//   Swimlane grouping (Flat / Priority / Assignee), elevated white squircle cards,
+//   and cross-column drag-and-drop with visual drop-zone highlight.
+// - Docked Interactive Gantt Roadmap (`canvas_hook`) + Sprint Burndown/Velocity Analytics.
+// - Sortable Virtualized Issue Table (`kit.data.virtual_table`).
+// - Slide-Over Issue Detail Inspector + Bottom Status Bar + `Cmd+K` Command Palette.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.kit.controls as controls
+import stilrent.kit.data as kdata
+import stilrent.kit.inputs as kit_inputs
+import stilrent.kit.overlays as overlays
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .gantt_charts as gcharts
+import .model as model
+import .state as st_app
+
+// --- Stable Interaction IDs ---
+pub const ID_SEARCH_INPUT: u64       = 4010
+pub const ID_SEARCH_CLEAR: u64       = 4011
+pub const ID_GANTT_DRAG: u64         = 4020
+pub const ID_GANTT_CLICK: u64        = 4021
+pub const ID_TABLE_SCROLL: u64       = 4030
+pub const ID_INSP_SCROLL: u64        = 4031
+pub const ID_COL_SCROLL_BASE: u64    = 4040 // 4040..4043
+
+// View tabs: 4100..4103
+pub const ID_VIEW_OVERVIEW: u64      = 4100
+pub const ID_VIEW_KANBAN: u64        = 4101
+pub const ID_VIEW_GANTT: u64         = 4102
+pub const ID_VIEW_TABLE: u64         = 4103
+
+// Toolbar controls: 4110..4130
+pub const ID_SWIMLANE_CYCLE: u64     = 4110
+pub const ID_PRIO_ALL: u64           = 4111
+pub const ID_PRIO_URGENT: u64        = 4112
+pub const ID_PRIO_HIGH: u64          = 4113
+pub const ID_BTN_UNDO: u64           = 4114
+pub const ID_BTN_REDO: u64           = 4115
+pub const ID_BTN_INSPECTOR: u64      = 4116
+pub const ID_BTN_PALETTE: u64        = 4117
+pub const ID_BTN_THEME: u64          = 4118
+
+// Inspector mutators: 4200..4230
+pub const ID_INSP_STATUS_BASE: u64   = 4200 // 4200..4203
+pub const ID_INSP_PRIO_BASE: u64     = 4204 // 4204..4207
+pub const ID_INSP_PTS_DEC: u64       = 4208
+pub const ID_INSP_PTS_INC: u64       = 4209
+pub const ID_INSP_ASSIGNEE: u64      = 4210
+pub const ID_INSP_START_DEC: u64     = 4211
+pub const ID_INSP_START_INC: u64     = 4212
+pub const ID_INSP_DUR_DEC: u64       = 4213
+pub const ID_INSP_DUR_INC: u64       = 4214
+pub const ID_INSP_CLOSE: u64         = 4215
+pub const ID_INSP_JUMP_DEP: u64      = 4216
+
+// Table header & row IDs: 4300..4500
+pub const ID_TABLE_HDR_BASE: u64     = 4300
+pub const ID_TABLE_ROW_BASE: u64     = 4400
+
+// Kanban card dynamic IDs (offset by issue.id)
+pub const ID_CARD_CLICK_BASE: u64    = 50000
+pub const ID_CARD_DRAG_BASE: u64     = 60000
+pub const ID_CARD_NEXT_BASE: u64     = 70000
+
+// Command palette IDs
+pub const ID_PAL_INPUT: u64          = 4800
+pub const ID_PAL_DISMISS: u64        = 4801
+pub const ID_PAL_ITEM_BASE: u64      = 4810
+
+fn seg_btn(th: &theme.Theme, label: string, active: bool, click_id: u64, key_name: string) -> ui.Node {
+    bg := if active { th.text_primary } else { color.Color::transparent() }
+    fg := if active { th.bg_surface } else { th.text_secondary }
+    ui.div()
+        .key(key_name)
+        .px_py(8.0, 4.0)
+        .rounded(6.0)
+        .squircle(4.0)
+        .bg(bg)
+        .hover_bg(if active { th.text_primary } else { th.bg_hover })
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(11.0).bold().text_color(fg).no_wrap())
+}
+
+fn filter_pill(th: &theme.Theme, label: string, active: bool, accent: color.Color, click_id: u64, key_name: string) -> ui.Node {
+    bg := if active { accent.with_alpha(0.14) } else { th.bg_surface }
+    bc := if active { accent } else { th.border_default }
+    fg := if active { accent } else { th.text_secondary }
+    ui.div()
+        .key(key_name)
+        .px_py(7.0, 3.5)
+        .rounded(6.0)
+        .bg(bg)
+        .border(1.0, bc)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(10.5).bold().text_color(fg).no_wrap())
+}
+
+// --- Top Editorial Header Bar ---
+
+fn build_top_bar(app: &st_app.PlanState, th: &theme.Theme) -> ui.Node {
+    swim_lbl := match app.swimlane {
+        .None => "Flat",
+        .Priority => "By Priority",
+        .Assignee => "By Owner",
+    }
+
+    ui.row()
+        .key("plan_topbar")
+        .w_pct(100.0)
+        .h(46.0)
+        .px_py(12.0, 6.0)
+        .gap(8.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .with_z(20)
+        // Bauhaus Geometric Brand Mark
+        .child(
+            ui.row().gap(8.0).items(.Center)
+                .child(
+                    ui.row().size(24.0, 24.0).rounded(6.0).squircle(4.5).bg(th.text_primary).items(.Center).justify(.Center)
+                        .child(ui.div().size(8.0, 8.0).rounded(2.0).bg(color.Color::hex(0xe03e2d)))
+                )
+                .child(
+                    ui.col().gap(0.0)
+                        .child(ui.text("Plan").font_size(13.5).bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.text("Stilrent v2.0 · Sprint 24").font_size(10.0).text_color(th.text_muted).no_wrap())
+                )
+        )
+        .child(controls.divider_v(th))
+        // View Switcher (Overview | Kanban | Gantt | Table)
+        .child(
+            ui.row().gap(2.0).p(2.5).rounded(8.0).bg(th.bg_elevated).border(1.0, th.border_subtle)
+                .child(seg_btn(th, "Overview", app.view_mode == .Overview, ID_VIEW_OVERVIEW, "tab_overview"))
+                .child(seg_btn(th, "Kanban", app.view_mode == .Kanban, ID_VIEW_KANBAN, "tab_kanban"))
+                .child(seg_btn(th, "Gantt", app.view_mode == .Gantt, ID_VIEW_GANTT, "tab_gantt"))
+                .child(seg_btn(th, "Table", app.view_mode == .Table, ID_VIEW_TABLE, "tab_table"))
+        )
+        .child(controls.divider_v(th))
+        // Priority Filter Pills
+        .child(filter_pill(th, "All", app.priority_filter == -1, th.accent, ID_PRIO_ALL, "flt_all"))
+        .child(filter_pill(th, "P0 Urgent", app.priority_filter == 0, color.Color::hex(0xe03e2d), ID_PRIO_URGENT, "flt_urgent"))
+        .child(filter_pill(th, "P1 High", app.priority_filter == 1, color.Color::hex(0xd97706), ID_PRIO_HIGH, "flt_high"))
+        .child(filter_pill(th, f"Lane: {swim_lbl}", app.swimlane != .None, th.accent, ID_SWIMLANE_CYCLE, "btn_swimlane"))
+        .child(ui.spacer())
+        // Search + Undo/Redo + Inspector + Cmd+K + Theme
+        .child(kit_inputs.search_bar(th, &app.search_input, ID_SEARCH_INPUT, ID_SEARCH_CLEAR, "", 168.0))
+        .child(controls.button_full(th, "Undo", "", .Ghost, .Sm, !app.undo.can_undo(), ID_BTN_UNDO).key("btn_undo"))
+        .child(controls.button_full(th, "Redo", "", .Ghost, .Sm, !app.undo.can_redo(), ID_BTN_REDO).key("btn_redo"))
+        .child(filter_pill(th, "Detail", app.inspector_open, th.accent, ID_BTN_INSPECTOR, "btn_inspector"))
+        .child(filter_pill(th, "Cmd+K", app.palette.open, th.text_primary, ID_BTN_PALETTE, "btn_palette"))
+        .child(filter_pill(th, if app.theme_dark { "Light" } else { "Dark" }, false, th.text_secondary, ID_BTN_THEME, "btn_theme"))
+}
+
+// --- Kanban Card & Multi-Column Board ---
+
+fn build_kanban_card(app: &st_app.PlanState, th: &theme.Theme, iss: &model.Issue) -> ui.Node {
+    is_sel := iss.id == app.active_issue_id
+    pc := app.priority_color(iss.priority)
+    bc := if is_sel { th.accent } else { th.border_default }
+    bw: f32 = if is_sel { 1.6 } else { 1.0 }
+
+    dep_chip := if iss.blocks_id != 0 {
+        ui.div().px_py(5.0, 1.5).rounded(4.0).bg(color.Color::hex(0xe03e2d).with_alpha(0.11))
+            .child(ui.text(f"->{100 + iss.blocks_id}").font_size(9.0).mono().bold().text_color(color.Color::hex(0xe03e2d)).no_wrap())
+    } else {
+        ui.div().w(1.0).h(1.0)
+    }
+
+    ui.col()
+        .key(f"card_{iss.id}")
+        .w_pct(100.0)
+        .p(10.0)
+        .gap(7.0)
+        .rounded(9.0)
+        .squircle(4.2)
+        .bg(th.bg_surface)
+        .border(bw, bc)
+        .shadow(st.DropShadow::new(0.0, 2.0, 6.0, 0.0, th.shadow_color))
+        .hover_border(th.accent.with_alpha(0.65))
+        .cursor(.Grab)
+        .on_click(ID_CARD_CLICK_BASE + iss.id)
+        .on_drag(ID_CARD_DRAG_BASE + iss.id)
+        // Top row: Issue Key + Priority Pill + Story Points
+        .child(
+            ui.row().w_pct(100.0).gap(5.0).items(.Center)
+                .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(pc))
+                .child(ui.text(iss.key.clone()).font_size(10.0).mono().bold().text_color(th.text_muted).no_wrap())
+                .child(
+                    ui.div().px_py(6.0, 1.5).rounded(999.0).bg(pc)
+                        .child(ui.text(iss.priority.label()).font_size(9.0).bold().text_color(color.Color::white()).no_wrap())
+                )
+                .child(ui.spacer())
+                .child(
+                    ui.div().px_py(5.0, 1.0).rounded(999.0).bg(th.bg_elevated)
+                        .child(ui.text(f"{iss.points}pt").font_size(9.5).mono().text_color(th.text_secondary).no_wrap())
+                )
+        )
+        // Title (crisp single-line Linear-style ellipsis — guaranteed zero overlap!)
+        .child(ui.text(iss.title.clone()).font_size(11.5).bold().text_color(th.text_primary).ellipsis().w_pct(100.0))
+        // Bottom row: Label tag + Critical badge + Assignee Avatar
+        .child(
+            ui.row().w_pct(100.0).gap(5.0).items(.Center)
+                .child(
+                    ui.div().px_py(6.0, 1.5).rounded(4.0).bg(th.bg_elevated).border(1.0, th.border_subtle)
+                        .child(ui.text(iss.label.clone()).font_size(9.5).text_color(th.text_secondary).no_wrap())
+                )
+                .child(move dep_chip)
+                .child(ui.spacer())
+                .child(
+                    ui.div()
+                        .size(20.0, 20.0)
+                        .rounded(10.0)
+                        .bg(color.Color::hex(iss.avatar_hex))
+                        .items(.Center)
+                        .justify(.Center)
+                        .child(ui.text(iss.initials.clone()).font_size(8.5).bold().text_color(color.Color::white()).no_wrap())
+                )
+        )
+}
+
+fn build_kanban_column(app: &st_app.PlanState, th: &theme.Theme, status: model.IssueStatus, max_cards: i32) -> ui.Node {
+    ci := status.index()
+    sc_col := app.status_color(status)
+    cnt := app.count_in_status(status)
+    wip := app.wip_limit(status)
+    over_wip := cnt >= wip && status != .Done && status != .Backlog
+    is_drop := app.dragging_card_id != 0 && app.drag_hover_col == ci
+
+    mut cards := ui.scroll_y(ID_COL_SCROLL_BASE + u64(ci))
+        .key(f"kanban_col_scroll_{ci}")
+        .flex_1()
+        .w_pct(100.0)
+        .p(6.0)
+        .gap(7.0)
+
+    mut shown := 0
+    for i in 0..app.issues.len {
+        iss := &app.issues[i]
+        if iss.status == status && app.matches_filters(iss) {
+            cards.push_child(build_kanban_card(app, th, iss))
+            shown += 1
+            if max_cards > 0 && shown >= max_cards { break }
+        }
+    }
+
+    col_bg := if is_drop { sc_col.with_alpha(0.08) } else { th.bg_elevated }
+    col_bc := if is_drop { sc_col } else { th.border_subtle }
+
+    ui.col()
+        .key(f"kanban_col_{ci}")
+        .flex_1()
+        .h_pct(100.0)
+        .rounded(10.0)
+        .squircle(4.0)
+        .bg(col_bg)
+        .border(if is_drop { 1.6 } else { 1.0 }, col_bc)
+        // Column header with Bauhaus accent bar + count/WIP pill
+        .child(
+            ui.row().w_pct(100.0).px_py(10.0, 8.0).gap(7.0).items(.Center).border(1.0, th.border_subtle)
+                .child(ui.div().size(8.0, 8.0).rounded(2.0).bg(sc_col))
+                .child(ui.text(status.label()).font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(
+                    ui.div()
+                        .px_py(6.0, 1.5)
+                        .rounded(999.0)
+                        .bg(if over_wip { color.Color::hex(0xe03e2d).with_alpha(0.14) } else { th.bg_surface })
+                        .border(1.0, if over_wip { color.Color::hex(0xe03e2d).with_alpha(0.45) } else { th.border_default })
+                        .child(ui.text(f"{cnt}/{wip}").font_size(9.5).mono().bold().text_color(if over_wip { color.Color::hex(0xe03e2d) } else { th.text_muted }).no_wrap())
+                )
+        )
+        .child(move cards)
+}
+
+fn build_kanban_board(app: &st_app.PlanState, th: &theme.Theme, compact: bool) -> ui.Node {
+    max_c := if compact { 4 } else { 24 }
+    mut board := ui.row()
+        .key("plan_kanban_board")
+        .flex_1()
+        .w_pct(100.0)
+        .gap(10.0)
+        .child(build_kanban_column(app, th, .Backlog, max_c))
+        .child(build_kanban_column(app, th, .InProgress, max_c))
+        .child(build_kanban_column(app, th, .InReview, max_c))
+        .child(build_kanban_column(app, th, .Done, max_c))
+    board
+}
+
+// --- Docked Gantt Roadmap + Sprint Analytics Panel ---
+
+fn build_gantt_card(app: &st_app.PlanState, th: &theme.Theme, flex_grow: f32) -> ui.Node {
+    vp := app.gantt_viewport
+    label_ops := gcharts.build_gantt_label_ops(app, th, vp)
+
+    ui.col()
+        .key("plan_gantt_card")
+        .grow(flex_grow)
+        .h_pct(100.0)
+        .rounded(10.0)
+        .squircle(4.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .clip_rounded(10.0)
+        .child(
+            ui.row().w_pct(100.0).px_py(10.0, 6.0).gap(8.0).items(.Center).border(1.0, th.border_subtle)
+                .child(ui.text("Gantt Roadmap & Critical Path").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(controls.badge(th, "Critical Path", .Danger))
+                .child(ui.spacer())
+                .child(ui.text("Drag bars / edges · Snap 1d").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+        )
+        .child(
+            ui.div()
+                .key("plan_gantt_viewport")
+                .flex_1()
+                .w_pct(100.0)
+                .clip_content()
+                .cursor(.Grab)
+                .on_drag(ID_GANTT_DRAG)
+                .on_click(ID_GANTT_CLICK)
+                .child(ui.canvas_hook(gcharts.GANTT_PAINT_HOOK_ID).absolute().size_full().with_z(1))
+                .child(ui.canvas(move label_ops).absolute().size_full().with_z(5))
+        )
+}
+
+fn build_analytics_card(app: &st_app.PlanState, th: &theme.Theme) -> ui.Node {
+    tot := app.total_points()
+    done := app.completed_points()
+    pct := if tot > 0 { (done * 100) / tot } else { 0 }
+    burn_ops := gcharts.build_burndown_ops(app, th, 320.0, 108.0)
+    vel_ops := gcharts.build_velocity_ops(app, th, 320.0, 96.0)
+
+    ui.col()
+        .key("plan_analytics_card")
+        .w(348.0)
+        .h_pct(100.0)
+        .rounded(10.0)
+        .squircle(4.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).px_py(10.0, 6.0).gap(6.0).items(.Center).border(1.0, th.border_subtle)
+                .child(ui.text("Sprint 24 Analytics").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(controls.badge(th, f"{done}/{tot} pts ({pct}%)", .Success))
+        )
+        .child(
+            ui.col().flex_1().w_pct(100.0).p(10.0).gap(8.0)
+                .child(
+                    ui.row().w_pct(100.0).items(.Center)
+                        .child(ui.text("BURNDOWN (IDEAL vs ACTUAL)").font_size(9.5).bold().mono().text_color(th.text_muted).no_wrap())
+                        .child(ui.spacer())
+                        .child(ui.text(f"{tot - done} pts left").font_size(9.5).mono().text_color(th.accent).no_wrap())
+                )
+                .child(ui.canvas(move burn_ops).size(320.0, 108.0))
+                .child(controls.divider_h(th))
+                .child(
+                    ui.row().w_pct(100.0).items(.Center)
+                        .child(ui.text("TEAM VELOCITY (S20 – S24)").font_size(9.5).bold().mono().text_color(th.text_muted).no_wrap())
+                        .child(ui.spacer())
+                        .child(ui.text("Avg 84 pts").font_size(9.5).mono().text_color(th.success).no_wrap())
+                )
+                .child(ui.canvas(move vel_ops).size(320.0, 96.0))
+        )
+}
+
+// --- Sortable Virtualized Issue Table View ---
+
+fn build_issue_table(app: &st_app.PlanState, th: &theme.Theme) -> ui.Node {
+    mut cols: []kdata.TableColumn = []
+    cols.push(kdata.TableColumn::new("Key", 78.0))
+    cols.push(kdata.TableColumn::new("Title", 0.0))
+    cols.push(kdata.TableColumn::new("Status", 104.0))
+    cols.push(kdata.TableColumn::new("Priority", 84.0))
+    cols.push(kdata.TableColumn::new("Owner", 90.0))
+    cols.push(kdata.TableColumn::numeric("Pts", 52.0))
+    if app.table_sort_col >= 0 && app.table_sort_col < cols.len {
+        cols[app.table_sort_col].sort_dir = if app.table_sort_asc { .Asc } else { .Desc }
+    }
+
+    mut idxs := app.filtered_indices()
+    // Sort filtered indices by active sort column
+    for i in 1..idxs.len {
+        cur := idxs[i]
+        mut j := i - 1
+        while j >= 0 {
+            a := &app.issues[idxs[j]]
+            b := &app.issues[cur]
+            swap := if app.table_sort_col == 0 {
+                if app.table_sort_asc { a.id > b.id } else { a.id < b.id }
+            } else if app.table_sort_col == 2 {
+                if app.table_sort_asc { a.status.index() > b.status.index() } else { a.status.index() < b.status.index() }
+            } else if app.table_sort_col == 3 {
+                if app.table_sort_asc { a.priority.index() > b.priority.index() } else { a.priority.index() < b.priority.index() }
+            } else if app.table_sort_col == 5 {
+                if app.table_sort_asc { a.points > b.points } else { a.points < b.points }
+            } else {
+                if app.table_sort_asc { a.title > b.title } else { a.title < b.title }
+            }
+            if swap {
+                idxs[j + 1] = idxs[j]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        idxs[j + 1] = cur
+    }
+
+    mut rows: []kdata.TableRowData = []
+    for i in 0..idxs.len {
+        iss := &app.issues[idxs[i]]
+        mut cells: []string = []
+        cells.push(iss.key.clone())
+        cells.push(iss.title.clone())
+        cells.push(iss.status.label())
+        cells.push(iss.priority.label())
+        cells.push(iss.assignee.clone())
+        cells.push(f"{iss.points}")
+        rows.push(kdata.TableRowData {
+            id: iss.id,
+            cells: move cells,
+            selected: iss.id == app.active_issue_id,
+        })
+    }
+
+    kdata.virtual_table(
+        th,
+        &cols,
+        &rows,
+        0,
+        rows.len,
+        30.0,
+        ID_TABLE_SCROLL,
+        ID_TABLE_HDR_BASE,
+        ID_TABLE_ROW_BASE,
+    )
+}
+
+// --- Slide-Over Issue Detail Inspector ---
+
+fn build_inspector(app: &st_app.PlanState, th: &theme.Theme) -> ui.Node {
+    idx := app.find_index(app.active_issue_id)
+    if idx < 0 {
+        return ui.div().w(0.0).h(0.0)
+    }
+    iss := &app.issues[idx]
+    pc := app.priority_color(iss.priority)
+
+    mut body := ui.scroll_y(ID_INSP_SCROLL)
+        .key("plan_inspector_scroll")
+        .flex_1()
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(10.0)
+
+    // Key + Critical badge
+    mut top_row := ui.row().w_pct(100.0).gap(6.0).items(.Center)
+        .child(controls.badge(th, iss.key.clone(), .Accent))
+        .child(controls.badge(th, iss.label.clone(), .Neutral))
+    if iss.critical {
+        top_row.push_child(controls.badge(th, "CRITICAL", .Danger))
+    }
+    body.push_child(move top_row)
+
+    // Title & Description
+    body.push_child(ui.text(iss.title.clone()).font_size(14.0).bold().text_color(th.text_primary))
+    body.push_child(
+        ui.div().w_pct(100.0).p(9.0).rounded(8.0).bg(th.bg_elevated).border(1.0, th.border_subtle)
+            .child(ui.text(iss.description.clone()).font_size(11.5).text_color(th.text_secondary))
+    )
+
+    body.push_child(controls.divider_h(th))
+
+    // Status 2x2 Switcher
+    body.push_child(ui.text("STATUS").font_size(9.5).bold().mono().text_color(th.text_muted).no_wrap())
+    mut st_r1 := ui.row().w_pct(100.0).gap(5.0)
+    mut st_r2 := ui.row().w_pct(100.0).gap(5.0)
+    for si in 0..4 {
+        st_v := model.IssueStatus::from_index(si)
+        sc_c := app.status_color(st_v)
+        act := iss.status == st_v
+        btn := ui.div()
+            .key(f"insp_st_{si}")
+            .flex_1()
+            .h(26.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(6.0)
+            .bg(if act { sc_c.with_alpha(0.15) } else { th.bg_base })
+            .border(1.0, if act { sc_c } else { th.border_default })
+            .hover_bg(th.bg_hover)
+            .cursor(.Pointer)
+            .on_click(ID_INSP_STATUS_BASE + u64(si))
+            .child(ui.text(st_v.label()).font_size(10.5).bold().text_color(if act { sc_c } else { th.text_secondary }).no_wrap())
+        if si < 2 { st_r1.push_child(move btn) } else { st_r2.push_child(move btn) }
+    }
+    body.push_child(move st_r1)
+    body.push_child(move st_r2)
+
+    // Priority 4-pill switcher
+    body.push_child(ui.text("PRIORITY").font_size(9.5).bold().mono().text_color(th.text_muted).no_wrap())
+    mut pr_row := ui.row().w_pct(100.0).gap(4.0)
+    for pi in 0..4 {
+        pv := model.Priority::from_index(pi)
+        c := app.priority_color(pv)
+        act := iss.priority == pv
+        pr_row.push_child(
+            ui.div()
+                .key(f"insp_pr_{pi}")
+                .flex_1()
+                .h(24.0)
+                .items(.Center)
+                .justify(.Center)
+                .rounded(5.0)
+                .bg(if act { c.with_alpha(0.15) } else { th.bg_base })
+                .border(1.0, if act { c } else { th.border_default })
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(ID_INSP_PRIO_BASE + u64(pi))
+                .child(ui.text(pv.short_tag()).font_size(10.0).mono().bold().text_color(if act { c } else { th.text_secondary }).no_wrap())
+        )
+    }
+    body.push_child(move pr_row)
+
+    body.push_child(controls.divider_h(th))
+
+    // Assignee & Story Points
+    body.push_child(
+        ui.row().w_pct(100.0).gap(6.0).items(.Center)
+            .child(
+                ui.row()
+                    .key("insp_assignee")
+                    .flex_1()
+                    .h(30.0)
+                    .px_py(8.0, 3.0)
+                    .gap(7.0)
+                    .items(.Center)
+                    .rounded(7.0)
+                    .bg(th.bg_base)
+                    .border(1.0, th.border_default)
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_INSP_ASSIGNEE)
+                    .child(
+                        ui.div().size(20.0, 20.0).rounded(10.0).bg(color.Color::hex(iss.avatar_hex)).items(.Center).justify(.Center)
+                            .child(ui.text(iss.initials.clone()).font_size(8.5).bold().text_color(color.Color::white()).no_wrap())
+                    )
+                    .child(ui.text(iss.assignee.clone()).font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(
+                ui.row().h(30.0).px_py(6.0, 3.0).gap(5.0).items(.Center).rounded(7.0).bg(th.bg_base).border(1.0, th.border_default)
+                    .child(ui.div().px_py(4.0, 1.0).rounded(4.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_PTS_DEC)
+                        .child(ui.text("-").font_size(11.0).mono().text_color(th.text_secondary).no_wrap()))
+                    .child(ui.text(f"{iss.points} pts").font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.div().px_py(4.0, 1.0).rounded(4.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_PTS_INC)
+                        .child(ui.text("+").font_size(11.0).mono().text_color(th.text_secondary).no_wrap()))
+            )
+    )
+
+    // Schedule (Start Day & Duration synced live with Gantt bar!)
+    body.push_child(ui.text("GANTT SCHEDULE").font_size(9.5).bold().mono().text_color(th.text_muted).no_wrap())
+    body.push_child(
+        ui.row().w_pct(100.0).gap(6.0)
+            .child(
+                ui.row().flex_1().h(26.0).px_py(6.0, 2.0).gap(4.0).items(.Center).rounded(6.0).bg(th.bg_base).border(1.0, th.border_default)
+                    .child(ui.text(f"D{i32(iss.start_day.round()) + 1}").font_size(10.5).mono().bold().text_color(th.text_primary).no_wrap().flex_1())
+                    .child(ui.div().px_py(3.0, 1.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_START_DEC)
+                        .child(ui.text("-").font_size(10.5).mono().text_color(th.text_muted).no_wrap()))
+                    .child(ui.div().px_py(3.0, 1.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_START_INC)
+                        .child(ui.text("+").font_size(10.5).mono().text_color(th.text_muted).no_wrap()))
+            )
+            .child(
+                ui.row().flex_1().h(26.0).px_py(6.0, 2.0).gap(4.0).items(.Center).rounded(6.0).bg(th.bg_base).border(1.0, th.border_default)
+                    .child(ui.text(f"{i32(iss.duration_days.round())}d").font_size(10.5).mono().bold().text_color(th.text_primary).no_wrap().flex_1())
+                    .child(ui.div().px_py(3.0, 1.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_DUR_DEC)
+                        .child(ui.text("-").font_size(10.5).mono().text_color(th.text_muted).no_wrap()))
+                    .child(ui.div().px_py(3.0, 1.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_DUR_INC)
+                        .child(ui.text("+").font_size(10.5).mono().text_color(th.text_muted).no_wrap()))
+            )
+    )
+
+    // Linked Dependencies
+    if iss.blocks_id != 0 {
+        didx := app.find_index(iss.blocks_id)
+        if didx >= 0 {
+            dep := &app.issues[didx]
+            body.push_child(controls.divider_h(th))
+            body.push_child(ui.text("DEPENDENCIES").font_size(9.5).bold().mono().text_color(th.text_muted).no_wrap())
+            body.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .p(8.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .rounded(7.0)
+                    .bg(pc.with_alpha(0.08))
+                    .border(1.0, pc.with_alpha(0.35))
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_INSP_JUMP_DEP)
+                    .child(ui.text("Blocks").font_size(9.5).bold().text_color(pc).no_wrap())
+                    .child(ui.text(dep.key.clone()).font_size(10.5).mono().bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text(dep.title.clone()).font_size(10.5).text_color(th.text_secondary).ellipsis().flex_1())
+            )
+        }
+    }
+
+    ui.col()
+        .key("plan_inspector_panel")
+        .w(284.0)
+        .h_pct(100.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .with_z(20)
+        .child(
+            ui.row().w_pct(100.0).px_py(12.0, 8.0).items(.Center).border(1.0, th.border_subtle)
+                .child(ui.text("Issue Inspector").font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(
+                    ui.div().px_py(6.0, 2.0).rounded(5.0).hover_bg(th.bg_hover).cursor(.Pointer).on_click(ID_INSP_CLOSE)
+                        .child(ui.text("×").font_size(13.0).bold().text_color(th.text_muted).no_wrap())
+                )
+        )
+        .child(move body)
+}
+
+// --- Bottom Status Bar ---
+
+fn build_status_bar(app: &st_app.PlanState, th: &theme.Theme) -> ui.Node {
+    tot := app.total_points()
+    done := app.completed_points()
+    vis := app.filtered_indices().len
+    ui.row()
+        .key("plan_status_bar")
+        .w_pct(100.0)
+        .h(26.0)
+        .px_py(12.0, 2.0)
+        .gap(12.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .with_z(20)
+        .child(controls.status_item(th, f"Plan · {app.status_toast}", .Accent, u64(0)))
+        .child(ui.spacer())
+        .child(controls.status_item(th, f"Shown {vis}/{app.issues.len}", .Info, u64(0)))
+        .child(controls.status_item(th, f"Velocity {done}/{tot} pts", .Success, u64(0)))
+        .child(controls.status_item(th, f"Undo {app.undo.undo_len()}/{app.undo.redo_len()}", .Neutral, u64(0)))
+}
+
+// --- Root Studio Layout ---
+
+pub fn build_plan_root(app: &st_app.PlanState) -> ui.Node {
+    th := app.active_theme()
+
+    main_area := match app.view_mode {
+        .Overview => {
+            ui.col().key("plan_overview_area").flex_1().h_pct(100.0).p(10.0).gap(10.0)
+                // Top 56%: Multi-column Kanban Board
+                .child(
+                    ui.div().w_pct(100.0).grow(1.22).child(build_kanban_board(app, &th, true))
+                )
+                // Bottom 44%: Docked Gantt Roadmap + Sprint Analytics Strip
+                .child(
+                    ui.row().w_pct(100.0).h(314.0).gap(10.0)
+                        .child(build_gantt_card(app, &th, 1.0))
+                        .child(build_analytics_card(app, &th))
+                )
+        },
+        .Kanban => {
+            ui.col().key("plan_kanban_area").flex_1().h_pct(100.0).p(10.0)
+                .child(build_kanban_board(app, &th, false))
+        },
+        .Gantt => {
+            ui.col().key("plan_gantt_area").flex_1().h_pct(100.0).p(10.0)
+                .child(build_gantt_card(app, &th, 1.0))
+        },
+        .Table => {
+            ui.col().key("plan_table_area").flex_1().h_pct(100.0).p(10.0)
+                .child(build_issue_table(app, &th))
+        },
+    }
+
+    mut workspace := ui.row()
+        .key("plan_workspace")
+        .flex_1()
+        .w_pct(100.0)
+        .child(move main_area)
+
+    if app.inspector_open {
+        workspace.push_child(build_inspector(app, &th))
+    }
+
+    mut root := ui.col()
+        .key("plan_root")
+        .size_full()
+        .bg(th.bg_base)
+        .child(build_top_bar(app, &th))
+        .child(move workspace)
+        .child(build_status_bar(app, &th))
+
+    if app.palette.open {
+        root.push_child(
+            overlays.command_palette(
+                &th,
+                &app.palette,
+                &app.palette_items,
+                ID_PAL_INPUT,
+                ID_PAL_DISMISS,
+                ID_PAL_ITEM_BASE,
+            )
+        )
+    }
+    root
+}
+
+// --- Unified Event Dispatcher ---
+
+pub fn handle_plan_event(app: &mut st_app.PlanState, ev: &ui.UiEvent, pointer_pos: geom.Vec2, board_rect: geom.Rect) {
+    if app.palette.open {
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ID_PAL_DISMISS { app.palette.open = false; return }
+                if cid >= ID_PAL_ITEM_BASE && cid < ID_PAL_ITEM_BASE + u64(100) {
+                    app.execute_palette_command(cid - ID_PAL_ITEM_BASE)
+                    return
+                }
+            },
+            .Text(s) => {
+                next_q := app.palette.query.clone() + s.clone()
+                app.palette.set_query(next_q, &app.palette_items)
+                return
+            },
+            .Key(code, _, _) => {
+                match code {
+                    .Escape => { app.palette.open = false },
+                    .Up => app.palette.move_up(),
+                    .Down => app.palette.move_down(),
+                    .Return => {
+                        match app.palette.selected_command_id(&app.palette_items) {
+                            .Some(id) => app.execute_palette_command(id),
+                            .None => { app.palette.open = false },
+                        }
+                    },
+                    .Backspace => {
+                        if app.palette.query.len > 0 {
+                            app.palette.set_query(app.palette.query[0..app.palette.query.len - 1], &app.palette_items)
+                        }
+                    },
+                    _ => {},
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+
+    if app.search_input.handle_event(ev, ID_SEARCH_INPUT) {
+        return
+    }
+
+    match ev {
+        .Click(cid, _, _) => {
+            if cid == ID_SEARCH_CLEAR { app.search_input.clear(); return }
+            if cid == ID_VIEW_OVERVIEW { app.view_mode = .Overview; return }
+            if cid == ID_VIEW_KANBAN { app.view_mode = .Kanban; return }
+            if cid == ID_VIEW_GANTT { app.view_mode = .Gantt; return }
+            if cid == ID_VIEW_TABLE { app.view_mode = .Table; return }
+            if cid == ID_SWIMLANE_CYCLE {
+                app.swimlane = match app.swimlane {
+                    .None => .Priority,
+                    .Priority => .Assignee,
+                    .Assignee => .None,
+                }
+                return
+            }
+            if cid == ID_PRIO_ALL { app.priority_filter = -1; return }
+            if cid == ID_PRIO_URGENT { app.priority_filter = 0; return }
+            if cid == ID_PRIO_HIGH { app.priority_filter = 1; return }
+            if cid == ID_BTN_UNDO { _ := app.undo_action(); return }
+            if cid == ID_BTN_REDO { _ := app.redo_action(); return }
+            if cid == ID_BTN_INSPECTOR { app.inspector_open = !app.inspector_open; return }
+            if cid == ID_BTN_PALETTE { app.palette.toggle(&app.palette_items); return }
+            if cid == ID_BTN_THEME { app.theme_dark = !app.theme_dark; return }
+
+            if cid >= ID_INSP_STATUS_BASE && cid < ID_INSP_STATUS_BASE + u64(4) {
+                app.move_issue_status(app.active_issue_id, model.IssueStatus::from_index(i32(cid - ID_INSP_STATUS_BASE)))
+                return
+            }
+            if cid >= ID_INSP_PRIO_BASE && cid < ID_INSP_PRIO_BASE + u64(4) {
+                app.set_issue_priority(app.active_issue_id, model.Priority::from_index(i32(cid - ID_INSP_PRIO_BASE)))
+                return
+            }
+            if cid == ID_INSP_PTS_DEC { app.adjust_issue_points(app.active_issue_id, -1); return }
+            if cid == ID_INSP_PTS_INC { app.adjust_issue_points(app.active_issue_id, 1); return }
+            if cid == ID_INSP_ASSIGNEE { app.cycle_issue_assignee(app.active_issue_id); return }
+            if cid == ID_INSP_START_DEC { app.adjust_issue_schedule(app.active_issue_id, -1.0, 0.0); return }
+            if cid == ID_INSP_START_INC { app.adjust_issue_schedule(app.active_issue_id, 1.0, 0.0); return }
+            if cid == ID_INSP_DUR_DEC { app.adjust_issue_schedule(app.active_issue_id, 0.0, -1.0); return }
+            if cid == ID_INSP_DUR_INC { app.adjust_issue_schedule(app.active_issue_id, 0.0, 1.0); return }
+            if cid == ID_INSP_CLOSE { app.inspector_open = false; return }
+            if cid == ID_INSP_JUMP_DEP {
+                idx := app.find_index(app.active_issue_id)
+                if idx >= 0 && app.issues[idx].blocks_id != 0 {
+                    app.active_issue_id = app.issues[idx].blocks_id
+                }
+                return
+            }
+
+            if cid >= ID_TABLE_HDR_BASE && cid < ID_TABLE_HDR_BASE + u64(8) {
+                col := i32(cid - ID_TABLE_HDR_BASE)
+                if app.table_sort_col == col {
+                    app.table_sort_asc = !app.table_sort_asc
+                } else {
+                    app.table_sort_col = col
+                    app.table_sort_asc = true
+                }
+                return
+            }
+            if cid >= ID_TABLE_ROW_BASE && cid < ID_TABLE_ROW_BASE + u64(500) {
+                app.active_issue_id = cid - ID_TABLE_ROW_BASE
+                app.inspector_open = true
+                return
+            }
+            if cid >= ID_CARD_CLICK_BASE && cid < ID_CARD_CLICK_BASE + u64(5000) {
+                app.active_issue_id = cid - ID_CARD_CLICK_BASE
+                app.inspector_open = true
+                return
+            }
+            if cid == ID_GANTT_CLICK {
+                app.gantt_pointer_down(pointer_pos)
+                app.gantt_pointer_up()
+                return
+            }
+        },
+        .DragStart(did, pos) => {
+            if did == ID_GANTT_DRAG {
+                app.gantt_pointer_down(pos)
+            } else if did >= ID_CARD_DRAG_BASE && did < ID_CARD_DRAG_BASE + u64(5000) {
+                app.begin_kanban_drag(did - ID_CARD_DRAG_BASE)
+            }
+        },
+        .DragMove(did, pos, _) => {
+            if did == ID_GANTT_DRAG {
+                app.gantt_pointer_move(pos)
+            } else if did >= ID_CARD_DRAG_BASE && did < ID_CARD_DRAG_BASE + u64(5000) {
+                app.update_kanban_drag(pos.x, board_rect.x, board_rect.w)
+            }
+        },
+        .DragEnd(did, _) => {
+            if did == ID_GANTT_DRAG {
+                app.gantt_pointer_up()
+            } else if did >= ID_CARD_DRAG_BASE && did < ID_CARD_DRAG_BASE + u64(5000) {
+                app.end_kanban_drag()
+            }
+        },
+        .Key(code, raw_vk, mods) => {
+            app.handle_key(code, raw_vk, mods)
+        },
+        .Action(act) => {
+            if act == "undo" { _ := app.undo_action() }
+            else if act == "redo" { _ := app.redo_action() }
+        },
+        _ => {},
+    }
+}

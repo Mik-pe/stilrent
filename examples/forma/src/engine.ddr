@@ -1,0 +1,1180 @@
+// Forma Interactive Canvas Engine:
+// WorldCanvas camera (10%-1600% cursor-anchored zoom, pan, fit), SpatialIndex O(1) picking,
+// Marquee multi-select, 8-handle TransformGizmo, snap_span smart guides + distance pills,
+// Bezier anchor/tangent editing, Pen creation, Align/Distribute, Z-Order, and UndoStack.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.undo as undo
+import stilrent.kit.inputs as kit_inputs
+import stilrent.pro.world_canvas as wcanvas
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .model as model
+
+pub struct DistancePill {
+    pos_world: geom.Vec2,
+    p0_world: geom.Vec2,
+    p1_world: geom.Vec2,
+    label: string,
+}
+
+@derive(Eq, Hash, Display)
+pub enum DragMode {
+    None,
+    Pan,
+    Gizmo,
+    Marquee,
+    CreateShape,
+    BezierAnchor,
+    BezierInHandle,
+    BezierOutHandle,
+}
+
+pub struct FormaEngine {
+    doc: model.FormaDoc,
+    undo: undo.UndoStack<model.DocumentSnapshot>,
+    camera: wcanvas.WorldCanvas,
+    spatial: wcanvas.SpatialIndex,
+    marquee: wcanvas.MarqueeState,
+    gizmo: wcanvas.TransformGizmo,
+
+    // Active smart snap guides & spacing distance pills
+    active_guides: []wcanvas.SnapGuide,
+    distance_pills: []DistancePill,
+
+    // Tool & interaction state
+    tool: model.ToolKind,
+    space_held: bool,
+    show_grid: bool,
+    snap_enabled: bool,
+    show_proto_links: bool,
+    show_bezier_handles: bool,
+    theme_dark: bool,
+
+    // Drag tracking
+    drag_mode: DragMode,
+    drag_start_world: geom.Vec2,
+    drag_last_world: geom.Vec2,
+    drag_node_id: u64,
+    drag_bezier_idx: i32,
+    drag_initial_bounds: []geom.Rect,
+    drag_initial_ids: []u64,
+    drag_initial_union: geom.Rect,
+    drag_undo_pushed: bool,
+
+    // Pen tool active path being constructed
+    pen_active_id: u64,
+
+    // UI state (Layers search, Color picker, Status banner)
+    search_input: kit_inputs.TextInputState,
+    color_picker: kit_inputs.ColorPickerState,
+    editing_stroke_color: bool,
+    cursor_world: geom.Vec2,
+    last_canvas_scroll: geom.Vec2,
+    status_toast: string,
+    export_svg_requested: bool,
+    export_png_requested: bool,
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+impl FormaEngine {
+    pub fn new_showcase(canvas_viewport: geom.Rect) -> Self {
+        doc := model.FormaDoc::create_showcase()
+        mut cam := wcanvas.WorldCanvas::new(canvas_viewport)
+        cam.set_zoom_limits(0.10, 16.0) // 10% - 1600%
+
+        mut cp := kit_inputs.ColorPickerState::new(216.0, 0.72, 0.94, 0.85)
+        if doc.selected_ids.len > 0 {
+            idx := doc.find_index(doc.selected_ids[0])
+            if idx >= 0 {
+                cp = kit_inputs.ColorPickerState::from_color(doc.nodes[idx].fill_color)
+            }
+        }
+
+        mut eng := Self {
+            doc: move doc,
+            undo: undo.UndoStack<model.DocumentSnapshot>::new(200),
+            camera: move cam,
+            spatial: wcanvas.SpatialIndex::new(96.0),
+            marquee: wcanvas.MarqueeState::idle(),
+            gizmo: wcanvas.TransformGizmo::idle(),
+            active_guides: [],
+            distance_pills: [],
+            tool: .Select,
+            space_held: false,
+            show_grid: true,
+            snap_enabled: true,
+            show_proto_links: true,
+            show_bezier_handles: true,
+            theme_dark: false,
+            drag_mode: .None,
+            drag_start_world: geom.Vec2::zero(),
+            drag_last_world: geom.Vec2::zero(),
+            drag_node_id: 0,
+            drag_bezier_idx: -1,
+            drag_initial_bounds: [],
+            drag_initial_ids: [],
+            drag_initial_union: geom.Rect::zero(),
+            drag_undo_pushed: false,
+            pen_active_id: 0,
+            search_input: kit_inputs.TextInputState::new("", "Filter layers..."),
+            color_picker: cp,
+            editing_stroke_color: false,
+            cursor_world: geom.Vec2::new(240.0, 245.0),
+            last_canvas_scroll: geom.Vec2::zero(),
+            status_toast: "Ready · 2 Artboards · Liquid Glass & Bezier Engine",
+            export_svg_requested: false,
+            export_png_requested: false,
+        }
+        eng.rebuild_spatial_index()
+        eng.zoom_to_fit()
+        eng.compute_showcase_alignment_guides()
+        eng
+    }
+
+    pub fn active_theme(&self) -> theme.Theme {
+        if self.theme_dark {
+            return theme.Theme::dark()
+        }
+        // Light Architectural Studio theme aligned to docs/concept-art/forma.jpg
+        mut th := theme.Theme::light()
+        th.bg_base = color.Color::hex(0xeceef2)
+        th.bg_surface = color.Color::hex(0xffffff)
+        th.bg_elevated = color.Color::hex(0xf4f5f8)
+        th.bg_overlay = color.Color::hexa(0xfffffff2)
+        th.bg_hover = color.Color::hex(0xedf0f5)
+        th.bg_active = color.Color::hex(0xe2e8f0)
+        th.bg_selected = color.Color::hexa(0x0d99ff22)
+        th.border_subtle = color.Color::hexa(0x0f172a14)
+        th.border_default = color.Color::hexa(0x0f172a1f)
+        th.border_strong = color.Color::hexa(0x0f172a36)
+        th.border_focus = color.Color::hex(0x0d99ff)
+        th.text_primary = color.Color::hex(0x111827)
+        th.text_secondary = color.Color::hex(0x374151)
+        th.text_muted = color.Color::hex(0x6b7280)
+        th.text_disabled = color.Color::hex(0x9ca3af)
+        th.accent = color.Color::hex(0x0d99ff)
+        th.accent_hover = color.Color::hex(0x0284c7)
+        th.accent_muted = color.Color::hexa(0x0d99ff1c)
+        th.shadow_color = color.Color::rgba(0.06, 0.09, 0.16, 0.12)
+        th
+    }
+
+    pub fn set_viewport(&mut self, vp: geom.Rect) {
+        if vp.w > 20.0 && vp.h > 20.0 {
+            self.camera.set_viewport(vp)
+        }
+    }
+
+    pub fn rebuild_spatial_index(&mut self) {
+        self.spatial.clear()
+        self.spatial.reserve(self.doc.nodes.len)
+        for i in 0..self.doc.nodes.len {
+            if !self.doc.is_effectively_visible(i) { continue }
+            n := &self.doc.nodes[i]
+            // Give Frames slightly lower pick priority than their interior children via z_order
+            z := if n.kind == .Frame { n.z_order - 10000 } else { n.z_order }
+            self.spatial.insert(n.id, n.bounds, z)
+        }
+    }
+
+    pub fn sync_color_picker_from_selection(&mut self) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        c := if self.editing_stroke_color {
+            self.doc.nodes[idx].stroke_color
+        } else {
+            self.doc.nodes[idx].fill_color
+        }
+        self.color_picker = kit_inputs.ColorPickerState::from_color(c)
+    }
+
+    // --- Undo / Redo ---
+
+    pub fn push_undo(&mut self) {
+        snap := self.doc.snapshot()
+        self.undo.push(move snap)
+    }
+
+    pub fn undo_action(&mut self) -> bool {
+        cur := self.doc.snapshot()
+        match self.undo.undo(move cur) {
+            .Some(prev) => {
+                self.doc.restore(move prev)
+                self.rebuild_spatial_index()
+                self.sync_color_picker_from_selection()
+                self.active_guides.clear()
+                self.distance_pills.clear()
+                self.status_toast = "Undo"
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn redo_action(&mut self) -> bool {
+        cur := self.doc.snapshot()
+        match self.undo.redo(move cur) {
+            .Some(next) => {
+                self.doc.restore(move next)
+                self.rebuild_spatial_index()
+                self.sync_color_picker_from_selection()
+                self.active_guides.clear()
+                self.distance_pills.clear()
+                self.status_toast = "Redo"
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // --- Camera controls ---
+
+    pub fn zoom_percent(&self) -> i32 {
+        i32((self.camera.zoom * 100.0).round())
+    }
+
+    pub fn zoom_in(&mut self) {
+        c := self.camera.viewport.center()
+        self.camera.zoom_by(c, 1.25)
+    }
+
+    pub fn zoom_out(&mut self) {
+        c := self.camera.viewport.center()
+        self.camera.zoom_by(c, 0.8)
+    }
+
+    pub fn zoom_reset(&mut self) {
+        c := self.camera.viewport.center()
+        self.camera.set_zoom_at(c, 1.0)
+    }
+
+    pub fn zoom_to_fit(&mut self) {
+        match self.doc.content_bounds() {
+            .Some(b) => self.camera.zoom_to_fit(b, 42.0),
+            .None => self.camera.reset(),
+        }
+    }
+
+    pub fn zoom_to_selection(&mut self) {
+        match self.doc.selection_bounds() {
+            .Some(b) => self.camera.zoom_to_fit(b.expand(24.0), 64.0),
+            .None => self.zoom_to_fit(),
+        }
+    }
+
+    pub fn wheel_zoom_at(&mut self, screen_pt: geom.Vec2, wheel_dy: f32) {
+        self.camera.zoom_wheel(screen_pt, wheel_dy)
+    }
+
+    // --- Selection helpers ---
+
+    pub fn clear_selection(&mut self) {
+        self.doc.selected_ids.clear()
+        self.active_guides.clear()
+        self.distance_pills.clear()
+    }
+
+    pub fn select_only(&mut self, id: u64) {
+        self.doc.selected_ids.clear()
+        idx := self.doc.find_index(id)
+        if idx >= 0 {
+            self.doc.selected_ids.push(id)
+            self.sync_color_picker_from_selection()
+        }
+    }
+
+    pub fn toggle_select(&mut self, id: u64) {
+        for i in 0..self.doc.selected_ids.len {
+            if self.doc.selected_ids[i] == id {
+                _ := self.doc.selected_ids.remove(i)
+                self.sync_color_picker_from_selection()
+                return
+            }
+        }
+        if self.doc.find_index(id) >= 0 {
+            self.doc.selected_ids.push(id)
+            self.sync_color_picker_from_selection()
+        }
+    }
+
+    pub fn select_in_world_rect(&mut self, rect: geom.Rect, additive: bool) {
+        if !additive { self.doc.selected_ids.clear() }
+        mut hits: []u64 = []
+        self.spatial.query_rect(rect, &mut hits)
+        for i in 0..hits.len {
+            id := hits[i]
+            idx := self.doc.find_index(id)
+            if idx < 0 { continue }
+            if self.doc.is_effectively_locked(idx) { continue }
+            // Skip whole Artboard Frames if marquee started inside them and is smaller than the frame
+            if self.doc.nodes[idx].kind == .Frame &&
+                rect.w < self.doc.nodes[idx].bounds.w * 0.9 &&
+                rect.h < self.doc.nodes[idx].bounds.h * 0.9 {
+                continue
+            }
+            if !self.doc.is_selected(id) {
+                self.doc.selected_ids.push(id)
+            }
+        }
+        self.sync_color_picker_from_selection()
+    }
+
+    // --- Showcase alignment distance guide ---
+
+    pub fn compute_showcase_alignment_guides(&mut self) {
+        self.active_guides.clear()
+        self.distance_pills.clear()
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        n := &self.doc.nodes[idx]
+        if n.parent_id == 0 { return }
+        pidx := self.doc.find_index(n.parent_id)
+        if pidx < 0 { return }
+        pb := self.doc.nodes[pidx].bounds
+
+        // Left margin distance pill between selected card and its Artboard left edge
+        left_gap := n.bounds.x - pb.x
+        if left_gap > 2.0 && left_gap < 120.0 {
+            mid_y := n.bounds.y + n.bounds.h * 0.5
+            self.distance_pills.push(DistancePill {
+                pos_world: geom.Vec2::new(pb.x + left_gap * 0.5, mid_y),
+                p0_world: geom.Vec2::new(pb.x, mid_y),
+                p1_world: geom.Vec2::new(n.bounds.x, mid_y),
+                label: f"{i32(left_gap.round())}",
+            })
+        }
+        // Right margin distance pill
+        right_gap := pb.right() - n.bounds.right()
+        if right_gap > 2.0 && right_gap < 120.0 {
+            mid_y := n.bounds.y + n.bounds.h * 0.5
+            self.distance_pills.push(DistancePill {
+                pos_world: geom.Vec2::new(n.bounds.right() + right_gap * 0.5, mid_y),
+                p0_world: geom.Vec2::new(n.bounds.right(), mid_y),
+                p1_world: geom.Vec2::new(pb.right(), mid_y),
+                label: f"{i32(right_gap.round())}",
+            })
+        }
+        // Center alignment guide line along the Artboard center X
+        ab_cx := pb.x + pb.w * 0.5
+        n_cx := n.bounds.x + n.bounds.w * 0.5
+        if (ab_cx - n_cx).abs() < 2.0 {
+            self.active_guides.push(wcanvas.SnapGuide {
+                axis: .Vertical,
+                coord: ab_cx,
+                span_min: pb.y + 18.0,
+                span_max: n.bounds.bottom() + 24.0,
+                kind: .Center,
+            })
+        }
+    }
+
+    // --- Smart Snap Guide Computation using pro.world_canvas.snap_rect ---
+
+    fn gather_snap_targets(&self) -> []geom.Rect {
+        mut targets: []geom.Rect = []
+        for i in 0..self.doc.nodes.len {
+            if !self.doc.is_effectively_visible(i) { continue }
+            if self.doc.is_selected(self.doc.nodes[i].id) { continue }
+            targets.push(self.doc.nodes[i].bounds)
+        }
+        targets
+    }
+
+    pub fn compute_smart_snap(&mut self, moving_rect: geom.Rect) -> wcanvas.RectSnapResult {
+        targets := self.gather_snap_targets()
+        // Threshold in world space (~6px on screen)
+        thresh := clamp_f32(6.0 / f32(self.camera.zoom), 1.5, 16.0)
+        grid_step: f32 = if self.show_grid { 8.0 } else { 0.0 }
+        res := wcanvas.snap_rect(moving_rect, &targets, grid_step, thresh)
+
+        self.active_guides.clear()
+        for i in 0..res.guides.len {
+            self.active_guides.push(res.guides[i])
+        }
+        self.distance_pills.clear()
+
+        // Find nearest horizontal/vertical spacing pill to a neighboring shape
+        snapped := res.snapped_rect
+        mut best_h_gap: f32 = 160.0
+        mut best_h_p0 := geom.Vec2::zero()
+        mut best_h_p1 := geom.Vec2::zero()
+        mut has_h := false
+        for i in 0..targets.len {
+            tr := targets[i]
+            // Must overlap vertically to measure horizontal gap
+            ov_min := if snapped.y > tr.y { snapped.y } else { tr.y }
+            ov_max := if snapped.bottom() < tr.bottom() { snapped.bottom() } else { tr.bottom() }
+            if ov_max > ov_min {
+                mid_y := (ov_min + ov_max) * 0.5
+                if snapped.x >= tr.right() {
+                    g := snapped.x - tr.right()
+                    if g > 1.0 && g < best_h_gap {
+                        best_h_gap = g
+                        best_h_p0 = geom.Vec2::new(tr.right(), mid_y)
+                        best_h_p1 = geom.Vec2::new(snapped.x, mid_y)
+                        has_h = true
+                    }
+                } else if tr.x >= snapped.right() {
+                    g := tr.x - snapped.right()
+                    if g > 1.0 && g < best_h_gap {
+                        best_h_gap = g
+                        best_h_p0 = geom.Vec2::new(snapped.right(), mid_y)
+                        best_h_p1 = geom.Vec2::new(tr.x, mid_y)
+                        has_h = true
+                    }
+                }
+            }
+        }
+        if has_h {
+            self.distance_pills.push(DistancePill {
+                pos_world: best_h_p0.lerp(best_h_p1, 0.5),
+                p0_world: best_h_p0,
+                p1_world: best_h_p1,
+                label: f"{i32(best_h_gap.round())}",
+            })
+        }
+        res
+    }
+
+    // --- Bezier Hit Testing ---
+
+    fn hit_test_bezier_handles(&self, screen_pt: geom.Vec2) -> (DragMode, u64, i32) {
+        rad: f32 = 9.0
+        // Check selected Bezier nodes first, or all visible Bezier nodes when Pen tool is active
+        for i in 0..self.doc.nodes.len {
+            n := &self.doc.nodes[i]
+            if n.kind != .Bezier || !self.doc.is_effectively_visible(i) || self.doc.is_effectively_locked(i) {
+                continue
+            }
+            if self.tool != .Pen && !self.doc.is_selected(n.id) && !self.show_bezier_handles {
+                continue
+            }
+            for bi in 0..n.bezier_nodes.len {
+                bn := &n.bezier_nodes[bi]
+                s_out := self.camera.world_to_screen(bn.out_handle)
+                if screen_pt.dist(s_out) <= rad {
+                    return (.BezierOutHandle, n.id, bi)
+                }
+                s_in := self.camera.world_to_screen(bn.in_handle)
+                if screen_pt.dist(s_in) <= rad {
+                    return (.BezierInHandle, n.id, bi)
+                }
+                s_anc := self.camera.world_to_screen(bn.anchor)
+                if screen_pt.dist(s_anc) <= rad {
+                    return (.BezierAnchor, n.id, bi)
+                }
+            }
+        }
+        (.None, u64(0), -1)
+    }
+
+    // --- Shape Creation ---
+
+    pub fn create_shape_at(&mut self, kind: model.ShapeKind, bounds: geom.Rect) -> u64 {
+        self.push_undo()
+        id := self.doc.alloc_id()
+        z := self.doc.alloc_z()
+        // Auto-parent inside an Artboard Frame if center lies inside one (and new shape isn't a Frame)
+        mut parent_id: u64 = 0
+        if kind != .Frame {
+            c := bounds.center()
+            for i in 0..self.doc.nodes.len {
+                if self.doc.nodes[i].kind == .Frame && self.doc.nodes[i].bounds.contains(c) {
+                    parent_id = self.doc.nodes[i].id
+                    break
+                }
+            }
+        }
+        nm := match kind {
+            .Frame => f"Artboard {id}",
+            .Rect => f"Squircle {id}",
+            .Ellipse => f"Ellipse {id}",
+            .Line => f"Line {id}",
+            .Arrow => f"Flow {id}",
+            .Bezier => f"Vector Path {id}",
+            .Text => f"Text {id}",
+            .Group => f"Group {id}",
+        }
+        mut n := model.DesignNode::base(id, parent_id, nm, kind, bounds, z)
+        if kind == .Frame {
+            n.corner_radius = 20.0
+            n.fill_color = color.Color::hex(0x161c2c)
+            n.stroke_enabled = true
+            n.stroke_width = 1.5
+            n.stroke_color = color.Color::rgba(1.0, 1.0, 1.0, 0.16)
+        } else if kind == .Text {
+            n.text = "New Heading"
+            n.font_size = 18.0
+            n.font_bold = true
+            n.fill_color = color.Color::hex(0xf8fafc)
+        } else if kind == .Rect {
+            n.corner_radius = 16.0
+            n.squircle_exp = 4.2
+            n.fill_mode = .LinearGradient
+            n.fill_color = color.Color::hex(0x3b82f6)
+            n.fill_grad_end = color.Color::hex(0x8b5cf6)
+        } else if kind == .Ellipse {
+            n.fill_color = color.Color::hex(0x06b6d4)
+        }
+        _ := self.doc.add_node(move n)
+        self.select_only(id)
+        self.rebuild_spatial_index()
+        self.status_toast = f"Created {kind}"
+        id
+    }
+
+    // --- Direct Pointer Interaction on Infinite Canvas ---
+
+    pub fn pointer_down(&mut self, screen_pt: geom.Vec2, shift: bool, middle_btn: bool) {
+        world_pt := self.camera.screen_to_world(screen_pt)
+        self.cursor_world = world_pt
+        self.drag_start_world = world_pt
+        self.drag_last_world = world_pt
+        self.drag_undo_pushed = false
+
+        // 1. Hand tool, Space-pan, or Middle mouse button -> Pan
+        if self.tool == .Hand || self.space_held || middle_btn {
+            self.drag_mode = .Pan
+            self.camera.begin_pan(screen_pt)
+            return
+        }
+
+        // 2. Check Bezier anchor / tangent handle hit first
+        (bmode, bnode_id, bidx) := self.hit_test_bezier_handles(screen_pt)
+        if bmode != .None {
+            self.push_undo()
+            self.drag_undo_pushed = true
+            self.select_only(bnode_id)
+            self.drag_mode = bmode
+            self.drag_node_id = bnode_id
+            self.drag_bezier_idx = bidx
+            return
+        }
+
+        // 3. Pen Tool: add new cubic Bezier anchor (and drag out tangent handle!)
+        if self.tool == .Pen {
+            self.push_undo()
+            self.drag_undo_pushed = true
+            mut target_idx := self.doc.find_index(self.pen_active_id)
+            if target_idx < 0 || self.doc.nodes[target_idx].kind != .Bezier {
+                pid := self.doc.alloc_id()
+                mut bn := model.DesignNode::base(pid, 0, f"Bezier Path {pid}", .Bezier, geom.Rect::new(world_pt.x, world_pt.y, 12.0, 12.0), self.doc.alloc_z())
+                bn.stroke_enabled = true
+                bn.stroke_width = 3.0
+                bn.stroke_color = color.Color::hex(0x38bdf8)
+                bn.bezier_nodes.push(model.BezierNode::corner(world_pt))
+                bn.recompute_bezier_bounds()
+                _ := self.doc.add_node(move bn)
+                self.pen_active_id = pid
+                target_idx = self.doc.find_index(pid)
+            } else {
+                self.doc.nodes[target_idx].bezier_nodes.push(model.BezierNode::corner(world_pt))
+                self.doc.nodes[target_idx].recompute_bezier_bounds()
+            }
+            pt_idx := self.doc.nodes[target_idx].bezier_nodes.len - 1
+            self.select_only(self.pen_active_id)
+            self.drag_mode = .BezierOutHandle
+            self.drag_node_id = self.pen_active_id
+            self.drag_bezier_idx = pt_idx
+            self.rebuild_spatial_index()
+            self.status_toast = f"Pen anchor #{pt_idx + 1} placed"
+            return
+        }
+
+        // 4. Shape creation tools (Frame / Rect / Ellipse / Line / Text)
+        if self.tool != .Select {
+            sk := match self.tool {
+                .Frame => model.ShapeKind.Frame,
+                .Rect => model.ShapeKind.Rect,
+                .Ellipse => model.ShapeKind.Ellipse,
+                .Line => model.ShapeKind.Arrow,
+                .Text => model.ShapeKind.Text,
+                _ => model.ShapeKind.Rect,
+            }
+            init_w: f32 = if sk == .Text { 150.0 } else { 16.0 }
+            init_h: f32 = if sk == .Text { 28.0 } else { 16.0 }
+            nid := self.create_shape_at(sk, geom.Rect::new(world_pt.x, world_pt.y, init_w, init_h))
+            if sk == .Text {
+                self.tool = .Select
+                self.drag_mode = .None
+            } else {
+                self.drag_mode = .CreateShape
+                self.drag_node_id = nid
+                self.drag_undo_pushed = true
+            }
+            return
+        }
+
+        // 5. Select Tool: First check 8-handle TransformGizmo on current selection
+        match self.doc.selection_bounds() {
+            .Some(sb) => {
+                h := wcanvas.TransformGizmo::hit_test(&self.camera, sb, screen_pt, 8.0)
+                if h != .None && h != .Move {
+                    self.begin_gizmo_drag(h, world_pt, sb)
+                    return
+                }
+            },
+            .None => {},
+        }
+
+        // 6. SpatialIndex O(1) topmost hit picking
+        match self.spatial.pick_topmost(world_pt) {
+            .Some(hit_id) => {
+                idx := self.doc.find_index(hit_id)
+                if idx >= 0 && !self.doc.is_effectively_locked(idx) {
+                    if shift {
+                        self.toggle_select(hit_id)
+                    } else if !self.doc.is_selected(hit_id) {
+                        self.select_only(hit_id)
+                    }
+                    match self.doc.selection_bounds() {
+                        .Some(sb) => self.begin_gizmo_drag(.Move, world_pt, sb),
+                        .None => {},
+                    }
+                    return
+                }
+            },
+            .None => {},
+        }
+
+        // 7. Empty canvas click -> Begin Marquee box selection
+        if !shift {
+            self.clear_selection()
+        }
+        self.marquee.begin(world_pt)
+        self.drag_mode = .Marquee
+    }
+
+    fn begin_gizmo_drag(&mut self, handle: wcanvas.TransformHandle, start_world: geom.Vec2, union_bounds: geom.Rect) {
+        self.gizmo.begin_drag(handle, start_world, union_bounds)
+        self.drag_mode = .Gizmo
+        self.drag_initial_union = union_bounds
+        self.drag_initial_ids = self.doc.selected_ids.clone()
+        self.drag_initial_bounds.clear()
+        for i in 0..self.drag_initial_ids.len {
+            idx := self.doc.find_index(self.drag_initial_ids[i])
+            if idx >= 0 {
+                self.drag_initial_bounds.push(self.doc.nodes[idx].bounds)
+            } else {
+                self.drag_initial_bounds.push(geom.Rect::zero())
+            }
+        }
+    }
+
+    pub fn pointer_move(&mut self, screen_pt: geom.Vec2, shift: bool, alt: bool) {
+        world_pt := self.camera.screen_to_world(screen_pt)
+        self.cursor_world = world_pt
+
+        match self.drag_mode {
+            .None => {},
+            .Pan => {
+                self.camera.update_pan(screen_pt)
+            },
+            .Marquee => {
+                self.marquee.update(world_pt)
+                self.select_in_world_rect(self.marquee.world_rect(), shift)
+            },
+            .CreateShape => {
+                idx := self.doc.find_index(self.drag_node_id)
+                if idx >= 0 {
+                    min_p := self.drag_start_world.min(world_pt)
+                    max_p := self.drag_start_world.max(world_pt)
+                    mut w := max_p.x - min_p.x
+                    mut h := max_p.y - min_p.y
+                    if shift {
+                        side := if w > h { w } else { h }
+                        w = side
+                        h = side
+                    }
+                    if w < 6.0 { w = 6.0 }
+                    if h < 6.0 { h = 6.0 }
+                    if self.doc.nodes[idx].kind == .Line || self.doc.nodes[idx].kind == .Arrow {
+                        self.doc.nodes[idx].line_start = self.drag_start_world
+                        self.doc.nodes[idx].line_end = world_pt
+                        self.doc.nodes[idx].recompute_line_bounds()
+                    } else {
+                        self.doc.nodes[idx].bounds = geom.Rect::new(min_p.x, min_p.y, w, h)
+                    }
+                    self.spatial.update(self.drag_node_id, self.doc.nodes[idx].bounds, self.doc.nodes[idx].z_order)
+                }
+            },
+            .BezierAnchor => {
+                idx := self.doc.find_index(self.drag_node_id)
+                if idx >= 0 && self.drag_bezier_idx >= 0 && self.drag_bezier_idx < self.doc.nodes[idx].bezier_nodes.len {
+                    dx := world_pt.x - self.drag_last_world.x
+                    dy := world_pt.y - self.drag_last_world.y
+                    self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].translate(dx, dy)
+                    self.doc.nodes[idx].recompute_bezier_bounds()
+                    self.spatial.update(self.drag_node_id, self.doc.nodes[idx].bounds, self.doc.nodes[idx].z_order)
+                }
+            },
+            .BezierInHandle => {
+                idx := self.doc.find_index(self.drag_node_id)
+                if idx >= 0 && self.drag_bezier_idx >= 0 && self.drag_bezier_idx < self.doc.nodes[idx].bezier_nodes.len {
+                    anc := self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].anchor
+                    self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].in_handle = world_pt
+                    if !alt {
+                        // Symmetric mirrored out handle unless Alt breaks tangent
+                        self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].out_handle = anc.add(anc.sub(world_pt))
+                    }
+                    self.doc.nodes[idx].recompute_bezier_bounds()
+                    self.spatial.update(self.drag_node_id, self.doc.nodes[idx].bounds, self.doc.nodes[idx].z_order)
+                }
+            },
+            .BezierOutHandle => {
+                idx := self.doc.find_index(self.drag_node_id)
+                if idx >= 0 && self.drag_bezier_idx >= 0 && self.drag_bezier_idx < self.doc.nodes[idx].bezier_nodes.len {
+                    anc := self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].anchor
+                    self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].out_handle = world_pt
+                    if !alt {
+                        self.doc.nodes[idx].bezier_nodes[self.drag_bezier_idx].in_handle = anc.add(anc.sub(world_pt))
+                    }
+                    self.doc.nodes[idx].recompute_bezier_bounds()
+                    self.spatial.update(self.drag_node_id, self.doc.nodes[idx].bounds, self.doc.nodes[idx].z_order)
+                }
+            },
+            .Gizmo => {
+                if !self.drag_undo_pushed {
+                    self.push_undo()
+                    self.drag_undo_pushed = true
+                }
+                mut new_union := self.gizmo.update_drag(world_pt, shift, alt)
+                if self.gizmo.handle == .Move && self.snap_enabled {
+                    snap_res := self.compute_smart_snap(new_union)
+                    new_union = snap_res.snapped_rect
+                } else {
+                    self.active_guides.clear()
+                    self.distance_pills.clear()
+                }
+                self.apply_union_transform(new_union)
+            },
+        }
+        self.drag_last_world = world_pt
+    }
+
+    fn apply_union_transform(&mut self, new_union: geom.Rect) {
+        old_u := self.drag_initial_union
+        sx := if old_u.w > 1e-3 { new_union.w / old_u.w } else { 1.0 }
+        sy := if old_u.h > 1e-3 { new_union.h / old_u.h } else { 1.0 }
+        dx := new_union.x - old_u.x
+        dy := new_union.y - old_u.y
+
+        for i in 0..self.drag_initial_ids.len {
+            id := self.drag_initial_ids[i]
+            idx := self.doc.find_index(id)
+            if idx < 0 { continue }
+            ib := self.drag_initial_bounds[i]
+            if self.gizmo.handle == .Move {
+                cur_b := self.doc.nodes[idx].bounds
+                target_b := ib.translate(dx, dy)
+                step_x := target_b.x - cur_b.x
+                step_y := target_b.y - cur_b.y
+                self.doc.nodes[idx].translate_by(step_x, step_y)
+                // If moving a Frame, translate all its children too!
+                if self.doc.nodes[idx].kind == .Frame || self.doc.nodes[idx].kind == .Group {
+                    for ci in 0..self.doc.nodes.len {
+                        if self.doc.nodes[ci].parent_id == id && !self.doc.is_selected(self.doc.nodes[ci].id) {
+                            self.doc.nodes[ci].translate_by(step_x, step_y)
+                            self.spatial.update(self.doc.nodes[ci].id, self.doc.nodes[ci].bounds, self.doc.nodes[ci].z_order)
+                        }
+                    }
+                }
+            } else {
+                nb := geom.Rect::new(
+                    new_union.x + (ib.x - old_u.x) * sx,
+                    new_union.y + (ib.y - old_u.y) * sy,
+                    if ib.w * sx < 4.0 { 4.0 } else { ib.w * sx },
+                    if ib.h * sy < 4.0 { 4.0 } else { ib.h * sy },
+                )
+                cur_b := self.doc.nodes[idx].bounds
+                self.doc.nodes[idx].scale_into_bounds(cur_b, nb)
+            }
+            self.spatial.update(id, self.doc.nodes[idx].bounds, self.doc.nodes[idx].z_order)
+        }
+    }
+
+    pub fn pointer_up(&mut self, screen_pt: geom.Vec2) {
+        self.cursor_world = self.camera.screen_to_world(screen_pt)
+        match self.drag_mode {
+            .Pan => self.camera.end_pan(),
+            .Marquee => { _ := self.marquee.end() },
+            .Gizmo => { _ := self.gizmo.end_drag() },
+            .CreateShape => {
+                // Switch back to Select after drawing a shape (Figma UX!)
+                self.tool = .Select
+            },
+            _ => {},
+        }
+        self.drag_mode = .None
+        self.rebuild_spatial_index()
+    }
+
+    // --- Layer Operations: Delete, Duplicate, Group, Lock, Visibility, Z-Order ---
+
+    pub fn delete_selected(&mut self) {
+        if self.doc.selected_ids.len == 0 { return }
+        self.push_undo()
+        mut kept: []model.DesignNode = []
+        for i in 0..self.doc.nodes.len {
+            n := &self.doc.nodes[i]
+            if !self.doc.is_selected(n.id) && !self.doc.is_selected(n.parent_id) {
+                kept.push(n.clone_deep())
+            }
+        }
+        self.doc.nodes = move kept
+        self.doc.selected_ids.clear()
+        self.active_guides.clear()
+        self.distance_pills.clear()
+        self.rebuild_spatial_index()
+        self.status_toast = "Deleted selection"
+    }
+
+    pub fn duplicate_selected(&mut self) -> []u64 {
+        mut new_ids: []u64 = []
+        if self.doc.selected_ids.len == 0 { return new_ids }
+        self.push_undo()
+        orig := self.doc.selected_ids.clone()
+        for i in 0..orig.len {
+            idx := self.doc.find_index(orig[i])
+            if idx < 0 { continue }
+            mut dup := self.doc.nodes[idx].clone_deep()
+            dup.id = self.doc.alloc_id()
+            dup.z_order = self.doc.alloc_z()
+            dup.name = dup.name + " Copy"
+            dup.translate_by(20.0, 20.0)
+            nid := self.doc.add_node(move dup)
+            new_ids.push(nid)
+        }
+        self.doc.selected_ids = new_ids.clone()
+        self.rebuild_spatial_index()
+        self.sync_color_picker_from_selection()
+        self.status_toast = f"Duplicated {new_ids.len} layer(s)"
+        new_ids
+    }
+
+    pub fn group_selected(&mut self) -> Option<u64> {
+        if self.doc.selected_ids.len < 2 { return .None }
+        bounds := match self.doc.selection_bounds() {
+            .Some(b) => b,
+            .None => return .None,
+        }
+        self.push_undo()
+        first_idx := self.doc.find_index(self.doc.selected_ids[0])
+        parent_id := if first_idx >= 0 { self.doc.nodes[first_idx].parent_id } else { u64(0) }
+        gid := self.doc.alloc_id()
+        g := model.DesignNode::base(gid, parent_id, f"Group {gid}", .Group, bounds, self.doc.alloc_z())
+        _ := self.doc.add_node(move g)
+        for i in 0..self.doc.selected_ids.len {
+            idx := self.doc.find_index(self.doc.selected_ids[i])
+            if idx >= 0 {
+                self.doc.nodes[idx].parent_id = gid
+            }
+        }
+        self.select_only(gid)
+        self.rebuild_spatial_index()
+        self.status_toast = f"Grouped into Group {gid}"
+        .Some(gid)
+    }
+
+    pub fn toggle_visibility(&mut self, id: u64) {
+        idx := self.doc.find_index(id)
+        if idx < 0 { return }
+        self.push_undo()
+        self.doc.nodes[idx].visible = !self.doc.nodes[idx].visible
+        self.rebuild_spatial_index()
+    }
+
+    pub fn toggle_lock(&mut self, id: u64) {
+        idx := self.doc.find_index(id)
+        if idx < 0 { return }
+        self.push_undo()
+        self.doc.nodes[idx].locked = !self.doc.nodes[idx].locked
+    }
+
+    pub fn toggle_expand(&mut self, id: u64) {
+        idx := self.doc.find_index(id)
+        if idx < 0 { return }
+        self.doc.nodes[idx].expanded = !self.doc.nodes[idx].expanded
+    }
+
+    pub fn bring_forward(&mut self) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        self.doc.nodes[idx].z_order += 2
+        self.rebuild_spatial_index()
+        self.status_toast = "Brought forward"
+    }
+
+    pub fn send_backward(&mut self) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        if self.doc.nodes[idx].z_order > 1 {
+            self.doc.nodes[idx].z_order -= 2
+        }
+        self.rebuild_spatial_index()
+        self.status_toast = "Sent backward"
+    }
+
+    // --- Align & Distribute (6 Align + 2 Distribute) ---
+
+    fn align_ref_bounds(&self) -> Option<geom.Rect> {
+        if self.doc.selected_ids.len >= 2 {
+            return self.doc.selection_bounds()
+        }
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return .None }
+        pid := self.doc.nodes[idx].parent_id
+        if pid != 0 {
+            pidx := self.doc.find_index(pid)
+            if pidx >= 0 { return .Some(self.doc.nodes[pidx].bounds) }
+        }
+        .None
+    }
+
+    pub fn align_selected(&mut self, mode: i32) {
+        // 0=Left, 1=CenterH, 2=Right, 3=Top, 4=CenterV, 5=Bottom
+        ref_b := match self.align_ref_bounds() {
+            .Some(b) => b,
+            .None => return,
+        }
+        self.push_undo()
+        for i in 0..self.doc.selected_ids.len {
+            idx := self.doc.find_index(self.doc.selected_ids[i])
+            if idx < 0 { continue }
+            b := self.doc.nodes[idx].bounds
+            mut dx: f32 = 0.0
+            mut dy: f32 = 0.0
+            if mode == 0 { dx = ref_b.x - b.x }
+            else if mode == 1 { dx = (ref_b.x + ref_b.w * 0.5) - (b.x + b.w * 0.5) }
+            else if mode == 2 { dx = ref_b.right() - b.right() }
+            else if mode == 3 { dy = ref_b.y - b.y }
+            else if mode == 4 { dy = (ref_b.y + ref_b.h * 0.5) - (b.y + b.h * 0.5) }
+            else if mode == 5 { dy = ref_b.bottom() - b.bottom() }
+            self.doc.nodes[idx].translate_by(dx, dy)
+        }
+        self.rebuild_spatial_index()
+        self.status_toast = "Aligned selection"
+    }
+
+    pub fn distribute_selected(&mut self, horizontal: bool) {
+        if self.doc.selected_ids.len < 3 { return }
+        self.push_undo()
+        mut indices: []i32 = []
+        for i in 0..self.doc.selected_ids.len {
+            idx := self.doc.find_index(self.doc.selected_ids[i])
+            if idx >= 0 { indices.push(idx) }
+        }
+        if indices.len < 3 { return }
+        // Insertion sort by x or y
+        for i in 1..indices.len {
+            cur := indices[i]
+            mut j := i - 1
+            while j >= 0 {
+                a := self.doc.nodes[indices[j]].bounds
+                b := self.doc.nodes[cur].bounds
+                cmp := if horizontal { a.x > b.x } else { a.y > b.y }
+                if cmp {
+                    indices[j + 1] = indices[j]
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            indices[j + 1] = cur
+        }
+        first := self.doc.nodes[indices[0]].bounds
+        last := self.doc.nodes[indices[indices.len - 1]].bounds
+        mut total_span: f32 = 0.0
+        for i in 0..indices.len {
+            b := self.doc.nodes[indices[i]].bounds
+            total_span += if horizontal { b.w } else { b.h }
+        }
+        avail := if horizontal { last.right() - first.x } else { last.bottom() - first.y }
+        gap := (avail - total_span) / f32(indices.len - 1)
+        mut cursor := if horizontal { first.x } else { first.y }
+        for i in 0..indices.len {
+            idx := indices[i]
+            b := self.doc.nodes[idx].bounds
+            if horizontal {
+                self.doc.nodes[idx].translate_by(cursor - b.x, 0.0)
+                cursor += b.w + gap
+            } else {
+                self.doc.nodes[idx].translate_by(0.0, cursor - b.y)
+                cursor += b.h + gap
+            }
+        }
+        self.rebuild_spatial_index()
+        self.status_toast = if horizontal { "Distributed horizontally" } else { "Distributed vertically" }
+    }
+
+    // --- Inspector Property Mutators ---
+
+    pub fn nudge_prop(&mut self, prop: i32, delta: f32) {
+        // 0=X, 1=Y, 2=W, 3=H, 4=CornerRadius, 5=SquircleExp, 6=StrokeW, 7=Opacity, 8=ShadowBlur, 9=GlassBlur, 10=GlassRefract
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        if prop == 0 {
+            self.doc.nodes[idx].translate_by(delta, 0.0)
+        } else if prop == 1 {
+            self.doc.nodes[idx].translate_by(0.0, delta)
+        } else if prop == 2 {
+            old_b := self.doc.nodes[idx].bounds
+            nw := clamp_f32(old_b.w + delta, 8.0, 4000.0)
+            self.doc.nodes[idx].scale_into_bounds(old_b, geom.Rect::new(old_b.x, old_b.y, nw, old_b.h))
+        } else if prop == 3 {
+            old_b := self.doc.nodes[idx].bounds
+            nh := clamp_f32(old_b.h + delta, 8.0, 4000.0)
+            self.doc.nodes[idx].scale_into_bounds(old_b, geom.Rect::new(old_b.x, old_b.y, old_b.w, nh))
+        } else if prop == 4 {
+            self.doc.nodes[idx].corner_radius = clamp_f32(self.doc.nodes[idx].corner_radius + delta, 0.0, 120.0)
+        } else if prop == 5 {
+            self.doc.nodes[idx].squircle_exp = clamp_f32(self.doc.nodes[idx].squircle_exp + delta, 2.0, 5.0)
+        } else if prop == 6 {
+            self.doc.nodes[idx].stroke_width = clamp_f32(self.doc.nodes[idx].stroke_width + delta, 0.0, 24.0)
+            self.doc.nodes[idx].stroke_enabled = self.doc.nodes[idx].stroke_width > 0.0
+        } else if prop == 7 {
+            self.doc.nodes[idx].opacity = clamp_f32(self.doc.nodes[idx].opacity + delta, 0.05, 1.0)
+        } else if prop == 8 {
+            self.doc.nodes[idx].drop_shadow.blur_radius = clamp_f32(self.doc.nodes[idx].drop_shadow.blur_radius + delta, 0.0, 64.0)
+        } else if prop == 9 {
+            self.doc.nodes[idx].glass.blur_sigma = clamp_f32(self.doc.nodes[idx].glass.blur_sigma + delta, 0.0, 32.0)
+        } else if prop == 10 {
+            self.doc.nodes[idx].glass.refraction = clamp_f32(self.doc.nodes[idx].glass.refraction + delta, 0.0, 0.40)
+        }
+        self.rebuild_spatial_index()
+    }
+
+    pub fn set_fill_mode(&mut self, mode: model.FillMode) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        self.doc.nodes[idx].fill_enabled = true
+        self.doc.nodes[idx].fill_mode = mode
+    }
+
+    pub fn apply_swatch_color(&mut self, c: color.Color) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        if self.editing_stroke_color {
+            self.doc.nodes[idx].stroke_enabled = true
+            self.doc.nodes[idx].stroke_color = c
+        } else {
+            self.doc.nodes[idx].fill_enabled = true
+            self.doc.nodes[idx].fill_color = c
+        }
+        self.color_picker = kit_inputs.ColorPickerState::from_color(c)
+    }
+
+    pub fn toggle_drop_shadow(&mut self) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        if self.doc.nodes[idx].drop_shadow.enabled {
+            self.doc.nodes[idx].drop_shadow.enabled = false
+        } else {
+            self.doc.nodes[idx].drop_shadow = st.DropShadow::new(0.0, 12.0, 24.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.45))
+        }
+    }
+
+    pub fn toggle_inner_shadow(&mut self) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        if self.doc.nodes[idx].inner_shadow.enabled {
+            self.doc.nodes[idx].inner_shadow.enabled = false
+        } else {
+            self.doc.nodes[idx].inner_shadow = st.InnerShadow::new(0.0, 1.5, 4.0, color.Color::rgba(1.0, 1.0, 1.0, 0.22))
+        }
+    }
+
+    pub fn toggle_liquid_glass(&mut self) {
+        idx := self.doc.primary_selected_index()
+        if idx < 0 { return }
+        self.push_undo()
+        if self.doc.nodes[idx].glass.enabled {
+            self.doc.nodes[idx].glass.enabled = false
+        } else {
+            self.doc.nodes[idx].glass = st.Glass::liquid(
+                14.0,
+                0.14,
+                0.05,
+                color.Color::rgba(0.14, 0.19, 0.30, 0.40),
+                color.Color::rgba(1.0, 1.0, 1.0, 0.35),
+            )
+        }
+    }
+
+    // --- Keyboard Shortcuts ---
+
+    pub fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        if self.search_input.focused { return }
+        cmd := mods.cmd()
+        shift := mods.shift()
+
+        if cmd && raw_vk == input.KEY_Z {
+            if shift { _ := self.redo_action() } else { _ := self.undo_action() }
+            return
+        }
+        if cmd && raw_vk == input.KEY_D {
+            _ := self.duplicate_selected()
+            return
+        }
+        if cmd && raw_vk == input.KEY_G {
+            _ := self.group_selected()
+            return
+        }
+        if shift && raw_vk == input.KEY_1 {
+            self.zoom_to_fit()
+            self.status_toast = "Zoom to Fit (Shift+1)"
+            return
+        }
+        if shift && raw_vk == input.KEY_2 {
+            self.zoom_to_selection()
+            self.status_toast = "Zoom to Selection (Shift+2)"
+            return
+        }
+        if cmd && raw_vk == input.KEY_EQUAL { self.zoom_in(); return }
+        if cmd && raw_vk == input.KEY_MINUS { self.zoom_out(); return }
+        if cmd && raw_vk == input.KEY_0 { self.zoom_reset(); return }
+
+        if !cmd {
+            if raw_vk == input.KEY_V { self.tool = .Select; self.pen_active_id = 0; return }
+            if raw_vk == input.KEY_F { self.tool = .Frame; return }
+            if raw_vk == input.KEY_R { self.tool = .Rect; return }
+            if raw_vk == input.KEY_O { self.tool = .Ellipse; return }
+            if raw_vk == input.KEY_L { self.tool = .Line; return }
+            if raw_vk == input.KEY_P { self.tool = .Pen; return }
+            if raw_vk == input.KEY_T { self.tool = .Text; return }
+            if raw_vk == input.KEY_H { self.tool = .Hand; return }
+        }
+
+        match code {
+            .Backspace | .Delete => self.delete_selected(),
+            .Escape => {
+                self.pen_active_id = 0
+                self.tool = .Select
+                self.active_guides.clear()
+                self.distance_pills.clear()
+            },
+            .Return => {
+                self.pen_active_id = 0
+                self.tool = .Select
+            },
+            .Left => self.nudge_prop(0, if shift { -10.0 } else { -1.0 }),
+            .Right => self.nudge_prop(0, if shift { 10.0 } else { 1.0 }),
+            .Up => self.nudge_prop(1, if shift { -10.0 } else { -1.0 }),
+            .Down => self.nudge_prop(1, if shift { 10.0 } else { 1.0 }),
+            _ => {},
+        }
+    }
+}

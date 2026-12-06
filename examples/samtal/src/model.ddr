@@ -1,0 +1,605 @@
+// Samtal Chat, Channels, Threads, Reactions & Autocomplete Engine (100% pure Dunder, zero unsafe).
+
+import stilrent.core.color as color
+import stilrent.edit.search as search
+
+@derive(Eq, Hash, Display)
+pub enum Presence {
+    Online,
+    Away,
+    Dnd,
+    Offline,
+}
+
+@derive(Eq, Hash, Display)
+pub enum ChannelKind {
+    Public,
+    Private,
+    Direct,
+}
+
+@derive(Eq, Hash, Display)
+pub enum AttachmentKind {
+    None,
+    GpuBenchmarkChart,
+    MetalGlassPreview,
+}
+
+@derive(Eq, Hash, Display)
+pub enum ReactionIcon {
+    Rocket,
+    Spark,
+    Check,
+    Bolt,
+    Heart,
+}
+
+pub struct TeamMember {
+    id: u64,
+    handle: string,
+    name: string,
+    initials: string,
+    role: string,
+    avatar_color: color.Color,
+    presence: Presence,
+}
+
+pub struct Reaction {
+    icon: ReactionIcon,
+    label: string,
+    count: i32,
+    reacted_by_me: bool,
+}
+
+pub struct ThreadReply {
+    id: u64,
+    author_id: u64,
+    timestamp: string,
+    body: string,
+}
+
+pub struct ChatMessage {
+    id: u64,
+    author_id: u64,
+    timestamp: string,
+    body: string,
+    pinned: bool,
+    attachment: AttachmentKind,
+    attachment_title: string,
+    attachment_subtitle: string,
+    reactions: []Reaction,
+    replies: []ThreadReply,
+}
+
+pub struct Channel {
+    id: u64,
+    workspace_idx: i32,
+    name: string,
+    topic: string,
+    kind: ChannelKind,
+    starred: bool,
+    unread: i32,
+    mentions: i32,
+    dm_user_id: u64, // >0 if Direct
+    messages: []ChatMessage,
+}
+
+pub struct Workspace {
+    id: u64,
+    name: string,
+    short: string,
+    accent: color.Color,
+}
+
+pub struct SlashCommand {
+    cmd: string,
+    args: string,
+    description: string,
+}
+
+pub struct SamtalStore {
+    workspaces: []Workspace,
+    members: []TeamMember,
+    channels: []Channel,
+    slash_commands: []SlashCommand,
+    active_workspace: i32,
+    active_channel_idx: i32,
+    active_thread_msg_id: u64, // 0 = thread drawer closed
+    me_id: u64,
+    next_msg_id: u64,
+}
+
+pub fn presence_color(p: Presence) -> color.Color {
+    match p {
+        .Online => color.Color::hex(0x10b981),
+        .Away => color.Color::hex(0xf59e0b),
+        .Dnd => color.Color::hex(0xf43f5e),
+        .Offline => color.Color::hex(0x94a3b8),
+    }
+}
+
+pub fn presence_label(p: Presence) -> string {
+    match p {
+        .Online => "Active",
+        .Away => "Away",
+        .Dnd => "In Focus",
+        .Offline => "Offline",
+    }
+}
+
+fn contains_char_from_end(s: &str, ch: u8) -> i32 {
+    b := s.as_bytes()
+    mut i := b.len - 1
+    while i >= 0 {
+        if b[i] == ch { return i }
+        if b[i] == u8(32) || b[i] == u8(10) { return -1 }
+        i -= 1
+    }
+    -1
+}
+
+impl SamtalStore {
+    pub fn demo() -> Self {
+        workspaces := [
+            Workspace { id: 1, name: "Stilrent Core", short: "SC", accent: color.Color::hex(0x0284c7) },
+            Workspace { id: 2, name: "Dunder Lang", short: "DL", accent: color.Color::hex(0x7c3aed) },
+            Workspace { id: 3, name: "Design Lab", short: "DX", accent: color.Color::hex(0x0d9488) },
+        ]
+
+        members := [
+            TeamMember { id: 1, handle: "astrid", name: "Astrid Lind", initials: "AL", role: "Metal GPU Lead", avatar_color: color.Color::hex(0x0284c7), presence: .Online },
+            TeamMember { id: 2, handle: "soren", name: "Soren Berg", initials: "SB", role: "Compiler Arch", avatar_color: color.Color::hex(0x7c3aed), presence: .Online },
+            TeamMember { id: 3, handle: "maja", name: "Maja Holm", initials: "MH", role: "Staff Design", avatar_color: color.Color::hex(0x0d9488), presence: .Online },
+            TeamMember { id: 4, handle: "klas", name: "Klas Nordin", initials: "KN", role: "Systems Eng", avatar_color: color.Color::hex(0xd97706), presence: .Away },
+            TeamMember { id: 5, handle: "viktor", name: "Viktor Ek", initials: "VE", role: "Audio & DSP", avatar_color: color.Color::hex(0xe11d48), presence: .Dnd },
+            TeamMember { id: 6, handle: "mikkel", name: "Mikkel P.", initials: "MP", role: "Creator", avatar_color: color.Color::hex(0x2563eb), presence: .Online },
+        ]
+
+        slash_commands := [
+            SlashCommand { cmd: "/shrug", args: "[note]", description: "Append classic shrug expression to your message" },
+            SlashCommand { cmd: "/deploy", args: "<target>", description: "Trigger macOS Metal release build & codesign check" },
+            SlashCommand { cmd: "/status", args: "<state>", description: "Update your workspace presence & focus note" },
+            SlashCommand { cmd: "/code", args: "<lang>", description: "Insert a syntax-highlighted fenced Dunder/MSL snippet" },
+            SlashCommand { cmd: "/poll", args: "<question>", description: "Post a quick team vote card in the current channel" },
+        ]
+
+        // Channel 0: #metal-pipeline (active default — rich markdown, Dunder + MSL code blocks, GPU telemetry card, active thread!)
+        c0_msgs := [
+            ChatMessage {
+                id: 101,
+                author_id: 1,
+                timestamp: "09:12",
+                body: "Shipped the **2-pass separable Gaussian compute blur** for `st.Glass`! Zero AppKit `NSVisualEffectView` overhead and full chromatic dispersion on Apple Silicon.",
+                pinned: true,
+                attachment: .GpuBenchmarkChart,
+                attachment_title: "Metal 2-Pass Compute Glass · 2880x1800 Retina Frame Budget",
+                attachment_subtitle: "0.34 ms GPU pass · 120Hz ProMotion headroom 95.9% · 0 allocations",
+                reactions: [
+                    Reaction { icon: .Rocket, label: "Ship", count: 6, reacted_by_me: true },
+                    Reaction { icon: .Spark, label: "Crisp", count: 4, reacted_by_me: false },
+                    Reaction { icon: .Bolt, label: "120Hz", count: 3, reacted_by_me: true },
+                ],
+                replies: [
+                    ThreadReply {
+                        id: 901,
+                        author_id: 3,
+                        timestamp: "09:15",
+                        body: "The specular rim refraction over the Arctic Frost aurora looks **unreal** on the ProMotion display. Setting `blur_sigma: 22.0` hits the exact Apple Glass feel!",
+                    },
+                    ThreadReply {
+                        id: 902,
+                        author_id: 2,
+                        timestamp: "09:18",
+                        body: "Confirmed zero regressions on `dunder check --timings` — full 97-module workspace compiles in **68ms**!\n```metal\nkernel void glass_blur_h(\n  texture2d<half, access::read> src,\n  texture2d<half, access::write> dst,\n  uint2 gid [[thread_position_in_grid]]\n) {\n  // 9-tap Gaussian + saturation lift\n}\n```",
+                    },
+                    ThreadReply {
+                        id: 903,
+                        author_id: 1,
+                        timestamp: "09:22",
+                        body: "@maja @soren Awesome! Let's lock this glass material token as the default for **Samtal** & **Tidslinje**.",
+                    },
+                ],
+            },
+            ChatMessage {
+                id: 102,
+                author_id: 2,
+                timestamp: "09:24",
+                body: "Landed the `unsafe`-free `WindowedApp.pump_events` + `render_tree` split in `src/runtime/windowed.ddr`! Every flagship app now runs with **zero `unsafe`** blocks:\n```dunder\nwhile wapp.is_running() {\n    if !wapp.pump_events(&mut events)? { break }\n    for ev in &events { app.handle_event(ev) }\n    if wapp.needs_redraw() {\n        wapp.render_tree(&app.view())?\n    }\n}\n```",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [
+                    Reaction { icon: .Check, label: "LGTM", count: 5, reacted_by_me: true },
+                    Reaction { icon: .Heart, label: "Clean", count: 4, reacted_by_me: false },
+                ],
+                replies: [
+                    ThreadReply {
+                        id: 904,
+                        author_id: 4,
+                        timestamp: "09:26",
+                        body: "Migrated the event loop in 2 minutes flat — zero closure borrow fights!",
+                    },
+                ],
+            },
+            ChatMessage {
+                id: 103,
+                author_id: 3,
+                timestamp: "09:31",
+                body: "@astrid @mikkel Ready for final review on the **Arctic Frost** Liquid Glass palette. Try typing `@` or `/` in the composer below to test our new `ui.anchored` glass autocomplete popups!",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [
+                    Reaction { icon: .Spark, label: "Glass", count: 3, reacted_by_me: false },
+                ],
+                replies: [],
+            },
+        ]
+
+        // Channel 1: #dunder-v2
+        c1_msgs := [
+            ChatMessage {
+                id: 201,
+                author_id: 2,
+                timestamp: "08:45",
+                body: "**Dunder 2.0.0** throughput benchmark on M-series: 22 flagship apps + full Metal GUI framework check at **>120k LOC/s** with zero external C/ObjC shims.",
+                pinned: true,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [
+                    Reaction { icon: .Bolt, label: "Fast", count: 7, reacted_by_me: true },
+                ],
+                replies: [],
+            },
+            ChatMessage {
+                id: 202,
+                author_id: 4,
+                timestamp: "09:05",
+                body: "Pure-Dunder PNG encoder + decoder round-trips 2880x1800 Retina buffers cleanly in headless CI tests. Zero libpng needed!",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [
+                    Reaction { icon: .Check, label: "Verified", count: 4, reacted_by_me: false },
+                ],
+                replies: [],
+            },
+        ]
+
+        // Channel 2: #liquid-glass
+        c2_msgs := [
+            ChatMessage {
+                id: 301,
+                author_id: 3,
+                timestamp: "09:02",
+                body: "Tuning specular rim falloff for light **Arctic Frost** surfaces: `tint = rgba(0.96, 0.98, 1.0, 0.56)` with `blur_sigma = 22.0` gives crisp contrast for `#0F172A` deep-slate ink.",
+                pinned: false,
+                attachment: .MetalGlassPreview,
+                attachment_title: "Arctic Frost Optical Material Spec · sRGB/P3",
+                attachment_subtitle: "Sigma 22.0px · Saturation 1.48x · Refraction 0.22 · Dispersion 0.14",
+                reactions: [
+                    Reaction { icon: .Spark, label: "Beauty", count: 5, reacted_by_me: true },
+                ],
+                replies: [],
+            },
+        ]
+
+        // Channel 3: #release-ship
+        c3_msgs := [
+            ChatMessage {
+                id: 401,
+                author_id: 5,
+                timestamp: "09:20",
+                body: "All **22 Flagship Apps** passing headless Metal layout invariants & Retina visual audits! Audio DSP (`Ljud`), 3D PBR (`Rymd`), and Motion (`Tidslinje`) are green.",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [
+                    Reaction { icon: .Rocket, label: "22/22", count: 8, reacted_by_me: true },
+                ],
+                replies: [],
+            },
+        ]
+
+        // DM 4: Astrid Lind
+        c4_msgs := [
+            ChatMessage {
+                id: 501,
+                author_id: 1,
+                timestamp: "09:28",
+                body: "Hey @mikkel! Want to pair on the specular dispersion curve for the floating composer popover later today?",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [],
+                replies: [],
+            },
+        ]
+
+        // DM 5: Soren Berg
+        c5_msgs := [
+            ChatMessage {
+                id: 601,
+                author_id: 2,
+                timestamp: "09:10",
+                body: "FYI the new `WindowedApp.pump_events` loop builds in 44ms flat — zero `unsafe` needed in Samtal!",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [
+                    Reaction { icon: .Check, label: "Nice", count: 2, reacted_by_me: true },
+                ],
+                replies: [],
+            },
+        ]
+
+        // DM 6: Maja Holm
+        c6_msgs := [
+            ChatMessage {
+                id: 701,
+                author_id: 3,
+                timestamp: "09:19",
+                body: "Uploaded the Arctic Frost color tokens: `#0F172A` ink, `#0284C7` sky accent, translucent pearl message cards over frosted aurora glass.",
+                pinned: false,
+                attachment: .None,
+                attachment_title: "",
+                attachment_subtitle: "",
+                reactions: [],
+                replies: [],
+            },
+        ]
+
+        channels := [
+            Channel { id: 1, workspace_idx: 0, name: "metal-pipeline", topic: "Pure-Dunder Metal 2-Pass Glass, SDF Batching & 120Hz ProMotion", kind: .Public, starred: true, unread: 0, mentions: 0, dm_user_id: 0, messages: move c0_msgs },
+            Channel { id: 2, workspace_idx: 0, name: "dunder-v2", topic: "Dunder 2.0.0 Compiler Throughput, Borrow Checker & Zero-Unsafe APIs", kind: .Public, starred: true, unread: 3, mentions: 1, dm_user_id: 0, messages: move c1_msgs },
+            Channel { id: 3, workspace_idx: 0, name: "liquid-glass", topic: "Arctic Frost Optical Materials, Specular Rims & Typography", kind: .Public, starred: false, unread: 2, mentions: 0, dm_user_id: 0, messages: move c2_msgs },
+            Channel { id: 4, workspace_idx: 0, name: "release-ship", topic: "Stilrent 22-App Flagship Launch Readiness & Visual QA", kind: .Private, starred: false, unread: 5, mentions: 2, dm_user_id: 0, messages: move c3_msgs },
+            Channel { id: 5, workspace_idx: 0, name: "Astrid Lind", topic: "Metal GPU Lead · Active now", kind: .Direct, starred: false, unread: 1, mentions: 1, dm_user_id: 1, messages: move c4_msgs },
+            Channel { id: 6, workspace_idx: 0, name: "Soren Berg", topic: "Compiler Arch · Active now", kind: .Direct, starred: false, unread: 0, mentions: 0, dm_user_id: 2, messages: move c5_msgs },
+            Channel { id: 7, workspace_idx: 0, name: "Maja Holm", topic: "Staff Design · Active now", kind: .Direct, starred: false, unread: 2, mentions: 0, dm_user_id: 3, messages: move c6_msgs },
+        ]
+
+        Self {
+            workspaces: move workspaces,
+            members: move members,
+            channels: move channels,
+            slash_commands: move slash_commands,
+            active_workspace: 0,
+            active_channel_idx: 0,
+            active_thread_msg_id: 101, // Open rich Liquid Glass Thread drawer by default!
+            me_id: 6,
+            next_msg_id: 1000,
+        }
+    }
+
+    pub fn member_by_id(&self, uid: u64) -> &TeamMember {
+        for i in 0..self.members.len {
+            if self.members[i].id == uid {
+                return &self.members[i]
+            }
+        }
+        &self.members[0]
+    }
+
+    pub fn active_channel(&self) -> &Channel {
+        &self.channels[self.active_channel_idx]
+    }
+
+    pub fn select_channel(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.channels.len { return }
+        self.active_channel_idx = idx
+        self.channels[idx].unread = 0
+        self.channels[idx].mentions = 0
+        // If current open thread isn't in this channel, close it
+        mut found := false
+        for i in 0..self.channels[idx].messages.len {
+            if self.channels[idx].messages[i].id == self.active_thread_msg_id {
+                found = true
+                break
+            }
+        }
+        if !found {
+            self.active_thread_msg_id = 0
+        }
+    }
+
+    pub fn total_unread(&self) -> i32 {
+        mut sum := 0
+        for i in 0..self.channels.len {
+            sum += self.channels[i].unread
+        }
+        sum
+    }
+
+    pub fn open_thread(&mut self, msg_id: u64) {
+        self.active_thread_msg_id = msg_id
+    }
+
+    pub fn close_thread(&mut self) {
+        self.active_thread_msg_id = 0
+    }
+
+    pub fn toggle_pin(&mut self, msg_id: u64) {
+        ch := &mut self.channels[self.active_channel_idx]
+        for i in 0..ch.messages.len {
+            if ch.messages[i].id == msg_id {
+                ch.messages[i].pinned = !ch.messages[i].pinned
+                return
+            }
+        }
+    }
+
+    pub fn toggle_reaction(&mut self, msg_id: u64, react_idx: i32) {
+        ch := &mut self.channels[self.active_channel_idx]
+        for i in 0..ch.messages.len {
+            if ch.messages[i].id == msg_id {
+                if react_idx >= 0 && react_idx < ch.messages[i].reactions.len {
+                    r := &mut ch.messages[i].reactions[react_idx]
+                    if r.reacted_by_me {
+                        r.reacted_by_me = false
+                        r.count = if r.count > 0 { r.count - 1 } else { 0 }
+                    } else {
+                        r.reacted_by_me = true
+                        r.count += 1
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    pub fn add_quick_reaction(&mut self, msg_id: u64) {
+        ch := &mut self.channels[self.active_channel_idx]
+        for i in 0..ch.messages.len {
+            if ch.messages[i].id == msg_id {
+                // Toggle Spark reaction or append it
+                for ri in 0..ch.messages[i].reactions.len {
+                    if ch.messages[i].reactions[ri].icon == .Spark {
+                        self.toggle_reaction(msg_id, ri)
+                        return
+                    }
+                }
+                ch.messages[i].reactions.push(Reaction {
+                    icon: .Spark,
+                    label: "Spark",
+                    count: 1,
+                    reacted_by_me: true,
+                })
+                return
+            }
+        }
+    }
+
+    pub fn send_message(&mut self, raw_text: string) -> u64 {
+        if raw_text.len == 0 { return 0 }
+        mut body := raw_text.clone()
+        // Expand slash commands cleanly
+        if body.len >= 6 && body[0..6] == "/shrug" {
+            rest := if body.len > 7 { body[7..body.len] } else { "" }
+            body = if rest.len > 0 { f"{rest}  \\_(ツ)_/" } else { "\\_(ツ)_/" }
+        } else if body.len >= 7 && body[0..7] == "/deploy" {
+            target := if body.len > 8 { body[8..body.len] } else { "macos-arm64-metal" }
+            body = f"**Deploy Triggered** -> `{target}` · Pure-Dunder release build + codesign verified."
+        } else if body.len >= 7 && body[0..7] == "/status" {
+            note := if body.len > 8 { body[8..body.len] } else { "Shipping Stilrent v2.0" }
+            body = f"*Status updated:* **{note}**"
+        } else if body.len >= 5 && body[0..5] == "/poll" {
+            q := if body.len > 6 { body[6..body.len] } else { "Ship Arctic Frost as default theme?" }
+            body = f"**Team Poll:** {q} — react below to vote!"
+        } else if body.len >= 5 && body[0..5] == "/code" {
+            body = "```dunder\nfn glass_card() -> ui.Node {\n    ui.div().with_glass(st.Glass::frosted(22.0))\n}\n```"
+        }
+
+        mid := self.next_msg_id
+        self.next_msg_id += 1
+        self.channels[self.active_channel_idx].messages.push(ChatMessage {
+            id: mid,
+            author_id: self.me_id,
+            timestamp: "09:38",
+            body: move body,
+            pinned: false,
+            attachment: .None,
+            attachment_title: "",
+            attachment_subtitle: "",
+            reactions: [],
+            replies: [],
+        })
+        mid
+    }
+
+    pub fn send_thread_reply(&mut self, text: string) -> bool {
+        if text.len == 0 || self.active_thread_msg_id == 0 { return false }
+        tid := self.active_thread_msg_id
+        ch := &mut self.channels[self.active_channel_idx]
+        for i in 0..ch.messages.len {
+            if ch.messages[i].id == tid {
+                rid := self.next_msg_id
+                self.next_msg_id += 1
+                ch.messages[i].replies.push(ThreadReply {
+                    id: rid,
+                    author_id: self.me_id,
+                    timestamp: "09:39",
+                    body: text.clone(),
+                })
+                return true
+            }
+        }
+        false
+    }
+
+    // Detect active `@mention` query at end of composer draft
+    pub fn mention_query(&self, draft: &str) -> Option<string> {
+        at_idx := contains_char_from_end(draft, u8(64)) // '@'
+        if at_idx < 0 { return .None }
+        if at_idx > 0 {
+            prev := draft.as_bytes()[at_idx - 1]
+            if prev != u8(32) && prev != u8(10) { return .None }
+        }
+        q := draft[(at_idx + 1)..draft.len].to_string()
+        .Some(move q)
+    }
+
+    // Detect active `/command` query at start of composer draft
+    pub fn slash_query(&self, draft: &str) -> Option<string> {
+        b := draft.as_bytes()
+        if b.len == 0 || b[0] != u8(47) { return .None } // '/'
+        // Only show slash popup while still typing the command word (no space yet)
+        for i in 1..b.len {
+            if b[i] == u8(32) { return .None }
+        }
+        .Some(draft.to_string())
+    }
+
+    pub fn filter_members(&self, query: string) -> []i32 {
+        mut out: []i32 = []
+        if query.len == 0 {
+            for i in 0..self.members.len { out.push(i) }
+            return out
+        }
+        for i in 0..self.members.len {
+            combined := f"{self.members[i].handle} {self.members[i].name}"
+            if search.fuzzy_score(query.clone(), combined).is_some() {
+                out.push(i)
+            }
+        }
+        out
+    }
+
+    pub fn filter_slash_commands(&self, query: string) -> []i32 {
+        mut out: []i32 = []
+        q := if query.len > 0 && query[0] == u8(47) { query[1..query.len] } else { query.clone() }
+        if q.len == 0 {
+            for i in 0..self.slash_commands.len { out.push(i) }
+            return out
+        }
+        for i in 0..self.slash_commands.len {
+            if search.fuzzy_score(q.clone(), self.slash_commands[i].cmd.clone()).is_some() {
+                out.push(i)
+            }
+        }
+        out
+    }
+
+    pub fn insert_mention(&self, draft: string, member_idx: i32) -> string {
+        if member_idx < 0 || member_idx >= self.members.len { return draft.clone() }
+        handle := self.members[member_idx].handle.clone()
+        at_idx := contains_char_from_end(draft.as_str(), u8(64))
+        if at_idx >= 0 {
+            prefix := draft[0..at_idx]
+            return f"{prefix}@{handle} "
+        }
+        if draft.len == 0 { f"@{handle} " } else { f"{draft} @{handle} " }
+    }
+
+    pub fn insert_slash_command(&self, cmd_idx: i32) -> string {
+        if cmd_idx < 0 || cmd_idx >= self.slash_commands.len { return "" }
+        f"{self.slash_commands[cmd_idx].cmd} "
+    }
+}

@@ -1,0 +1,1088 @@
+// Forma Pro Studio UI Chrome:
+// - Top Toolbar: Brand mark, 8 Vector Tools (V/F/R/O/L/P/T/H), Undo/Redo, Grid/Snap/Handles/Proto,
+//   Zoom Controls (10%-1600% + Fit), Theme Toggle, and Export SVG & 2x Retina PNG.
+// - Left Layers Panel: Search filter, Hierarchical Artboards/Layers TreeView with visibility & lock toggles,
+//   and Z-order / Group / Duplicate / Delete footer actions.
+// - Center Infinite Canvas: `canvas_hook` + z-layered CoreText text canvases + bottom-left live HUD pill.
+// - Right Inspector Panel: Align/Distribute toolbar, Transform (X/Y/W/H/Radius/Squircle), Fill & Gradient,
+//   Stroke, Drop Shadow, Inner Shadow, Liquid Glass controls, Opacity, and Export section.
+// - Bottom Status Bar: Active tool, selection info, world coords, SpatialIndex telemetry, Undo depth.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.kit.controls as controls
+import stilrent.kit.inputs as kit_inputs
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .canvas_view as cview
+import .engine as engine
+import .model as model
+import .svg_export as svg_exp
+
+// --- Stable Interaction IDs ---
+pub const ID_CANVAS_DRAG: u64       = 1001
+pub const ID_CANVAS_CLICK: u64      = 1002
+pub const ID_CANVAS_SCROLL: u64     = 1003
+pub const ID_LAYERS_SCROLL: u64     = 1010
+pub const ID_INSPECTOR_SCROLL: u64  = 1011
+pub const ID_SEARCH_INPUT: u64      = 1020
+pub const ID_SEARCH_CLEAR: u64      = 1021
+
+// Tools: 2000..2007
+pub const ID_TOOL_BASE: u64         = 2000
+
+// Top toolbar actions: 2100..2130
+pub const ID_BTN_UNDO: u64          = 2100
+pub const ID_BTN_REDO: u64          = 2101
+pub const ID_BTN_GRID: u64          = 2102
+pub const ID_BTN_SNAP: u64          = 2103
+pub const ID_BTN_HANDLES: u64       = 2104
+pub const ID_BTN_PROTO: u64         = 2105
+pub const ID_BTN_ZOOM_OUT: u64      = 2106
+pub const ID_BTN_ZOOM_RESET: u64    = 2107
+pub const ID_BTN_ZOOM_IN: u64       = 2108
+pub const ID_BTN_ZOOM_FIT: u64      = 2109
+pub const ID_BTN_THEME: u64         = 2110
+pub const ID_BTN_EXPORT_SVG: u64    = 2111
+pub const ID_BTN_EXPORT_PNG: u64    = 2112
+
+// Layer footer actions: 2200..2206
+pub const ID_LAYER_UP: u64          = 2200
+pub const ID_LAYER_DOWN: u64        = 2201
+pub const ID_LAYER_GROUP: u64       = 2202
+pub const ID_LAYER_DUP: u64         = 2203
+pub const ID_LAYER_DEL: u64         = 2204
+
+// Align & Distribute: 2300..2307
+pub const ID_ALIGN_BASE: u64        = 2300
+
+// Inspector property toggles & steppers: 2400..2550
+pub const ID_FILL_SOLID: u64        = 2400
+pub const ID_FILL_LINEAR: u64       = 2401
+pub const ID_FILL_RADIAL: u64       = 2402
+pub const ID_EDIT_FILL_TAB: u64     = 2403
+pub const ID_EDIT_STROKE_TAB: u64   = 2404
+pub const ID_TOGGLE_DROP_SH: u64    = 2405
+pub const ID_TOGGLE_INNER_SH: u64   = 2406
+pub const ID_TOGGLE_GLASS: u64      = 2407
+pub const ID_TOGGLE_CLIP: u64       = 2408
+
+// Swatches: 2450..2465
+pub const ID_SWATCH_BASE: u64       = 2450
+
+// Property steppers (- / +): 2500 + prop*2 (dec), 2500 + prop*2 + 1 (inc)
+pub const ID_PROP_STEP_BASE: u64    = 2500
+
+// Sliders: 2600..2610
+pub const ID_SLIDER_RADIUS: u64     = 2600
+pub const ID_SLIDER_SQUIRCLE: u64   = 2601
+pub const ID_SLIDER_STROKE: u64     = 2602
+pub const ID_SLIDER_OPACITY: u64    = 2603
+pub const ID_SLIDER_SHADOW_B: u64   = 2604
+pub const ID_SLIDER_GLASS_B: u64    = 2605
+pub const ID_SLIDER_GLASS_R: u64    = 2606
+pub const ID_SLIDER_GLASS_RIM: u64  = 2607
+
+// Layer tree dynamic IDs (offset by node.id)
+pub const ID_LAYER_ROW_BASE: u64    = 100000
+pub const ID_LAYER_EXP_BASE: u64    = 200000
+pub const ID_LAYER_EYE_BASE: u64    = 300000
+pub const ID_LAYER_LOCK_BASE: u64   = 400000
+
+fn contains_ci(haystack: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > haystack.len { return false }
+    limit := haystack.len - needle.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..needle.len {
+            mut a := haystack[i + j]
+            mut b := needle[j]
+            if a >= b'A' && a <= b'Z' { a = a + u8(32) }
+            if b >= b'A' && b <= b'Z' { b = b + u8(32) }
+            if a != b { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn tool_at_index(i: i32) -> model.ToolKind {
+    match i {
+        0 => .Select,
+        1 => .Frame,
+        2 => .Rect,
+        3 => .Ellipse,
+        4 => .Line,
+        5 => .Pen,
+        6 => .Text,
+        _ => .Hand,
+    }
+}
+
+fn tool_short_icon(t: model.ToolKind) -> string {
+    match t {
+        .Select => "V",
+        .Frame => "#",
+        .Rect => "R",
+        .Ellipse => "O",
+        .Line => "L",
+        .Pen => "P",
+        .Text => "T",
+        .Hand => "H",
+    }
+}
+
+fn swatch_color(i: i32) -> color.Color {
+    match i {
+        0 => color.Color::hex(0x3b82f6),
+        1 => color.Color::hex(0x38bdf8),
+        2 => color.Color::hex(0x8b5cf6),
+        3 => color.Color::hex(0xec4899),
+        4 => color.Color::hex(0x22c55e),
+        5 => color.Color::hex(0xf59e0b),
+        6 => color.Color::hex(0xf43f5e),
+        _ => color.Color::hex(0xf8fafc),
+    }
+}
+
+// --- Top Toolbar ---
+
+fn build_top_toolbar(eng: &engine.FormaEngine, th: &theme.Theme) -> ui.Node {
+    mut bar := ui.row()
+        .key("forma_toolbar")
+        .w_pct(100.0)
+        .h(46.0)
+        .px_py(12.0, 6.0)
+        .gap(8.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .with_z(20)
+
+    // Brand badge
+    bar.push_child(
+        ui.row()
+            .gap(8.0)
+            .items(.Center)
+            .child(
+                ui.div()
+                    .size(24.0, 24.0)
+                    .rounded(7.0)
+                    .squircle(4.5)
+                    .items(.Center)
+                    .justify(.Center)
+                    .gradient(st.FillGradient.Linear(st.LinearGradient::two(
+                        135.0,
+                        color.Color::hex(0x38bdf8),
+                        color.Color::hex(0x8b5cf6),
+                    )))
+                    .child(ui.text("F").font_size(13.0).bold().text_color(color.Color::white()).no_wrap())
+            )
+            .child(
+                ui.col()
+                    .gap(0.0)
+                    .child(ui.text("Forma").font_size(13.5).bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text("Liquid Glass System").font_size(10.0).text_color(th.text_muted).no_wrap())
+            )
+    )
+
+    bar.push_child(controls.divider_v(th))
+
+    // 8 Vector Design Tools pill bar
+    mut tool_strip := ui.row()
+        .gap(3.0)
+        .p(3.0)
+        .rounded(8.0)
+        .squircle(4.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_subtle)
+        .items(.Center)
+
+    for ti in 0..8 {
+        tk := tool_at_index(ti)
+        active := eng.tool == tk
+        bg := if active { th.accent } else { color.Color::transparent() }
+        fg := if active { th.text_on_accent } else { th.text_secondary }
+        tool_strip.push_child(
+            ui.row()
+                .key(f"tool_{ti}")
+                .h(26.0)
+                .px_py(8.0, 2.0)
+                .gap(4.0)
+                .items(.Center)
+                .justify(.Center)
+                .rounded(5.5)
+                .squircle(4.0)
+                .bg(bg)
+                .hover_bg(if active { th.accent_hover } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(ID_TOOL_BASE + u64(ti))
+                .child(ui.text(tool_short_icon(tk)).font_size(11.5).bold().mono().text_color(fg).no_wrap())
+        )
+    }
+    bar.push_child(move tool_strip)
+
+    bar.push_child(controls.divider_v(th))
+
+    // Undo / Redo buttons
+    bar.push_child(controls.button_full(th, "Undo", "", .Ghost, .Sm, !eng.undo.can_undo(), ID_BTN_UNDO).key("btn_undo"))
+    bar.push_child(controls.button_full(th, "Redo", "", .Ghost, .Sm, !eng.undo.can_redo(), ID_BTN_REDO).key("btn_redo"))
+
+    bar.push_child(controls.divider_v(th))
+
+    // View Toggles (Grid, Snap, Handles, Proto)
+    bar.push_child(toggle_pill(th, "Grid", eng.show_grid, ID_BTN_GRID, "btn_grid"))
+    bar.push_child(toggle_pill(th, "Snap", eng.snap_enabled, ID_BTN_SNAP, "btn_snap"))
+    bar.push_child(toggle_pill(th, "Handles", eng.show_bezier_handles, ID_BTN_HANDLES, "btn_handles"))
+    bar.push_child(toggle_pill(th, "Proto", eng.show_proto_links, ID_BTN_PROTO, "btn_proto"))
+
+    bar.push_child(ui.spacer())
+
+    // Zoom Controls (10% - 1600% + Fit)
+    bar.push_child(
+        ui.row()
+            .gap(2.0)
+            .p(2.0)
+            .rounded(7.0)
+            .bg(th.bg_base)
+            .border(1.0, th.border_subtle)
+            .items(.Center)
+            .child(mini_btn(th, "-", ID_BTN_ZOOM_OUT, "btn_zoom_out"))
+            .child(
+                ui.div()
+                    .key("btn_zoom_pct")
+                    .px_py(7.0, 3.0)
+                    .rounded(4.5)
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_BTN_ZOOM_RESET)
+                    .child(ui.text(f"{eng.zoom_percent()}%").font_size(11.0).mono().text_color(th.text_primary).no_wrap())
+            )
+            .child(mini_btn(th, "+", ID_BTN_ZOOM_IN, "btn_zoom_in"))
+            .child(mini_btn(th, "Fit", ID_BTN_ZOOM_FIT, "btn_zoom_fit"))
+    )
+
+    bar.push_child(mini_btn(th, if eng.theme_dark { "Light" } else { "Dark" }, ID_BTN_THEME, "btn_theme"))
+    bar.push_child(controls.button_sized(th, "SVG", .Secondary, .Sm, ID_BTN_EXPORT_SVG).key("btn_export_svg"))
+    bar.push_child(controls.button_sized(th, "PNG 2x", .Primary, .Sm, ID_BTN_EXPORT_PNG).key("btn_export_png"))
+    bar
+}
+
+fn toggle_pill(th: &theme.Theme, label: string, active: bool, click_id: u64, key_name: string) -> ui.Node {
+    bg := if active { th.bg_selected } else { color.Color::transparent() }
+    bc := if active { th.accent.with_alpha(0.55) } else { th.border_subtle }
+    fg := if active { th.accent_hover } else { th.text_muted }
+    ui.div()
+        .key(key_name)
+        .px_py(7.0, 4.0)
+        .rounded(6.0)
+        .squircle(4.0)
+        .bg(bg)
+        .border(1.0, bc)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(11.0).bold().text_color(fg).no_wrap())
+}
+
+fn mini_btn(th: &theme.Theme, label: string, click_id: u64, key_name: string) -> ui.Node {
+    ui.div()
+        .key(key_name)
+        .px_py(6.0, 3.0)
+        .rounded(5.0)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_subtle)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+}
+
+// --- Left Layers TreeView Panel ---
+
+fn append_layer_tree_rows(
+    list: &mut ui.Node,
+    eng: &engine.FormaEngine,
+    th: &theme.Theme,
+    parent_id: u64,
+    depth: i32,
+    filter: &string,
+) {
+    for i in 0..eng.doc.nodes.len {
+        n := &eng.doc.nodes[i]
+        if n.parent_id != parent_id { continue }
+
+        // Check whether this node has children
+        mut has_children := false
+        for ci in 0..eng.doc.nodes.len {
+            if eng.doc.nodes[ci].parent_id == n.id {
+                has_children = true
+                break
+            }
+        }
+
+        matches := contains_ci(&n.name, filter)
+        if matches || filter.len == 0 || has_children {
+            is_sel := eng.doc.is_selected(n.id)
+            row_bg := if is_sel { th.bg_selected } else { color.Color::transparent() }
+            fg := if !n.visible {
+                th.text_disabled
+            } else if is_sel {
+                th.text_primary
+            } else if n.kind == .Frame {
+                th.text_primary
+            } else {
+                th.text_secondary
+            }
+
+            mut row := ui.row()
+                .key(f"layer_row_{n.id}")
+                .w_pct(100.0)
+                .h(26.0)
+                .px_py(6.0, 2.0)
+                .gap(4.0)
+                .items(.Center)
+                .rounded(5.0)
+                .bg(row_bg)
+                .hover_bg(if is_sel { th.bg_selected } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(ID_LAYER_ROW_BASE + n.id)
+
+            // Indent guide bars
+            for _ in 0..depth {
+                row.push_child(
+                    ui.row()
+                        .w(12.0)
+                        .h(24.0)
+                        .justify(.Center)
+                        .child(ui.div().w(1.0).h(24.0).bg(th.border_subtle))
+                )
+            }
+
+            // Expand/Collapse chevron
+            if has_children {
+                chev := if n.expanded { "▾" } else { "▸" }
+                row.push_child(
+                    ui.div()
+                        .w(14.0)
+                        .h(18.0)
+                        .items(.Center)
+                        .justify(.Center)
+                        .rounded(3.0)
+                        .hover_bg(th.bg_active)
+                        .on_click(ID_LAYER_EXP_BASE + n.id)
+                        .child(ui.text(chev).font_size(10.5).text_color(th.text_muted).no_wrap())
+                )
+            } else {
+                row.push_child(ui.div().w(12.0).h(1.0))
+            }
+
+            // Shape type glyph
+            icon_c := if n.glass.enabled {
+                color.Color::hex(0x38bdf8)
+            } else if n.kind == .Frame {
+                color.Color::hex(0xa855f7)
+            } else if n.kind == .Bezier {
+                color.Color::hex(0xf472b6)
+            } else {
+                th.text_muted
+            }
+            row.push_child(ui.text(n.kind.icon()).font_size(11.0).mono().text_color(icon_c).no_wrap())
+
+            // Layer name
+            row.push_child(
+                ui.text(n.name.clone())
+                    .font_size(11.5)
+                    .text_color(fg)
+                    .ellipsis()
+                    .flex_1()
+            )
+
+            // Lock toggle button
+            lock_txt := if n.locked { "L" } else { "·" }
+            lock_col := if n.locked { th.warning } else { th.text_disabled }
+            row.push_child(
+                ui.div()
+                    .key(f"layer_lock_{n.id}")
+                    .size(18.0, 18.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .rounded(3.5)
+                    .hover_bg(th.bg_active)
+                    .cursor(.Pointer)
+                    .on_click(ID_LAYER_LOCK_BASE + n.id)
+                    .child(ui.text(lock_txt).font_size(10.0).mono().text_color(lock_col).no_wrap())
+            )
+
+            // Visibility (eye) toggle button
+            eye_txt := if n.visible { "●" } else { "○" }
+            eye_col := if n.visible { th.text_muted } else { th.text_disabled }
+            row.push_child(
+                ui.div()
+                    .key(f"layer_eye_{n.id}")
+                    .size(18.0, 18.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .rounded(3.5)
+                    .hover_bg(th.bg_active)
+                    .cursor(.Pointer)
+                    .on_click(ID_LAYER_EYE_BASE + n.id)
+                    .child(ui.text(eye_txt).font_size(10.0).text_color(eye_col).no_wrap())
+            )
+
+            list.push_child(move row)
+        }
+
+        if has_children && (n.expanded || filter.len > 0) {
+            append_layer_tree_rows(list, eng, th, n.id, depth + 1, filter)
+        }
+    }
+}
+
+fn build_layers_panel(eng: &engine.FormaEngine, th: &theme.Theme) -> ui.Node {
+    mut list := ui.scroll_y(ID_LAYERS_SCROLL)
+        .key("layers_tree")
+        .flex_1()
+        .w_pct(100.0)
+        .p(4.0)
+        .gap(1.0)
+    append_layer_tree_rows(&mut list, eng, th, u64(0), 0, &eng.search_input.value)
+
+    ui.col()
+        .key("forma_layers_panel")
+        .w(244.0)
+        .h_pct(100.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .shadow(st.DropShadow::new(2.0, 0.0, 14.0, 0.0, th.shadow_color))
+        .with_z(20)
+        // Header
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(10.0, 8.0)
+                .items(.Center)
+                .border(1.0, th.border_subtle)
+                .child(ui.text("Layers").font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(controls.badge(th, f"{eng.doc.nodes.len}", .Accent))
+        )
+        // Search filter
+        .child(
+            ui.div()
+                .w_pct(100.0)
+                .px_py(8.0, 6.0)
+                .child(kit_inputs.search_bar(th, &eng.search_input, ID_SEARCH_INPUT, ID_SEARCH_CLEAR, "", 0.0))
+        )
+        // Hierarchical TreeView
+        .child(move list)
+        // Reorder / Group / Duplicate / Delete footer
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(8.0, 6.0)
+                .gap(4.0)
+                .items(.Center)
+                .justify(.SpaceBetween)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_subtle)
+                .child(mini_btn(th, "Up", ID_LAYER_UP, "btn_layer_up"))
+                .child(mini_btn(th, "Dn", ID_LAYER_DOWN, "btn_layer_dn"))
+                .child(mini_btn(th, "Grp", ID_LAYER_GROUP, "btn_layer_grp"))
+                .child(mini_btn(th, "Dup", ID_LAYER_DUP, "btn_layer_dup"))
+                .child(mini_btn(th, "Del", ID_LAYER_DEL, "btn_layer_del"))
+        )
+}
+
+// --- Right Inspector Panel ---
+
+fn section_header(th: &theme.Theme, title: string, badge_text: string) -> ui.Node {
+    mut r := ui.row()
+        .w_pct(100.0)
+        .items(.Center)
+        .child(ui.text(title).font_size(11.0).bold().text_color(th.text_secondary).no_wrap())
+        .child(ui.spacer())
+    if badge_text.len > 0 {
+        r.push_child(ui.text(badge_text).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+    }
+    r
+}
+
+fn num_stepper_box(th: &theme.Theme, label: string, val_str: string, prop_idx: i32) -> ui.Node {
+    dec_id := ID_PROP_STEP_BASE + u64(prop_idx * 2)
+    inc_id := ID_PROP_STEP_BASE + u64(prop_idx * 2 + 1)
+    ui.row()
+        .flex_1()
+        .h(26.0)
+        .px_py(6.0, 2.0)
+        .gap(4.0)
+        .items(.Center)
+        .rounded(6.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_subtle)
+        .child(ui.text(label).font_size(10.5).bold().mono().text_color(th.text_muted).no_wrap())
+        .child(ui.text(val_str).font_size(11.0).mono().text_color(th.text_primary).no_wrap().flex_1())
+        .child(
+            ui.div()
+                .px_py(3.0, 1.0)
+                .rounded(3.0)
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(dec_id)
+                .child(ui.text("-").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        )
+        .child(
+            ui.div()
+                .px_py(3.0, 1.0)
+                .rounded(3.0)
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(inc_id)
+                .child(ui.text("+").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        )
+}
+
+fn build_inspector_panel(eng: &engine.FormaEngine, th: &theme.Theme) -> ui.Node {
+    mut body := ui.scroll_y(ID_INSPECTOR_SCROLL)
+        .key("inspector_scroll")
+        .flex_1()
+        .w_pct(100.0)
+        .p(10.0)
+        .gap(10.0)
+
+    // 1. Align & Distribute Toolbar (always visible)
+    align_labels: [string; 8] = ["L", "CH", "R", "T", "CV", "B", "DH", "DV"]
+    mut align_row := ui.row().w_pct(100.0).gap(3.0).items(.Center).justify(.SpaceBetween)
+    for ai in 0..8 {
+        align_row.push_child(
+            ui.div()
+                .key(f"align_{ai}")
+                .flex_1()
+                .h(24.0)
+                .items(.Center)
+                .justify(.Center)
+                .rounded(5.0)
+                .bg(th.bg_base)
+                .border(1.0, th.border_subtle)
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(ID_ALIGN_BASE + u64(ai))
+                .child(ui.text(align_labels[ai].clone()).font_size(9.5).mono().bold().text_color(th.text_secondary).no_wrap())
+        )
+    }
+    body.push_child(move align_row)
+    body.push_child(controls.divider_h(th))
+
+    sel_idx := eng.doc.primary_selected_index()
+    if sel_idx < 0 {
+        body.push_child(
+            ui.col()
+                .w_pct(100.0)
+                .p(12.0)
+                .gap(6.0)
+                .rounded(8.0)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_subtle)
+                .child(ui.text("Canvas Background").font_size(12.0).bold().text_color(th.text_primary))
+                .child(ui.text("Select a layer or drag on canvas to inspect vector geometry, gradients, shadows, and Liquid Glass.").font_size(11.0).text_color(th.text_muted))
+        )
+    } else {
+        n := &eng.doc.nodes[sel_idx]
+
+        // Selected Layer Identity Header
+        body.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .gap(6.0)
+                .items(.Center)
+                .child(controls.badge(th, n.kind.kind_tag(), .Accent))
+                .child(ui.text(n.name.clone()).font_size(12.0).bold().text_color(th.text_primary).ellipsis().flex_1())
+        )
+
+        // 2. Transform (X, Y, W, H, Radius, Squircle Exponent)
+        body.push_child(section_header(th, "TRANSFORM", f"Z:{n.z_order}"))
+        body.push_child(
+            ui.row().w_pct(100.0).gap(6.0)
+                .child(num_stepper_box(th, "X", f"{i32(n.bounds.x.round())}", 0))
+                .child(num_stepper_box(th, "Y", f"{i32(n.bounds.y.round())}", 1))
+        )
+        body.push_child(
+            ui.row().w_pct(100.0).gap(6.0)
+                .child(num_stepper_box(th, "W", f"{i32(n.bounds.w.round())}", 2))
+                .child(num_stepper_box(th, "H", f"{i32(n.bounds.h.round())}", 3))
+        )
+        body.push_child(
+            controls.slider(
+                th,
+                n.corner_radius / 64.0,
+                244.0,
+                "Corner Radius",
+                f"{i32(n.corner_radius.round())}px",
+                ID_SLIDER_RADIUS,
+            )
+        )
+        sq_str := f"{i32((n.squircle_exp * 10.0).round()) / 10}.{i32((n.squircle_exp * 10.0).round()) % 10}"
+        body.push_child(
+            controls.slider(
+                th,
+                (n.squircle_exp - 2.0) / 3.0,
+                244.0,
+                "Squircle Exponent",
+                f"n={sq_str}",
+                ID_SLIDER_SQUIRCLE,
+            )
+        )
+
+        body.push_child(controls.divider_h(th))
+
+        // 3. Fill & Gradient Section
+        body.push_child(section_header(th, "FILL & GRADIENT", svg_exp.color_to_hex(n.fill_color)))
+        body.push_child(
+            ui.row().w_pct(100.0).gap(4.0)
+                .child(mode_pill(th, "Solid", n.fill_mode == .Solid, ID_FILL_SOLID))
+                .child(mode_pill(th, "Linear", n.fill_mode == .LinearGradient, ID_FILL_LINEAR))
+                .child(mode_pill(th, "Radial", n.fill_mode == .RadialGradient, ID_FILL_RADIAL))
+        )
+
+        // Swatches + active fill/stroke target toggle
+        mut swatch_row := ui.row().w_pct(100.0).gap(5.0).items(.Center).justify(.SpaceBetween)
+        for si in 0..8 {
+            swatch_row.push_child(
+                kit_inputs.color_swatch(th, swatch_color(si), 22.0, false, ID_SWATCH_BASE + u64(si))
+            )
+        }
+        body.push_child(move swatch_row)
+
+        // Fill vs Stroke swatch target row
+        body.push_child(
+            ui.row().w_pct(100.0).gap(6.0).items(.Center)
+                .child(mode_pill(th, "Fill Target", !eng.editing_stroke_color, ID_EDIT_FILL_TAB))
+                .child(mode_pill(th, "Stroke Target", eng.editing_stroke_color, ID_EDIT_STROKE_TAB))
+        )
+
+        // 4. Stroke & Opacity
+        body.push_child(controls.divider_h(th))
+        body.push_child(section_header(th, "STROKE & LAYER", svg_exp.color_to_hex(n.stroke_color)))
+        body.push_child(
+            controls.slider(
+                th,
+                n.stroke_width / 12.0,
+                244.0,
+                "Stroke Width",
+                f"{i32((n.stroke_width * 10.0).round()) / 10}.{i32((n.stroke_width * 10.0).round()) % 10}px",
+                ID_SLIDER_STROKE,
+            )
+        )
+        body.push_child(
+            controls.slider(
+                th,
+                n.opacity,
+                244.0,
+                "Opacity",
+                f"{i32((n.opacity * 100.0).round())}%",
+                ID_SLIDER_OPACITY,
+            )
+        )
+
+        // 5. Effects: Drop Shadow, Inner Shadow & LIQUID GLASS!
+        body.push_child(controls.divider_h(th))
+        body.push_child(section_header(th, "EFFECTS & LIQUID GLASS", if n.glass.enabled { "ACTIVE" } else { "OFF" }))
+
+        body.push_child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(controls.toggle_switch(th, n.drop_shadow.enabled, "Drop Shadow", ID_TOGGLE_DROP_SH))
+                .child(ui.text(f"{i32(n.drop_shadow.blur_radius.round())}px").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        )
+        if n.drop_shadow.enabled {
+            body.push_child(
+                controls.slider(
+                    th,
+                    n.drop_shadow.blur_radius / 48.0,
+                    244.0,
+                    "Shadow Blur",
+                    f"{i32(n.drop_shadow.blur_radius.round())}px",
+                    ID_SLIDER_SHADOW_B,
+                )
+            )
+        }
+
+        body.push_child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(controls.toggle_switch(th, n.inner_shadow.enabled, "Inner Shadow", ID_TOGGLE_INNER_SH))
+                .child(ui.text(if n.inner_shadow.enabled { "Rim" } else { "Off" }).font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        )
+
+        body.push_child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(controls.toggle_switch(th, n.glass.enabled, "Liquid Glass", ID_TOGGLE_GLASS))
+                .child(controls.badge(th, if n.glass.enabled { "Metal Blur" } else { "Off" }, if n.glass.enabled { .Info } else { .Neutral }))
+        )
+        if n.glass.enabled {
+            body.push_child(
+                controls.slider(
+                    th,
+                    n.glass.blur_sigma / 28.0,
+                    244.0,
+                    "Backdrop Blur",
+                    f"{i32(n.glass.blur_sigma.round())}px",
+                    ID_SLIDER_GLASS_B,
+                )
+            )
+            ref_pct := i32((n.glass.refraction * 100.0).round())
+            body.push_child(
+                controls.slider(
+                    th,
+                    n.glass.refraction / 0.30,
+                    244.0,
+                    "Refraction",
+                    f"0.{if ref_pct < 10 { f"0{ref_pct}" } else { f"{ref_pct}" }}",
+                    ID_SLIDER_GLASS_R,
+                )
+            )
+            rim_pct := i32((n.glass.rim.a * 100.0).round())
+            body.push_child(
+                controls.slider(
+                    th,
+                    n.glass.rim.a,
+                    244.0,
+                    "Specular Rim",
+                    f"{rim_pct}%",
+                    ID_SLIDER_GLASS_RIM,
+                )
+            )
+        }
+
+        // 6. Export Section
+        body.push_child(controls.divider_h(th))
+        body.push_child(section_header(th, "EXPORT", "SVG / 2x PNG"))
+        body.push_child(
+            ui.row().w_pct(100.0).gap(6.0)
+                .child(controls.button_sized(th, "Export SVG", .Secondary, .Sm, ID_BTN_EXPORT_SVG).flex_1())
+                .child(controls.button_sized(th, "Export 2x PNG", .Primary, .Sm, ID_BTN_EXPORT_PNG).flex_1())
+        )
+    }
+
+    ui.col()
+        .key("forma_inspector_panel")
+        .w(272.0)
+        .h_pct(100.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .with_z(20)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(10.0, 8.0)
+                .items(.Center)
+                .border(1.0, th.border_subtle)
+                .child(ui.text("Design Inspector").font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text(f"{eng.doc.selected_ids.len} sel").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        )
+        .child(move body)
+}
+
+fn mode_pill(th: &theme.Theme, label: string, active: bool, click_id: u64) -> ui.Node {
+    bg := if active { th.bg_selected } else { th.bg_base }
+    bc := if active { th.accent } else { th.border_subtle }
+    fg := if active { th.text_primary } else { th.text_muted }
+    ui.div()
+        .flex_1()
+        .h(24.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(5.5)
+        .bg(bg)
+        .border(1.0, bc)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(10.5).bold().text_color(fg).no_wrap())
+}
+
+// --- Center Infinite Canvas Viewport ---
+
+fn build_canvas_center(eng: &engine.FormaEngine, th: &theme.Theme) -> ui.Node {
+    vp := eng.camera.viewport
+    std_text_ops := cview.build_canvas_text_ops(eng, vp, false)
+    glass_text_ops := cview.build_canvas_text_ops(eng, vp, true)
+    hud_label_ops := cview.build_canvas_overlay_label_ops(eng, th, vp)
+
+    cursor_kind := match eng.tool {
+        .Select => input.CursorKind.Arrow,
+        .Hand => input.CursorKind.Grab,
+        .Text => input.CursorKind.IBeam,
+        _ => input.CursorKind.Crosshair,
+    }
+
+    // Floating Glass HUD Pill anchored cleanly to bottom-left of infinite canvas
+    hud_pill := ui.row()
+        .key("canvas_hud_pill")
+        .px_py(12.0, 6.0)
+        .gap(10.0)
+        .items(.Center)
+        .rounded(14.0)
+        .squircle(4.0)
+        .bg(th.bg_overlay)
+        .border(1.0, th.border_default)
+        .shadow(st.DropShadow::new(0.0, 6.0, 16.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.42)))
+        .child(ui.text(f"Tool: {eng.tool.label()} ({eng.tool.shortcut()})").font_size(11.0).bold().text_color(th.accent_hover).no_wrap())
+        .child(ui.text(f"X:{i32(eng.cursor_world.x.round())} Y:{i32(eng.cursor_world.y.round())}").font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+        .child(ui.text(f"SpatialIndex: {eng.spatial.count()} items").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+
+    hud_wrap := ui.col()
+        .absolute()
+        .size_full()
+        .justify(.End)
+        .items(.Start)
+        .p(14.0)
+        .with_z(15)
+        .child(move hud_pill)
+
+    ui.div()
+        .key("forma_canvas_viewport")
+        .flex_1()
+        .h_pct(100.0)
+        .clip_content()
+        .cursor(cursor_kind)
+        .on_drag(ID_CANVAS_DRAG)
+        .on_click(ID_CANVAS_CLICK)
+        .on_scroll(ID_CANVAS_SCROLL)
+        // Main GPU vector canvas hook (paints layers 1, 2, 4, 8)
+        .child(
+            ui.canvas_hook(cview.CANVAS_PAINT_HOOK_ID)
+                .absolute()
+                .size_full()
+                .with_z(1)
+        )
+        // Layer 3: CoreText text inside artboards (underneath Liquid Glass cards)
+        .child(
+            ui.canvas(move std_text_ops)
+                .absolute()
+                .size_full()
+                .with_z(3)
+        )
+        // Layer 5: Foreground CoreText text ON TOP of Liquid Glass cards
+        .child(
+            ui.canvas(move glass_text_ops)
+                .absolute()
+                .size_full()
+                .with_z(5)
+        )
+        // Layer 9: Artboard titles, Gizmo dimensions, and Magenta distance pill numbers
+        .child(
+            ui.canvas(move hud_label_ops)
+                .absolute()
+                .size_full()
+                .with_z(9)
+        )
+        // Floating status pill
+        .child(move hud_wrap)
+}
+
+// --- Bottom Status Bar ---
+
+fn build_status_bar(eng: &engine.FormaEngine, th: &theme.Theme) -> ui.Node {
+    ui.row()
+        .key("forma_status_bar")
+        .w_pct(100.0)
+        .h(26.0)
+        .px_py(12.0, 2.0)
+        .gap(14.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .with_z(20)
+        .child(controls.status_item(th, f"Forma · {eng.status_toast}", .Accent, u64(0)))
+        .child(ui.spacer())
+        .child(controls.status_item(th, f"Undo {eng.undo.undo_len()}/{eng.undo.redo_len()}", .Neutral, u64(0)))
+        .child(controls.status_item(th, f"Shapes {eng.doc.nodes.len}", .Info, u64(0)))
+        .child(controls.status_item(th, f"Zoom {eng.zoom_percent()}%", .Success, ID_BTN_ZOOM_RESET))
+}
+
+// --- Root Studio Tree ---
+
+pub fn build_forma_root(eng: &engine.FormaEngine) -> ui.Node {
+    th := eng.active_theme()
+    ui.col()
+        .key("forma_root")
+        .size_full()
+        .bg(th.bg_base)
+        .child(build_top_toolbar(eng, &th))
+        .child(
+            ui.row()
+                .key("forma_workspace")
+                .flex_1()
+                .w_pct(100.0)
+                .child(build_layers_panel(eng, &th))
+                .child(build_canvas_center(eng, &th))
+                .child(build_inspector_panel(eng, &th))
+        )
+        .child(build_status_bar(eng, &th))
+}
+
+// --- Unified UiEvent Dispatcher ---
+
+pub fn handle_forma_event(eng: &mut engine.FormaEngine, ev: &ui.UiEvent, pointer_pos: geom.Vec2) {
+    // Route to search input first
+    if eng.search_input.handle_event(ev, ID_SEARCH_INPUT) {
+        return
+    }
+
+    match ev {
+        .Click(cid, btn, _) => {
+            if cid == ID_SEARCH_CLEAR {
+                eng.search_input.clear()
+                return
+            }
+            if cid >= ID_TOOL_BASE && cid < ID_TOOL_BASE + u64(8) {
+                eng.tool = tool_at_index(i32(cid - ID_TOOL_BASE))
+                if eng.tool != .Pen { eng.pen_active_id = 0 }
+                eng.status_toast = f"Tool: {eng.tool.label()}"
+                return
+            }
+            if cid == ID_BTN_UNDO { _ := eng.undo_action(); return }
+            if cid == ID_BTN_REDO { _ := eng.redo_action(); return }
+            if cid == ID_BTN_GRID { eng.show_grid = !eng.show_grid; return }
+            if cid == ID_BTN_SNAP { eng.snap_enabled = !eng.snap_enabled; return }
+            if cid == ID_BTN_HANDLES { eng.show_bezier_handles = !eng.show_bezier_handles; return }
+            if cid == ID_BTN_PROTO { eng.show_proto_links = !eng.show_proto_links; return }
+            if cid == ID_BTN_ZOOM_OUT { eng.zoom_out(); return }
+            if cid == ID_BTN_ZOOM_RESET { eng.zoom_reset(); return }
+            if cid == ID_BTN_ZOOM_IN { eng.zoom_in(); return }
+            if cid == ID_BTN_ZOOM_FIT { eng.zoom_to_fit(); return }
+            if cid == ID_BTN_THEME { eng.theme_dark = !eng.theme_dark; return }
+            if cid == ID_BTN_EXPORT_SVG { eng.export_svg_requested = true; eng.status_toast = "SVG exported"; return }
+            if cid == ID_BTN_EXPORT_PNG { eng.export_png_requested = true; eng.status_toast = "2x PNG exported"; return }
+
+            if cid == ID_LAYER_UP { eng.bring_forward(); return }
+            if cid == ID_LAYER_DOWN { eng.send_backward(); return }
+            if cid == ID_LAYER_GROUP { _ := eng.group_selected(); return }
+            if cid == ID_LAYER_DUP { _ := eng.duplicate_selected(); return }
+            if cid == ID_LAYER_DEL { eng.delete_selected(); return }
+
+            if cid >= ID_ALIGN_BASE && cid < ID_ALIGN_BASE + u64(6) {
+                eng.align_selected(i32(cid - ID_ALIGN_BASE))
+                return
+            }
+            if cid == ID_ALIGN_BASE + u64(6) { eng.distribute_selected(true); return }
+            if cid == ID_ALIGN_BASE + u64(7) { eng.distribute_selected(false); return }
+
+            if cid == ID_FILL_SOLID { eng.set_fill_mode(.Solid); return }
+            if cid == ID_FILL_LINEAR { eng.set_fill_mode(.LinearGradient); return }
+            if cid == ID_FILL_RADIAL { eng.set_fill_mode(.RadialGradient); return }
+            if cid == ID_EDIT_FILL_TAB { eng.editing_stroke_color = false; eng.sync_color_picker_from_selection(); return }
+            if cid == ID_EDIT_STROKE_TAB { eng.editing_stroke_color = true; eng.sync_color_picker_from_selection(); return }
+            if cid == ID_TOGGLE_DROP_SH { eng.toggle_drop_shadow(); return }
+            if cid == ID_TOGGLE_INNER_SH { eng.toggle_inner_shadow(); return }
+            if cid == ID_TOGGLE_GLASS { eng.toggle_liquid_glass(); return }
+
+            if cid >= ID_SWATCH_BASE && cid < ID_SWATCH_BASE + u64(8) {
+                eng.apply_swatch_color(swatch_color(i32(cid - ID_SWATCH_BASE)))
+                return
+            }
+
+            if cid >= ID_PROP_STEP_BASE && cid < ID_PROP_STEP_BASE + u64(24) {
+                off := i32(cid - ID_PROP_STEP_BASE)
+                prop := off / 2
+                dir: f32 = if off % 2 == 0 { -8.0 } else { 8.0 }
+                eng.nudge_prop(prop, dir)
+                return
+            }
+
+            if cid >= ID_LAYER_LOCK_BASE {
+                eng.toggle_lock(cid - ID_LAYER_LOCK_BASE)
+                return
+            }
+            if cid >= ID_LAYER_EYE_BASE {
+                eng.toggle_visibility(cid - ID_LAYER_EYE_BASE)
+                return
+            }
+            if cid >= ID_LAYER_EXP_BASE {
+                eng.toggle_expand(cid - ID_LAYER_EXP_BASE)
+                return
+            }
+            if cid >= ID_LAYER_ROW_BASE {
+                eng.select_only(cid - ID_LAYER_ROW_BASE)
+                eng.compute_showcase_alignment_guides()
+                return
+            }
+
+            if cid == ID_CANVAS_CLICK {
+                eng.pointer_down(pointer_pos, false, btn == .Middle)
+                eng.pointer_up(pointer_pos)
+                return
+            }
+        },
+        .DragStart(did, pos) => {
+            if did == ID_CANVAS_DRAG {
+                eng.pointer_down(pos, false, false)
+            }
+        },
+        .DragMove(did, pos, delta) => {
+            if did == ID_CANVAS_DRAG {
+                eng.pointer_move(pos, false, false)
+            } else {
+                handle_slider_drag(eng, did, delta.x)
+            }
+        },
+        .DragEnd(did, pos) => {
+            if did == ID_CANVAS_DRAG {
+                eng.pointer_up(pos)
+            }
+        },
+        .Scroll(sid, new_off) => {
+            if sid == ID_CANVAS_SCROLL {
+                dy := new_off.y - eng.last_canvas_scroll.y
+                eng.last_canvas_scroll = new_off
+                if dy.abs() > 0.01 {
+                    eng.wheel_zoom_at(pointer_pos, -dy * 1.4)
+                }
+            }
+        },
+        .Key(code, raw_vk, mods) => {
+            eng.handle_key(code, raw_vk, mods)
+        },
+        .Action(act) => {
+            if act == "undo" { _ := eng.undo_action() }
+            else if act == "redo" { _ := eng.redo_action() }
+        },
+        _ => {},
+    }
+}
+
+fn handle_slider_drag(eng: &mut engine.FormaEngine, did: u64, dx: f32) {
+    idx := eng.doc.primary_selected_index()
+    if idx < 0 { return }
+    frac := dx / 244.0
+    if did == ID_SLIDER_RADIUS {
+        v := eng.doc.nodes[idx].corner_radius + frac * 64.0
+        eng.doc.nodes[idx].corner_radius = if v < 0.0 { 0.0 } else if v > 64.0 { 64.0 } else { v }
+    } else if did == ID_SLIDER_SQUIRCLE {
+        v := eng.doc.nodes[idx].squircle_exp + frac * 3.0
+        eng.doc.nodes[idx].squircle_exp = if v < 2.0 { 2.0 } else if v > 5.0 { 5.0 } else { v }
+    } else if did == ID_SLIDER_STROKE {
+        v := eng.doc.nodes[idx].stroke_width + frac * 12.0
+        eng.doc.nodes[idx].stroke_width = if v < 0.0 { 0.0 } else if v > 12.0 { 12.0 } else { v }
+        eng.doc.nodes[idx].stroke_enabled = eng.doc.nodes[idx].stroke_width > 0.05
+    } else if did == ID_SLIDER_OPACITY {
+        v := eng.doc.nodes[idx].opacity + frac
+        eng.doc.nodes[idx].opacity = if v < 0.05 { 0.05 } else if v > 1.0 { 1.0 } else { v }
+    } else if did == ID_SLIDER_SHADOW_B {
+        v := eng.doc.nodes[idx].drop_shadow.blur_radius + frac * 48.0
+        eng.doc.nodes[idx].drop_shadow.blur_radius = if v < 0.0 { 0.0 } else if v > 48.0 { 48.0 } else { v }
+    } else if did == ID_SLIDER_GLASS_B {
+        v := eng.doc.nodes[idx].glass.blur_sigma + frac * 28.0
+        eng.doc.nodes[idx].glass.blur_sigma = if v < 0.0 { 0.0 } else if v > 28.0 { 28.0 } else { v }
+    } else if did == ID_SLIDER_GLASS_R {
+        v := eng.doc.nodes[idx].glass.refraction + frac * 0.30
+        eng.doc.nodes[idx].glass.refraction = if v < 0.0 { 0.0 } else if v > 0.30 { 0.30 } else { v }
+    } else if did == ID_SLIDER_GLASS_RIM {
+        v := eng.doc.nodes[idx].glass.rim.a + frac
+        a: f32 = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+        eng.doc.nodes[idx].glass.rim = color.Color::rgba(1.0, 1.0, 1.0, a)
+    }
+}

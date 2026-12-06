@@ -1,0 +1,209 @@
+// Typ — Font Foundry, Vector Glyph Outline Editor & OpenType Lab Headless Verification Suite
+// Zero `unsafe`! Tests Bezier control-point drag + undo/redo, metric guides + LSB/RSB adjustments,
+// Unicode grid switching, kerning pair edits + OpenType toggles, Waterfall + CoreText font switching,
+// layout invariants, and 2880x1800 2x Retina PNG snapshot.
+
+capability filesystem
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.png as png
+import stilrent.runtime.headless as hd
+import stilrent.scene.scene as sc
+import sys
+import ..src.glyphs as glyphs
+import ..src.outline_view as oview
+import ..src.panels as panels
+import ..src.state as st_app
+
+@test
+fn test_bezier_control_point_drag_and_undo_redo() {
+    vp := geom.Rect::new(268.0, 46.0, 880.0, 680.0)
+    mut typ := st_app.TypState::new(vp)
+
+    // Pick an off-curve cubic Bezier handle on master 'R' (contour 0, point 2)
+    orig := typ.active_glyph().contours[0].points[2]
+    assert(!orig.on_curve)
+    start_screen := typ.font_to_screen(orig.x, orig.y)
+
+    typ.pointer_down(start_screen, false)
+    assert(typ.dragging_point)
+    assert(typ.selected_contour == 0 && typ.selected_point == 2)
+
+    // Drag control point right & up
+    target_screen := geom.Vec2::new(start_screen.x + 36.0, start_screen.y - 24.0)
+    typ.pointer_move(target_screen)
+    typ.pointer_up(target_screen)
+
+    moved := typ.active_glyph().contours[0].points[2]
+    assert(moved.x > orig.x + 25.0)
+    assert(moved.y > orig.y + 15.0)
+
+    // Verify scanline contour flattener produces valid multi-contour edges
+    edges := oview.flatten_glyph_screen_edges(&typ, typ.active_glyph())
+    assert(edges.len > 60)
+
+    // Undo restores exact original coordinates; Redo re-applies drag
+    assert(typ.undo_action())
+    restored := typ.active_glyph().contours[0].points[2]
+    assert((restored.x - orig.x).abs() < 0.1 && (restored.y - orig.y).abs() < 0.1)
+
+    assert(typ.redo_action())
+    redone := typ.active_glyph().contours[0].points[2]
+    assert((redone.x - moved.x).abs() < 0.1 && (redone.y - moved.y).abs() < 0.1)
+}
+
+@test
+fn test_metric_guides_and_lsb_rsb_sidebearings() {
+    vp := geom.Rect::new(268.0, 46.0, 880.0, 680.0)
+    mut typ := st_app.TypState::new(vp)
+
+    // Verify standard 1000 UPM typographic metric rails
+    assert(typ.metrics.units_per_em == 1000.0)
+    assert(typ.metrics.ascender == 800.0 && typ.metrics.cap_height == 700.0)
+    assert(typ.metrics.x_height == 510.0 && typ.metrics.baseline == 0.0 && typ.metrics.descender == -200.0)
+
+    lsb0 := typ.active_glyph().lsb
+    rsb0 := typ.active_glyph().rsb
+    adv0 := typ.active_glyph().advance_width
+
+    // Adjust LSB by +20 and RSB by +15 -> advance width grows by +35
+    typ.adjust_lsb(20.0)
+    assert((typ.active_glyph().lsb - (lsb0 + 20.0)).abs() < 0.5)
+    assert((typ.active_glyph().advance_width - (adv0 + 20.0)).abs() < 0.5)
+
+    typ.adjust_rsb(15.0)
+    assert((typ.active_glyph().rsb - (rsb0 + 15.0)).abs() < 0.5)
+    assert((typ.active_glyph().advance_width - (adv0 + 35.0)).abs() < 0.5)
+
+    // Undo both
+    assert(typ.undo_action())
+    assert(typ.undo_action())
+    assert((typ.active_glyph().advance_width - adv0).abs() < 0.5)
+}
+
+@test
+fn test_unicode_grid_blocks_and_all_10_vector_masters() {
+    vp := geom.Rect::new(268.0, 46.0, 880.0, 680.0)
+    mut typ := st_app.TypState::new(vp)
+
+    // Verify all 10 foundry master outlines (A, B, g, R, S, &, Å, Ä, Ö, §)
+    assert(typ.masters.len == 10)
+    for i in 0..typ.masters.len {
+        typ.select_master(i)
+        g := typ.active_glyph()
+        assert(g.contours.len >= 1)
+        assert(g.total_points() >= 8)
+        edges := oview.flatten_glyph_screen_edges(&typ, g)
+        assert(edges.len >= 8)
+    }
+
+    // Verify all 6 Unicode grid blocks populate cleanly
+    for bi in 0..6 {
+        entries := glyphs.unicode_block_entries(bi)
+        assert(entries.len >= 8)
+    }
+}
+
+@test
+fn test_kerning_pair_edit_and_opentype_features() {
+    vp := geom.Rect::new(268.0, 46.0, 880.0, 680.0)
+    mut typ := st_app.TypState::new(vp)
+
+    // Initial optical kerning active
+    assert(typ.is_ot_enabled("kern"))
+    w_before := typ.kerning_headline_width_pt(48.0)
+
+    // Tighten AV kerning by -40 units -> headline width shrinks noticeably
+    typ.adjust_kerning_pair(0, -40)
+    w_tighter := typ.kerning_headline_width_pt(48.0)
+    assert(w_tighter < w_before - 1.0)
+
+    // Disable OpenType `kern` feature -> total kerning adjustment drops to 0 and headline widens
+    typ.toggle_ot_feature(0)
+    assert(!typ.is_ot_enabled("kern"))
+    assert(typ.total_kerning_adjustment() == 0)
+    w_no_kern := typ.kerning_headline_width_pt(48.0)
+    assert(w_no_kern > w_before)
+}
+
+@test
+fn test_waterfall_and_coretext_font_switching() {
+    mut app := hd.HeadlessApp::new(1440.0, 900.0, 2.0).unwrap()
+    defer { app.dispose() }
+    vp := geom.Rect::new(268.0, 46.0, 880.0, 680.0)
+    mut typ := st_app.TypState::new(vp)
+    typ.register_coretext_families(&mut app.renderer.fonts)
+
+    sample := "Nordik ÅÄÖ"
+    // Switch across all 5 macOS CoreText system font families and measure real advances
+    for fi in 0..5 {
+        typ.active_family_idx = fi
+        fid := typ.active_family_id()
+        w := app.renderer.measure_text(fid, 24.0, &sample)
+        assert(w > 60.0)
+    }
+
+    // Switch to Waterfall specimen tab & render without invariant errors
+    typ.tab = .Waterfall
+    root := panels.build_typ_root(&typ)
+    app.render_frame(&root).unwrap()
+    app.assert_layout_invariants().unwrap()
+}
+
+@test
+fn test_headless_ui_invariants_and_retina_png_snapshot() {
+    win_w: f32 = 1440.0
+    win_h: f32 = 900.0
+    canvas_vp := geom.Rect::new(268.0, 46.0, win_w - 268.0 - 292.0, win_h - 46.0 - 26.0 - 148.0)
+
+    mut app := hd.HeadlessApp::new(win_w, win_h, 2.0).unwrap()
+    defer { app.dispose() }
+    app.set_clear_color(color.Color::hex(0x0c0f15))
+
+    mut typ := st_app.TypState::new(canvas_vp)
+    typ.register_coretext_families(&mut app.renderer.fonts)
+
+    // Pass 1: resolve exact layout rects
+    root1 := panels.build_typ_root(&typ)
+    mut hook1 := fn[&typ](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == oview.OUTLINE_PAINT_HOOK_ID {
+            th := typ.active_theme()
+            oview.paint_glyph_outline_canvas(&typ, &th, rect, gpu)
+        }
+    }
+    app.render_frame_with_hook(&root1, &mut hook1).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    cv_rect := app.rect_of("typ_outline_viewport").unwrap()
+    assert(cv_rect.w > 800.0 && cv_rect.h > 600.0)
+    typ.set_viewport(cv_rect)
+    typ.zoom_outline_to_fit()
+
+    // Interactive click checks: toggle OpenType `smcp`, then click master '&' and back to 'R'
+    evs_ot := app.click_id("ot_3").unwrap()
+    for i in 0..evs_ot.len { panels.handle_typ_event(&mut typ, &evs_ot[i], geom.Vec2::zero()) }
+    assert(typ.is_ot_enabled("smcp"))
+    evs_ot2 := app.click_id("ot_3").unwrap()
+    for i in 0..evs_ot2.len { panels.handle_typ_event(&mut typ, &evs_ot2[i], geom.Vec2::zero()) }
+    assert(!typ.is_ot_enabled("smcp"))
+
+    // Final crisp 2880x1800 2x Retina render
+    root2 := panels.build_typ_root(&typ)
+    mut hook2 := fn[&typ](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == oview.OUTLINE_PAINT_HOOK_ID {
+            th := typ.active_theme()
+            oview.paint_glyph_outline_canvas(&typ, &th, rect, gpu)
+        }
+    }
+    app.render_frame_with_hook(&root2, &mut hook2).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    out_png := "/Users/mikpe/.gemini/antigravity/brain/f0d3e799-d30e-487a-86b7-8f6aed89b95f/scratch/typ_showcase.png"
+    (pw, ph) := app.snapshot_png(out_png.clone()).unwrap()
+    assert(pw == 2880 && ph == 1800)
+
+    raw_bytes := sys.read_bytes(out_png).unwrap()
+    decoded := png.decode_png(&raw_bytes).unwrap()
+    assert(decoded.width == 2880 && decoded.height == 1800)
+}

@@ -1,0 +1,412 @@
+// Skal TerminalPane — wraps a live macOS PtySession + VT100 TerminalState + Search & Selection + GPU CellGrid emission.
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.pro.terminal as term
+import stilrent.scene.scene as sc
+import stilrent.scene.types as stypes
+import .glyph_cache as gcache
+import .themes as themes
+
+pub struct TerminalPane {
+    tab_id: u64,
+    shell_name: string,
+    cwd: string,
+    fallback_title: string,
+    term: term.TerminalState,
+    pty: Option<term.PtySession>,
+    pty_pid: i32,
+    pty_exited: bool,
+    pty_exit_code: i32,
+    read_buf: []u8,
+
+    // Cached layout geometry for mouse selection & PTY auto-resize
+    last_grid_rect: geom.Rect,
+    last_cell_w: f32,
+    last_cell_h: f32,
+
+    // Interactive scrollback search state
+    search_open: bool,
+    search_query: string,
+    search_case_sensitive: bool,
+    search_matches: []term.TermSearchMatch,
+    search_active_idx: i32,
+
+    // Scroll tracking for wheel -> lines
+    scroll_accum_y: f32,
+}
+
+fn short_shell_name(path: string) -> string {
+    mut last_slash := -1
+    for i in 0..path.len {
+        if path[i] == b'/' {
+            last_slash = i
+        }
+    }
+    if last_slash >= 0 && last_slash + 1 < path.len {
+        return path[(last_slash + 1)..path.len]
+    }
+    if path.len > 0 { path.clone() } else { "zsh" }
+}
+
+impl TerminalPane {
+    pub fn new_offline(
+        tab_id: u64,
+        title: string,
+        shell_name: string,
+        cwd: string,
+        cols: i32,
+        rows: i32,
+        th: &themes.SkalTheme,
+    ) -> Self {
+        mut ts := term.TerminalState::new(cols, rows)
+        apply_theme_to_term(&mut ts, th)
+        Self {
+            tab_id: tab_id,
+            shell_name: shell_name.clone(),
+            cwd: cwd.clone(),
+            fallback_title: title.clone(),
+            term: move ts,
+            pty: .None,
+            pty_pid: 0,
+            pty_exited: false,
+            pty_exit_code: 0,
+            read_buf: [],
+            last_grid_rect: geom.Rect::zero(),
+            last_cell_w: 8.0,
+            last_cell_h: 18.0,
+            search_open: false,
+            search_query: "",
+            search_case_sensitive: false,
+            search_matches: [],
+            search_active_idx: -1,
+            scroll_accum_y: 0.0,
+        }
+    }
+
+    pub fn spawn_live(
+        tab_id: u64,
+        cwd: string,
+        cols: i32,
+        rows: i32,
+        th: &themes.SkalTheme,
+    ) -> Self {
+        shell_path := term.default_shell()
+        sname := short_shell_name(shell_path.clone())
+        mut pane := Self::new_offline(tab_id, sname.clone(), sname.clone(), cwd.clone(), cols, rows, th)
+        c := if cols > 1 { u16(cols) } else { u16(80) }
+        r := if rows > 1 { u16(rows) } else { u16(24) }
+        match term.PtySession::spawn(shell_path, [], cwd, c, r) {
+            .Ok(session) => {
+                pane.pty_pid = session.pid()
+                pane.pty = .Some(move session)
+            },
+            .Err(err) => {
+                pane.term.feed_str(f"\x1b[31m[skal] failed to spawn PTY: {err}\x1b[0m\r\n")
+            },
+        }
+        pane
+    }
+
+    pub fn apply_theme(&mut self, th: &themes.SkalTheme) {
+        apply_theme_to_term(&mut self.term, th)
+    }
+
+    pub fn display_title(&self) -> string {
+        t := self.term.title()
+        if t.len > 0 { return t }
+        if self.fallback_title.len > 0 { return self.fallback_title.clone() }
+        self.shell_name.clone()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.pty.is_some() && !self.pty_exited
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pty_pid
+    }
+
+    // Drain non-blocking bytes from the macOS PTY into TerminalState; returns true if new output arrived.
+    pub fn poll_pty(&mut self) -> bool {
+        mut changed := false
+        match &mut self.pty {
+            .Some(p) => {
+                self.read_buf.clear()
+                match p.read_nonblocking(&mut self.read_buf, 65536) {
+                    .Ok(n) => {
+                        if n > 0 {
+                            self.term.feed(&self.read_buf)
+                            changed = true
+                            // Flush any DSR device responses back to PTY
+                            resp := self.term.take_pending_responses()
+                            if resp.len > 0 {
+                                _ := p.write_bytes(&resp)
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                match p.poll_exit() {
+                    .Some(code) => {
+                        if !self.pty_exited {
+                            self.pty_exited = true
+                            self.pty_exit_code = code
+                            self.term.feed_str(f"\r\n\x1b[90m[process exited with status {code}]\x1b[0m\r\n")
+                            changed = true
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        if changed && self.search_open && self.search_query.len > 0 {
+            self.refresh_search(false)
+        }
+        changed
+    }
+
+    pub fn send_bytes(&mut self, data: &[]u8) {
+        if data.len == 0 { return }
+        self.term.scroll_to_bottom()
+        match &mut self.pty {
+            .Some(p) => {
+                if p.is_alive() {
+                    _ := p.write_bytes(data)
+                }
+            },
+            .None => {},
+        }
+    }
+
+    pub fn send_key(&mut self, code: input.KeyCode, mods: input.Modifiers, text: string) {
+        encoded := self.term.encode_key(code, mods, text)
+        self.send_bytes(&encoded)
+    }
+
+    pub fn send_paste(&mut self, text: string) {
+        if text.len == 0 { return }
+        encoded := self.term.encode_paste(text)
+        self.send_bytes(&encoded)
+    }
+
+    pub fn sync_grid_size(&mut self, rect: geom.Rect, cell_w: f32, cell_h: f32) {
+        self.last_grid_rect = rect
+        self.last_cell_w = if cell_w > 1.0 { cell_w } else { 8.0 }
+        self.last_cell_h = if cell_h > 1.0 { cell_h } else { 18.0 }
+        if rect.w < 20.0 || rect.h < 20.0 { return }
+        new_cols := i32((rect.w / self.last_cell_w).floor())
+        new_rows := i32((rect.h / self.last_cell_h).floor())
+        clamped_c := if new_cols < 12 { 12 } else if new_cols > 400 { 400 } else { new_cols }
+        clamped_r := if new_rows < 4 { 4 } else if new_rows > 160 { 160 } else { new_rows }
+        if clamped_c != self.term.cols || clamped_r != self.term.rows {
+            self.term.resize(clamped_c, clamped_r)
+            match &mut self.pty {
+                .Some(p) => { _ := p.resize(u16(clamped_c), u16(clamped_r)) },
+                .None => {},
+            }
+            if self.search_open && self.search_query.len > 0 {
+                self.refresh_search(false)
+            }
+        }
+    }
+
+    pub fn pixel_to_cell(&self, pos: geom.Vec2) -> (i32, i32) {
+        lx := pos.x - self.last_grid_rect.x
+        ly := pos.y - self.last_grid_rect.y
+        cw := if self.last_cell_w > 1.0 { self.last_cell_w } else { 8.0 }
+        ch := if self.last_cell_h > 1.0 { self.last_cell_h } else { 18.0 }
+        mut col := i32((lx / cw).floor())
+        mut row := i32((ly / ch).floor())
+        if col < 0 { col = 0 }
+        if col >= self.term.cols { col = self.term.cols - 1 }
+        if row < 0 { row = 0 }
+        if row >= self.term.rows { row = self.term.rows - 1 }
+        (row, col)
+    }
+
+    pub fn begin_mouse_selection(&mut self, pos: geom.Vec2) {
+        (row, col) := self.pixel_to_cell(pos)
+        self.term.begin_selection(row, col)
+    }
+
+    pub fn update_mouse_selection(&mut self, pos: geom.Vec2) {
+        (row, col) := self.pixel_to_cell(pos)
+        self.term.update_selection(row, col)
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.term.scrollback.clear()
+        self.term.sb_head = 0
+        self.term.sb_len = 0
+        self.term.scroll_offset = 0
+        if self.search_open {
+            self.refresh_search(false)
+        }
+    }
+
+    // --- Interactive Scrollback Search ---
+
+    pub fn open_search(&mut self) {
+        self.search_open = true
+        self.refresh_search(true)
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false
+        self.search_matches.clear()
+        self.search_active_idx = -1
+    }
+
+    pub fn set_search_query(&mut self, q: string) {
+        self.search_query = q.clone()
+        self.refresh_search(true)
+    }
+
+    pub fn toggle_search_case(&mut self) {
+        self.search_case_sensitive = !self.search_case_sensitive
+        self.refresh_search(true)
+    }
+
+    pub fn refresh_search(&mut self, jump_to_match: bool) {
+        self.search_matches = self.term.search_scrollback(self.search_query.clone(), self.search_case_sensitive)
+        if self.search_matches.len == 0 {
+            self.search_active_idx = -1
+            return
+        }
+        if self.search_active_idx < 0 || self.search_active_idx >= self.search_matches.len {
+            // Prefer the last (most recent) match near bottom of scrollback/screen
+            self.search_active_idx = self.search_matches.len - 1
+        }
+        if jump_to_match {
+            m := self.search_matches[self.search_active_idx]
+            self.scroll_to_if_offscreen(m.abs_row)
+        }
+    }
+
+    pub fn search_next(&mut self) {
+        if self.search_matches.len == 0 { return }
+        self.search_active_idx = (self.search_active_idx + 1) % self.search_matches.len
+        m := self.search_matches[self.search_active_idx]
+        self.scroll_to_if_offscreen(m.abs_row)
+    }
+
+    pub fn search_prev(&mut self) {
+        if self.search_matches.len == 0 { return }
+        if self.search_active_idx <= 0 {
+            self.search_active_idx = self.search_matches.len - 1
+        } else {
+            self.search_active_idx -= 1
+        }
+        m := self.search_matches[self.search_active_idx]
+        self.scroll_to_if_offscreen(m.abs_row)
+    }
+
+    fn scroll_to_if_offscreen(&mut self, abs_row: i32) {
+        top_abs := self.term.view_abs_row(0)
+        bot_abs := self.term.view_abs_row(self.term.rows - 1)
+        if abs_row < top_abs || abs_row > bot_abs {
+            self.term.scroll_to_abs_row(abs_row)
+        }
+    }
+
+    pub fn close_pty(&mut self) {
+        match &mut self.pty {
+            .Some(p) => { p.close() },
+            .None => {},
+        }
+        self.pty = .None
+    }
+
+    // Emit this pane's single-draw-call Metal CellGrid with search highlights and focus-aware cursor!
+    pub fn emit_to_scene(
+        &mut self,
+        gpu_scene: &mut sc.GpuScene,
+        rect: geom.Rect,
+        glyphs: &gcache.GlyphCache,
+        th: &themes.SkalTheme,
+        focused: bool,
+    ) {
+        cw := glyphs.cell_w()
+        ch := glyphs.cell_h()
+        self.sync_grid_size(rect, cw, ch)
+
+        // Temporarily suppress cursor on unfocused panes for clean multi-split focus clarity
+        saved_vis := self.term.cursor_visible
+        if !focused {
+            self.term.cursor_visible = false
+        }
+
+        grid_idx := gpu_scene.cell_grids.len
+        gpu_scene.push_clip(rect, 0.0)
+        self.term.emit_cell_grid_table(gpu_scene, rect.origin(), cw, ch, &glyphs.table)
+        gpu_scene.pop_clip()
+
+        self.term.cursor_visible = saved_vis
+
+        if grid_idx >= gpu_scene.cell_grids.len {
+            return
+        }
+        draw := gpu_scene.cell_grids[grid_idx]
+        first_cell := draw.first_cell
+        cols := self.term.cols
+        rows := self.term.rows
+
+        // Apply interactive scrollback search match highlights directly into the GPU CellGrid buffer!
+        if self.search_open && self.search_matches.len > 0 && cols > 0 && rows > 0 {
+            top_abs := self.term.view_abs_row(0)
+            bot_abs := top_abs + rows - 1
+            for mi in 0..self.search_matches.len {
+                m := self.search_matches[mi]
+                if m.abs_row < top_abs || m.abs_row > bot_abs { continue }
+                view_y := m.abs_row - top_abs
+                is_cur := mi == self.search_active_idx
+                bg_c := if is_cur { th.search_active_bg } else { th.search_match_bg }
+                fg_c := if is_cur { th.search_active_fg } else { th.search_match_fg }
+                mut x := m.col_start
+                while x < m.col_end && x < cols {
+                    if x >= 0 {
+                        ci := first_cell + view_y * cols + x
+                        if ci >= 0 && ci < gpu_scene.cells.len {
+                            gpu_scene.cells[ci].bg_rgba = bg_c
+                            gpu_scene.cells[ci].fg_rgba = fg_c
+                            // Clear block cursor flag if overlapping active match so highlight stays legible
+                            gpu_scene.cells[ci].flags = gpu_scene.cells[ci].flags.bit_and(stypes.CELL_FLAG_CURSOR_BLOCK.bit_not())
+                        }
+                    }
+                    x += 1
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_theme_to_term(ts: &mut term.TerminalState, th: &themes.SkalTheme) {
+    old_fg := ts.default_fg
+    old_bg := ts.default_bg
+    new_fg := th.term_fg.to_u32_rgba()
+    new_bg := th.term_bg.to_u32_rgba()
+    new_sel := th.term_selection_bg.to_u32_rgba()
+
+    ts.palette = th.ansi
+    ts.default_fg = new_fg
+    ts.default_bg = new_bg
+    ts.selection_bg = new_sel
+    if ts.cur_fg == old_fg { ts.cur_fg = new_fg }
+    if ts.cur_bg == old_bg { ts.cur_bg = new_bg }
+
+    // Remap existing default-colored cells in active grid & scrollback so live theme switches feel instant!
+    for y in 0..ts.grid.len {
+        for x in 0..ts.grid[y].cells.len {
+            if ts.grid[y].cells[x].fg == old_fg { ts.grid[y].cells[x].fg = new_fg }
+            if ts.grid[y].cells[x].bg == old_bg { ts.grid[y].cells[x].bg = new_bg }
+        }
+    }
+    for y in 0..ts.scrollback.len {
+        for x in 0..ts.scrollback[y].cells.len {
+            if ts.scrollback[y].cells[x].fg == old_fg { ts.scrollback[y].cells[x].fg = new_fg }
+            if ts.scrollback[y].cells[x].bg == old_bg { ts.scrollback[y].cells[x].bg = new_bg }
+        }
+    }
+}

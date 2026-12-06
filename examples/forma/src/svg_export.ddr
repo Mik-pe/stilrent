@@ -1,0 +1,254 @@
+// Standards-compliant SVG Exporter for Forma vector documents.
+// Emits <defs> (linear/radial gradients, drop shadows, clipPaths, arrow markers),
+// rounded rects, ellipses, lines/arrows, cubic Bezier <path d="M ... C ...">, and <text>.
+
+capability filesystem
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import std.math as math
+import sys
+import .model as model
+
+struct SvgBuf {
+    out: string,
+}
+
+impl SvgBuf {
+    fn new() -> Self { Self { out: "" } }
+    fn push_str(&mut self, s: string) { self.out = self.out + s }
+    fn finish(&self) -> string { self.out.clone() }
+}
+
+fn clamp_u8(v: f32) -> i32 {
+    scaled := i32((v * 255.0).round())
+    if scaled < 0 { 0 } else if scaled > 255 { 255 } else { scaled }
+}
+
+fn hex_nibble(n: i32) -> string {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3",
+        4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b",
+        12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+fn byte_hex(v: i32) -> string {
+    hex_nibble(v / 16) + hex_nibble(v % 16)
+}
+
+pub fn color_to_hex(c: color.Color) -> string {
+    "#" + byte_hex(clamp_u8(c.r)) + byte_hex(clamp_u8(c.g)) + byte_hex(clamp_u8(c.b))
+}
+
+fn fmt_f(v: f32) -> string {
+    // Round to 2 decimal places cleanly
+    scaled := i64((f64(v) * 100.0).round())
+    neg := scaled < 0
+    abs_v := if neg { -scaled } else { scaled }
+    whole := abs_v / 100
+    frac := abs_v % 100
+    prefix := if neg { "-" } else { "" }
+    if frac == 0 {
+        f"{prefix}{whole}"
+    } else if frac < 10 {
+        f"{prefix}{whole}.0{frac}"
+    } else if frac % 10 == 0 {
+        f"{prefix}{whole}.{frac / 10}"
+    } else {
+        f"{prefix}{whole}.{frac}"
+    }
+}
+
+fn escape_xml(s: &string) -> string {
+    mut out := ""
+    mut span_start: i32 = 0
+    for i in 0..s.len {
+        b := s[i]
+        if b == b'&' || b == b'<' || b == b'>' || b == b'"' {
+            if i > span_start {
+                out = out + s[span_start..i]
+            }
+            if b == b'&' { out = out + "&amp;" }
+            else if b == b'<' { out = out + "&lt;" }
+            else if b == b'>' { out = out + "&gt;" }
+            else { out = out + "&quot;" }
+            span_start = i + 1
+        }
+    }
+    if span_start < s.len {
+        out = out + s[span_start..s.len]
+    }
+    out
+}
+
+fn grad_coords_from_angle(angle_deg: f32) -> (f32, f32, f32, f32) {
+    rad := f64(angle_deg) * (math.PI / 180.0)
+    dx := f32(math.cos(rad)) * 0.5
+    dy := f32(math.sin(rad)) * 0.5
+    (0.5 - dx, 0.5 - dy, 0.5 + dx, 0.5 + dy)
+}
+
+fn emit_node_svg(sb: &mut SvgBuf, doc: &model.FormaDoc, idx: i32, indent: string) {
+    n := &doc.nodes[idx]
+    if !n.visible { return }
+
+    // Fill attribute
+    fill_attr := if !n.fill_enabled {
+        "none"
+    } else {
+        match n.fill_mode {
+            .Solid => color_to_hex(n.fill_color),
+            .LinearGradient => f"url(#lg_{n.id})",
+            .RadialGradient => f"url(#rg_{n.id})",
+        }
+    }
+    fill_op := if n.fill_enabled && n.fill_mode == .Solid && n.fill_color.a < 0.995 {
+        f" fill-opacity=\"{fmt_f(n.fill_color.a)}\""
+    } else {
+        ""
+    }
+
+    // Stroke attribute
+    stroke_attr := if n.stroke_enabled && n.stroke_width > 0.0 {
+        f" stroke=\"{color_to_hex(n.stroke_color)}\" stroke-width=\"{fmt_f(n.stroke_width)}\" stroke-opacity=\"{fmt_f(n.stroke_color.a)}\""
+    } else {
+        ""
+    }
+
+    op_attr := if n.opacity < 0.995 { f" opacity=\"{fmt_f(n.opacity)}\"" } else { "" }
+    flt_attr := if n.drop_shadow.enabled { f" filter=\"url(#sh_{n.id})\"" } else { "" }
+
+    match n.kind {
+        .Frame => {
+            sb.push_str(f"{indent}<g id=\"frame_{n.id}\" data-name=\"{escape_xml(&n.name)}\"{op_attr}>\n")
+            sb.push_str(f"{indent}  <rect x=\"{fmt_f(n.bounds.x)}\" y=\"{fmt_f(n.bounds.y)}\" width=\"{fmt_f(n.bounds.w)}\" height=\"{fmt_f(n.bounds.h)}\" rx=\"{fmt_f(n.corner_radius)}\" ry=\"{fmt_f(n.corner_radius)}\" fill=\"{fill_attr}\"{fill_op}{stroke_attr}{flt_attr}/>\n")
+            clip_open := if n.clip_content { f"{indent}  <g clip-path=\"url(#clip_{n.id})\">\n" } else { f"{indent}  <g>\n" }
+            sb.push_str(clip_open)
+            for ci in 0..doc.nodes.len {
+                if doc.nodes[ci].parent_id == n.id {
+                    emit_node_svg(sb, doc, ci, indent + "    ")
+                }
+            }
+            sb.push_str(f"{indent}  </g>\n{indent}</g>\n")
+        },
+        .Group => {
+            sb.push_str(f"{indent}<g id=\"group_{n.id}\" data-name=\"{escape_xml(&n.name)}\"{op_attr}>\n")
+            for ci in 0..doc.nodes.len {
+                if doc.nodes[ci].parent_id == n.id {
+                    emit_node_svg(sb, doc, ci, indent + "  ")
+                }
+            }
+            sb.push_str(f"{indent}</g>\n")
+        },
+        .Rect => {
+            sb.push_str(f"{indent}<rect id=\"node_{n.id}\" data-name=\"{escape_xml(&n.name)}\" x=\"{fmt_f(n.bounds.x)}\" y=\"{fmt_f(n.bounds.y)}\" width=\"{fmt_f(n.bounds.w)}\" height=\"{fmt_f(n.bounds.h)}\" rx=\"{fmt_f(n.corner_radius)}\" ry=\"{fmt_f(n.corner_radius)}\" fill=\"{fill_attr}\"{fill_op}{stroke_attr}{op_attr}{flt_attr}/>\n")
+        },
+        .Ellipse => {
+            cx := n.bounds.x + n.bounds.w * 0.5
+            cy := n.bounds.y + n.bounds.h * 0.5
+            rx := n.bounds.w * 0.5
+            ry := n.bounds.h * 0.5
+            sb.push_str(f"{indent}<ellipse id=\"node_{n.id}\" data-name=\"{escape_xml(&n.name)}\" cx=\"{fmt_f(cx)}\" cy=\"{fmt_f(cy)}\" rx=\"{fmt_f(rx)}\" ry=\"{fmt_f(ry)}\" fill=\"{fill_attr}\"{fill_op}{stroke_attr}{op_attr}{flt_attr}/>\n")
+        },
+        .Line | .Arrow => {
+            marker := if n.arrow_head || n.kind == .Arrow { " marker-end=\"url(#forma_arrow)\"" } else { "" }
+            sb.push_str(f"{indent}<line id=\"node_{n.id}\" data-name=\"{escape_xml(&n.name)}\" x1=\"{fmt_f(n.line_start.x)}\" y1=\"{fmt_f(n.line_start.y)}\" x2=\"{fmt_f(n.line_end.x)}\" y2=\"{fmt_f(n.line_end.y)}\"{stroke_attr}{marker}{op_attr} stroke-linecap=\"round\"/>\n")
+        },
+        .Bezier => {
+            if n.bezier_nodes.len >= 2 {
+                mut d := f"M {fmt_f(n.bezier_nodes[0].anchor.x)} {fmt_f(n.bezier_nodes[0].anchor.y)}"
+                for bi in 1..n.bezier_nodes.len {
+                    prev := &n.bezier_nodes[bi - 1]
+                    cur := &n.bezier_nodes[bi]
+                    d = d + f" C {fmt_f(prev.out_handle.x)} {fmt_f(prev.out_handle.y)}, {fmt_f(cur.in_handle.x)} {fmt_f(cur.in_handle.y)}, {fmt_f(cur.anchor.x)} {fmt_f(cur.anchor.y)}"
+                }
+                if n.bezier_closed {
+                    last := &n.bezier_nodes[n.bezier_nodes.len - 1]
+                    first := &n.bezier_nodes[0]
+                    d = d + f" C {fmt_f(last.out_handle.x)} {fmt_f(last.out_handle.y)}, {fmt_f(first.in_handle.x)} {fmt_f(first.in_handle.y)}, {fmt_f(first.anchor.x)} {fmt_f(first.anchor.y)} Z"
+                }
+                sb.push_str(f"{indent}<path id=\"node_{n.id}\" data-name=\"{escape_xml(&n.name)}\" d=\"{d}\" fill=\"{fill_attr}\"{stroke_attr}{op_attr} stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
+            }
+        },
+        .Text => {
+            fam := if n.font_mono { "ui-monospace, SFMono-Regular, Menlo, monospace" } else { "-apple-system, BlinkMacSystemFont, Inter, sans-serif" }
+            wt := if n.font_bold { "700" } else { "400" }
+            ty := n.bounds.y + n.font_size
+            sb.push_str(f"{indent}<text id=\"node_{n.id}\" x=\"{fmt_f(n.bounds.x)}\" y=\"{fmt_f(ty)}\" font-family=\"{fam}\" font-size=\"{fmt_f(n.font_size)}\" font-weight=\"{wt}\" fill=\"{color_to_hex(n.fill_color)}\"{fill_op}{op_attr}>{escape_xml(&n.text)}</text>\n")
+        },
+    }
+}
+
+pub fn export_document_svg(doc: &model.FormaDoc) -> string {
+    vb := match doc.content_bounds() {
+        .Some(b) => b.expand(32.0),
+        .None => geom.Rect::new(0.0, 0.0, 1280.0, 800.0),
+    }
+
+    mut sb := SvgBuf::new()
+    sb.push_str(f"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{fmt_f(vb.x)} {fmt_f(vb.y)} {fmt_f(vb.w)} {fmt_f(vb.h)}\" width=\"{fmt_f(vb.w)}\" height=\"{fmt_f(vb.h)}\">\n")
+    sb.push_str(f"  <title>{escape_xml(&doc.title)}</title>\n")
+    sb.push_str("  <defs>\n")
+    sb.push_str("    <marker id=\"forma_arrow\" viewBox=\"0 0 10 10\" refX=\"8\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\">\n")
+    sb.push_str("      <path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#38bdf8\"/>\n")
+    sb.push_str("    </marker>\n")
+
+    for i in 0..doc.nodes.len {
+        n := &doc.nodes[i]
+        if !n.visible { continue }
+        if n.fill_enabled {
+            match n.fill_mode {
+                .LinearGradient => {
+                    (x1, y1, x2, y2) := grad_coords_from_angle(n.fill_grad_angle)
+                    sb.push_str(f"    <linearGradient id=\"lg_{n.id}\" x1=\"{fmt_f(x1 * 100.0)}%\" y1=\"{fmt_f(y1 * 100.0)}%\" x2=\"{fmt_f(x2 * 100.0)}%\" y2=\"{fmt_f(y2 * 100.0)}%\">\n")
+                    sb.push_str(f"      <stop offset=\"0%\" stop-color=\"{color_to_hex(n.fill_color)}\" stop-opacity=\"{fmt_f(n.fill_color.a)}\"/>\n")
+                    sb.push_str(f"      <stop offset=\"100%\" stop-color=\"{color_to_hex(n.fill_grad_end)}\" stop-opacity=\"{fmt_f(n.fill_grad_end.a)}\"/>\n")
+                    sb.push_str("    </linearGradient>\n")
+                },
+                .RadialGradient => {
+                    sb.push_str(f"    <radialGradient id=\"rg_{n.id}\" cx=\"35%\" cy=\"30%\" r=\"75%\">\n")
+                    sb.push_str(f"      <stop offset=\"0%\" stop-color=\"{color_to_hex(n.fill_color)}\" stop-opacity=\"{fmt_f(n.fill_color.a)}\"/>\n")
+                    sb.push_str(f"      <stop offset=\"100%\" stop-color=\"{color_to_hex(n.fill_grad_end)}\" stop-opacity=\"{fmt_f(n.fill_grad_end.a)}\"/>\n")
+                    sb.push_str("    </radialGradient>\n")
+                },
+                .Solid => {},
+            }
+        }
+        if n.kind == .Frame && n.clip_content {
+            sb.push_str(f"    <clipPath id=\"clip_{n.id}\"><rect x=\"{fmt_f(n.bounds.x)}\" y=\"{fmt_f(n.bounds.y)}\" width=\"{fmt_f(n.bounds.w)}\" height=\"{fmt_f(n.bounds.h)}\" rx=\"{fmt_f(n.corner_radius)}\" ry=\"{fmt_f(n.corner_radius)}\"/></clipPath>\n")
+        }
+        if n.drop_shadow.enabled {
+            ds := n.drop_shadow
+            sb.push_str(f"    <filter id=\"sh_{n.id}\" x=\"-25%\" y=\"-25%\" width=\"150%\" height=\"150%\">\n")
+            sb.push_str(f"      <feDropShadow dx=\"{fmt_f(ds.offset_x)}\" dy=\"{fmt_f(ds.offset_y)}\" stdDeviation=\"{fmt_f(ds.blur_radius * 0.5)}\" flood-color=\"{color_to_hex(ds.color)}\" flood-opacity=\"{fmt_f(ds.color.a)}\"/>\n")
+            sb.push_str("    </filter>\n")
+        }
+    }
+    sb.push_str("  </defs>\n")
+
+    // Emit root-level nodes (Frames recursively emit their children)
+    for i in 0..doc.nodes.len {
+        if doc.nodes[i].parent_id == 0 {
+            emit_node_svg(&mut sb, doc, i, "  ")
+        }
+    }
+
+    sb.push_str("</svg>\n")
+    sb.finish()
+}
+
+@requires(filesystem)
+pub fn write_svg_file(doc: &model.FormaDoc, path: string) -> Result<i32, string> {
+    svg := export_document_svg(doc)
+    mut raw: []u8 = []
+    raw.reserve(svg.len)
+    for i in 0..svg.len {
+        raw.push(svg[i])
+    }
+    match sys.write_bytes(path, &raw) {
+        .Ok => .Ok(svg.len),
+        .Err(e) => .Err(e.message()),
+    }
+}

@@ -1,0 +1,423 @@
+// Pure-Dunder ARM64 Mach-O 64-bit & PNG Structural Binary Parser +
+// Color-Coded Structural Byte-Range Overlay Engine for Hex.
+
+import std.bytes as bytes
+import stilrent.core.color as color
+import .buffer as buf
+
+pub struct OverlayRegion {
+    id: u64,
+    name: string,
+    detail: string,
+    start: i64,
+    length: i64,
+    color_idx: i32,
+    depth: i32,
+    parent_idx: i32,
+    expanded: bool,
+    has_children: bool,
+}
+
+pub struct ParsedStructure {
+    format_name: string,
+    summary: string,
+    regions: []OverlayRegion,
+}
+
+pub fn region_palette_color(idx: i32) -> color.Color {
+    k := if idx < 0 { 0 } else { idx % 6 }
+    if k == 0 { return color.Color::hex(0xf5a623) } // Warm Amber Phosphor — mach_header_64 / Magic
+    if k == 1 { return color.Color::hex(0xc084fc) } // Orchid Violet — Load Commands / Linkedit
+    if k == 2 { return color.Color::hex(0x34d399) } // Jade Emerald — LC_SEGMENT_64 (__TEXT)
+    if k == 3 { return color.Color::hex(0xfbbf24) } // Phosphor Gold — LC_CODE_SIGNATURE / Checksums
+    if k == 4 { return color.Color::hex(0x38bdf8) } // Phosphor Cyan — LC_SEGMENT_64 (__DATA)
+    color.Color::hex(0xfb7185)                       // Coral Rose — __cstring / Strings
+}
+
+fn read_cstr_fixed(b: &buf.HexBuffer, off: i64, max_len: i32) -> string {
+    mut arr: []u8 = []
+    for i in 0..max_len {
+        v := b.byte_at(off + i64(i))
+        if v == u8(0) { break }
+        if v >= u8(32) && v <= u8(126) { arr.push(v) }
+    }
+    match bytes.decode(&arr) { .Ok(s) => s, .Err(_) => "" }
+}
+
+fn macho_cputype_name(cpu: u32) -> string {
+    if cpu == u32(0x0100000C) { return "ARM64" }
+    if cpu == u32(0x01000007) { return "x86_64" }
+    f"0x{buf.format_hex_u32(cpu)}"
+}
+
+fn macho_filetype_name(ft: u32) -> string {
+    if ft == u32(1) { return "MH_OBJECT" }
+    if ft == u32(2) { return "MH_EXECUTE" }
+    if ft == u32(6) { return "MH_DYLIB" }
+    if ft == u32(8) { return "MH_BUNDLE" }
+    f"type({ft})"
+}
+
+fn parse_macho_64(b: &buf.HexBuffer) -> ParsedStructure {
+    mut regions: []OverlayRegion = []
+    mut next_id: u64 = 1
+
+    magic := b.read_u32(0, .Little)
+    cputype := b.read_u32(4, .Little)
+    filetype := b.read_u32(12, .Little)
+    ncmds := b.read_u32(16, .Little)
+    sizeofcmds := b.read_u32(20, .Little)
+    flags := b.read_u32(24, .Little)
+
+    // Root 0: mach_header_64 (32 bytes @ 0x00)
+    hdr_idx := regions.len
+    regions.push(OverlayRegion {
+        id: next_id,
+        name: "mach_header_64",
+        detail: f"{macho_cputype_name(cputype)} · {macho_filetype_name(filetype)}",
+        start: 0,
+        length: 32,
+        color_idx: 0,
+        depth: 0,
+        parent_idx: -1,
+        expanded: true,
+        has_children: true,
+    })
+    next_id += 1
+
+    regions.push(OverlayRegion {
+        id: next_id, name: "magic", detail: f"0x{buf.format_hex_u32(magic)} (MH_MAGIC_64)",
+        start: 0, length: 4, color_idx: 0, depth: 1, parent_idx: hdr_idx, expanded: false, has_children: false,
+    }); next_id += 1
+    regions.push(OverlayRegion {
+        id: next_id, name: "cputype", detail: macho_cputype_name(cputype),
+        start: 4, length: 4, color_idx: 0, depth: 1, parent_idx: hdr_idx, expanded: false, has_children: false,
+    }); next_id += 1
+    regions.push(OverlayRegion {
+        id: next_id, name: "filetype", detail: macho_filetype_name(filetype),
+        start: 12, length: 4, color_idx: 0, depth: 1, parent_idx: hdr_idx, expanded: false, has_children: false,
+    }); next_id += 1
+    regions.push(OverlayRegion {
+        id: next_id, name: "ncmds / sizeofcmds", detail: f"{ncmds} cmds · {sizeofcmds}B",
+        start: 16, length: 8, color_idx: 0, depth: 1, parent_idx: hdr_idx, expanded: false, has_children: false,
+    }); next_id += 1
+    regions.push(OverlayRegion {
+        id: next_id, name: "flags", detail: f"0x{buf.format_hex_u32(flags)}",
+        start: 24, length: 4, color_idx: 0, depth: 1, parent_idx: hdr_idx, expanded: false, has_children: false,
+    }); next_id += 1
+
+    // Load Commands group
+    lc_group_idx := regions.len
+    regions.push(OverlayRegion {
+        id: next_id,
+        name: "Load Commands",
+        detail: f"{ncmds} entries ({sizeofcmds}B)",
+        start: 32,
+        length: i64(sizeofcmds),
+        color_idx: 1,
+        depth: 0,
+        parent_idx: -1,
+        expanded: true,
+        has_children: true,
+    })
+    next_id += 1
+
+    mut seg_overlays: []OverlayRegion = []
+    mut cur: i64 = 32
+    max_cmds := if ncmds > u32(48) { 48 } else { i32(ncmds) }
+    for _ in 0..max_cmds {
+        if cur + 8 > b.size_bytes { break }
+        cmd := b.read_u32(cur, .Little)
+        cmdsize := b.read_u32(cur + 4, .Little)
+        if cmdsize < u32(8) || cur + i64(cmdsize) > b.size_bytes { break }
+
+        if cmd == u32(0x19) && cmdsize >= u32(72) {
+            // LC_SEGMENT_64
+            segname := read_cstr_fixed(b, cur + 8, 16)
+            fileoff := i64(b.read_u64(cur + 40, .Little))
+            filesize := i64(b.read_u64(cur + 48, .Little))
+            nsects := i32(b.read_u32(cur + 64, .Little))
+            seg_c := if segname == "__TEXT" { 2 } else if segname == "__DATA" || segname == "__DATA_CONST" { 4 } else { 1 }
+
+            lc_idx := regions.len
+            regions.push(OverlayRegion {
+                id: next_id,
+                name: f"LC_SEGMENT_64 {segname}",
+                detail: f"off 0x{buf.format_hex_i64_8(fileoff)} · {filesize}B",
+                start: cur,
+                length: i64(cmdsize),
+                color_idx: seg_c,
+                depth: 1,
+                parent_idx: lc_group_idx,
+                expanded: segname == "__TEXT",
+                has_children: nsects > 0,
+            })
+            next_id += 1
+
+            // Record segment file payload overlay
+            if filesize > 0 && fileoff >= 0 && fileoff < b.size_bytes {
+                seg_overlays.push(OverlayRegion {
+                    id: next_id,
+                    name: f"Segment {segname}",
+                    detail: f"0x{buf.format_hex_i64_8(fileoff)} ({filesize}B)",
+                    start: fileoff,
+                    length: filesize,
+                    color_idx: seg_c,
+                    depth: 0,
+                    parent_idx: -1,
+                    expanded: true,
+                    has_children: nsects > 0,
+                })
+                next_id += 1
+            }
+
+            // Parse child section_64 structs (80 bytes each starting at cur + 72)
+            mut s_off := cur + 72
+            s_max := if nsects > 8 { 8 } else { nsects }
+            for _ in 0..s_max {
+                if s_off + 80 > cur + i64(cmdsize) { break }
+                sectname := read_cstr_fixed(b, s_off, 16)
+                sect_sz := i64(b.read_u64(s_off + 40, .Little))
+                sect_fo := i64(b.read_u32(s_off + 48, .Little))
+                sc_col := if sectname == "__cstring" { 5 } else { seg_c }
+                regions.push(OverlayRegion {
+                    id: next_id,
+                    name: f"{segname},{sectname}",
+                    detail: f"@ 0x{buf.format_hex_i64_8(sect_fo)} ({sect_sz}B)",
+                    start: if sect_fo > 0 && sect_fo < b.size_bytes { sect_fo } else { s_off },
+                    length: if sect_sz > 0 { sect_sz } else { 80 },
+                    color_idx: sc_col,
+                    depth: 2,
+                    parent_idx: lc_idx,
+                    expanded: false,
+                    has_children: false,
+                })
+                next_id += 1
+                s_off += 80
+            }
+        } else if cmd == u32(0x0C) && cmdsize >= u32(24) {
+            // LC_LOAD_DYLIB
+            name_off := i64(b.read_u32(cur + 8, .Little))
+            mut lib_name := ""
+            if name_off >= 24 && name_off < i64(cmdsize) {
+                lib_name = read_cstr_fixed(b, cur + name_off, i32(i64(cmdsize) - name_off))
+            }
+            // Show basename of dylib for clean tree readability
+            mut short_lib := lib_name.clone()
+            mut k := short_lib.len - 1
+            while k >= 0 && short_lib[k] != u8(47) { k -= 1 }
+            if k >= 0 && k + 1 < short_lib.len { short_lib = short_lib[(k + 1)..short_lib.len] }
+            regions.push(OverlayRegion {
+                id: next_id,
+                name: "LC_LOAD_DYLIB",
+                detail: short_lib,
+                start: cur,
+                length: i64(cmdsize),
+                color_idx: 1,
+                depth: 1,
+                parent_idx: lc_group_idx,
+                expanded: false,
+                has_children: false,
+            })
+            next_id += 1
+        } else if cmd == u32(0x80000028) && cmdsize >= u32(24) {
+            // LC_MAIN
+            entryoff := i64(b.read_u64(cur + 8, .Little))
+            regions.push(OverlayRegion {
+                id: next_id,
+                name: "LC_MAIN",
+                detail: f"entry 0x{buf.format_hex_i64_8(entryoff)}",
+                start: cur,
+                length: i64(cmdsize),
+                color_idx: 1,
+                depth: 1,
+                parent_idx: lc_group_idx,
+                expanded: false,
+                has_children: false,
+            })
+            next_id += 1
+        } else if cmd == u32(0x1D) && cmdsize >= u32(16) {
+            // LC_CODE_SIGNATURE
+            dataoff := i64(b.read_u32(cur + 8, .Little))
+            datasize := i64(b.read_u32(cur + 12, .Little))
+            regions.push(OverlayRegion {
+                id: next_id,
+                name: "LC_CODE_SIGNATURE",
+                detail: f"@ 0x{buf.format_hex_i64_8(dataoff)} ({datasize}B)",
+                start: cur,
+                length: i64(cmdsize),
+                color_idx: 3,
+                depth: 1,
+                parent_idx: lc_group_idx,
+                expanded: false,
+                has_children: false,
+            })
+            next_id += 1
+            if datasize > 0 && dataoff >= 0 && dataoff < b.size_bytes {
+                seg_overlays.push(OverlayRegion {
+                    id: next_id,
+                    name: "Code Signature Blob",
+                    detail: f"0x{buf.format_hex_i64_8(dataoff)} ({datasize}B)",
+                    start: dataoff,
+                    length: datasize,
+                    color_idx: 3,
+                    depth: 0,
+                    parent_idx: -1,
+                    expanded: false,
+                    has_children: false,
+                })
+                next_id += 1
+            }
+        } else if cmd == u32(0x1B) {
+            regions.push(OverlayRegion {
+                id: next_id, name: "LC_UUID", detail: "128-bit binary UUID",
+                start: cur, length: i64(cmdsize), color_idx: 1, depth: 1, parent_idx: lc_group_idx, expanded: false, has_children: false,
+            })
+            next_id += 1
+        }
+
+        cur += i64(cmdsize)
+    }
+
+    // Append payload segment overlays at root level
+    for i in 0..seg_overlays.len {
+        sr := &seg_overlays[i]
+        regions.push(OverlayRegion {
+            id: sr.id,
+            name: sr.name.clone(),
+            detail: sr.detail.clone(),
+            start: sr.start,
+            length: sr.length,
+            color_idx: sr.color_idx,
+            depth: 0,
+            parent_idx: -1,
+            expanded: false,
+            has_children: false,
+        })
+    }
+
+    ParsedStructure {
+        format_name: "ARM64 Mach-O 64-bit",
+        summary: f"{macho_cputype_name(cputype)} · {ncmds} load cmds",
+        regions: move regions,
+    }
+}
+
+fn parse_png_chunks(b: &buf.HexBuffer) -> ParsedStructure {
+    mut regions: []OverlayRegion = []
+    mut next_id: u64 = 1
+
+    regions.push(OverlayRegion {
+        id: next_id,
+        name: "PNG Signature",
+        detail: "89 50 4E 47 0D 0A 1A 0A",
+        start: 0,
+        length: 8,
+        color_idx: 0,
+        depth: 0,
+        parent_idx: -1,
+        expanded: false,
+        has_children: false,
+    })
+    next_id += 1
+
+    mut cur: i64 = 8
+    mut chunk_count := 0
+    while cur + 12 <= b.size_bytes && chunk_count < 64 {
+        clen := i64(b.read_u32(cur, .Big))
+        ctype := read_cstr_fixed(b, cur + 4, 4)
+        total := 12 + clen
+        if total < 12 || cur + total > b.size_bytes { break }
+
+        c_idx := if ctype == "IHDR" { 1 } else if ctype == "IDAT" { 4 } else if ctype == "IEND" { 3 } else { 2 }
+        crc := b.read_u32(cur + 8 + clen, .Big)
+        is_ihdr := ctype == "IHDR" && clen >= 13
+
+        p_idx := regions.len
+        regions.push(OverlayRegion {
+            id: next_id,
+            name: f"Chunk {ctype}",
+            detail: f"{clen}B · CRC 0x{buf.format_hex_u32(crc)}",
+            start: cur,
+            length: total,
+            color_idx: c_idx,
+            depth: 0,
+            parent_idx: -1,
+            expanded: is_ihdr,
+            has_children: is_ihdr,
+        })
+        next_id += 1
+
+        if is_ihdr {
+            w := b.read_u32(cur + 8, .Big)
+            h := b.read_u32(cur + 12, .Big)
+            bd := b.byte_at(cur + 16)
+            ct := b.byte_at(cur + 17)
+            regions.push(OverlayRegion {
+                id: next_id, name: "width x height", detail: f"{w} x {h} px",
+                start: cur + 8, length: 8, color_idx: 1, depth: 1, parent_idx: p_idx, expanded: false, has_children: false,
+            }); next_id += 1
+            regions.push(OverlayRegion {
+                id: next_id, name: "bit_depth / color", detail: f"{bd}-bit · type {ct}",
+                start: cur + 16, length: 2, color_idx: 1, depth: 1, parent_idx: p_idx, expanded: false, has_children: false,
+            }); next_id += 1
+        }
+
+        chunk_count += 1
+        cur += total
+        if ctype == "IEND" { break }
+    }
+
+    ParsedStructure {
+        format_name: "PNG Image",
+        summary: f"{chunk_count} chunks verified",
+        regions: move regions,
+    }
+}
+
+pub fn auto_parse_structures(b: &buf.HexBuffer) -> ParsedStructure {
+    if b.size_bytes >= 32 && b.read_u32(0, .Little) == u32(0xFEEDFACF) {
+        return parse_macho_64(b)
+    }
+    if b.size_bytes >= 24 && b.byte_at(0) == u8(0x89) && b.byte_at(1) == u8(0x50) &&
+        b.byte_at(2) == u8(0x4E) && b.byte_at(3) == u8(0x47) {
+        return parse_png_chunks(b)
+    }
+    mut regs: []OverlayRegion = [
+        OverlayRegion {
+            id: 1,
+            name: "Raw Binary Payload",
+            detail: f"{b.size_bytes} bytes",
+            start: 0,
+            length: b.size_bytes,
+            color_idx: 2,
+            depth: 0,
+            parent_idx: -1,
+            expanded: false,
+            has_children: false,
+        },
+    ]
+    ParsedStructure {
+        format_name: "Raw Binary",
+        summary: f"{b.size_bytes} bytes",
+        regions: move regs,
+    }
+}
+
+// Find the most specific (smallest length / deepest) structural overlay covering `offset`.
+pub fn overlay_color_for_offset(regions: &[]OverlayRegion, offset: i64) -> i32 {
+    mut best_color: i32 = -1
+    mut best_len: i64 = 9223372036854775807
+    for i in 0..regions.len {
+        r := &regions[i]
+        if r.length <= 0 { continue }
+        // Skip mega parent group if narrower child or segment matches
+        if offset >= r.start && offset < r.start + r.length {
+            if r.length <= best_len {
+                best_len = r.length
+                best_color = r.color_idx
+            }
+        }
+    }
+    best_color
+}

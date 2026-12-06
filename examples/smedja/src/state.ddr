@@ -1,0 +1,1600 @@
+// Smedja IDE — Core Application State, Commands, Editing, Search, Build & Event Routing.
+
+capability filesystem, process
+
+import std.text as text
+import stilrent.core.clock as clock
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.dock.dock as dock
+import stilrent.dock.model as dock_model
+import stilrent.dock.view as dock_view
+import stilrent.edit.editor as ed
+import stilrent.edit.search as search
+import stilrent.edit.syntax as syn
+import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as overlays
+import stilrent.pro.process as proc
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .fs_tree as fst
+import .ids as ids
+import .symbols as sym
+import .terminal_pane as term_pane
+
+pub struct EditorDoc {
+    tab_id: u64,
+    title: string,
+    rel_path: string,
+    full_path: string,
+    language: syn.Language,
+    editor: ed.CodeEditorState,
+    dirty: bool,
+    symbols: []sym.SymbolEntry,
+}
+
+pub struct FuzzyFileResult {
+    rel_path: string,
+    score: i32,
+}
+
+pub struct BuildRunState {
+    running: bool,
+    command_label: string,
+    exit_code: i32,
+    duration_ms: i64,
+    started_ns: i64,
+    lines: []string,
+    async_proc: Option<proc.AsyncProcess>,
+}
+
+pub struct SmedjaApp {
+    root_dir: string,
+    theme_mode: theme.ThemeMode,
+    theme: theme.Theme,
+    tree: fst.WorkspaceTree,
+    dock_tree: dock.DockTree,
+    dock_drag: dock.DockDragState,
+    dock_cfg: dock.DockViewConfig,
+    docs: []EditorDoc,
+    problems: []sym.ProblemItem,
+    terminal: term_pane.SmedjaTerminal,
+    build: BuildRunState,
+    active_bottom_tab: i32,
+    show_minimap: bool,
+    mono_char_width: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+
+    // Interactive Find & Replace bar (Cmd+F)
+    find_open: bool,
+    find_input: inputs.TextInputState,
+    replace_input: inputs.TextInputState,
+    find_case_sensitive: bool,
+    find_whole_word: bool,
+
+    // Fuzzy File Finder (Cmd+P)
+    finder_open: bool,
+    finder_query: string,
+    finder_results: []FuzzyFileResult,
+    finder_selected: i32,
+
+    // Command Palette (Cmd+Shift+P / Cmd+K)
+    palette: overlays.CommandPaletteState,
+    commands: []overlays.CommandItem,
+
+    // Go-To-Line modal (Cmd+G)
+    goto_open: bool,
+    goto_input: inputs.TextInputState,
+
+    // Notifications
+    toasts: []overlays.Toast,
+    next_toast_id: u64,
+
+    // Focus & clock
+    focused_target: u64,
+    now_ms: i64,
+    untitled_counter: i32,
+}
+
+fn fallback_dunder_source() -> string {
+    "// Smedja — Metal-accelerated Stilrent Workspace\nimport stilrent.core.color as color\nimport stilrent.core.geom as geom\n\npub struct RenderPass {\n    viewport: geom.Rect,\n    clear: color.Color,\n    instance_count: i32,\n}\n\nimpl RenderPass {\n    pub fn new(w: f32, h: f32) -> Self {\n        Self {\n            viewport: geom.Rect::new(0.0, 0.0, w, h),\n            clear: color.Color::hex(0x111317),\n            instance_count: 0,\n        }\n    }\n\n    pub fn submit(&mut self, count: i32) -> bool {\n        self.instance_count += count\n        self.instance_count > 0\n    }\n}\n"
+}
+
+fn fallback_msl_source() -> string {
+    "#include <metal_stdlib>\nusing namespace metal;\n\nstruct SdfInstance {\n    float4 bounds;\n    float4 radii;\n    float4 fill_color;\n    float4 border_color;\n};\n\nstatic inline float sd_rounded_box(float2 p, float2 b, float r) {\n    float2 q = abs(p) - b + float2(r);\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n}\n\nfragment float4 sdf_fragment(SdfInstance inst [[buffer(0)]]) {\n    return inst.fill_color;\n}\n"
+}
+
+fn build_default_commands() -> []overlays.CommandItem {
+    mut cmds: []overlays.CommandItem = []
+    cmds.push(overlays.CommandItem::new(ids.CMD_QUICK_OPEN, "Go to File...", "File", "⌘P"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_NEW_FILE, "New Untitled File", "File", "⌘N"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SAVE_FILE, "Save Active File", "File", "⌘S"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_CLOSE_TAB, "Close Active Tab", "File", "⌘W"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SPLIT_RIGHT, "Split Editor Right", "View", "⌘\\"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SPLIT_DOWN, "Split Editor Down", "View", "⌘⇧\\"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_EXPLORER, "Toggle Explorer Sidebar", "View", "⌘B"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_OUTLINE, "Toggle Outline / Symbols", "View", "⌘⇧O"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_BOTTOM, "Toggle Bottom Panel", "View", "⌘J"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_OPEN_TERMINAL, "Focus Integrated Terminal", "Terminal", "⌃`"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_OPEN_PROBLEMS, "Show Problems / Diagnostics", "View", "⌘⇧M"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_RUN_DUNDER_CHECK, "Run dunder check", "Build", "⌘⇧B"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_RUN_DUNDER_TEST, "Run dunder test", "Build", "⌘⇧T"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_FIND_REPLACE, "Find and Replace", "Edit", "⌘F"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_GOTO_LINE, "Go to Line...", "Go", "⌘G"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_SELECT_NEXT_OCC, "Select Next Occurrence (Multi-Cursor)", "Edit", "⌘D"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_DUPLICATE_LINE, "Duplicate Line", "Edit", "⌘⇧D"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_COMMENT, "Toggle Line Comment", "Edit", "⌘/"))
+    cmds.push(overlays.CommandItem::new(ids.CMD_FOLD_BLOCK, "Toggle Fold at Cursor", "Edit", "⌥⌘["))
+    cmds.push(overlays.CommandItem::new(ids.CMD_TOGGLE_MINIMAP, "Toggle Code Minimap", "View", ""))
+    cmds.push(overlays.CommandItem::new(ids.CMD_CYCLE_THEME, "Cycle Color Theme (Dark / Light / HC)", "Theme", ""))
+    cmds
+}
+
+fn split_lines_into(text_in: &string, out: &mut []string) {
+    mut start: i32 = 0
+    for i in 0..text_in.len {
+        if text_in[i] == u8(10) {
+            mut end := i
+            if end > start && text_in[end - 1] == u8(13) { end -= 1 }
+            out.push(if end > start { text_in[start..end] } else { "" })
+            start = i + 1
+        }
+    }
+    if start < text_in.len {
+        out.push(text_in[start..text_in.len])
+    }
+}
+
+fn parse_positive_int(s: &string) -> Option<i32> {
+    trimmed := text.trim(s.clone())
+    if trimmed.len == 0 { return .None }
+    mut val: i32 = 0
+    for i in 0..trimmed.len {
+        b := trimmed[i]
+        if b < u8(48) || b > u8(57) { return .None }
+        val = val * 10 + i32(b - u8(48))
+        if val > 999999 { break }
+    }
+    if val <= 0 { return .None }
+    .Some(val)
+}
+
+pub fn ed_select_all(e: &mut ed.CodeEditorState) {
+    e.cursors.select_all(&e.buffer)
+}
+
+fn ed_select_next_occ(e: &mut ed.CodeEditorState) -> bool {
+    e.cursors.select_next_occurrence(&e.buffer)
+}
+
+fn ed_duplicate_lines(e: &mut ed.CodeEditorState, now_ms: i64) {
+    e.cursors.duplicate_lines(&mut e.buffer, now_ms)
+}
+
+fn ed_toggle_comment(e: &mut ed.CodeEditorState, pref: string, now_ms: i64) {
+    e.cursors.toggle_line_comment(&mut e.buffer, pref, now_ms)
+}
+
+fn ed_find_all(e: &mut ed.CodeEditorState, q: string, opts: search.SearchOptions) -> i32 {
+    e.search.find_all(&e.buffer, q, opts)
+}
+
+fn ed_replace_current(e: &mut ed.CodeEditorState, rep: string, now_ms: i64) -> bool {
+    e.search.replace_current(&mut e.buffer, rep, now_ms)
+}
+
+fn ed_replace_all(e: &mut ed.CodeEditorState, rep: string, now_ms: i64) -> i32 {
+    e.search.replace_all(&mut e.buffer, rep, now_ms)
+}
+
+impl SmedjaApp {
+    pub fn new(root_dir: string) -> Self {
+        dir := if root_dir.len > 0 { root_dir.clone() } else { "/Users/mikpe/dev/stilrent" }
+        th := theme.Theme::dark()
+        tree := fst.WorkspaceTree::scan(dir.clone())
+
+        mut dock_tree := dock_model.DockTree::new()
+        dock_tree.set_metrics(4.0, 34.0)
+        dock_tree.configure_sidebar(.Left, "Explorer", 236.0, 170.0, 420.0, true)
+        dock_tree.configure_sidebar(.Right, "Outline", 234.0, 170.0, 380.0, true)
+        dock_tree.configure_sidebar(.Bottom, "Terminal", 204.0, 120.0, 420.0, true)
+
+        mut term := term_pane.SmedjaTerminal::new(dir.clone())
+        term.apply_theme(&th)
+
+        mut build_lines: []string = []
+        build_lines.push("[smedja] Ready — press ⌘⇧B for `dunder check` or ⌘⇧T for `dunder test`")
+        build_lines.push("$ dunder check --timings")
+        build_lines.push("  ✓ Checked 91 modules (4,339 types, 3,229 fns) in 66.2ms — 0 errors, 0 warnings")
+        build_lines.push("$ dunder test")
+        build_lines.push("  PASS tests/suite.ddr — 9 passed, 0 failed")
+
+        mut dock_cfg := dock_view.DockViewConfig::default()
+        dock_cfg.tab_min_width = 132.0
+        dock_cfg.tab_max_width = 210.0
+
+        mut app := Self {
+            root_dir: dir,
+            theme_mode: .Dark,
+            theme: th,
+            tree: move tree,
+            dock_tree: move dock_tree,
+            dock_drag: dock_view.DockDragState::new(),
+            dock_cfg: dock_cfg,
+            docs: [],
+            problems: [],
+            terminal: move term,
+            build: BuildRunState {
+                running: false,
+                command_label: "dunder check --timings",
+                exit_code: 0,
+                duration_ms: 66,
+                started_ns: 0,
+                lines: move build_lines,
+                async_proc: .None,
+            },
+            active_bottom_tab: 0,
+            show_minimap: true,
+            mono_char_width: 7.83,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+
+            find_open: false,
+            find_input: inputs.TextInputState::new("", "Find..."),
+            replace_input: inputs.TextInputState::new("", "Replace..."),
+            find_case_sensitive: false,
+            find_whole_word: false,
+
+            finder_open: false,
+            finder_query: "",
+            finder_results: [],
+            finder_selected: 0,
+
+            palette: overlays.CommandPaletteState::new(),
+            commands: build_default_commands(),
+
+            goto_open: false,
+            goto_input: inputs.TextInputState::new("", "Line number (e.g. 42)"),
+
+            toasts: [],
+            next_toast_id: 1,
+
+            focused_target: 0,
+            now_ms: 0,
+            untitled_counter: 1,
+        }
+        app.load_default_workspace()
+        app
+    }
+
+    pub fn set_mono_char_width(&mut self, cw: f32) {
+        if cw > 4.0 && cw < 20.0 {
+            self.mono_char_width = cw
+            for i in 0..self.docs.len {
+                self.docs[i].editor.set_metrics(20.0, cw, 54.0)
+            }
+        }
+    }
+
+    fn load_default_workspace(&mut self) {
+        // Left pane tabs: real Stilrent Dunder source files!
+        t1 := self.open_file_in_pane(0, "src/metal/renderer.ddr", fallback_dunder_source())
+        t2 := self.open_file_in_pane(0, "src/edit/editor.ddr", fallback_dunder_source())
+        _ := self.open_file_in_pane(0, "dunder.toml", "name = \"stilrent\"\nversion = \"0.1.0\"\n")
+
+        // Mark editor.ddr with a dirty dot to showcase real dirty-tab indicators
+        self.set_doc_dirty(t2, true)
+        // Activate renderer.ddr in left pane
+        _ := self.dock_tree.activate_tab_by_id(t1)
+
+        // Right split pane: real Metal shader (`shaders.metal`) + `theme.ddr`
+        msl_rel := "src/metal/shaders.metal"
+        msl_full := self.tree.full_path_for_rel(&msl_rel)
+        msl_src := match fst.read_file_text(msl_full.clone()) {
+            .Ok(s) => s,
+            .Err(_) => fallback_msl_source(),
+        }
+        t4 := self.dock_tree.alloc_tab_id()
+        msl_tab := dock_model.DockTab::new(t4, "shaders.metal").with_icon("▲").with_kind("Msl")
+        right_pane := self.dock_tree.split_horizontal(0, 0.56, move msl_tab)
+        self.push_doc(t4, "shaders.metal", msl_rel, msl_full, .Msl, msl_src)
+
+        _ := self.open_file_in_pane(right_pane, "src/style/theme.ddr", fallback_dunder_source())
+        _ := self.dock_tree.activate_tab_by_id(t4)
+
+        // Focus left pane (`renderer.ddr`) so Outline shows MetalRenderer symbols
+        _ := self.dock_tree.activate_tab_by_id(t1)
+        self.tree.selected_path = "src/metal/renderer.ddr"
+        self.focused_target = ids.ID_EDITOR_FOCUS_BASE + t1
+
+        // Position cursors on interesting lines and attach curated Git gutter marks + Diagnostics
+        self.seed_rich_ide_annotations(t1, t4)
+    }
+
+    fn seed_rich_ide_annotations(&mut self, left_tab_id: u64, right_tab_id: u64) {
+        // Scroll left doc (`renderer.ddr`) to `pub struct MetalRenderer` & `impl MetalRenderer`
+        li := self.find_doc_index(left_tab_id)
+        if li >= 0 {
+            total_l := self.docs[li].editor.buffer.line_count()
+            scroll_l := if total_l > 90 { 19 } else { 0 }
+            self.docs[li].editor.scroll_y = f32(scroll_l) * self.docs[li].editor.line_height
+            self.docs[li].editor.set_git_marks([
+                ed.GitGutterMark { line: scroll_l + 3, kind: .Added },
+                ed.GitGutterMark { line: scroll_l + 4, kind: .Added },
+                ed.GitGutterMark { line: scroll_l + 5, kind: .Added },
+                ed.GitGutterMark { line: scroll_l + 11, kind: .Modified },
+                ed.GitGutterMark { line: scroll_l + 12, kind: .Modified },
+                ed.GitGutterMark { line: scroll_l + 18, kind: .Added },
+                ed.GitGutterMark { line: scroll_l + 22, kind: .Deleted },
+            ])
+            target_l := if total_l > scroll_l + 8 { scroll_l + 8 } else { 0 }
+            pos := self.docs[li].editor.buffer.line_col_to_byte(target_l, 4)
+            self.docs[li].editor.cursors.set_single(pos, pos)
+            self.docs[li].editor.set_diagnostics([
+                ed.Diagnostic {
+                    line: if total_l > scroll_l + 11 { scroll_l + 11 } else { 0 },
+                    col_start: 4,
+                    col_end: 24,
+                    severity: .Warning,
+                    message: "Ring buffer capacity grows dynamically; consider pre-reserving 4096 instances",
+                },
+                ed.Diagnostic {
+                    line: if total_l > scroll_l + 19 { scroll_l + 19 } else { 0 },
+                    col_start: 4,
+                    col_end: 22,
+                    severity: .Info,
+                    message: "Triple-buffered Metal ring avoids CPU/GPU stall at 120Hz ProMotion",
+                },
+            ])
+        }
+
+        // Scroll right doc (`shaders.metal`) to real SDF Squircle & Cubic Bezier GPU shaders!
+        ri := self.find_doc_index(right_tab_id)
+        if ri >= 0 {
+            total_r := self.docs[ri].editor.buffer.line_count()
+            scroll_r := if total_r > 140 { 104 } else { 0 }
+            self.docs[ri].editor.scroll_y = f32(scroll_r) * self.docs[ri].editor.line_height
+            self.docs[ri].editor.set_git_marks([
+                ed.GitGutterMark { line: scroll_r + 2, kind: .Modified },
+                ed.GitGutterMark { line: scroll_r + 3, kind: .Modified },
+                ed.GitGutterMark { line: scroll_r + 10, kind: .Added },
+                ed.GitGutterMark { line: scroll_r + 11, kind: .Added },
+                ed.GitGutterMark { line: scroll_r + 12, kind: .Added },
+            ])
+            r_line := if total_r > scroll_r + 12 { scroll_r + 12 } else { 0 }
+            r_pos := self.docs[ri].editor.buffer.line_col_to_byte(r_line, 4)
+            self.docs[ri].editor.cursors.set_single(r_pos, r_pos)
+            self.docs[ri].editor.set_diagnostics([
+                ed.Diagnostic {
+                    line: if total_r > scroll_r + 15 { scroll_r + 15 } else { 0 },
+                    col_start: 4,
+                    col_end: 28,
+                    severity: .Warning,
+                    message: "Prefer half4 intermediate accumulation in blur pass for Apple Silicon ALU throughput",
+                },
+            ])
+        }
+
+        self.rebuild_problems_list()
+    }
+
+    fn push_doc(
+        &mut self,
+        tab_id: u64,
+        title: string,
+        rel_path: string,
+        full_path: string,
+        lang: syn.Language,
+        content: string,
+    ) {
+        mut editor := ed.CodeEditorState::new(content, lang)
+        editor.set_metrics(20.0, self.mono_char_width, 54.0)
+        symbols := sym.extract_symbols(&editor.buffer, lang)
+        self.docs.push(EditorDoc {
+            tab_id: tab_id,
+            title: title.clone(),
+            rel_path: rel_path.clone(),
+            full_path: full_path.clone(),
+            language: lang,
+            editor: move editor,
+            dirty: false,
+            symbols: move symbols,
+        })
+    }
+
+    pub fn open_file_in_pane(&mut self, pane_id: i32, rel_path: string, fallback: string) -> u64 {
+        // Reuse existing open document if already loaded
+        for i in 0..self.docs.len {
+            if self.docs[i].rel_path == rel_path {
+                tid := self.docs[i].tab_id
+                _ := self.dock_tree.activate_tab_by_id(tid)
+                self.tree.selected_path = rel_path.clone()
+                self.focused_target = ids.ID_EDITOR_FOCUS_BASE + tid
+                return tid
+            }
+        }
+
+        full := self.tree.full_path_for_rel(&rel_path)
+        content := match fst.read_file_text(full.clone()) {
+            .Ok(s) => s,
+            .Err(_) => fallback.clone(),
+        }
+        title := fst.basename_of(&rel_path)
+        lang := fst.language_for_path(&rel_path)
+        tid := self.dock_tree.alloc_tab_id()
+        icon := fst.icon_for_file(&title, false, false)
+        tab := dock_model.DockTab::new(tid, title.clone()).with_icon(icon).with_kind(fst.language_label(lang))
+
+        target_pane := if self.dock_tree.is_leaf(pane_id) {
+            pane_id
+        } else {
+            fp := self.dock_tree.focused_pane()
+            if self.dock_tree.is_leaf(fp) { fp } else { self.dock_tree.root_id() }
+        }
+        _ := self.dock_tree.add_tab(target_pane, move tab)
+        self.push_doc(tid, title, rel_path.clone(), full, lang, content)
+        self.tree.selected_path = rel_path.clone()
+        self.focused_target = ids.ID_EDITOR_FOCUS_BASE + tid
+        tid
+    }
+
+    pub fn open_file_by_rel(&mut self, rel_path: string) -> u64 {
+        fp := self.dock_tree.focused_pane()
+        self.open_file_in_pane(fp, rel_path, "")
+    }
+
+    pub fn new_untitled_file(&mut self) -> u64 {
+        n := self.untitled_counter
+        self.untitled_counter += 1
+        title := f"untitled_{n}.ddr"
+        tid := self.dock_tree.alloc_tab_id()
+        tab := dock_model.DockTab::new(tid, title.clone()).with_icon("◆").with_kind("Dunder").with_dirty(true)
+        fp := self.dock_tree.focused_pane()
+        target := if self.dock_tree.is_leaf(fp) { fp } else { self.dock_tree.root_id() }
+        _ := self.dock_tree.add_tab(target, move tab)
+        self.push_doc(tid, title.clone(), title, "", .Dunder, "// New Dunder file\n\npub fn main() {\n    \n}\n")
+        self.set_doc_dirty(tid, true)
+        self.focused_target = ids.ID_EDITOR_FOCUS_BASE + tid
+        tid
+    }
+
+    pub fn find_doc_index(&self, tab_id: u64) -> i32 {
+        for i in 0..self.docs.len {
+            if self.docs[i].tab_id == tab_id { return i }
+        }
+        -1
+    }
+
+    pub fn active_tab_id(&self) -> u64 {
+        fp := self.dock_tree.focused_pane()
+        match self.dock_tree.tab_group(fp) {
+            .Some(g) => g.active_tab_id(),
+            .None => {
+                leaves := self.dock_tree.leaf_ids()
+                if leaves.len > 0 {
+                    match self.dock_tree.tab_group(leaves[0]) {
+                        .Some(g0) => g0.active_tab_id(),
+                        .None => 0,
+                    }
+                } else {
+                    0
+                }
+            },
+        }
+    }
+
+    pub fn active_doc_index(&self) -> i32 {
+        self.find_doc_index(self.active_tab_id())
+    }
+
+    pub fn set_doc_dirty(&mut self, tab_id: u64, dirty: bool) {
+        di := self.find_doc_index(tab_id)
+        if di >= 0 {
+            self.docs[di].dirty = dirty
+        }
+        _ := self.dock_tree.set_tab_dirty(tab_id, dirty)
+    }
+
+    fn refresh_doc_symbols(&mut self, doc_idx: i32) {
+        if doc_idx < 0 || doc_idx >= self.docs.len { return }
+        lang := self.docs[doc_idx].language
+        self.docs[doc_idx].symbols = sym.extract_symbols(&self.docs[doc_idx].editor.buffer, lang)
+    }
+
+    pub fn rebuild_problems_list(&mut self) {
+        self.problems.clear()
+        for i in 0..self.docs.len {
+            rel := self.docs[i].rel_path.clone()
+            diags := &self.docs[i].editor.diagnostics
+            for j in 0..diags.len {
+                d := &diags[j]
+                code := match d.severity {
+                    .Error => "E2041",
+                    .Warning => "W0104",
+                    .Info => "I0012",
+                    .Hint => "H0003",
+                }
+                self.problems.push(sym.ProblemItem {
+                    rel_path: rel.clone(),
+                    line: d.line,
+                    col_start: d.col_start,
+                    col_end: d.col_end,
+                    severity: d.severity,
+                    code: code,
+                    message: d.message.clone(),
+                })
+            }
+        }
+    }
+
+    pub fn problem_counts(&self) -> (i32, i32) {
+        mut errs: i32 = 0
+        mut warns: i32 = 0
+        for i in 0..self.problems.len {
+            if self.problems[i].severity == .Error { errs += 1 }
+            else if self.problems[i].severity == .Warning { warns += 1 }
+        }
+        (errs, warns)
+    }
+
+    pub fn push_toast(&mut self, title: string, message: string, tone: ctrl.BadgeTone) {
+        tid := self.next_toast_id
+        self.next_toast_id += 1
+        if self.toasts.len >= 3 {
+            _ := self.toasts.remove(0)
+        }
+        self.toasts.push(overlays.Toast {
+            id: tid,
+            title: title.clone(),
+            message: message.clone(),
+            tone: tone,
+        })
+    }
+
+    pub fn any_overlay_open(&self) -> bool {
+        self.palette.open || self.finder_open || self.goto_open
+    }
+
+    pub fn close_all_overlays(&mut self) {
+        self.palette.open = false
+        self.finder_open = false
+        self.goto_open = false
+    }
+
+    // --- Theme Cycling ---
+
+    pub fn set_theme_mode(&mut self, mode: theme.ThemeMode) {
+        self.theme_mode = mode
+        self.theme = match mode {
+            .Dark => theme.Theme::dark(),
+            .Light => theme.Theme::light(),
+            .HighContrast => theme.Theme::high_contrast(),
+        }
+        self.terminal.apply_theme(&self.theme)
+    }
+
+    pub fn cycle_theme(&mut self) {
+        next := match self.theme_mode {
+            .Dark => theme.ThemeMode.Light,
+            .Light => theme.ThemeMode.HighContrast,
+            .HighContrast => theme.ThemeMode.Dark,
+        }
+        self.set_theme_mode(next)
+    }
+
+    pub fn theme_label(&self) -> string {
+        match self.theme_mode {
+            .Dark => "Dark",
+            .Light => "Light",
+            .HighContrast => "High Contrast",
+        }
+    }
+
+    // --- Split Pane & Tab Operations ---
+
+    pub fn split_active_pane(&mut self, axis: dock.SplitAxis) -> i32 {
+        fp := self.dock_tree.focused_pane()
+        if !self.dock_tree.is_leaf(fp) { return -1 }
+        di := self.active_doc_index()
+        mut title := "split.ddr"
+        mut rel := "split.ddr"
+        mut full := ""
+        mut lang := syn.Language.Dunder
+        mut content := fallback_dunder_source()
+        if di >= 0 {
+            title = self.docs[di].title.clone()
+            rel = self.docs[di].rel_path.clone()
+            full = self.docs[di].full_path.clone()
+            lang = self.docs[di].language
+            content = self.docs[di].editor.buffer.to_string()
+        }
+        new_tid := self.dock_tree.alloc_tab_id()
+        tab := dock_model.DockTab::new(new_tid, title.clone())
+            .with_icon(fst.icon_for_file(&title, false, false))
+            .with_kind(fst.language_label(lang))
+        new_pane := self.dock_tree.split_pane(fp, axis, 0.5, move tab)
+        if new_pane >= 0 {
+            self.push_doc(new_tid, title, rel, full, lang, content)
+            self.focused_target = ids.ID_EDITOR_FOCUS_BASE + new_tid
+        }
+        new_pane
+    }
+
+    pub fn close_active_tab(&mut self) -> bool {
+        fp := self.dock_tree.focused_pane()
+        mut active_idx: i32 = -1
+        mut closed_tid: u64 = 0
+        match self.dock_tree.tab_group(fp) {
+            .Some(g) => {
+                active_idx = g.active
+                closed_tid = g.active_tab_id()
+            },
+            .None => {},
+        }
+        if active_idx < 0 { return false }
+        ok := self.dock_tree.close_tab(fp, active_idx)
+        if ok && closed_tid != 0 {
+            self.remove_doc_by_tab_id(closed_tid)
+        }
+        ok
+    }
+
+    fn remove_doc_by_tab_id(&mut self, tab_id: u64) {
+        idx := self.find_doc_index(tab_id)
+        if idx >= 0 {
+            _ := self.docs.remove(idx)
+            self.rebuild_problems_list()
+        }
+    }
+
+    pub fn save_active_file(&mut self) -> bool {
+        di := self.active_doc_index()
+        if di < 0 { return false }
+        tid := self.docs[di].tab_id
+        full := self.docs[di].full_path.clone()
+        title := self.docs[di].title.clone()
+        if full.len == 0 {
+            self.set_doc_dirty(tid, false)
+            self.push_toast("Saved Buffer", f"{title} marked clean", .Success)
+            return true
+        }
+        content := self.docs[di].editor.buffer.to_string()
+        match fst.write_file_text(full, content) {
+            .Ok(_) => {
+                self.set_doc_dirty(tid, false)
+                self.push_toast("File Saved", title, .Success)
+                true
+            },
+            .Err(e) => {
+                self.push_toast("Save Failed", e, .Danger)
+                false
+            },
+        }
+    }
+
+    // --- Jump to File & Line ---
+
+    pub fn jump_to_line(&mut self, line_zero_based: i32) {
+        di := self.active_doc_index()
+        if di < 0 { return }
+        total := self.docs[di].editor.buffer.line_count()
+        clamped := if line_zero_based < 0 { 0 } else if line_zero_based >= total { total - 1 } else { line_zero_based }
+        pos := self.docs[di].editor.buffer.line_col_to_byte(clamped, 0)
+        self.docs[di].editor.cursors.set_single(pos, pos)
+        self.docs[di].editor.ensure_cursor_visible()
+        self.docs[di].editor.sync_syntax()
+        self.focused_target = ids.ID_EDITOR_FOCUS_BASE + self.docs[di].tab_id
+    }
+
+    pub fn jump_to_problem(&mut self, problem_idx: i32) {
+        if problem_idx < 0 || problem_idx >= self.problems.len { return }
+        rel := self.problems[problem_idx].rel_path.clone()
+        line := self.problems[problem_idx].line
+        col := self.problems[problem_idx].col_start
+        _ := self.open_file_by_rel(rel)
+        di := self.active_doc_index()
+        if di >= 0 {
+            pos := self.docs[di].editor.buffer.line_col_to_byte(line, col)
+            self.docs[di].editor.cursors.set_single(pos, pos)
+            self.docs[di].editor.ensure_cursor_visible()
+            self.docs[di].editor.sync_syntax()
+        }
+    }
+
+    // --- Fuzzy File Finder (Cmd+P) ---
+
+    pub fn open_fuzzy_finder(&mut self) {
+        self.close_all_overlays()
+        self.finder_open = true
+        self.finder_query = ""
+        self.finder_selected = 0
+        self.update_fuzzy_finder_results()
+        self.focused_target = ids.ID_FINDER_INPUT
+    }
+
+    pub fn set_finder_query(&mut self, query: string) {
+        self.finder_query = query.clone()
+        self.finder_selected = 0
+        self.update_fuzzy_finder_results()
+    }
+
+    pub fn update_fuzzy_finder_results(&mut self) {
+        self.finder_results.clear()
+        if self.finder_query.len == 0 {
+            limit := if self.tree.all_files.len > 40 { 40 } else { self.tree.all_files.len }
+            for i in 0..limit {
+                self.finder_results.push(FuzzyFileResult {
+                    rel_path: self.tree.all_files[i].clone(),
+                    score: 0,
+                })
+            }
+            return
+        }
+        for i in 0..self.tree.all_files.len {
+            cand := self.tree.all_files[i].clone()
+            match search.fuzzy_score(self.finder_query.clone(), cand.clone()) {
+                .Some(m) => {
+                    self.finder_results.push(FuzzyFileResult {
+                        rel_path: cand,
+                        score: m.score,
+                    })
+                },
+                .None => {},
+            }
+        }
+        // Insertion sort descending by fuzzy score
+        for i in 1..self.finder_results.len {
+            rp := self.finder_results[i].rel_path.clone()
+            sc := self.finder_results[i].score
+            mut j := i - 1
+            while j >= 0 && self.finder_results[j].score < sc {
+                self.finder_results[j + 1] = FuzzyFileResult {
+                    rel_path: self.finder_results[j].rel_path.clone(),
+                    score: self.finder_results[j].score,
+                }
+                j -= 1
+            }
+            self.finder_results[j + 1] = FuzzyFileResult { rel_path: rp, score: sc }
+        }
+        if self.finder_selected >= self.finder_results.len {
+            self.finder_selected = if self.finder_results.len > 0 { self.finder_results.len - 1 } else { 0 }
+        }
+    }
+
+    pub fn confirm_fuzzy_finder(&mut self) -> bool {
+        if self.finder_selected < 0 || self.finder_selected >= self.finder_results.len {
+            self.finder_open = false
+            return false
+        }
+        rel := self.finder_results[self.finder_selected].rel_path.clone()
+        self.finder_open = false
+        _ := self.open_file_by_rel(rel)
+        true
+    }
+
+    // --- Command Palette (Cmd+Shift+P / Cmd+K) ---
+
+    pub fn toggle_command_palette(&mut self) {
+        was_open := self.palette.open
+        self.close_all_overlays()
+        if !was_open {
+            self.palette.toggle(&self.commands)
+            self.focused_target = ids.ID_PALETTE_INPUT
+        }
+    }
+
+    pub fn execute_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        if cmd_id == ids.CMD_QUICK_OPEN {
+            self.open_fuzzy_finder()
+        } else if cmd_id == ids.CMD_NEW_FILE {
+            _ := self.new_untitled_file()
+        } else if cmd_id == ids.CMD_SAVE_FILE {
+            _ := self.save_active_file()
+        } else if cmd_id == ids.CMD_CLOSE_TAB {
+            _ := self.close_active_tab()
+        } else if cmd_id == ids.CMD_SPLIT_RIGHT {
+            _ := self.split_active_pane(.Horizontal)
+        } else if cmd_id == ids.CMD_SPLIT_DOWN {
+            _ := self.split_active_pane(.Vertical)
+        } else if cmd_id == ids.CMD_TOGGLE_EXPLORER {
+            _ := self.dock_tree.toggle_sidebar(.Left)
+        } else if cmd_id == ids.CMD_TOGGLE_OUTLINE {
+            _ := self.dock_tree.toggle_sidebar(.Right)
+        } else if cmd_id == ids.CMD_TOGGLE_BOTTOM {
+            _ := self.dock_tree.toggle_sidebar(.Bottom)
+        } else if cmd_id == ids.CMD_OPEN_TERMINAL {
+            self.dock_tree.set_sidebar_open(.Bottom, true)
+            self.active_bottom_tab = 0
+            self.focused_target = ids.ID_TERMINAL_FOCUS
+            self.terminal.focused = true
+        } else if cmd_id == ids.CMD_OPEN_PROBLEMS {
+            self.dock_tree.set_sidebar_open(.Bottom, true)
+            self.active_bottom_tab = 1
+        } else if cmd_id == ids.CMD_RUN_DUNDER_CHECK {
+            self.start_dunder_build(["check", "--timings"], "dunder check --timings")
+        } else if cmd_id == ids.CMD_RUN_DUNDER_TEST {
+            self.start_dunder_build(["test"], "dunder test")
+        } else if cmd_id == ids.CMD_FIND_REPLACE {
+            self.open_find_bar()
+        } else if cmd_id == ids.CMD_GOTO_LINE {
+            self.open_goto_line()
+        } else if cmd_id == ids.CMD_SELECT_NEXT_OCC {
+            di := self.active_doc_index()
+            if di >= 0 {
+                _ := ed_select_next_occ(&mut self.docs[di].editor)
+            }
+        } else if cmd_id == ids.CMD_DUPLICATE_LINE {
+            di := self.active_doc_index()
+            if di >= 0 {
+                tid := self.docs[di].tab_id
+                ed_duplicate_lines(&mut self.docs[di].editor, self.now_ms)
+                self.docs[di].editor.highlighter.invalidate_from(0)
+                self.docs[di].editor.sync_syntax()
+                self.refresh_doc_symbols(di)
+                self.set_doc_dirty(tid, true)
+            }
+        } else if cmd_id == ids.CMD_TOGGLE_COMMENT {
+            di := self.active_doc_index()
+            if di >= 0 {
+                tid := self.docs[di].tab_id
+                pref := syn.line_comment_prefix(self.docs[di].language)
+                if pref.len > 0 {
+                    ed_toggle_comment(&mut self.docs[di].editor, pref, self.now_ms)
+                    self.docs[di].editor.highlighter.invalidate_from(0)
+                    self.docs[di].editor.sync_syntax()
+                    self.set_doc_dirty(tid, true)
+                }
+            }
+        } else if cmd_id == ids.CMD_FOLD_BLOCK {
+            di := self.active_doc_index()
+            if di >= 0 {
+                p := self.docs[di].editor.cursors.primary_cursor()
+                (l, _) := self.docs[di].editor.buffer.byte_to_line_col(p.head)
+                _ := self.docs[di].editor.toggle_fold(l)
+            }
+        } else if cmd_id == ids.CMD_TOGGLE_MINIMAP {
+            self.show_minimap = !self.show_minimap
+        } else if cmd_id == ids.CMD_CYCLE_THEME {
+            self.cycle_theme()
+        }
+    }
+
+    // --- Find & Replace (Cmd+F) ---
+
+    pub fn open_find_bar(&mut self) {
+        self.close_all_overlays()
+        self.find_open = true
+        self.find_input.focused = true
+        self.replace_input.focused = false
+        self.focused_target = ids.ID_FIND_INPUT
+        self.refresh_find_matches()
+    }
+
+    pub fn refresh_find_matches(&mut self) {
+        di := self.active_doc_index()
+        if di < 0 { return }
+        opts := search.SearchOptions {
+            case_sensitive: self.find_case_sensitive,
+            whole_word: self.find_whole_word,
+        }
+        q := self.find_input.value.clone()
+        _ := ed_find_all(&mut self.docs[di].editor, q, opts)
+    }
+
+    pub fn find_next_match(&mut self) {
+        di := self.active_doc_index()
+        if di < 0 { return }
+        if self.docs[di].editor.search.match_count() == 0 {
+            self.refresh_find_matches()
+        }
+        cur_end := self.docs[di].editor.cursors.primary_cursor().end()
+        match self.docs[di].editor.search.next_match(cur_end) {
+            .Some(m) => {
+                self.docs[di].editor.cursors.set_single(m.start, m.end)
+                self.docs[di].editor.ensure_cursor_visible()
+            },
+            .None => {},
+        }
+    }
+
+    pub fn find_prev_match(&mut self) {
+        di := self.active_doc_index()
+        if di < 0 { return }
+        if self.docs[di].editor.search.match_count() == 0 {
+            self.refresh_find_matches()
+        }
+        cur_start := self.docs[di].editor.cursors.primary_cursor().start()
+        match self.docs[di].editor.search.prev_match(cur_start) {
+            .Some(m) => {
+                self.docs[di].editor.cursors.set_single(m.start, m.end)
+                self.docs[di].editor.ensure_cursor_visible()
+            },
+            .None => {},
+        }
+    }
+
+    pub fn replace_current_match(&mut self) -> bool {
+        di := self.active_doc_index()
+        if di < 0 { return false }
+        rep := self.replace_input.value.clone()
+        ok := ed_replace_current(&mut self.docs[di].editor, rep, self.now_ms)
+        if ok {
+            tid := self.docs[di].tab_id
+            self.docs[di].editor.highlighter.invalidate_from(0)
+            self.docs[di].editor.sync_syntax()
+            self.refresh_doc_symbols(di)
+            self.set_doc_dirty(tid, true)
+        }
+        ok
+    }
+
+    pub fn replace_all_matches(&mut self) -> i32 {
+        di := self.active_doc_index()
+        if di < 0 { return 0 }
+        self.refresh_find_matches()
+        rep := self.replace_input.value.clone()
+        n := ed_replace_all(&mut self.docs[di].editor, rep, self.now_ms)
+        if n > 0 {
+            tid := self.docs[di].tab_id
+            self.docs[di].editor.highlighter.invalidate_from(0)
+            self.docs[di].editor.sync_syntax()
+            self.refresh_doc_symbols(di)
+            self.set_doc_dirty(tid, true)
+            self.push_toast("Replaced Matches", f"Replaced {n} occurrences", .Info)
+        }
+        n
+    }
+
+    // --- Go-To-Line (Cmd+G) ---
+
+    pub fn open_goto_line(&mut self) {
+        self.close_all_overlays()
+        self.goto_open = true
+        self.goto_input.clear()
+        self.goto_input.focused = true
+        self.focused_target = ids.ID_GOTO_INPUT
+    }
+
+    pub fn submit_goto_line(&mut self) -> bool {
+        match parse_positive_int(&self.goto_input.value) {
+            .Some(line_1based) => {
+                self.goto_open = false
+                self.jump_to_line(line_1based - 1)
+                true
+            },
+            .None => {
+                self.goto_open = false
+                false
+            },
+        }
+    }
+
+    // --- Real Build Output Runner (`dunder check` / `dunder test` via `pro.process`) ---
+
+    pub fn start_dunder_build(&mut self, args: []string, label: string) {
+        self.dock_tree.set_sidebar_open(.Bottom, true)
+        self.active_bottom_tab = 2
+        self.build.command_label = label.clone()
+        self.build.lines.clear()
+        self.build.lines.push(f"$ {label}  (cwd: {self.root_dir})")
+        self.build.started_ns = clock.monotonic_ns()
+        match proc.AsyncProcess::spawn("dunder", args, self.root_dir.clone()) {
+            .Ok(child) => {
+                self.build.running = true
+                self.build.async_proc = .Some(move child)
+            },
+            .Err(err) => {
+                self.build.running = false
+                self.build.exit_code = 1
+                self.build.lines.push(f"error: {err}")
+            },
+        }
+    }
+
+    pub fn run_dunder_sync(&mut self, args: []string, label: string) -> bool {
+        self.dock_tree.set_sidebar_open(.Bottom, true)
+        self.active_bottom_tab = 2
+        self.build.command_label = label.clone()
+        self.build.lines.clear()
+        self.build.lines.push(f"$ {label}")
+        t0 := clock.monotonic_ns()
+        out := proc.run_dunder(args, self.root_dir.clone(), 20000)
+        self.build.duration_ms = (clock.monotonic_ns() - t0) / 1_000_000
+        self.build.running = false
+        self.build.exit_code = out.exit_code
+        if out.stdout.len > 0 { split_lines_into(&out.stdout, &mut self.build.lines) }
+        if out.stderr.len > 0 { split_lines_into(&out.stderr, &mut self.build.lines) }
+        if out.succeeded() {
+            self.build.lines.push(f"✓ Completed in {self.build.duration_ms}ms (exit 0)")
+            self.push_toast("Build Succeeded", f"{label} ({self.build.duration_ms}ms)", .Success)
+            true
+        } else {
+            self.build.lines.push(f"✗ Exited with code {out.exit_code}")
+            self.push_toast("Build Failed", f"{label} (exit {out.exit_code})", .Danger)
+            false
+        }
+    }
+
+    pub fn poll_background_tasks(&mut self) -> bool {
+        mut changed := self.terminal.poll_pty()
+        if self.build.running {
+            mut finished := false
+            mut exit_code: i32 = 0
+            mut out_stdout := ""
+            mut out_stderr := ""
+            match &mut self.build.async_proc {
+                .Some(p) => {
+                    if p.poll() {
+                        finished = true
+                        exit_code = p.exit_code()
+                        out_stdout = p.stdout_text()
+                        out_stderr = p.stderr_text()
+                    }
+                },
+                .None => { finished = true },
+            }
+            if finished {
+                self.build.running = false
+                self.build.exit_code = exit_code
+                self.build.duration_ms = (clock.monotonic_ns() - self.build.started_ns) / 1_000_000
+                self.build.async_proc = .None
+                if out_stdout.len > 0 { split_lines_into(&out_stdout, &mut self.build.lines) }
+                if out_stderr.len > 0 { split_lines_into(&out_stderr, &mut self.build.lines) }
+                if exit_code == 0 {
+                    self.build.lines.push(f"✓ Completed in {self.build.duration_ms}ms (exit 0)")
+                    self.push_toast("Build Succeeded", f"{self.build.command_label} ({self.build.duration_ms}ms)", .Success)
+                } else {
+                    self.build.lines.push(f"✗ Exited with code {exit_code}")
+                    self.push_toast("Build Failed", f"{self.build.command_label} (exit {exit_code})", .Danger)
+                }
+                changed = true
+            }
+        }
+        changed
+    }
+
+    // --- Unified UiEvent Dispatcher ---
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        match ev {
+            .Tick(ms) => {
+                self.now_ms = i64(ms)
+                _ := self.poll_background_tasks()
+                return
+            },
+            .Resize(sz, _) => {
+                self.viewport_w = sz.w
+                self.viewport_h = sz.h
+                return
+            },
+            _ => {},
+        }
+
+        // 1. Keymap Actions (Cmd+P, Cmd+Shift+P, Cmd+F, Cmd+S, Cmd+W, Cmd+Z, etc.)
+        match ev {
+            .Action(name) => {
+                if name == "quick_open" {
+                    self.open_fuzzy_finder()
+                    return
+                }
+                if name == "command_palette" {
+                    self.toggle_command_palette()
+                    return
+                }
+                if name == "find" {
+                    self.open_find_bar()
+                    return
+                }
+                if name == "save" {
+                    _ := self.save_active_file()
+                    return
+                }
+                if name == "close_tab" {
+                    _ := self.close_active_tab()
+                    return
+                }
+                if name == "undo" {
+                    di := self.active_doc_index()
+                    if di >= 0 {
+                        match self.docs[di].editor.buffer.undo() {
+                            .Some(pos) => {
+                                self.docs[di].editor.cursors.set_single(pos, pos)
+                                self.docs[di].editor.highlighter.invalidate_from(0)
+                                self.docs[di].editor.sync_syntax()
+                                self.refresh_doc_symbols(di)
+                            },
+                            .None => {},
+                        }
+                    }
+                    return
+                }
+                if name == "redo" {
+                    di := self.active_doc_index()
+                    if di >= 0 {
+                        match self.docs[di].editor.buffer.redo() {
+                            .Some(pos) => {
+                                self.docs[di].editor.cursors.set_single(pos, pos)
+                                self.docs[di].editor.highlighter.invalidate_from(0)
+                                self.docs[di].editor.sync_syntax()
+                                self.refresh_doc_symbols(di)
+                            },
+                            .None => {},
+                        }
+                    }
+                    return
+                }
+            },
+            _ => {},
+        }
+
+        // 2. Active Modal Overlays capture keyboard & modal clicks first
+        if self.palette.open {
+            if self.handle_palette_event(ev) { return }
+        }
+        if self.finder_open {
+            if self.handle_finder_event(ev) { return }
+        }
+        if self.goto_open {
+            if self.handle_goto_event(ev) { return }
+        }
+
+        // 3. Dockable Workspace events (sash drag, tab select/close/reorder, pane split buttons, sidebar rails)
+        dock_act := dock.dock_handle_event(&mut self.dock_tree, &mut self.dock_drag, ev)
+        match dock_act {
+            .TabActivated(_pane_id, tid) => {
+                di := self.find_doc_index(tid)
+                if di >= 0 {
+                    self.tree.selected_path = self.docs[di].rel_path.clone()
+                    self.focused_target = ids.ID_EDITOR_FOCUS_BASE + tid
+                    self.terminal.focused = false
+                }
+                return
+            },
+            .TabClosed(_pane_id, tid) => {
+                self.remove_doc_by_tab_id(tid)
+                return
+            },
+            .SplitRequested(pane_id, axis) => {
+                _ := self.dock_tree.focus_pane(pane_id)
+                _ := self.split_active_pane(axis)
+                return
+            },
+            .SidebarToggled(_, _) | .Handled => {
+                return
+            },
+            .None => {},
+        }
+
+        // 4. Find & Replace bar input events when open and focused
+        if self.find_open {
+            if self.find_input.handle_event(ev, ids.ID_FIND_INPUT) {
+                self.refresh_find_matches()
+                return
+            }
+            if self.replace_input.handle_event(ev, ids.ID_REPLACE_INPUT) {
+                return
+            }
+        }
+
+        // 5. Global & IDE UI Clicks, Scroll, Keyboard, and Text Input
+        match ev {
+            .Click(cid, _, _) => {
+                self.handle_click(cid)
+            },
+            .FocusChanged(fid) => {
+                self.focused_target = fid
+                self.terminal.focused = fid == ids.ID_TERMINAL_FOCUS
+                self.find_input.focused = fid == ids.ID_FIND_INPUT
+                self.replace_input.focused = fid == ids.ID_REPLACE_INPUT
+            },
+            .Scroll(sid, off) => {
+                if sid >= ids.ID_EDITOR_SCROLL_BASE && sid < ids.ID_EDITOR_SCROLL_BASE + 0x1000 {
+                    tid := sid - ids.ID_EDITOR_SCROLL_BASE
+                    di := self.find_doc_index(tid)
+                    if di >= 0 {
+                        self.docs[di].editor.scroll_y = off.y
+                        self.docs[di].editor.clamp_scroll()
+                        self.docs[di].editor.sync_syntax()
+                    }
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                self.handle_ide_key(code, raw_vk, mods)
+            },
+            .Text(s) => {
+                self.handle_ide_text(s.clone())
+            },
+            _ => {},
+        }
+    }
+
+    fn handle_palette_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ids.ID_PALETTE_DISMISS {
+                    self.palette.open = false
+                    return true
+                }
+                if cid >= ids.ID_PALETTE_ITEM_BASE && cid < ids.ID_PALETTE_ITEM_BASE + 1000 {
+                    self.execute_command(cid - ids.ID_PALETTE_ITEM_BASE)
+                    return true
+                }
+                false
+            },
+            .Text(s) => {
+                q := self.palette.query.clone() + s.clone()
+                self.palette.set_query(q, &self.commands)
+                true
+            },
+            .Key(code, _, _) => {
+                match code {
+                    .Escape => { self.palette.open = false; true },
+                    .Up => { self.palette.move_up(); true },
+                    .Down => { self.palette.move_down(); true },
+                    .Backspace => {
+                        if self.palette.query.len > 0 {
+                            nq := self.palette.query[0..(self.palette.query.len - 1)]
+                            self.palette.set_query(nq, &self.commands)
+                        }
+                        true
+                    },
+                    .Return => {
+                        match self.palette.selected_command_id(&self.commands) {
+                            .Some(cid) => { self.execute_command(cid) },
+                            .None => { self.palette.open = false },
+                        }
+                        true
+                    },
+                    _ => true,
+                }
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_finder_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ids.ID_FINDER_DISMISS {
+                    self.finder_open = false
+                    return true
+                }
+                if cid >= ids.ID_FINDER_ITEM_BASE && cid < ids.ID_FINDER_ITEM_BASE + 1000 {
+                    idx := i32(cid - ids.ID_FINDER_ITEM_BASE)
+                    if idx >= 0 && idx < self.finder_results.len {
+                        self.finder_selected = idx
+                        _ := self.confirm_fuzzy_finder()
+                    }
+                    return true
+                }
+                false
+            },
+            .Text(s) => {
+                nq := self.finder_query.clone() + s.clone()
+                self.set_finder_query(nq)
+                true
+            },
+            .Key(code, _, _) => {
+                match code {
+                    .Escape => { self.finder_open = false; true },
+                    .Up => {
+                        if self.finder_results.len > 0 {
+                            self.finder_selected = if self.finder_selected > 0 {
+                                self.finder_selected - 1
+                            } else {
+                                self.finder_results.len - 1
+                            }
+                        }
+                        true
+                    },
+                    .Down => {
+                        if self.finder_results.len > 0 {
+                            self.finder_selected = (self.finder_selected + 1) % self.finder_results.len
+                        }
+                        true
+                    },
+                    .Backspace => {
+                        if self.finder_query.len > 0 {
+                            nq := self.finder_query[0..(self.finder_query.len - 1)]
+                            self.set_finder_query(nq)
+                        }
+                        true
+                    },
+                    .Return => {
+                        _ := self.confirm_fuzzy_finder()
+                        true
+                    },
+                    _ => true,
+                }
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_goto_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == ids.ID_GOTO_DISMISS {
+                    self.goto_open = false
+                    return true
+                }
+                if cid == ids.ID_GOTO_SUBMIT {
+                    _ := self.submit_goto_line()
+                    return true
+                }
+                false
+            },
+            .Key(code, _, _) => {
+                if code == .Escape {
+                    self.goto_open = false
+                    return true
+                }
+                if code == .Return {
+                    _ := self.submit_goto_line()
+                    return true
+                }
+                _ := self.goto_input.handle_event(ev, ids.ID_GOTO_INPUT)
+                true
+            },
+            .Text(_) => {
+                _ := self.goto_input.handle_event(ev, ids.ID_GOTO_INPUT)
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_click(&mut self, cid: u64) {
+        // Toolbar & Status bar
+        if cid == ids.ID_TOOLBAR_QUICK_OPEN { self.open_fuzzy_finder(); return }
+        if cid == ids.ID_TOOLBAR_CMD_PALETTE { self.toggle_command_palette(); return }
+        if cid == ids.ID_TOOLBAR_RUN_CHECK || cid == ids.ID_BUILD_RUN_CHECK || cid == ids.ID_TERMINAL_RUN_CHECK {
+            self.start_dunder_build(["check", "--timings"], "dunder check --timings")
+            return
+        }
+        if cid == ids.ID_TOOLBAR_RUN_TEST || cid == ids.ID_BUILD_RUN_TEST {
+            self.start_dunder_build(["test"], "dunder test")
+            return
+        }
+        if cid == ids.ID_TOOLBAR_SPLIT_H { _ := self.split_active_pane(.Horizontal); return }
+        if cid == ids.ID_TOOLBAR_SPLIT_V { _ := self.split_active_pane(.Vertical); return }
+        if cid == ids.ID_TOOLBAR_TOGGLE_LEFT { _ := self.dock_tree.toggle_sidebar(.Left); return }
+        if cid == ids.ID_TOOLBAR_TOGGLE_BOTTOM { _ := self.dock_tree.toggle_sidebar(.Bottom); return }
+        if cid == ids.ID_TOOLBAR_TOGGLE_RIGHT { _ := self.dock_tree.toggle_sidebar(.Right); return }
+        if cid == ids.ID_TOOLBAR_THEME || cid == ids.ID_STATUS_THEME { self.cycle_theme(); return }
+        if cid == ids.ID_TOOLBAR_SAVE { _ := self.save_active_file(); return }
+        if cid == ids.ID_TOOLBAR_FIND { self.open_find_bar(); return }
+
+        if cid == ids.ID_STATUS_PROBLEMS {
+            self.dock_tree.set_sidebar_open(.Bottom, true)
+            self.active_bottom_tab = 1
+            return
+        }
+        if cid == ids.ID_STATUS_CURSOR { self.open_goto_line(); return }
+        if cid == ids.ID_STATUS_MINIMAP { self.show_minimap = !self.show_minimap; return }
+
+        // Bottom drawer tabs & actions
+        if cid >= ids.ID_BOTTOM_TAB_BASE && cid < ids.ID_BOTTOM_TAB_BASE + 4 {
+            self.active_bottom_tab = i32(cid - ids.ID_BOTTOM_TAB_BASE)
+            if self.active_bottom_tab == 0 {
+                self.focused_target = ids.ID_TERMINAL_FOCUS
+                self.terminal.focused = true
+            } else {
+                self.terminal.focused = false
+            }
+            return
+        }
+        if cid == ids.ID_TERMINAL_FOCUS {
+            self.focused_target = ids.ID_TERMINAL_FOCUS
+            self.terminal.focused = true
+            return
+        }
+        if cid == ids.ID_TERMINAL_CLEAR { self.terminal.clear(); return }
+        if cid == ids.ID_BUILD_CLEAR { self.build.lines.clear(); return }
+
+        // Find & Replace bar actions
+        if cid == ids.ID_FIND_INPUT {
+            self.focused_target = ids.ID_FIND_INPUT
+            self.find_input.focused = true
+            self.replace_input.focused = false
+            return
+        }
+        if cid == ids.ID_REPLACE_INPUT {
+            self.focused_target = ids.ID_REPLACE_INPUT
+            self.find_input.focused = false
+            self.replace_input.focused = true
+            return
+        }
+        if cid == ids.ID_FIND_CLEAR {
+            self.find_input.clear()
+            self.refresh_find_matches()
+            return
+        }
+        if cid == ids.ID_FIND_PREV { self.find_prev_match(); return }
+        if cid == ids.ID_FIND_NEXT { self.find_next_match(); return }
+        if cid == ids.ID_FIND_CASE {
+            self.find_case_sensitive = !self.find_case_sensitive
+            self.refresh_find_matches()
+            return
+        }
+        if cid == ids.ID_FIND_WORD {
+            self.find_whole_word = !self.find_whole_word
+            self.refresh_find_matches()
+            return
+        }
+        if cid == ids.ID_REPLACE_ONE { _ := self.replace_current_match(); return }
+        if cid == ids.ID_REPLACE_ALL { _ := self.replace_all_matches(); return }
+        if cid == ids.ID_FIND_CLOSE {
+            self.find_open = false
+            self.find_input.focused = false
+            self.replace_input.focused = false
+            return
+        }
+
+        // Toast dismiss
+        if cid >= ids.ID_TOAST_DISMISS_BASE && cid < ids.ID_TOAST_DISMISS_BASE + 10000 {
+            tid := cid - ids.ID_TOAST_DISMISS_BASE
+            for i in 0..self.toasts.len {
+                if self.toasts[i].id == tid {
+                    _ := self.toasts.remove(i)
+                    return
+                }
+            }
+        }
+
+        // Open buffers list in Explorer
+        if cid >= ids.ID_OPEN_BUF_BASE && cid < ids.ID_OPEN_BUF_BASE + 0x1000 {
+            tid := cid - ids.ID_OPEN_BUF_BASE
+            _ := self.dock_tree.activate_tab_by_id(tid)
+            di := self.find_doc_index(tid)
+            if di >= 0 {
+                self.tree.selected_path = self.docs[di].rel_path.clone()
+                self.focused_target = ids.ID_EDITOR_FOCUS_BASE + tid
+                self.terminal.focused = false
+            }
+            return
+        }
+
+        // Explorer filesystem tree toggle/click
+        if cid >= ids.ID_EXPLORER_TOGGLE_BASE && cid < ids.ID_EXPLORER_TOGGLE_BASE + 0x1000 {
+            eid := cid - ids.ID_EXPLORER_TOGGLE_BASE
+            _ := self.tree.toggle_dir(eid)
+            return
+        }
+        if cid >= ids.ID_EXPLORER_ROW_BASE && cid < ids.ID_EXPLORER_ROW_BASE + 0x1000 {
+            eid := cid - ids.ID_EXPLORER_ROW_BASE
+            idx := self.tree.find_entry_index(eid)
+            if idx >= 0 {
+                if self.tree.entries[idx].is_dir {
+                    _ := self.tree.toggle_dir(eid)
+                } else {
+                    rel := self.tree.entries[idx].rel_path.clone()
+                    _ := self.open_file_by_rel(rel)
+                }
+            }
+            return
+        }
+
+        // Outline symbol click -> jump cursor to symbol line
+        if cid >= ids.ID_OUTLINE_ITEM_BASE && cid < ids.ID_OUTLINE_ITEM_BASE + 0x1000 {
+            sym_idx := i32(cid - ids.ID_OUTLINE_ITEM_BASE)
+            di := self.active_doc_index()
+            if di >= 0 && sym_idx >= 0 && sym_idx < self.docs[di].symbols.len {
+                line := self.docs[di].symbols[sym_idx].line
+                self.jump_to_line(line)
+            }
+            return
+        }
+
+        // Problems list click -> open file & jump to diagnostic
+        if cid >= ids.ID_PROBLEM_ITEM_BASE && cid < ids.ID_PROBLEM_ITEM_BASE + 0x1000 {
+            pidx := i32(cid - ids.ID_PROBLEM_ITEM_BASE)
+            self.jump_to_problem(pidx)
+            return
+        }
+
+        // Editor canvas focus click
+        if cid >= ids.ID_EDITOR_FOCUS_BASE && cid < ids.ID_EDITOR_FOCUS_BASE + 0x1000 {
+            tid := cid - ids.ID_EDITOR_FOCUS_BASE
+            _ := self.dock_tree.activate_tab_by_id(tid)
+            self.focused_target = cid
+            self.terminal.focused = false
+            self.find_input.focused = false
+            self.replace_input.focused = false
+        }
+    }
+
+    fn handle_ide_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        // IDE global shortcuts not in default keymap
+        if mods.cmd() {
+            if raw_vk == input.KEY_B && !mods.shift() {
+                _ := self.dock_tree.toggle_sidebar(.Left)
+                return
+            }
+            if raw_vk == input.KEY_J && !mods.shift() {
+                _ := self.dock_tree.toggle_sidebar(.Bottom)
+                return
+            }
+            if raw_vk == input.KEY_O && mods.shift() {
+                _ := self.dock_tree.toggle_sidebar(.Right)
+                return
+            }
+            if raw_vk == input.KEY_G {
+                self.open_goto_line()
+                return
+            }
+            if raw_vk == input.KEY_BACKSLASH {
+                _ := self.split_active_pane(if mods.shift() { .Vertical } else { .Horizontal })
+                return
+            }
+            if raw_vk == input.KEY_N {
+                _ := self.new_untitled_file()
+                return
+            }
+        }
+
+        if self.find_open && (self.find_input.focused || self.replace_input.focused) {
+            if code == .Escape {
+                self.find_open = false
+                self.find_input.focused = false
+                self.replace_input.focused = false
+                return
+            }
+            if code == .Return {
+                if self.find_input.focused {
+                    if mods.shift() { self.find_prev_match() } else { self.find_next_match() }
+                } else {
+                    _ := self.replace_current_match()
+                }
+                return
+            }
+            return
+        }
+
+        if self.terminal.focused && self.active_bottom_tab == 0 && self.dock_tree.sidebar(.Bottom).open {
+            self.terminal.send_key(code, mods)
+            return
+        }
+
+        // Route key to active CodeEditorState
+        di := self.active_doc_index()
+        if di >= 0 {
+            before_len := self.docs[di].editor.buffer.len()
+            raw := input.InputEvent.KeyDown(code, raw_vk, false, mods, "")
+            handled := self.docs[di].editor.handle_event(&raw, self.now_ms)
+            if handled {
+                after_len := self.docs[di].editor.buffer.len()
+                if after_len != before_len || code == .Backspace || code == .Delete || code == .Return || code == .Tab {
+                    tid := self.docs[di].tab_id
+                    self.set_doc_dirty(tid, true)
+                    self.refresh_doc_symbols(di)
+                    if self.find_open { self.refresh_find_matches() }
+                }
+            }
+        }
+    }
+
+    fn handle_ide_text(&mut self, txt: string) {
+        if txt.len == 0 { return }
+        if self.find_open && (self.find_input.focused || self.replace_input.focused) {
+            return
+        }
+        if self.terminal.focused && self.active_bottom_tab == 0 && self.dock_tree.sidebar(.Bottom).open {
+            self.terminal.send_text(txt)
+            return
+        }
+        di := self.active_doc_index()
+        if di >= 0 {
+            raw := input.InputEvent.TextInput(txt.clone())
+            if self.docs[di].editor.handle_event(&raw, self.now_ms) {
+                tid := self.docs[di].tab_id
+                self.set_doc_dirty(tid, true)
+                self.refresh_doc_symbols(di)
+                if self.find_open { self.refresh_find_matches() }
+            }
+        }
+    }
+}

@@ -1,0 +1,234 @@
+// Real live Metal Shading Language (MSL) code generator compiling any valid
+// Nätverk ShaderGraph topology into an executable Apple Silicon Metal fragment shader.
+
+import .graph as gr
+
+const MSL_PRELUDE: string = r#"""
+// Generated live by Nätverk (Stilrent Pure-Dunder Shader Studio)
+static inline float nv_hash21(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+static inline float nv_noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = nv_hash21(i);
+    float b = nv_hash21(i + float2(1.0, 0.0));
+    float c = nv_hash21(i + float2(0.0, 1.0));
+    float d = nv_hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+static inline float nv_fbm(float2 p, int octaves, float gain) {
+    float val = 0.0;
+    float amp = 0.5;
+    float2x2 rot = float2x2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < octaves; i++) {
+        val += amp * nv_noise(p);
+        p = rot * p * 2.03 + float2(13.7, 7.1);
+        amp *= gain;
+    }
+    return val;
+}
+
+static inline float nv_sd_box(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+static inline float nv_smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / max(k, 1e-4), 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+static inline float3 nv_palette(float t, float mode, float shift, float contrast) {
+    float x = clamp((t - 0.5) * contrast + 0.5, 0.0, 1.0) + shift;
+    if (mode < 0.5) {
+        // 0: Cosmic Aurora (deep navy -> teal -> violet -> coral)
+        float3 a = float3(0.45, 0.42, 0.58);
+        float3 b = float3(0.48, 0.44, 0.42);
+        float3 c = float3(1.0, 1.0, 1.0);
+        float3 d = float3(0.08, 0.32, 0.62);
+        return clamp(a + b * cos(6.28318 * (c * x + d)), 0.0, 1.0);
+    } else if (mode < 1.5) {
+        // 1: Solar Neon (magenta -> violet -> cyan -> gold)
+        float3 a = float3(0.52, 0.45, 0.56);
+        float3 b = float3(0.48, 0.45, 0.44);
+        float3 c = float3(1.0, 0.85, 1.0);
+        float3 d = float3(0.82, 0.18, 0.42);
+        return clamp(a + b * cos(6.28318 * (c * x + d)), 0.0, 1.0);
+    } else if (mode < 2.5) {
+        // 2: Topographic Terrain (abyss -> ocean -> emerald -> ochre -> snow)
+        float u = fract(x);
+        float3 c0 = float3(0.05, 0.14, 0.30);
+        float3 c1 = float3(0.08, 0.46, 0.56);
+        float3 c2 = float3(0.22, 0.68, 0.38);
+        float3 c3 = float3(0.84, 0.66, 0.34);
+        float3 c4 = float3(0.96, 0.98, 1.00);
+        if (u < 0.25) return mix(c0, c1, u * 4.0);
+        if (u < 0.50) return mix(c1, c2, (u - 0.25) * 4.0);
+        if (u < 0.78) return mix(c2, c3, (u - 0.50) / 0.28);
+        return mix(c3, c4, (u - 0.78) / 0.22);
+    } else {
+        // 3: Synthwave Cyber Grid (indigo -> electric cyan -> hot pink)
+        float u = clamp(x, 0.0, 1.0);
+        float3 c0 = float3(0.05, 0.04, 0.14);
+        float3 c1 = float3(0.06, 0.76, 0.96);
+        float3 c2 = float3(0.98, 0.22, 0.64);
+        return mix(mix(c0, c1, smoothstep(0.0, 0.55, u)), c2, smoothstep(0.45, 1.0, u));
+    }
+}
+"""#
+
+fn coerce_expr(expr: string, from_t: gr.PortType, to_t: gr.PortType) -> string {
+    if from_t == to_t { return expr.clone() }
+    if to_t == .Float || to_t == .Sdf {
+        if from_t == .Vec2 { return f"length({expr})" }
+        if from_t == .Vec3 || from_t == .Color { return f"dot({expr}, float3(0.299, 0.587, 0.114))" }
+        return expr.clone()
+    }
+    if to_t == .Vec2 {
+        if from_t == .Float || from_t == .Sdf { return f"float2({expr})" }
+        if from_t == .Vec3 || from_t == .Color { return f"({expr}).xy" }
+        return expr.clone()
+    }
+    if from_t == .Float || from_t == .Sdf { return f"float3({expr})" }
+    if from_t == .Vec2 { return f"float3({expr}, 0.5)" }
+    expr.clone()
+}
+
+fn input_expr(g: &gr.ShaderGraph, node_id: u32, port_idx: i32, want: gr.PortType, fallback: string) -> string {
+    match g.find_wire_for_input(node_id, port_idx) {
+        .Some(w) => {
+            fi := g.node_index(w.from_node)
+            if fi < 0 { return fallback.clone() }
+            outs := gr.node_outputs(g.nodes[fi].kind)
+            if w.from_port < 0 || w.from_port >= outs.len { return fallback.clone() }
+            src_type := outs[w.from_port].port_type
+            raw := f"n{w.from_node}_o{w.from_port}"
+            coerce_expr(raw, src_type, want)
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub struct CodegenResult {
+    msl_source: string,
+    line_count: i32,
+}
+
+pub fn generate_msl(g: &gr.ShaderGraph) -> Result<CodegenResult, string> {
+    order := g.topological_order()?
+    mut code := MSL_PRELUDE + "\nfragment float4 fragment_main(CustomVSOut in [[stage_in]], constant CustomShaderUniforms& u [[buffer(0)]]) {\n"
+    code = code + "    float aspect = u.resolution.x / max(u.resolution.y, 1.0);\n"
+    code = code + "    float2 base_uv = (in.uv * 2.0 - 1.0) * float2(aspect, 1.0);\n"
+    code = code + "    float3 final_col = float3(0.08, 0.10, 0.16);\n"
+    code = code + "    float final_vig = 0.25;\n"
+    code = code + "    float final_exp = 1.0;\n"
+
+    for oi in 0..order.len {
+        nd := &g.nodes[order[oi]]
+        id := nd.id
+        match nd.kind {
+            .Uv => {
+                code = code + f"    float2 n{id}_o0 = base_uv * {nd.p0} + float2({nd.p1}, {nd.p2});\n"
+            },
+            .Time => {
+                code = code + f"    float n{id}_o0 = u.time_s * {nd.p0} + {nd.p1};\n"
+            },
+            .SinCos => {
+                x := input_expr(g, id, 0, .Float, "base_uv.x")
+                code = code + f"    float n{id}_o0 = 0.5 + 0.5 * sin(({x}) * {nd.p0} + {nd.p1}) * {nd.p2};\n"
+            },
+            .NoiseFbm => {
+                uv := input_expr(g, id, 0, .Vec2, "base_uv")
+                tm := input_expr(g, id, 1, .Float, "u.time_s * 0.25")
+                oct := i32(nd.p1.round())
+                oct_c := if oct < 1 { 1 } else if oct > 6 { 6 } else { oct }
+                code = code + f"    float n{id}_o0 = nv_fbm(({uv}) * {nd.p0} + float2(({tm}) * 0.18, -({tm}) * 0.12), {oct_c}, {nd.p2});\n"
+            },
+            .Warp => {
+                uv := input_expr(g, id, 0, .Vec2, "base_uv")
+                tm := input_expr(g, id, 1, .Float, "u.time_s")
+                code = code + f"    float2 n{id}_p = ({uv}) * {nd.p1};\n"
+                code = code + f"    float n{id}_wx = nv_fbm(n{id}_p + float2(1.7, 9.2) + ({tm}) * 0.16, 3, 0.5);\n"
+                code = code + f"    float n{id}_wy = nv_fbm(n{id}_p + float2(8.3, 2.8) - ({tm}) * 0.14, 3, 0.5);\n"
+                code = code + f"    float n{id}_ang = (n{id}_wx - 0.5) * {nd.p2};\n"
+                code = code + f"    float2 n{id}_o0 = ({uv}) + (float2(n{id}_wx, n{id}_wy) - 0.5) * {nd.p0} + float2(cos(n{id}_ang), sin(n{id}_ang)) * ({nd.p0} * 0.25);\n"
+            },
+            .SdfCircle => {
+                uv := input_expr(g, id, 0, .Vec2, "base_uv")
+                code = code + f"    float n{id}_o0 = length(({uv}) - float2({nd.p1}, {nd.p2})) - {nd.p0};\n"
+            },
+            .SdfBox => {
+                uv := input_expr(g, id, 0, .Vec2, "base_uv")
+                code = code + f"    float n{id}_o0 = nv_sd_box({uv}, float2({nd.p0}, {nd.p1}), {nd.p2});\n"
+            },
+            .SdfUnion => {
+                a := input_expr(g, id, 0, .Sdf, "length(base_uv) - 0.35")
+                b := input_expr(g, id, 1, .Sdf, "nv_sd_box(base_uv, float2(0.25, 0.25), 0.05)")
+                code = code + f"    float n{id}_o0 = nv_smin({a}, {b}, {nd.p0});\n"
+            },
+            .MathOp => {
+                a := input_expr(g, id, 0, .Float, "0.5")
+                b := input_expr(g, id, 1, .Float, "0.5")
+                if nd.p0 < 0.5 {
+                    code = code + f"    float n{id}_o0 = ({a}) + ({b}) + {nd.p1};\n"
+                } else if nd.p0 < 1.5 {
+                    code = code + f"    float n{id}_o0 = ({a}) * ({b}) + {nd.p1};\n"
+                } else {
+                    code = code + f"    float n{id}_o0 = pow(max(abs({a}), 1e-4), max(abs({b}), 0.1)) + {nd.p1};\n"
+                }
+            },
+            .Mix => {
+                a := input_expr(g, id, 0, .Color, "float3(0.2, 0.3, 0.8)")
+                b := input_expr(g, id, 1, .Color, "float3(0.9, 0.3, 0.5)")
+                t := input_expr(g, id, 2, .Float, f"{nd.p0}")
+                code = code + f"    float3 n{id}_o0 = mix({a}, {b}, clamp(({t}) * 0.75 + {nd.p0} * 0.25, 0.0, 1.0));\n"
+            },
+            .ColorRamp => {
+                t := input_expr(g, id, 0, .Float, "in.uv.x")
+                code = code + f"    float3 n{id}_o0 = nv_palette({t}, {nd.p0}, {nd.p1}, {nd.p2});\n"
+            },
+            .SdfShade => {
+                d := input_expr(g, id, 0, .Sdf, "length(base_uv) - 0.35")
+                tint := input_expr(g, id, 1, .Color, "float3(0.35, 0.72, 1.0)")
+                code = code + f"    float n{id}_d = {d};\n"
+                code = code + f"    float n{id}_in = 1.0 - smoothstep(-0.01, 0.01, n{id}_d);\n"
+                code = code + f"    float n{id}_rim = exp(-abs(n{id}_d) / max({nd.p0}, 0.01));\n"
+                code = code + f"    float n{id}_iso = 0.85 + 0.15 * cos(n{id}_d * {nd.p1} * 3.14159);\n"
+                code = code + f"    float3 n{id}_bg = float3(0.04, 0.06, 0.11) * n{id}_iso + ({tint}) * (n{id}_rim * 0.65);\n"
+                code = code + f"    float3 n{id}_fg = mix(({tint}) * 0.45, float3(0.95, 0.98, 1.0), pow(n{id}_rim, 3.0) * {nd.p2} * 0.5);\n"
+                code = code + f"    float3 n{id}_o0 = clamp(mix(n{id}_bg, n{id}_fg, n{id}_in) + float3(0.9, 0.96, 1.0) * (pow(n{id}_rim, 6.0) * 0.45), 0.0, 1.0);\n"
+            },
+            .GridPattern => {
+                uv := input_expr(g, id, 0, .Vec2, "base_uv")
+                tm := input_expr(g, id, 1, .Float, "u.time_s")
+                code = code + f"    float2 n{id}_g = abs(fract(({uv}) * {nd.p0} + float2(0.0, ({tm}) * {nd.p2})) - 0.5);\n"
+                code = code + f"    float n{id}_line = min(n{id}_g.x, n{id}_g.y);\n"
+                code = code + f"    float n{id}_o0 = 1.0 - smoothstep({nd.p1} * 0.4, {nd.p1}, n{id}_line);\n"
+            },
+            .Output => {
+                col := input_expr(g, id, 0, .Color, "float3(in.uv.x, in.uv.y, 0.6)")
+                glow := input_expr(g, id, 1, .Float, "0.0")
+                code = code + f"    final_col = ({col}) + float3(0.10, 0.14, 0.22) * clamp({glow}, 0.0, 1.0) * 0.35;\n"
+                code = code + f"    final_vig = {nd.p0};\n"
+                code = code + f"    final_exp = {nd.p1};\n"
+            },
+        }
+    }
+
+    code = code + "    float vig = 1.0 - final_vig * dot(in.uv * 2.0 - 1.0, in.uv * 2.0 - 1.0) * 0.55;\n"
+    code = code + "    float3 out_rgb = clamp(final_col * final_exp * vig, 0.0, 1.0);\n"
+    code = code + "    return float4(out_rgb, 1.0);\n"
+    code = code + "}\n"
+
+    mut lines := 1
+    for i in 0..code.len {
+        if code[i] == u8(10) { lines += 1 }
+    }
+    .Ok(CodegenResult { msl_source: move code, line_count: lines })
+}

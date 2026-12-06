@@ -1,0 +1,935 @@
+// Pensel Multi-Layer GPU Raster & Pixel Editor — State, GPU Compositor & Tool Engine.
+
+capability unsafe, filesystem
+
+import .artwork as art
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.png as png
+import stilrent.core.undo as undo
+import stilrent.gpu3d.compute as comp
+import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as ov
+import stilrent.metal.ffi as mffi
+import stilrent.metal.renderer as mren
+import stilrent.objc as objc
+import stilrent.pro.world_canvas as wc
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import std.ffi as ffi
+
+// --- Interaction IDs ---
+pub const ID_TOOL_BASE: u64          = 100 // 100..105 (Brush, Eraser, Fill, Picker, Marquee, Hand)
+pub const ID_BLEND_BASE: u64         = 110 // 110..114 (Normal, Multiply, Screen, Overlay, Add)
+pub const ID_SWATCH_BASE: u64        = 120 // 120..126 (7 color picker swatches)
+pub const ID_ZOOM_OUT: u64           = 140
+pub const ID_ZOOM_RESET: u64         = 141
+pub const ID_ZOOM_IN: u64            = 142
+pub const ID_UNDO_BTN: u64           = 143
+pub const ID_REDO_BTN: u64           = 144
+pub const ID_EXPORT_BTN: u64         = 145
+pub const ID_TOGGLE_GRID: u64        = 146
+pub const ID_TOGGLE_THEME: u64       = 147
+pub const ID_OPEN_PALETTE: u64       = 148
+pub const ID_LAYER_ADD: u64          = 160
+pub const ID_LAYER_DUP: u64          = 161
+pub const ID_LAYER_UP: u64           = 162
+pub const ID_LAYER_DOWN: u64         = 163
+pub const ID_LAYER_DEL: u64          = 164
+pub const ID_LAYER_SELECT_BASE: u64  = 200 // 200..231
+pub const ID_LAYER_VIS_BASE: u64     = 240 // 240..271
+pub const ID_LAYER_LOCK_BASE: u64    = 280 // 280..311
+pub const ID_CANVAS_DRAG: u64        = 320
+pub const ID_CANVAS_CLICK: u64       = 321
+pub const ID_CANVAS_SCROLL: u64      = 322
+pub const ID_SLIDER_SIZE: u64        = 330
+pub const ID_SLIDER_HARD: u64        = 331
+pub const ID_SLIDER_FLOW: u64        = 332
+pub const ID_SLIDER_OPACITY: u64     = 333
+pub const ID_SLIDER_EXPOSURE: u64    = 334
+pub const ID_SLIDER_CONTRAST: u64    = 335
+pub const ID_SLIDER_SATURATION: u64  = 336
+pub const ID_PICKER_HUE: u64         = 340
+pub const ID_PICKER_SAT: u64         = 341
+pub const ID_PICKER_VAL: u64         = 342
+pub const ID_PICKER_ALPHA: u64       = 343
+pub const ID_HISTOGRAM_HOOK: u64     = 390
+pub const ID_PALETTE_INPUT: u64      = 500
+pub const ID_PALETTE_DISMISS: u64    = 501
+pub const ID_PALETTE_ITEM_BASE: u64  = 510
+
+@derive(Eq, Hash, Display)
+pub enum ToolKind {
+    Brush,
+    Eraser,
+    FloodFill,
+    Eyedropper,
+    Marquee,
+    Hand,
+}
+
+impl ToolKind {
+    pub fn index(&self) -> i32 {
+        match self {
+            .Brush => 0,
+            .Eraser => 1,
+            .FloodFill => 2,
+            .Eyedropper => 3,
+            .Marquee => 4,
+            .Hand => 5,
+        }
+    }
+
+    pub fn from_index(i: i32) -> Self {
+        if i == 1 { return .Eraser }
+        if i == 2 { return .FloodFill }
+        if i == 3 { return .Eyedropper }
+        if i == 4 { return .Marquee }
+        if i == 5 { return .Hand }
+        .Brush
+    }
+
+    pub fn label(&self) -> string {
+        match self {
+            .Brush => "Brush",
+            .Eraser => "Eraser",
+            .FloodFill => "Fill",
+            .Eyedropper => "Picker",
+            .Marquee => "Marquee",
+            .Hand => "Pan",
+        }
+    }
+}
+
+pub fn blend_index(m: comp.LayerBlendMode) -> i32 {
+    match m {
+        .Normal => 0,
+        .Multiply => 1,
+        .Screen => 2,
+        .Overlay => 3,
+        .Add => 4,
+    }
+}
+
+pub fn blend_from_index(i: i32) -> comp.LayerBlendMode {
+    if i == 1 { return .Multiply }
+    if i == 2 { return .Screen }
+    if i == 3 { return .Overlay }
+    if i == 4 { return .Add }
+    .Normal
+}
+
+pub fn blend_label(m: comp.LayerBlendMode) -> string {
+    match m {
+        .Normal => "Normal",
+        .Multiply => "Multiply",
+        .Screen => "Screen",
+        .Overlay => "Overlay",
+        .Add => "Add",
+    }
+}
+
+pub struct RasterLayer {
+    id: u64,
+    name: string,
+    texture: objc.Id,
+    blend: comp.LayerBlendMode,
+    opacity: f32,
+    visible: bool,
+    locked: bool,
+    thumb_color: color.Color,
+}
+
+// Undo entry capturing a layer's RGBA8 pixel state before an edit.
+pub struct PixelUndoEntry {
+    layer_id: u64,
+    rgba: []u8,
+}
+
+pub struct PenselState {
+    dark_mode: bool,
+    canvas_w: i32,
+    canvas_h: i32,
+
+    // GPU Compositor & Layers (bottom-to-top paint order)
+    compositor: Option<comp.RasterCompositor>,
+    comp_tex_id: u32,
+    layers: []RasterLayer,
+    active_layer: i32,
+    next_layer_id: u64,
+    dirty_composite: bool,
+    last_rgba: []u8,
+
+    // Tools & Brush Studio
+    tool: ToolKind,
+    brush_size: f32,     // 2..64 px
+    brush_hardness: f32, // 0..1
+    brush_flow: f32,     // 0.05..1
+    color_picker: inputs.ColorPickerState,
+
+    // Non-destructive adjustments
+    exposure: f32,   // -1..1
+    contrast: f32,   // -0.5..1
+    saturation: f32, // -1..1
+
+    // Zoomable Canvas (WorldCanvas) & Marquee Selection
+    world: wc.WorldCanvas,
+    show_pixel_grid: bool,
+    has_marquee: bool,
+    marquee_rect: geom.Rect,
+    last_canvas_viewport: geom.Rect,
+
+    // Live 32-bin RGB Histogram
+    hist_r: []f32,
+    hist_g: []f32,
+    hist_b: []f32,
+
+    // Undo / Redo Stack
+    undo_stack: undo.UndoStack<PixelUndoEntry>,
+    stroke_before_rgba: []u8,
+    stroke_active: bool,
+    last_paint_pt: geom.Vec2,
+    marquee_anchor: geom.Vec2,
+
+    // Slider drag state
+    active_drag_id: u64,
+    drag_start_x: f32,
+    drag_start_val: f32,
+    last_pan_pt: geom.Vec2,
+
+    // Status & Command Palette
+    status_msg: string,
+    stroke_count: i32,
+    palette: ov.CommandPaletteState,
+    commands: []ov.CommandItem,
+}
+
+impl PenselState {
+    pub fn new() -> Self {
+        mut wcam := wc.WorldCanvas::new(geom.Rect::new(224.0, 44.0, 956.0, 832.0))
+        wcam.zoom = 1.45
+
+        mut cmds: []ov.CommandItem = []
+        cmds.push(ov.CommandItem::new(1, "Tool: Brush", "Tools", "B"))
+        cmds.push(ov.CommandItem::new(2, "Tool: Eraser", "Tools", "E"))
+        cmds.push(ov.CommandItem::new(3, "Tool: Flood Fill", "Tools", "G"))
+        cmds.push(ov.CommandItem::new(4, "Tool: Eyedropper", "Tools", "I"))
+        cmds.push(ov.CommandItem::new(5, "Tool: Marquee Select", "Tools", "M"))
+        cmds.push(ov.CommandItem::new(6, "Layer: New Empty Layer", "Layers", "⇧⌘N"))
+        cmds.push(ov.CommandItem::new(7, "Layer: Duplicate Active Layer", "Layers", "⌘J"))
+        cmds.push(ov.CommandItem::new(8, "Adjustments: Reset Tone Curve", "Color", ""))
+        cmds.push(ov.CommandItem::new(9, "Selection: Clear Marquee", "Select", "⌘D"))
+        cmds.push(ov.CommandItem::new(10, "View: Toggle Pixel Grid", "View", "'"))
+        cmds.push(ov.CommandItem::new(11, "View: Reset Zoom 100%", "View", "⌘0"))
+        cmds.push(ov.CommandItem::new(12, "Toggle Dark / Light Theme", "Theme", "T"))
+
+        Self {
+            dark_mode: true,
+            canvas_w: art.CANVAS_W,
+            canvas_h: art.CANVAS_H,
+
+            compositor: .None,
+            comp_tex_id: 0,
+            layers: [],
+            active_layer: 2,
+            next_layer_id: 1,
+            dirty_composite: true,
+            last_rgba: [],
+
+            tool: .Brush,
+            brush_size: 18.0,
+            brush_hardness: 0.45,
+            brush_flow: 0.85,
+            color_picker: inputs.ColorPickerState::new(168.0, 0.78, 0.92, 1.0),
+
+            exposure: 0.02,
+            contrast: 0.24,
+            saturation: 0.08,
+
+            world: move wcam,
+            show_pixel_grid: false,
+            has_marquee: true,
+            marquee_rect: geom.Rect::new(348.0, 56.0, 96.0, 96.0),
+            last_canvas_viewport: geom.Rect::new(0.0, 0.0, 900.0, 800.0),
+
+            hist_r: [],
+            hist_g: [],
+            hist_b: [],
+
+            undo_stack: undo.UndoStack::new(32),
+            stroke_before_rgba: [],
+            stroke_active: false,
+            last_paint_pt: geom.Vec2::zero(),
+            marquee_anchor: geom.Vec2::zero(),
+
+            active_drag_id: 0,
+            drag_start_x: 0.0,
+            drag_start_val: 0.0,
+            last_pan_pt: geom.Vec2::zero(),
+
+            status_msg: "GPU Raster Compositor Ready · 4 Layers · RGBA8",
+            stroke_count: 0,
+            palette: ov.CommandPaletteState::new(),
+            commands: move cmds,
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        match &self.compositor {
+            .Some(c) => {
+                for i in 0..self.layers.len {
+                    c.release_layer(self.layers[i].texture)
+                }
+            },
+            .None => {},
+        }
+        self.layers.clear()
+    }
+
+    pub fn current_theme(&self) -> theme.Theme {
+        if self.dark_mode {
+            // Warm Espresso Atelier & Brushed Brass palette (concept-art/pensel.jpg)
+            mut th := theme.Theme::dark()
+            th.bg_base = color.Color::hex(0x130f0c)
+            th.bg_surface = color.Color::hex(0x1a1512)
+            th.bg_elevated = color.Color::hex(0x241e1a)
+            th.bg_hover = color.Color::hex(0x2e2620)
+            th.bg_active = color.Color::hex(0x3a2f26)
+            th.bg_selected = color.Color::hex(0x2e2317)
+            th.border_subtle = color.Color::hexa(0xe5a93c22)
+            th.border_default = color.Color::hexa(0xe5a93c36)
+            th.border_strong = color.Color::hexa(0xe5a93c5e)
+            th.border_focus = color.Color::hex(0xe5a93c)
+            th.accent = color.Color::hex(0xe5a93c)
+            th.accent_hover = color.Color::hex(0xf2be5a)
+            th.text_primary = color.Color::hex(0xf4ede3)
+            th.text_secondary = color.Color::hex(0xc6b9a8)
+            th.text_muted = color.Color::hex(0x8e7f70)
+            th.text_disabled = color.Color::hex(0x5f5348)
+            th.text_on_accent = color.Color::hex(0x1a1512)
+            th.glass_tint = color.Color::rgba(0.12, 0.095, 0.08, 0.78)
+            th.glass_rim = color.Color::hexa(0xe5a93c55)
+            th.warning = color.Color::hex(0xe5a93c)
+            th.info = color.Color::hex(0x4bc6b9)
+            return th
+        }
+        // Warm Daylight Parchment & Burnished Brass toggle
+        mut th := theme.Theme::light()
+        th.bg_base = color.Color::hex(0xf5f0e7)
+        th.bg_surface = color.Color::hex(0xede6da)
+        th.bg_elevated = color.Color::hex(0xfaf7f1)
+        th.bg_hover = color.Color::hex(0xe4dcca)
+        th.bg_selected = color.Color::hexa(0xc98a2224)
+        th.border_subtle = color.Color::hexa(0x3a2d2220)
+        th.border_default = color.Color::hexa(0x3a2d2236)
+        th.border_strong = color.Color::hexa(0x3a2d2255)
+        th.border_focus = color.Color::hex(0xb87b1b)
+        th.accent = color.Color::hex(0xb87b1b)
+        th.accent_hover = color.Color::hex(0xcf8e24)
+        th.text_primary = color.Color::hex(0x1e1814)
+        th.text_secondary = color.Color::hex(0x52453a)
+        th.text_muted = color.Color::hex(0x7c6d5f)
+        th.text_on_accent = color.Color::hex(0xfbf8f2)
+        th
+    }
+
+    pub fn brush_color(&self) -> color.Color {
+        c := self.color_picker.to_color()
+        color.Color::rgba(c.r, c.g, c.b, c.a * self.brush_flow)
+    }
+
+    // Lazily initializes Metal RasterCompositor + pre-populates the 4 Nordic Aurora artwork layers!
+    pub fn ensure_gpu(&mut self, renderer: &mut mren.MetalRenderer) -> Result<(), string> {
+        match &self.compositor {
+            .Some(_) => { return .Ok(()) },
+            .None => {},
+        }
+
+        c := comp.RasterCompositor::new(renderer.device(), renderer.command_queue(), self.canvas_w, self.canvas_h)?
+
+        // Layer 0: Night Sky Gradient
+        t0 := c.create_layer()?
+        art.populate_sky_layer(t0, self.canvas_w, self.canvas_h)
+
+        // Layer 1: Nordic Mountains & Fjord
+        t1 := c.create_layer()?
+        art.populate_landscape_layer(t1, self.canvas_w, self.canvas_h)
+
+        // Layer 2: Aurora & Neon Glow (Add blend mode!)
+        t2 := c.create_layer()?
+        art.populate_aurora_layer(&c, t2, self.canvas_w, self.canvas_h)
+
+        // Layer 3: Starfield Sketch (Screen blend mode!)
+        t3 := c.create_layer()?
+        art.populate_sketch_layer(&c, t3, self.canvas_w, self.canvas_h)
+
+        self.layers.push(RasterLayer {
+            id: self.next_layer_id, name: "Night Sky Gradient", texture: t0,
+            blend: .Normal, opacity: 1.0, visible: true, locked: false,
+            thumb_color: color.Color::hex(0x28215c),
+        })
+        self.next_layer_id += 1
+        self.layers.push(RasterLayer {
+            id: self.next_layer_id, name: "Nordic Mountains", texture: t1,
+            blend: .Normal, opacity: 1.0, visible: true, locked: false,
+            thumb_color: color.Color::hex(0x223b5c),
+        })
+        self.next_layer_id += 1
+        self.layers.push(RasterLayer {
+            id: self.next_layer_id, name: "Aurora & Glow", texture: t2,
+            blend: .Add, opacity: 0.88, visible: true, locked: false,
+            thumb_color: color.Color::hex(0x16d9a8),
+        })
+        self.next_layer_id += 1
+        self.layers.push(RasterLayer {
+            id: self.next_layer_id, name: "Starfield Sketch", texture: t3,
+            blend: .Screen, opacity: 0.94, visible: true, locked: false,
+            thumb_color: color.Color::hex(0xc4d8ff),
+        })
+        self.next_layer_id += 1
+
+        self.active_layer = 2
+        tex_id := renderer.images.register_external(c.output_texture(), self.canvas_w, self.canvas_h)
+        self.comp_tex_id = tex_id
+        self.compositor = .Some(move c)
+        self.dirty_composite = true
+        self.recomposite(renderer)
+    }
+
+    // Runs GPU multi-layer blend compositor, applies optional tone adjustments, and refreshes live RGB histogram.
+    pub fn recomposite(&mut self, renderer: &mut mren.MetalRenderer) -> Result<(), string> {
+        if !self.dirty_composite { return .Ok(()) }
+        mut specs: []comp.BlendLayerSpec = []
+        for i in 0..self.layers.len {
+            l := &self.layers[i]
+            specs.push(comp.BlendLayerSpec {
+                texture: l.texture,
+                opacity: l.opacity,
+                mode: l.blend,
+                visible: l.visible,
+            })
+        }
+        match &self.compositor {
+            .Some(c) => {
+                c.composite_layers(color.Color::rgba(0.0, 0.0, 0.0, 0.0), &specs)?
+                c.readback_rgba(&mut self.last_rgba)
+                if self.exposure.abs() >= 0.005 || self.contrast.abs() >= 0.005 || self.saturation.abs() >= 0.005 {
+                    art.apply_tone_adjustments(&mut self.last_rgba, self.exposure, self.contrast, self.saturation)
+                    unsafe {
+                        mffi.upload_texture_region(
+                            c.output_texture(),
+                            0,
+                            0,
+                            self.canvas_w,
+                            self.canvas_h,
+                            addr_of(&self.last_rgba[0]).cast<ffi.c_void>(),
+                            usize(self.canvas_w * 4),
+                        )
+                    }
+                }
+                art.compute_rgb_histogram(&self.last_rgba, &mut self.hist_r, &mut self.hist_g, &mut self.hist_b)
+                _ := renderer.images.update_external(self.comp_tex_id, c.output_texture(), self.canvas_w, self.canvas_h)
+            },
+            .None => {},
+        }
+        self.dirty_composite = false
+        .Ok(())
+    }
+
+    fn read_layer_rgba(&self, idx: i32, out: &mut []u8) {
+        if idx < 0 || idx >= self.layers.len { return }
+        unsafe {
+            mffi.readback_texture_2d(self.layers[idx].texture, self.canvas_w, self.canvas_h, 4, out)
+        }
+    }
+
+    fn write_layer_rgba(&self, idx: i32, data: &[]u8) {
+        if idx < 0 || idx >= self.layers.len || data.len < self.canvas_w * self.canvas_h * 4 { return }
+        unsafe {
+            mffi.upload_texture_region(
+                self.layers[idx].texture,
+                0,
+                0,
+                self.canvas_w,
+                self.canvas_h,
+                addr_of(&data[0]).cast<ffi.c_void>(),
+                usize(self.canvas_w * 4),
+            )
+        }
+    }
+
+    fn find_layer_by_id(&self, lid: u64) -> i32 {
+        for i in 0..self.layers.len {
+            if self.layers[i].id == lid { return i }
+        }
+        -1
+    }
+
+    // Stamps a single anti-aliased GPU brush/eraser dab on the active layer (respects lock).
+    pub fn stamp_at(&mut self, cx: f32, cy: f32) -> bool {
+        if self.active_layer < 0 || self.active_layer >= self.layers.len { return false }
+        if self.layers[self.active_layer].locked {
+            self.status_msg = "Active layer is locked"
+            return false
+        }
+        tex := self.layers[self.active_layer].texture
+        erase := self.tool == .Eraser
+        c := self.brush_color()
+        match &self.compositor {
+            .Some(comp_ref) => {
+                _ := comp_ref.stamp_brush(tex, cx, cy, self.brush_size, self.brush_hardness, c, erase)
+                self.dirty_composite = true
+                self.stroke_count += 1
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // Interpolates smooth GPU brush dabs between two canvas points.
+    pub fn paint_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        dx := x1 - x0
+        dy := y1 - y0
+        dist := (dx * dx + dy * dy).sqrt()
+        step := if self.brush_size * 0.25 > 1.5 { self.brush_size * 0.25 } else { 1.5 }
+        n := i32((dist / step).ceil()) + 1
+        for i in 0..n {
+            t := if n > 1 { f32(i) / f32(n - 1) } else { 0.0 }
+            _ := self.stamp_at(x0 + dx * t, y0 + dy * t)
+        }
+    }
+
+    // Flood fills active layer at canvas pixel (cx, cy) with undo transaction!
+    pub fn flood_fill_at(&mut self, cx: i32, cy: i32) -> i32 {
+        if self.active_layer < 0 || self.active_layer >= self.layers.len { return 0 }
+        if self.layers[self.active_layer].locked { return 0 }
+        mut before: []u8 = []
+        self.read_layer_rgba(self.active_layer, &mut before)
+        mut after := before.clone()
+        filled := art.flood_fill_rgba(&mut after, self.canvas_w, self.canvas_h, cx, cy, self.color_picker.to_color(), 48)
+        if filled > 0 {
+            self.write_layer_rgba(self.active_layer, &after)
+            lid := self.layers[self.active_layer].id
+            self.undo_stack.push(PixelUndoEntry {
+                layer_id: lid,
+                rgba: move before,
+            })
+            self.dirty_composite = true
+            self.status_msg = f"Flood filled {filled} px"
+        }
+        filled
+    }
+
+    // Samples composited GPU RGBA8 pixel at (cx, cy) and updates ColorPickerState!
+    pub fn pick_color_at(&mut self, cx: i32, cy: i32) -> Option<color.Color> {
+        if cx < 0 || cx >= self.canvas_w || cy < 0 || cy >= self.canvas_h { return .None }
+        if self.last_rgba.len < self.canvas_w * self.canvas_h * 4 { return .None }
+        off := (cy * self.canvas_w + cx) * 4
+        c := color.Color::from_u8(
+            self.last_rgba[off + 0],
+            self.last_rgba[off + 1],
+            self.last_rgba[off + 2],
+            self.last_rgba[off + 3],
+        )
+        self.color_picker = inputs.ColorPickerState::from_color(c)
+        self.status_msg = f"Picked rgb({self.last_rgba[off]}, {self.last_rgba[off + 1]}, {self.last_rgba[off + 2]})"
+        .Some(c)
+    }
+
+    pub fn perform_undo(&mut self) -> bool {
+        if !self.undo_stack.can_undo() || self.active_layer < 0 || self.active_layer >= self.layers.len {
+            return false
+        }
+        mut cur_rgba: []u8 = []
+        self.read_layer_rgba(self.active_layer, &mut cur_rgba)
+        cur := PixelUndoEntry { layer_id: self.layers[self.active_layer].id, rgba: move cur_rgba }
+        match self.undo_stack.undo(move cur) {
+            .Some(entry) => {
+                idx := self.find_layer_by_id(entry.layer_id)
+                if idx >= 0 {
+                    self.write_layer_rgba(idx, &entry.rgba)
+                    self.dirty_composite = true
+                    self.status_msg = "Undo stroke"
+                    return true
+                }
+                false
+            },
+            .None => false,
+        }
+    }
+
+    pub fn perform_redo(&mut self) -> bool {
+        if !self.undo_stack.can_redo() || self.active_layer < 0 || self.active_layer >= self.layers.len {
+            return false
+        }
+        mut cur_rgba: []u8 = []
+        self.read_layer_rgba(self.active_layer, &mut cur_rgba)
+        cur := PixelUndoEntry { layer_id: self.layers[self.active_layer].id, rgba: move cur_rgba }
+        match self.undo_stack.redo(move cur) {
+            .Some(entry) => {
+                idx := self.find_layer_by_id(entry.layer_id)
+                if idx >= 0 {
+                    self.write_layer_rgba(idx, &entry.rgba)
+                    self.dirty_composite = true
+                    self.status_msg = "Redo stroke"
+                    return true
+                }
+                false
+            },
+            .None => false,
+        }
+    }
+
+    // --- Layer stack mutations ---
+
+    pub fn add_empty_layer(&mut self) -> bool {
+        match &self.compositor {
+            .Some(c) => {
+                tex := match c.create_layer() {
+                    .Ok(t) => t,
+                    .Err(_) => { return false },
+                }
+                lid := self.next_layer_id
+                self.next_layer_id += 1
+                self.layers.push(RasterLayer {
+                    id: lid,
+                    name: f"Layer {lid}",
+                    texture: tex,
+                    blend: .Normal,
+                    opacity: 1.0,
+                    visible: true,
+                    locked: false,
+                    thumb_color: self.color_picker.to_color(),
+                })
+                self.active_layer = self.layers.len - 1
+                self.dirty_composite = true
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn duplicate_active_layer(&mut self) -> bool {
+        if self.active_layer < 0 || self.active_layer >= self.layers.len { return false }
+        mut pixels: []u8 = []
+        self.read_layer_rgba(self.active_layer, &mut pixels)
+        src_name := self.layers[self.active_layer].name.clone()
+        src_blend := self.layers[self.active_layer].blend
+        src_op := self.layers[self.active_layer].opacity
+        src_thumb := self.layers[self.active_layer].thumb_color
+
+        match &self.compositor {
+            .Some(c) => {
+                tex := match c.create_layer() {
+                    .Ok(t) => t,
+                    .Err(_) => { return false },
+                }
+                unsafe {
+                    mffi.upload_texture_region(
+                        tex, 0, 0, self.canvas_w, self.canvas_h,
+                        addr_of(&pixels[0]).cast<ffi.c_void>(), usize(self.canvas_w * 4),
+                    )
+                }
+                lid := self.next_layer_id
+                self.next_layer_id += 1
+                self.layers.push(RasterLayer {
+                    id: lid,
+                    name: src_name + " Copy",
+                    texture: tex,
+                    blend: src_blend,
+                    opacity: src_op,
+                    visible: true,
+                    locked: false,
+                    thumb_color: src_thumb,
+                })
+                self.active_layer = self.layers.len - 1
+                self.dirty_composite = true
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn delete_active_layer(&mut self) -> bool {
+        if self.layers.len <= 1 || self.active_layer < 0 || self.active_layer >= self.layers.len {
+            return false
+        }
+        removed := self.layers.remove(self.active_layer)
+        match &self.compositor {
+            .Some(c) => { c.release_layer(removed.texture) },
+            .None => {},
+        }
+        if self.active_layer >= self.layers.len {
+            self.active_layer = self.layers.len - 1
+        }
+        self.dirty_composite = true
+        true
+    }
+
+    pub fn move_active_layer(&mut self, delta: i32) -> bool {
+        a := self.active_layer
+        b := a + delta
+        if a < 0 || a >= self.layers.len || b < 0 || b >= self.layers.len { return false }
+        self.layers.swap(a, b)
+        self.active_layer = b
+        self.dirty_composite = true
+        true
+    }
+
+    pub fn set_active_blend(&mut self, mode: comp.LayerBlendMode) {
+        if self.active_layer < 0 || self.active_layer >= self.layers.len { return }
+        self.layers[self.active_layer].blend = mode
+        self.dirty_composite = true
+    }
+
+    pub fn set_active_opacity(&mut self, opacity: f32) {
+        if self.active_layer < 0 || self.active_layer >= self.layers.len { return }
+        op := if opacity < 0.0 { f32(0.0) } else if opacity > 1.0 { f32(1.0) } else { opacity }
+        self.layers[self.active_layer].opacity = op
+        self.dirty_composite = true
+    }
+
+    pub fn toggle_layer_visible(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.layers.len { return }
+        self.layers[idx].visible = !self.layers[idx].visible
+        self.dirty_composite = true
+    }
+
+    pub fn toggle_layer_lock(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.layers.len { return }
+        self.layers[idx].locked = !self.layers[idx].locked
+    }
+
+    @requires(filesystem)
+    pub fn export_png(&self, path: string) -> Result<(), string> {
+        if self.last_rgba.len < self.canvas_w * self.canvas_h * 4 {
+            return .Err("composited image not ready")
+        }
+        png.write_rgba_file(path, self.canvas_w, self.canvas_h, &self.last_rgba)
+    }
+
+    // Converts screen-space point over the centered canvas into artwork pixel coords [0..canvas_w, 0..canvas_h].
+    pub fn screen_to_canvas(&self, pos: geom.Vec2) -> geom.Vec2 {
+        vp := self.last_canvas_viewport
+        z := f32(self.world.zoom)
+        draw_w := f32(self.canvas_w) * z
+        draw_h := f32(self.canvas_h) * z
+        ox := vp.x + (vp.w - draw_w) * 0.5 - f32(self.world.origin_x)
+        oy := vp.y + (vp.h - draw_h) * 0.5 - f32(self.world.origin_y)
+        geom.Vec2::new((pos.x - ox) / z, (pos.y - oy) / z)
+    }
+
+    fn execute_command(&mut self, cid: u64) {
+        self.palette.open = false
+        if cid >= 1 && cid <= 5 { self.tool = ToolKind::from_index(i32(cid - 1)) }
+        else if cid == 6 { _ := self.add_empty_layer() }
+        else if cid == 7 { _ := self.duplicate_active_layer() }
+        else if cid == 8 { self.exposure = 0.0; self.contrast = 0.0; self.saturation = 0.0; self.dirty_composite = true }
+        else if cid == 9 { self.has_marquee = false }
+        else if cid == 10 { self.show_pixel_grid = !self.show_pixel_grid }
+        else if cid == 11 { self.world.reset() }
+        else if cid == 12 { self.dark_mode = !self.dark_mode }
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        match ev {
+            .Click(click_id, _btn, _clicks) => {
+                if click_id >= ID_TOOL_BASE && click_id < ID_TOOL_BASE + 6 {
+                    self.tool = ToolKind::from_index(i32(click_id - ID_TOOL_BASE))
+                } else if click_id >= ID_BLEND_BASE && click_id < ID_BLEND_BASE + 5 {
+                    self.set_active_blend(blend_from_index(i32(click_id - ID_BLEND_BASE)))
+                } else if click_id >= ID_SWATCH_BASE && click_id < ID_SWATCH_BASE + 7 {
+                    pal: [u32; 7] = [0xef4444, 0xf59e0b, 0x22c55e, 0x06b6d4, 0x3b82f6, 0x8b5cf6, 0xec4899]
+                    c := color.Color::hex(pal[i32(click_id - ID_SWATCH_BASE)])
+                    self.color_picker = inputs.ColorPickerState::from_color(c)
+                } else if click_id == ID_ZOOM_OUT {
+                    self.world.zoom_by(self.last_canvas_viewport.center(), 0.8)
+                } else if click_id == ID_ZOOM_RESET {
+                    self.world.reset()
+                } else if click_id == ID_ZOOM_IN {
+                    self.world.zoom_by(self.last_canvas_viewport.center(), 1.25)
+                } else if click_id == ID_UNDO_BTN {
+                    _ := self.perform_undo()
+                } else if click_id == ID_REDO_BTN {
+                    _ := self.perform_redo()
+                } else if click_id == ID_TOGGLE_GRID {
+                    self.show_pixel_grid = !self.show_pixel_grid
+                } else if click_id == ID_TOGGLE_THEME {
+                    self.dark_mode = !self.dark_mode
+                } else if click_id == ID_OPEN_PALETTE {
+                    self.palette.toggle(&self.commands)
+                } else if click_id == ID_PALETTE_DISMISS {
+                    self.palette.open = false
+                } else if click_id >= ID_PALETTE_ITEM_BASE && click_id < ID_PALETTE_ITEM_BASE + 100 {
+                    self.execute_command(click_id - ID_PALETTE_ITEM_BASE)
+                } else if click_id == ID_LAYER_ADD {
+                    _ := self.add_empty_layer()
+                } else if click_id == ID_LAYER_DUP {
+                    _ := self.duplicate_active_layer()
+                } else if click_id == ID_LAYER_UP {
+                    _ := self.move_active_layer(1)
+                } else if click_id == ID_LAYER_DOWN {
+                    _ := self.move_active_layer(-1)
+                } else if click_id == ID_LAYER_DEL {
+                    _ := self.delete_active_layer()
+                } else if click_id >= ID_LAYER_SELECT_BASE && click_id < ID_LAYER_SELECT_BASE + 32 {
+                    idx := i32(click_id - ID_LAYER_SELECT_BASE)
+                    if idx >= 0 && idx < self.layers.len { self.active_layer = idx }
+                } else if click_id >= ID_LAYER_VIS_BASE && click_id < ID_LAYER_VIS_BASE + 32 {
+                    self.toggle_layer_visible(i32(click_id - ID_LAYER_VIS_BASE))
+                } else if click_id >= ID_LAYER_LOCK_BASE && click_id < ID_LAYER_LOCK_BASE + 32 {
+                    self.toggle_layer_lock(i32(click_id - ID_LAYER_LOCK_BASE))
+                }
+            },
+            .DragStart(drag_id, pos) => {
+                self.active_drag_id = drag_id
+                self.drag_start_x = pos.x
+                self.last_pan_pt = pos
+                if drag_id == ID_SLIDER_SIZE { self.drag_start_val = (self.brush_size - 2.0) / 62.0 }
+                else if drag_id == ID_SLIDER_HARD { self.drag_start_val = self.brush_hardness }
+                else if drag_id == ID_SLIDER_FLOW { self.drag_start_val = self.brush_flow }
+                else if drag_id == ID_SLIDER_OPACITY {
+                    self.drag_start_val = if self.active_layer >= 0 && self.active_layer < self.layers.len {
+                        self.layers[self.active_layer].opacity
+                    } else { 1.0 }
+                }
+                else if drag_id == ID_SLIDER_EXPOSURE { self.drag_start_val = (self.exposure + 1.0) * 0.5 }
+                else if drag_id == ID_SLIDER_CONTRAST { self.drag_start_val = (self.contrast + 0.5) / 1.5 }
+                else if drag_id == ID_SLIDER_SATURATION { self.drag_start_val = (self.saturation + 1.0) * 0.5 }
+                else if drag_id == ID_PICKER_HUE { self.drag_start_val = self.color_picker.hue_deg / 360.0 }
+                else if drag_id == ID_PICKER_VAL { self.drag_start_val = self.color_picker.val }
+                else if drag_id == ID_PICKER_ALPHA { self.drag_start_val = self.color_picker.alpha }
+                else if drag_id == ID_CANVAS_DRAG {
+                    cp := self.screen_to_canvas(pos)
+                    if self.tool == .Brush || self.tool == .Eraser {
+                        mut snap: []u8 = []
+                        self.read_layer_rgba(self.active_layer, &mut snap)
+                        self.stroke_before_rgba = move snap
+                        self.stroke_active = true
+                        self.last_paint_pt = cp
+                        _ := self.stamp_at(cp.x, cp.y)
+                    } else if self.tool == .FloodFill {
+                        _ := self.flood_fill_at(i32(cp.x), i32(cp.y))
+                    } else if self.tool == .Eyedropper {
+                        _ := self.pick_color_at(i32(cp.x), i32(cp.y))
+                    } else if self.tool == .Marquee {
+                        self.marquee_anchor = cp
+                        self.marquee_rect = geom.Rect::new(cp.x, cp.y, 1.0, 1.0)
+                        self.has_marquee = true
+                    }
+                }
+            },
+            .DragMove(drag_id, pos, _delta) => {
+                if drag_id == ID_SLIDER_SIZE {
+                    v := ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 188.0)
+                    self.brush_size = 2.0 + v * 62.0
+                } else if drag_id == ID_SLIDER_HARD {
+                    self.brush_hardness = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 188.0)
+                } else if drag_id == ID_SLIDER_FLOW {
+                    self.brush_flow = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 188.0)
+                } else if drag_id == ID_SLIDER_OPACITY {
+                    v := ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 224.0)
+                    self.set_active_opacity(v)
+                } else if drag_id == ID_SLIDER_EXPOSURE {
+                    v := ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 188.0)
+                    self.exposure = v * 2.0 - 1.0
+                    self.dirty_composite = true
+                } else if drag_id == ID_SLIDER_CONTRAST {
+                    v := ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 188.0)
+                    self.contrast = v * 1.5 - 0.5
+                    self.dirty_composite = true
+                } else if drag_id == ID_SLIDER_SATURATION {
+                    v := ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 188.0)
+                    self.saturation = v * 2.0 - 1.0
+                    self.dirty_composite = true
+                } else if drag_id == ID_PICKER_HUE {
+                    v := ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 200.0)
+                    self.color_picker.hue_deg = v * 360.0
+                } else if drag_id == ID_PICKER_VAL {
+                    self.color_picker.val = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 200.0)
+                } else if drag_id == ID_PICKER_ALPHA {
+                    self.color_picker.alpha = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 200.0)
+                } else if drag_id == ID_CANVAS_DRAG {
+                    if self.tool == .Hand {
+                        self.world.pan(pos.x - self.last_pan_pt.x, pos.y - self.last_pan_pt.y)
+                        self.last_pan_pt = pos
+                    } else if (self.tool == .Brush || self.tool == .Eraser) && self.stroke_active {
+                        cp := self.screen_to_canvas(pos)
+                        self.paint_segment(self.last_paint_pt.x, self.last_paint_pt.y, cp.x, cp.y)
+                        self.last_paint_pt = cp
+                    } else if self.tool == .Marquee {
+                        cp := self.screen_to_canvas(pos)
+                        x0 := if cp.x < self.marquee_anchor.x { cp.x } else { self.marquee_anchor.x }
+                        y0 := if cp.y < self.marquee_anchor.y { cp.y } else { self.marquee_anchor.y }
+                        x1 := if cp.x > self.marquee_anchor.x { cp.x } else { self.marquee_anchor.x }
+                        y1 := if cp.y > self.marquee_anchor.y { cp.y } else { self.marquee_anchor.y }
+                        self.marquee_rect = geom.Rect::from_min_max(x0, y0, x1, y1)
+                    }
+                }
+            },
+            .DragEnd(drag_id, _pos) => {
+                if drag_id == ID_CANVAS_DRAG && self.stroke_active {
+                    self.stroke_active = false
+                    if self.active_layer >= 0 && self.active_layer < self.layers.len {
+                        lid := self.layers[self.active_layer].id
+                        before := self.stroke_before_rgba.clone()
+                        self.undo_stack.push(PixelUndoEntry {
+                            layer_id: lid,
+                            rgba: move before,
+                        })
+                    }
+                    self.stroke_before_rgba.clear()
+                }
+                self.active_drag_id = 0
+            },
+            .Scroll(scroll_id, off) => {
+                if scroll_id == ID_CANVAS_SCROLL {
+                    self.world.zoom_by(self.last_canvas_viewport.center(), if off.y > 0.0 { 1.12 } else { 0.89 })
+                }
+            },
+            .Key(code, vk, mods) => {
+                if mods.cmd() && vk == input.KEY_K {
+                    self.palette.toggle(&self.commands)
+                    return
+                }
+                if mods.cmd() && vk == input.KEY_Z {
+                    if mods.shift() { _ := self.perform_redo() }
+                    else { _ := self.perform_undo() }
+                    return
+                }
+                if self.palette.open {
+                    if code == .Escape { self.palette.open = false }
+                    else if code == .Down { self.palette.move_down() }
+                    else if code == .Up { self.palette.move_up() }
+                    else if code == .Return {
+                        match self.palette.selected_command_id(&self.commands) {
+                            .Some(cid) => { self.execute_command(cid) },
+                            .None => {},
+                        }
+                    } else if code == .Backspace && self.palette.query.len > 0 {
+                        q := self.palette.query[0..(self.palette.query.len - 1)]
+                        self.palette.set_query(q, &self.commands)
+                    }
+                    return
+                }
+                if !mods.cmd() && !mods.ctrl() {
+                    if vk == input.KEY_B { self.tool = .Brush }
+                    else if vk == input.KEY_E { self.tool = .Eraser }
+                    else if vk == input.KEY_G { self.tool = .FloodFill }
+                    else if vk == input.KEY_I { self.tool = .Eyedropper }
+                    else if vk == input.KEY_M { self.tool = .Marquee }
+                    else if vk == input.KEY_H { self.tool = .Hand }
+                }
+            },
+            .Text(s) => {
+                if self.palette.open {
+                    next_q := self.palette.query + s.clone()
+                    self.palette.set_query(next_q, &self.commands)
+                }
+            },
+            _ => {},
+        }
+    }
+}

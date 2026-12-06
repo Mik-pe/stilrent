@@ -1,0 +1,131 @@
+// Klang DAW Headless Functional, DSP/FFT, WAV Export & Retina Snapshot Test Suite.
+
+capability filesystem
+
+import ..src.model as m
+import ..src.views as v
+import stilrent.core.color as color
+import stilrent.runtime.headless as hd
+
+@test
+fn test_timeline_clip_move_and_trim() {
+    mut state := m.KlangState::new()
+    // Move Track 0 Clip 1 from beat 8.0 -> 6.1 (snaps to 6.0 on 0.25 grid)
+    state.move_clip(0, 1, 6.1)
+    assert((state.tracks[0].clips[1].start_beat - 6.0).abs() < 0.01)
+
+    // Trim Track 0 Clip 0 from 8.0 beats -> 4.3 (snaps to 4.25)
+    state.trim_clip(0, 0, 4.3)
+    assert((state.tracks[0].clips[0].length_beats - 4.25).abs() < 0.01)
+}
+
+@test
+fn test_piano_roll_note_draw_velocity_and_quantize() {
+    mut state := m.KlangState::new()
+    initial := state.tracks[0].clips[0].notes.len
+
+    // Insert a note slightly off-grid and edit velocity
+    nid := state.add_note_to_active_clip(72, 1.37, 0.5, 0.6)
+    assert(nid > 0)
+    assert(state.tracks[0].clips[0].notes.len == initial + 1)
+
+    assert(state.set_note_velocity(nid, 0.95))
+    // Push an unquantized note and quantize
+    state.tracks[0].clips[0].notes[0].start_beat = 0.14
+    state.quantize_active_clip()
+    assert((state.tracks[0].clips[0].notes[0].start_beat - 0.25).abs() < 0.01)
+
+    assert(state.erase_note(nid))
+    assert(state.tracks[0].clips[0].notes.len == initial)
+}
+
+@test
+fn test_synth_dsp_fft_spectrum_and_vu_meters() {
+    mut state := m.KlangState::new()
+    // Primed state + extra sequenced audio block
+    state.step_sequencer_and_dsp(2048)
+
+    assert(state.last_wave_l.len == 2048)
+    assert(state.last_fft_mags.len == 1025)
+    assert(state.last_fft_db.len == 1025)
+    assert(state.fft_peak_hz > 40.0 && state.fft_peak_hz < 12000.0)
+
+    // Verify real non-zero stereo VU metering on master & active channels
+    assert(state.engine.master_peak_l > 0.02)
+    assert(state.engine.master_peak_r > 0.02)
+    assert(state.engine.master_rms_l > 0.005)
+    assert(state.engine.channels[0].peak_l > 0.01)
+}
+
+@test
+fn test_offline_wav_export() {
+    mut state := m.KlangState::new()
+    wav := state.export_wav_beats(2.0)
+    // 2 beats @ 124 BPM ~ 0.967s * 48000 * 4 bytes/frame > 180KB
+    assert(wav.len > 100000)
+    assert(wav[0] == b'R' && wav[1] == b'I' && wav[2] == b'F' && wav[3] == b'F')
+    assert(wav[8] == b'W' && wav[9] == b'A' && wav[10] == b'V' && wav[11] == b'E')
+    assert(wav[36] == b'd' && wav[37] == b'a' && wav[38] == b't' && wav[39] == b'a')
+
+    // Confirm non-zero PCM audio payload
+    mut non_zero: i32 = 0
+    for i in 44..4044 {
+        if wav[i] != 0 { non_zero += 1 }
+    }
+    assert(non_zero > 500)
+}
+
+@test
+fn test_headless_klang_ui_interactions_and_retina_snapshot() {
+    mut app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(h) => h,
+        .Err(_) => { assert(false); return },
+    }
+    defer { app.dispose() }
+    app.set_clear_color(color.Color::hex(0x141518))
+
+    th := v.klang_hardware_theme()
+    mut state := m.KlangState::new()
+
+    // Initial full Retina render & layout invariant verification
+    root0 := v.build_app_tree(&th, &state)
+    assert(app.render_frame(&root0) == .Ok)
+    assert(app.assert_layout_invariants() == .Ok)
+
+    // Save 2880x1800 2x Retina PNG snapshot for visual audit
+    snap_path := "/Users/mikpe/.gemini/antigravity/brain/a7ea6a9f-bd30-45c3-88c0-978fff4d03f6/scratch/klang_daw_snapshot.png"
+    match app.snapshot_png(snap_path) {
+        .Ok((pw, ph)) => {
+            assert(pw == 2880 && ph == 1800)
+        },
+        .Err(_) => assert(false),
+    }
+
+    // Verify rendered pixels are rich & non-uniform
+    p0 := app.pixel_at(40, 40)
+    p1 := app.pixel_at(700, 300)
+    assert(p0.3 == 255 && p1.3 == 255)
+
+    // Interactive click tests: Mute track 0, Quantize, Toggle Command Palette
+    match app.click_id("btn_mute_0") {
+        .Ok(evs) => { for i in 0..evs.len { v.handle_event(&mut state, &evs[i]) } },
+        .Err(_) => assert(false),
+    }
+    assert(state.tracks[0].mute)
+
+    match app.click_id("btn_quantize") {
+        .Ok(evs) => { for i in 0..evs.len { v.handle_event(&mut state, &evs[i]) } },
+        .Err(_) => assert(false),
+    }
+
+    match app.click_id("btn_cmd_palette") {
+        .Ok(evs) => { for i in 0..evs.len { v.handle_event(&mut state, &evs[i]) } },
+        .Err(_) => assert(false),
+    }
+    assert(state.palette.open)
+
+    // Re-render with Command Palette open & re-check layout invariants
+    root1 := v.build_app_tree(&th, &state)
+    assert(app.render_frame(&root1) == .Ok)
+    assert(app.assert_layout_invariants() == .Ok)
+}

@@ -1,0 +1,732 @@
+// Karta — Real macOS Filesystem Operations, Recursive Disk Usage Scanner,
+// Multi-Format Quick-Look Loader (Code / Markdown / PNG / Hex), and Batch Rename Engine.
+// 100% pure Dunder, ZERO unsafe.
+
+capability filesystem
+
+import std.fs as fs
+import std.sys as sys
+import std.text as text
+import stilrent.core.color as color
+import stilrent.core.png as png
+import stilrent.edit.syntax as syn
+import stilrent.extra.charts as charts
+import stilrent.extra.markdown as md
+import stilrent.kit.controls as ctrl
+
+@derive(Eq, Hash, Display)
+pub enum SortKey {
+    Name,
+    Size,
+    Kind,
+    Modified,
+}
+
+@derive(Eq, Hash, Display)
+pub enum QuickPreviewKind {
+    Empty,
+    SourceCode,
+    Markdown,
+    PngImage,
+    HexDump,
+    Directory,
+}
+
+pub struct FileItem {
+    name: string,
+    full_path: string,
+    is_dir: bool,
+    size: i64,
+    mtime: i64,
+    ext: string,
+    kind_label: string,
+    child_count: i32,
+}
+
+pub struct DiskNode {
+    name: string,
+    full_path: string,
+    is_dir: bool,
+    bytes: i64,
+    file_count: i32,
+    ext: string,
+    tile_color: color.Color,
+}
+
+pub struct RenamePreviewRow {
+    old_name: string,
+    new_name: string,
+    full_path: string,
+    changed: bool,
+}
+
+pub struct QuickPreviewData {
+    kind: QuickPreviewKind,
+    file_name: string,
+    full_path: string,
+    size_bytes: i64,
+    mtime: i64,
+    kind_label: string,
+    language: syn.Language,
+    code_lines: []string,
+    markdown_doc: md.MarkdownDoc,
+    hex_lines: []string,
+    dir_file_count: i32,
+    dir_sub_count: i32,
+    dir_total_bytes: i64,
+    dir_top_items: []string,
+    // Decoded PNG pixels awaiting Metal ImageCache upload (0 = not loaded)
+    png_width: i32,
+    png_height: i32,
+    png_rgba: []u8,
+    png_tex_id: u32,
+    png_needs_upload: bool,
+}
+
+pub fn basename_of(path: &string) -> string {
+    if path == "/" { return "/" }
+    mut end := path.len
+    while end > 1 && path[end - 1] == u8(47) { end -= 1 }
+    mut last: i32 = -1
+    for i in 0..end {
+        if path[i] == u8(47) { last = i }
+    }
+    if last < 0 { return path[0..end] }
+    if last + 1 >= end { return "/" }
+    path[(last + 1)..end]
+}
+
+pub fn parent_of(path: &string) -> string {
+    if path.len <= 1 { return "/" }
+    mut end := path.len
+    while end > 1 && path[end - 1] == u8(47) { end -= 1 }
+    mut last: i32 = -1
+    for i in 0..end {
+        if path[i] == u8(47) { last = i }
+    }
+    if last <= 0 { return "/" }
+    path[0..last]
+}
+
+pub fn join_path(base: &string, child: &string) -> string {
+    if base.len == 0 { return child.clone() }
+    if base[base.len - 1] == u8(47) { return base.clone() + child.clone() }
+    base.clone() + "/" + child.clone()
+}
+
+pub fn extension_of(name: &string) -> string {
+    mut last_dot: i32 = -1
+    for i in 0..name.len {
+        if name[i] == u8(46) { last_dot = i }
+    }
+    if last_dot <= 0 || last_dot + 1 >= name.len { return "" }
+    text.lower(name[(last_dot + 1)..name.len])
+}
+
+pub fn kind_label_for(ext: &string, is_dir: bool) -> string {
+    if is_dir { return "Folder" }
+    if ext == "ddr" { return "Dunder" }
+    if ext == "metal" || ext == "msl" { return "Metal Shader" }
+    if ext == "rs" { return "Rust" }
+    if ext == "toml" { return "TOML Config" }
+    if ext == "json" || ext == "jsonl" { return "JSON" }
+    if ext == "md" || ext == "markdown" { return "Markdown" }
+    if ext == "png" { return "PNG Image" }
+    if ext == "sql" { return "SQL" }
+    if ext == "txt" { return "Text" }
+    if ext == "sh" || ext == "zsh" { return "Shell Script" }
+    if ext.len == 0 { return "Binary" }
+    text.upper(ext.clone())
+}
+
+pub fn color_for_ext(ext: &string, is_dir: bool) -> color.Color {
+    if ext == "ddr" { return color.Color::hex(0x3b82f6) }          // Electric Blue
+    if ext == "metal" || ext == "msl" { return color.Color::hex(0x9333ea) } // Vivid Violet
+    if ext == "md" || ext == "markdown" { return color.Color::hex(0x10b981) } // Emerald
+    if ext == "toml" || ext == "json" { return color.Color::hex(0xd97706) }   // Amber
+    if ext == "png" || ext == "jpg" { return color.Color::hex(0xe11d48) }     // Rose
+    if ext == "rs" { return color.Color::hex(0xea580c) }                      // Rust Orange
+    if is_dir { return color.Color::hex(0x0891b2) }                           // Cyan/Teal
+    color.Color::hex(0x475569)                                                // Slate
+}
+
+pub fn dir_palette_color(idx: i32) -> color.Color {
+    pal: [u32; 8] = [
+        0x2563eb, // Cobalt Blue
+        0x16a36e, // Emerald Green
+        0xe09f24, // Marigold Amber
+        0x8b5cf6, // Royal Violet
+        0xeb5757, // Coral Red
+        0x0ea5e9, // Cerulean Sky
+        0x4f46e5, // Indigo
+        0x0d9488, // Nordic Teal
+    ]
+    color.Color::hex(pal[idx % 8])
+}
+
+pub fn badge_tone_for_ext(ext: &string, is_dir: bool) -> ctrl.BadgeTone {
+    if is_dir { return .Info }
+    if ext == "ddr" { return .Accent }
+    if ext == "metal" || ext == "msl" { return .Warning }
+    if ext == "md" || ext == "txt" { return .Success }
+    if ext == "png" { return .Danger }
+    .Neutral
+}
+
+pub fn format_bytes(bytes: i64) -> string {
+    if bytes < 0 { return "--" }
+    if bytes < 1024 { return f"{bytes} B" }
+    if bytes < 1024 * 1024 {
+        kb_x10 := (bytes * 10) / 1024
+        whole := kb_x10 / 10
+        frac := kb_x10 % 10
+        return f"{whole}.{frac} KB"
+    }
+    if bytes < 1024 * 1024 * 1024 {
+        mb_x10 := (bytes * 10) / (1024 * 1024)
+        whole := mb_x10 / 10
+        frac := mb_x10 % 10
+        return f"{whole}.{frac} MB"
+    }
+    gb_x10 := (bytes * 10) / (1024 * 1024 * 1024)
+    whole := gb_x10 / 10
+    frac := gb_x10 % 10
+    f"{whole}.{frac} GB"
+}
+
+pub fn format_mtime(mtime_secs: i64) -> string {
+    if mtime_secs <= 0 { return "--" }
+    // Deterministic compact relative/time-of-day display without C strftime FFI
+    day_secs := mtime_secs % 86400
+    hh := day_secs / 3600
+    mm := (day_secs % 3600) / 60
+    h_str := if hh < 10 { f"0{hh}" } else { f"{hh}" }
+    m_str := if mm < 10 { f"0{mm}" } else { f"{mm}" }
+    f"Today {h_str}:{m_str}"
+}
+
+pub fn path_breadcrumbs(path: &string) -> ([]string, []string) {
+    mut labels: []string = []
+    mut paths: []string = []
+    if path.len == 0 { return (move labels, move paths) }
+    mut cur := ""
+    mut start: i32 = 0
+    if path[0] == u8(47) {
+        start = 1
+    }
+    for i in start..path.len {
+        if path[i] == u8(47) {
+            if i > start {
+                seg := path[start..i]
+                cur = cur + "/" + seg.clone()
+                labels.push(move seg)
+                paths.push(cur.clone())
+            }
+            start = i + 1
+        }
+    }
+    if start < path.len {
+        seg := path[start..path.len]
+        cur = cur + "/" + seg.clone()
+        labels.push(move seg)
+        paths.push(cur.clone())
+    }
+    // Keep last 5 segments so breadcrumbs stay crisp and compact
+    if labels.len > 5 {
+        keep_from := labels.len - 5
+        mut l2: []string = []
+        mut p2: []string = []
+        for i in keep_from..labels.len {
+            l2.push(labels[i].clone())
+            p2.push(paths[i].clone())
+        }
+        return (move l2, move p2)
+    }
+    (move labels, move paths)
+}
+
+fn str_less_ci(a: &string, b: &string) -> bool {
+    al := text.lower(a.clone())
+    bl := text.lower(b.clone())
+    n := if al.len < bl.len { al.len } else { bl.len }
+    for i in 0..n {
+        if al[i] != bl[i] { return al[i] < bl[i] }
+    }
+    al.len < bl.len
+}
+
+fn item_comes_before(a: &FileItem, b: &FileItem, key: SortKey, asc: bool) -> bool {
+    // Directories always group before files
+    if a.is_dir != b.is_dir { return a.is_dir }
+    less := match key {
+        .Name => str_less_ci(&a.name, &b.name),
+        .Size => if a.size != b.size { a.size < b.size } else { str_less_ci(&a.name, &b.name) },
+        .Kind => if a.kind_label != b.kind_label { str_less_ci(&a.kind_label, &b.kind_label) } else { str_less_ci(&a.name, &b.name) },
+        .Modified => if a.mtime != b.mtime { a.mtime < b.mtime } else { str_less_ci(&a.name, &b.name) },
+    }
+    if asc { less } else { !less }
+}
+
+pub fn sort_items(items: &mut []FileItem, key: SortKey, asc: bool) {
+    for i in 1..items.len {
+        cur := FileItem {
+            name: items[i].name.clone(),
+            full_path: items[i].full_path.clone(),
+            is_dir: items[i].is_dir,
+            size: items[i].size,
+            mtime: items[i].mtime,
+            ext: items[i].ext.clone(),
+            kind_label: items[i].kind_label.clone(),
+            child_count: items[i].child_count,
+        }
+        mut j := i - 1
+        while j >= 0 && item_comes_before(&cur, &items[j], key, asc) {
+            items[j + 1] = FileItem {
+                name: items[j].name.clone(),
+                full_path: items[j].full_path.clone(),
+                is_dir: items[j].is_dir,
+                size: items[j].size,
+                mtime: items[j].mtime,
+                ext: items[j].ext.clone(),
+                kind_label: items[j].kind_label.clone(),
+                child_count: items[j].child_count,
+            }
+            j -= 1
+        }
+        items[j + 1] = move cur
+    }
+}
+
+pub fn scan_directory(dir_path: string, show_hidden: bool, key: SortKey, asc: bool) -> []FileItem {
+    mut out: []FileItem = []
+    names := match fs.list_dir(dir_path.clone()) {
+        .Ok(ns) => ns,
+        .Err(_) => return out,
+    }
+    for i in 0..names.len {
+        nm := &names[i]
+        if nm.len == 0 { continue }
+        if !show_hidden && nm[0] == u8(46) { continue }
+        full := join_path(&dir_path, nm)
+        meta := sys.metadata(full.clone())
+        if !meta.ok { continue }
+        ext := if meta.is_dir { "" } else { extension_of(nm) }
+        mut sz := meta.size
+        mut ccnt: i32 = 0
+        if meta.is_dir {
+            // Quick shallow item count & size estimate for folders
+            match fs.list_dir(full.clone()) {
+                .Ok(sub) => {
+                    ccnt = sub.len
+                    mut sub_sz: i64 = 0
+                    sub_lim := if sub.len > 64 { 64 } else { sub.len }
+                    for si in 0..sub_lim {
+                        if sub[si].len > 0 && sub[si][0] != u8(46) {
+                            sm := sys.metadata(join_path(&full, &sub[si]))
+                            if sm.ok && sm.is_file { sub_sz += sm.size }
+                        }
+                    }
+                    sz = sub_sz
+                },
+                .Err(_) => {},
+            }
+        }
+        out.push(FileItem {
+            name: nm.clone(),
+            full_path: full,
+            is_dir: meta.is_dir,
+            size: sz,
+            mtime: meta.mtime,
+            ext: ext.clone(),
+            kind_label: kind_label_for(&ext, meta.is_dir),
+            child_count: ccnt,
+        })
+    }
+    sort_items(&mut out, key, asc)
+    out
+}
+
+// Recursive byte-size accumulator for Squarified Disk-Usage Treemap
+fn accumulate_dir_size(dir_path: string, depth: i32, max_depth: i32, files_seen: &mut i32) -> (i64, i32) {
+    if depth > max_depth || files_seen > 2000 { return (0, 0) }
+    names := match fs.list_dir(dir_path.clone()) {
+        .Ok(ns) => ns,
+        .Err(_) => return (0, 0),
+    }
+    mut total: i64 = 0
+    mut count: i32 = 0
+    for i in 0..names.len {
+        nm := &names[i]
+        if nm.len == 0 || nm[0] == u8(46) || nm == "build" || nm == "target" { continue }
+        full := join_path(&dir_path, nm)
+        meta := sys.metadata(full.clone())
+        if !meta.ok { continue }
+        if meta.is_file {
+            total += meta.size
+            count += 1
+            files_seen += 1
+        } else if meta.is_dir {
+            (sub_b, sub_c) := accumulate_dir_size(full, depth + 1, max_depth, files_seen)
+            total += sub_b
+            count += sub_c
+        }
+        if files_seen > 2000 { break }
+    }
+    (total, count)
+}
+
+pub fn scan_disk_usage(root_dir: string) -> ([]DiskNode, i64) {
+    mut nodes: []DiskNode = []
+    mut total_bytes: i64 = 0
+    names := match fs.list_dir(root_dir.clone()) {
+        .Ok(ns) => ns,
+        .Err(_) => return (move nodes, 0),
+    }
+    mut files_seen: i32 = 0
+    mut dir_color_idx: i32 = 0
+    for i in 0..names.len {
+        nm := &names[i]
+        if nm.len == 0 || nm[0] == u8(46) || nm == "build" || nm == "target" { continue }
+        full := join_path(&root_dir, nm)
+        meta := sys.metadata(full.clone())
+        if !meta.ok { continue }
+        if meta.is_dir {
+            (sz, cnt) := accumulate_dir_size(full.clone(), 0, 3, &mut files_seen)
+            eff_sz := if sz > 0 { sz } else { 512 }
+            total_bytes += eff_sz
+            c := dir_palette_color(dir_color_idx)
+            dir_color_idx += 1
+            nodes.push(DiskNode {
+                name: nm.clone(),
+                full_path: full,
+                is_dir: true,
+                bytes: eff_sz,
+                file_count: cnt,
+                ext: "",
+                tile_color: c,
+            })
+        } else if meta.is_file {
+            eff_sz := if meta.size > 0 { meta.size } else { 128 }
+            total_bytes += eff_sz
+            ext := extension_of(nm)
+            nodes.push(DiskNode {
+                name: nm.clone(),
+                full_path: full,
+                is_dir: false,
+                bytes: eff_sz,
+                file_count: 1,
+                ext: ext.clone(),
+                tile_color: color_for_ext(&ext, false),
+            })
+        }
+    }
+    // Sort descending by bytes
+    for i in 1..nodes.len {
+        cur := DiskNode {
+            name: nodes[i].name.clone(),
+            full_path: nodes[i].full_path.clone(),
+            is_dir: nodes[i].is_dir,
+            bytes: nodes[i].bytes,
+            file_count: nodes[i].file_count,
+            ext: nodes[i].ext.clone(),
+            tile_color: nodes[i].tile_color,
+        }
+        mut j := i - 1
+        while j >= 0 && nodes[j].bytes < cur.bytes {
+            nodes[j + 1] = DiskNode {
+                name: nodes[j].name.clone(),
+                full_path: nodes[j].full_path.clone(),
+                is_dir: nodes[j].is_dir,
+                bytes: nodes[j].bytes,
+                file_count: nodes[j].file_count,
+                ext: nodes[j].ext.clone(),
+                tile_color: nodes[j].tile_color,
+            }
+            j -= 1
+        }
+        nodes[j + 1] = move cur
+    }
+    (move nodes, total_bytes)
+}
+
+pub fn build_treemap_items(nodes: &[]DiskNode) -> []charts.TreemapItem {
+    mut items: []charts.TreemapItem = []
+    limit := if nodes.len > 28 { 28 } else { nodes.len }
+    for i in 0..limit {
+        n := &nodes[i]
+        lbl := if n.is_dir { f"{n.name}/" } else { n.name.clone() }
+        items.push(charts.TreemapItem::new(u32(i), lbl, f64(n.bytes), n.tile_color))
+    }
+    items
+}
+
+// --- Multi-Format Quick-Look Loader (Code / Markdown / PNG / Hex / Directory) ---
+
+fn hex_nibble(n: u8) -> string {
+    digits: [string; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    digits[i32(n.bit_and(u8(15)))].clone()
+}
+
+fn hex_byte(b: u8) -> string {
+    hex_nibble(b.shr(4)) + hex_nibble(b)
+}
+
+fn hex_offset(off: i32) -> string {
+    b3 := u8(off.shr(24).bit_and(255))
+    b2 := u8(off.shr(16).bit_and(255))
+    b1 := u8(off.shr(8).bit_and(255))
+    b0 := u8(off.bit_and(255))
+    hex_byte(b3) + hex_byte(b2) + hex_byte(b1) + hex_byte(b0)
+}
+
+pub fn build_hex_dump_lines(raw: &[]u8, max_rows: i32) -> []string {
+    mut lines: []string = []
+    mut row: i32 = 0
+    mut off: i32 = 0
+    while off < raw.len && row < max_rows {
+        mut hex_part := ""
+        mut asc_part := ""
+        for c in 0..8 {
+            idx := off + c
+            if idx < raw.len {
+                b := raw[idx]
+                hex_part = hex_part + hex_byte(b) + " "
+                if b >= u8(32) && b <= u8(126) {
+                    asc_part = asc_part + match sys.decode_u8(&[b]) {
+                        t => if t.ok { t.value } else { "." },
+                    }
+                } else {
+                    asc_part = asc_part + "."
+                }
+            } else {
+                hex_part = hex_part + "   "
+                asc_part = asc_part + " "
+            }
+        }
+        lines.push(f"{hex_offset(off)}  {hex_part} |{asc_part}|")
+        off += 8
+        row += 1
+    }
+    lines
+}
+
+fn split_code_lines(src: &string, max_lines: i32) -> []string {
+    mut out: []string = []
+    mut start: i32 = 0
+    for i in 0..src.len {
+        if src[i] == u8(10) {
+            mut end := i
+            if end > start && src[end - 1] == u8(13) { end -= 1 }
+            out.push(if end > start { src[start..end] } else { "" })
+            start = i + 1
+            if out.len >= max_lines { return out }
+        }
+    }
+    if start < src.len && out.len < max_lines {
+        out.push(src[start..src.len])
+    }
+    out
+}
+
+pub fn empty_preview() -> QuickPreviewData {
+    QuickPreviewData {
+        kind: .Empty,
+        file_name: "",
+        full_path: "",
+        size_bytes: 0,
+        mtime: 0,
+        kind_label: "",
+        language: .PlainText,
+        code_lines: [],
+        markdown_doc: md.parse_markdown(""),
+        hex_lines: [],
+        dir_file_count: 0,
+        dir_sub_count: 0,
+        dir_total_bytes: 0,
+        dir_top_items: [],
+        png_width: 0,
+        png_height: 0,
+        png_rgba: [],
+        png_tex_id: 0,
+        png_needs_upload: false,
+    }
+}
+
+pub fn load_quick_preview(item: &FileItem, force_hex: bool) -> QuickPreviewData {
+    mut pv := empty_preview()
+    pv.file_name = item.name.clone()
+    pv.full_path = item.full_path.clone()
+    pv.size_bytes = item.size
+    pv.mtime = item.mtime
+    pv.kind_label = item.kind_label.clone()
+
+    if item.is_dir {
+        pv.kind = .Directory
+        (nodes, total_b) := scan_disk_usage(item.full_path.clone())
+        pv.dir_total_bytes = total_b
+        mut subs: i32 = 0
+        mut files: i32 = 0
+        for i in 0..nodes.len {
+            if nodes[i].is_dir { subs += 1 } else { files += 1 }
+            if pv.dir_top_items.len < 12 {
+                tag := if nodes[i].is_dir { "/" } else { "" }
+                pv.dir_top_items.push(f"{nodes[i].name}{tag}   ({format_bytes(nodes[i].bytes)})")
+            }
+        }
+        pv.dir_sub_count = subs
+        pv.dir_file_count = files
+        return pv
+    }
+
+    if force_hex {
+        pv.kind = .HexDump
+        match sys.read_bytes_limit(item.full_path.clone(), 4_194_304) {
+            .Ok(raw) => { pv.hex_lines = build_hex_dump_lines(&raw, 48) },
+            .Err(_) => { pv.hex_lines = ["<file exceeds 4 MB hex preview limit>"] },
+        }
+        return pv
+    }
+
+    if item.ext == "png" {
+        match sys.read_bytes_limit(item.full_path.clone(), 8_388_608) {
+            .Ok(raw) => {
+                match png.decode_png(&raw) {
+                    .Ok(img) => {
+                        pv.kind = .PngImage
+                        pv.png_width = img.width
+                        pv.png_height = img.height
+                        pv.png_rgba = move img.rgba
+                        pv.png_needs_upload = true
+                        return pv
+                    },
+                    .Err(_) => {
+                        pv.kind = .HexDump
+                        pv.hex_lines = build_hex_dump_lines(&raw, 40)
+                        return pv
+                    },
+                }
+            },
+            .Err(_) => { return pv },
+        }
+    }
+
+    if item.ext == "md" || item.ext == "markdown" {
+        match sys.read_limit(item.full_path.clone(), 65536) {
+            .Ok(txt) => {
+                pv.kind = .Markdown
+                pv.markdown_doc = md.parse_markdown(&txt)
+                return pv
+            },
+            .Err(_) => {},
+        }
+    }
+
+    lang := syn.language_from_extension(item.ext.clone())
+    is_text_ext := lang != .PlainText || item.ext == "toml" || item.ext == "txt" ||
+        item.ext == "sh" || item.ext == "gitignore" || item.name == ".gitignore"
+    if is_text_ext {
+        match sys.read_limit(item.full_path.clone(), 1_048_576) {
+            .Ok(txt) => {
+                pv.kind = .SourceCode
+                pv.language = lang
+                pv.code_lines = split_code_lines(&txt, 42)
+                return pv
+            },
+            .Err(_) => {},
+        }
+    }
+
+    // Fallback: binary hex dump
+    pv.kind = .HexDump
+    match sys.read_bytes_limit(item.full_path.clone(), 4_194_304) {
+        .Ok(raw) => { pv.hex_lines = build_hex_dump_lines(&raw, 42) },
+        .Err(_) => { pv.hex_lines = ["<unreadable file>"] },
+    }
+    pv
+}
+
+// --- Batch Rename & File Copy/Move/Mkdir ---
+
+fn replace_substring(src: &string, needle: &string, repl: &string) -> string {
+    if needle.len == 0 || src.len < needle.len { return src.clone() }
+    mut out := ""
+    mut i: i32 = 0
+    while i <= src.len - needle.len {
+        mut m := true
+        for k in 0..needle.len {
+            if src[i + k] != needle[k] { m = false; break }
+        }
+        if m {
+            out = out + repl.clone()
+            i += needle.len
+        } else {
+            out = out + src[i..(i + 1)]
+            i += 1
+        }
+    }
+    if i < src.len { out = out + src[i..src.len] }
+    out
+}
+
+pub fn compute_batch_rename_preview(
+    items: &[]FileItem,
+    find_str: &string,
+    replace_str: &string,
+    prefix: &string,
+    suffix: &string,
+) -> []RenamePreviewRow {
+    mut rows: []RenamePreviewRow = []
+    for i in 0..items.len {
+        it := &items[i]
+        if it.is_dir { continue }
+        replaced := replace_substring(&it.name, find_str, replace_str)
+        // Insert suffix before file extension if present
+        mut dot: i32 = -1
+        for k in 0..replaced.len {
+            if replaced[k] == u8(46) { dot = k }
+        }
+        new_nm := if dot > 0 {
+            prefix.clone() + replaced[0..dot] + suffix.clone() + replaced[dot..replaced.len]
+        } else {
+            prefix.clone() + replaced + suffix.clone()
+        }
+        rows.push(RenamePreviewRow {
+            old_name: it.name.clone(),
+            new_name: new_nm.clone(),
+            full_path: it.full_path.clone(),
+            changed: new_nm != it.name,
+        })
+        if rows.len >= 32 { break }
+    }
+    rows
+}
+
+pub fn copy_file_to_dir(src_path: string, dst_dir: string) -> Result<string, string> {
+    name := basename_of(&src_path)
+    dst := join_path(&dst_dir, &name)
+    if src_path == dst { return .Err("source and destination are identical") }
+    raw := match sys.read_bytes_limit(src_path, 33_554_432) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("failed to read source file"),
+    }
+    match sys.write_bytes(dst.clone(), &raw) {
+        .Ok(_) => .Ok(dst),
+        .Err(_) => .Err("failed to write destination file"),
+    }
+}
+
+pub fn move_file_to_dir(src_path: string, dst_dir: string) -> Result<string, string> {
+    name := basename_of(&src_path)
+    dst := join_path(&dst_dir, &name)
+    if src_path == dst { return .Err("source and destination are identical") }
+    st := sys.rename(src_path, dst.clone())
+    if st.ok { .Ok(dst) } else { .Err("rename/move failed") }
+}
+
+pub fn create_folder_in(dir_path: string, folder_name: string) -> Result<string, string> {
+    trimmed := text.trim(folder_name)
+    if trimmed.len == 0 { return .Err("folder name is empty") }
+    full := join_path(&dir_path, &trimmed)
+    st := sys.mkdir(full.clone())
+    if st.ok { .Ok(full) } else { .Err(f"mkdir failed for {trimmed}") }
+}

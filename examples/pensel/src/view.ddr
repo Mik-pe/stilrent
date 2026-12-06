@@ -1,0 +1,621 @@
+// Pensel Multi-Layer GPU Raster & Pixel Editor — Pro Declarative UI View.
+
+import .state as st_app
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.id as id
+import stilrent.core.input as input
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as ov
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+
+fn fmt_pct(v01: f32) -> string {
+    f"{i32((v01 * 100.0).round())}%"
+}
+
+fn fmt_signed(v: f32) -> string {
+    p := i32((v * 100.0).round())
+    if p > 0 { return f"+{p}%" }
+    f"{p}%"
+}
+
+// Custom GpuScene paint hook emitting live R/G/B overlaid histograms via extra.charts.emit_histogram!
+pub fn paint_hooks(state: &st_app.PenselState, paint_id: u64, rect: geom.Rect, scene: &mut sc.GpuScene) {
+    if paint_id != st_app.ID_HISTOGRAM_HOOK { return }
+    inner := rect.inset(geom.Edges::all(6.0))
+    if inner.is_empty() { return }
+
+    // Subtle warm bronze gridlines behind histogram
+    for k in 1..4 {
+        gx := inner.x + inner.w * (f32(k) * 0.25)
+        scene.push_line(
+            geom.Vec2::new(gx, inner.y),
+            geom.Vec2::new(gx, inner.bottom()),
+            1.0,
+            color.Color::hexa(0xe5a93c18),
+            1.0,
+        )
+    }
+
+    charts.emit_histogram(scene, &state.hist_r, inner, 1.0, color.Color::rgba(0.92, 0.25, 0.28, 0.58))
+    charts.emit_histogram(scene, &state.hist_g, inner, 1.0, color.Color::rgba(0.24, 0.84, 0.44, 0.54))
+    charts.emit_histogram(scene, &state.hist_b, inner, 1.0, color.Color::rgba(0.24, 0.54, 0.96, 0.58))
+}
+
+fn build_top_toolbar(state: &st_app.PenselState, th: &theme.Theme) -> ui.Node {
+    mut tool_labels: []string = []
+    tool_labels.push("Brush B")
+    tool_labels.push("Eraser E")
+    tool_labels.push("Fill G")
+    tool_labels.push("Picker I")
+    tool_labels.push("Marquee M")
+    tool_labels.push("Pan H")
+
+    brand := ui.row()
+        .gap(8.0)
+        .items(.Center)
+        .child(
+            ui.div()
+                .size(24.0, 24.0)
+                .rounded(7.0)
+                .squircle(4.0)
+                .bg(th.accent)
+                .items(.Center)
+                .justify(.Center)
+                .child(ui.text("✎").font_size(13.0).bold().text_color(th.text_on_accent).no_wrap())
+        )
+        .child(ui.text("Pensel").font_size(th.font_size_md).bold().text_color(th.text_primary).no_wrap())
+        .child(ctrl.badge(th, "Aurora_Fjord.psl", .Neutral))
+        .child(ctrl.badge(th, "GPU Metal", .Accent))
+
+    zoom_pct := i32((state.world.zoom * 100.0).round())
+    zoom_bar := ui.row()
+        .gap(4.0)
+        .items(.Center)
+        .child(ctrl.button_sized(th, "−", .Secondary, .Sm, st_app.ID_ZOOM_OUT))
+        .child(ctrl.button_sized(th, f"{zoom_pct}%", .Ghost, .Sm, st_app.ID_ZOOM_RESET))
+        .child(ctrl.button_sized(th, "+", .Secondary, .Sm, st_app.ID_ZOOM_IN))
+
+    undo_bar := ui.row()
+        .gap(4.0)
+        .items(.Center)
+        .child(ctrl.button_sized(th, "Undo", .Secondary, .Sm, st_app.ID_UNDO_BTN))
+        .child(ctrl.button_sized(th, "Redo", .Secondary, .Sm, st_app.ID_REDO_BTN))
+
+    mut items: []ui.Node = []
+    items.push(move brand)
+    items.push(ctrl.divider_v(th))
+    items.push(ctrl.segmented_control(th, &tool_labels, state.tool.index(), st_app.ID_TOOL_BASE))
+    items.push(ctrl.divider_v(th))
+    items.push(move zoom_bar)
+    items.push(ui.spacer())
+    items.push(move undo_bar)
+    items.push(ctrl.button_sized(th, "Export PNG", .Primary, .Sm, st_app.ID_EXPORT_BTN))
+    items.push(ctrl.button_sized(th, "⌘K", .Secondary, .Sm, st_app.ID_OPEN_PALETTE))
+    items.push(ctrl.button_sized(th, if state.dark_mode { "Light" } else { "Atelier" }, .Ghost, .Sm, st_app.ID_TOGGLE_THEME))
+
+    ctrl.toolbar(th, move items).h(44.0).key("pensel_toolbar")
+}
+
+fn build_brush_preview(state: &st_app.PenselState, th: &theme.Theme) -> ui.Node {
+    w: f32 = 196.0
+    h: f32 = 74.0
+    cx := w * 0.5
+    cy := h * 0.5
+    r := if state.brush_size * 1.15 > 30.0 { f32(30.0) } else if state.brush_size * 1.15 < 10.0 { f32(10.0) } else { state.brush_size * 1.15 }
+    // Warm glowing ivory-brass soft airbrush dab over fine atelier grid (matching pensel.jpg!)
+    core_c := if state.dark_mode { color.Color::hex(0xfff7e6) } else { state.color_picker.to_color() }
+    halo_c := th.accent
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, w, h), geom.CornerRadii::all(8.0), th.bg_base))
+    // Fine atelier brush studio grid
+    mut gx: f32 = 14.0
+    while gx < w {
+        ops.push(.Line(geom.Vec2::new(gx, 0.0), geom.Vec2::new(gx, h), 1.0, th.border_subtle))
+        gx += 14.0
+    }
+    mut gy: f32 = 14.0
+    while gy < h {
+        ops.push(.Line(geom.Vec2::new(0.0, gy), geom.Vec2::new(w, gy), 1.0, th.border_subtle))
+        gy += 14.0
+    }
+    // Multi-ring soft Gaussian airbrush falloff
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), r * 1.15, halo_c.with_alpha(0.14 * state.brush_flow)))
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), r * 0.88, halo_c.with_alpha(0.28 * state.brush_flow)))
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), r * (0.48 + 0.35 * state.brush_hardness), core_c.with_alpha(0.58 * state.brush_flow)))
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), r * (0.28 + 0.38 * state.brush_hardness), core_c.with_alpha(0.92 * state.brush_flow)))
+    ops.push(.Text(geom.Vec2::new(8.0, 6.0), f"{i32(state.brush_size.round())} px", 10.5, 4, th.text_muted))
+
+    ui.canvas(move ops).size(w, h).rounded(8.0).border(1.0, th.border_default)
+}
+
+fn build_tone_curve(state: &st_app.PenselState, th: &theme.Theme) -> ui.Node {
+    w: f32 = 196.0
+    h: f32 = 86.0
+    pad: f32 = 9.0
+    iw := w - pad * 2.0
+    ih := h - pad * 2.0
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, w, h), geom.CornerRadii::all(8.0), th.bg_base))
+    // Subtle 4x4 bronze grid + identity diagonal
+    for k in 1..4 {
+        t := f32(k) * 0.25
+        ops.push(.Line(geom.Vec2::new(pad + iw * t, pad), geom.Vec2::new(pad + iw * t, pad + ih), 1.0, th.border_subtle))
+        ops.push(.Line(geom.Vec2::new(pad, pad + ih * t), geom.Vec2::new(pad + iw, pad + ih * t), 1.0, th.border_subtle))
+    }
+    ops.push(.Line(geom.Vec2::new(pad, pad + ih), geom.Vec2::new(pad + iw, pad), 1.0, th.border_default))
+
+    // Luminous Brushed Brass Levels / Tone S-Curve reflecting Exposure & Contrast!
+    lift_y := -state.exposure * 18.0
+    c_bend := state.contrast * 24.0
+    p0 := geom.Vec2::new(pad, pad + ih)
+    p1 := geom.Vec2::new(pad + iw * 0.32, pad + ih * 0.78 + c_bend + lift_y)
+    p2 := geom.Vec2::new(pad + iw * 0.68, pad + ih * 0.22 - c_bend + lift_y)
+    p3 := geom.Vec2::new(pad + iw, pad)
+    mid := geom.Vec2::new(pad + iw * 0.50, pad + ih * 0.50 + lift_y)
+    // Soft warm brass glow halo + crisp core curve
+    ops.push(.CubicBezier(p0, p1, p2, p3, 5.5, th.accent.with_alpha(0.24)))
+    ops.push(.CubicBezier(p0, p1, p2, p3, 2.0, th.accent_hover))
+    // Golden control anchor points (start, shadows, mid, highlights, end)
+    ops.push(.FillCircle(p0, 3.0, th.accent_hover))
+    ops.push(.FillCircle(mid, 3.5, th.accent_hover))
+    ops.push(.FillCircle(p3, 3.0, th.accent_hover))
+    ops.push(.FillCircle(geom.Vec2::new(pad + iw * 0.30, pad + ih * 0.72 + c_bend * 0.65 + lift_y), 3.0, th.accent))
+    ops.push(.FillCircle(geom.Vec2::new(pad + iw * 0.70, pad + ih * 0.28 - c_bend * 0.65 + lift_y), 3.0, th.accent))
+
+    ui.canvas(move ops).size(w, h).rounded(8.0).border(1.0, th.border_default)
+}
+
+fn build_left_panel(state: &st_app.PenselState, th: &theme.Theme) -> ui.Node {
+    slider_w: f32 = 196.0
+    brush_preview := build_brush_preview(state, th)
+    tone_curve := build_tone_curve(state, th)
+
+    size_s := ctrl.slider(th, (state.brush_size - 2.0) / 62.0, slider_w, "Brush Size", f"{i32(state.brush_size.round())}px", st_app.ID_SLIDER_SIZE)
+    hard_s := ctrl.slider(th, state.brush_hardness, slider_w, "Hardness", fmt_pct(state.brush_hardness), st_app.ID_SLIDER_HARD)
+    flow_s := ctrl.slider(th, state.brush_flow, slider_w, "Flow", fmt_pct(state.brush_flow), st_app.ID_SLIDER_FLOW)
+
+    exp_s := ctrl.slider(th, (state.exposure + 1.0) * 0.5, slider_w, "Exposure", fmt_signed(state.exposure), st_app.ID_SLIDER_EXPOSURE)
+    con_s := ctrl.slider(th, (state.contrast + 0.5) / 1.5, slider_w, "Contrast", fmt_signed(state.contrast), st_app.ID_SLIDER_CONTRAST)
+    sat_s := ctrl.slider(th, (state.saturation + 1.0) * 0.5, slider_w, "Saturation", fmt_signed(state.saturation), st_app.ID_SLIDER_SATURATION)
+
+    ui.col()
+        .w(224.0)
+        .h_pct(100.0)
+        .p(12.0)
+        .gap(10.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .clip_content()
+        .key("pensel_left_panel")
+        .child(ui.text("BRUSH STUDIO").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+        .child(move brush_preview)
+        .child(move size_s)
+        .child(move hard_s)
+        .child(move flow_s)
+        .child(ctrl.divider_h(th))
+        .child(ui.text("TONE & ADJUSTMENTS").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+        .child(move tone_curve)
+        .child(move exp_s)
+        .child(move con_s)
+        .child(move sat_s)
+        .child(ctrl.divider_h(th))
+        .child(ctrl.toggle_switch(th, state.show_pixel_grid, "Pixel Grid", st_app.ID_TOGGLE_GRID))
+}
+
+fn build_center_canvas(state: &mut st_app.PenselState, th: &theme.Theme, vp_w: f32, vp_h: f32) -> ui.Node {
+    state.last_canvas_viewport = geom.Rect::new(224.0, 44.0, vp_w, vp_h)
+
+    z := f32(state.world.zoom)
+    draw_w := f32(state.canvas_w) * z
+    draw_h := f32(state.canvas_h) * z
+    ox := (vp_w - draw_w) * 0.5 - f32(state.world.origin_x)
+    oy := (vp_h - draw_h) * 0.5 - f32(state.world.origin_y)
+
+    // 1. Warm Espresso Studio Checkerboard backdrop spanning the entire viewport well (matching pensel.jpg!)
+    mut stage_bg_ops: []ui.CanvasOp = []
+    stage_tile: f32 = 22.0
+    sc_a := if state.dark_mode { color.Color::hex(0x1b1613) } else { color.Color::hex(0xeae3d8) }
+    sc_b := if state.dark_mode { color.Color::hex(0x120e0b) } else { color.Color::hex(0xdfd7ca) }
+    stage_bg_ops.push(.FillRect(geom.Rect::new(0.0, 0.0, vp_w, vp_h), sc_b))
+    s_cols := i32((vp_w / stage_tile).ceil())
+    s_rows := i32((vp_h / stage_tile).ceil())
+    for ry in 0..s_rows {
+        for rx in 0..s_cols {
+            if (rx + ry) % 2 == 0 {
+                tx := f32(rx) * stage_tile
+                ty := f32(ry) * stage_tile
+                tw := if tx + stage_tile > vp_w { vp_w - tx } else { stage_tile }
+                th_c := if ty + stage_tile > vp_h { vp_h - ty } else { stage_tile }
+                stage_bg_ops.push(.FillRect(geom.Rect::new(tx, ty, tw, th_c), sc_a))
+            }
+        }
+    }
+
+    // 1b. Inner artwork alpha checkerboard
+    mut bg_ops: []ui.CanvasOp = []
+    tile: f32 = 16.0
+    c_a := if state.dark_mode { color.Color::hex(0x231d19) } else { color.Color::hex(0xe5dfd5) }
+    c_b := if state.dark_mode { color.Color::hex(0x181310) } else { color.Color::hex(0xd6cfc3) }
+    bg_ops.push(.FillRect(geom.Rect::new(0.0, 0.0, draw_w, draw_h), c_b))
+    cols := i32((draw_w / tile).ceil())
+    rows := i32((draw_h / tile).ceil())
+    for ry in 0..rows {
+        for rx in 0..cols {
+            if (rx + ry) % 2 == 0 {
+                tx := f32(rx) * tile
+                ty := f32(ry) * tile
+                tw := if tx + tile > draw_w { draw_w - tx } else { tile }
+                th_c := if ty + tile > draw_h { draw_h - ty } else { tile }
+                bg_ops.push(.FillRect(geom.Rect::new(tx, ty, tw, th_c), c_a))
+            }
+        }
+    }
+
+    // 2. Overlay Canvas: Marquee Selection + optional Pixel Grid
+    mut ov_ops: []ui.CanvasOp = []
+    if state.show_pixel_grid && z >= 3.0 {
+        mut gx := z
+        while gx < draw_w {
+            ov_ops.push(.Line(geom.Vec2::new(gx, 0.0), geom.Vec2::new(gx, draw_h), 1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.14)))
+            gx += z
+        }
+        mut gy := z
+        while gy < draw_h {
+            ov_ops.push(.Line(geom.Vec2::new(0.0, gy), geom.Vec2::new(draw_w, gy), 1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.14)))
+            gy += z
+        }
+    }
+    if state.has_marquee && !state.marquee_rect.is_empty() {
+        mr := geom.Rect::new(
+            state.marquee_rect.x * z,
+            state.marquee_rect.y * z,
+            state.marquee_rect.w * z,
+            state.marquee_rect.h * z,
+        )
+        ov_ops.push(.FillRect(mr, th.accent.with_alpha(0.08)))
+        ov_ops.push(.StrokeRect(mr, 1.5, color.Color::white()))
+        // Corner selection handles
+        ov_ops.push(.FillRect(geom.Rect::new(mr.x - 3.0, mr.y - 3.0, 6.0, 6.0), th.accent))
+        ov_ops.push(.FillRect(geom.Rect::new(mr.right() - 3.0, mr.y - 3.0, 6.0, 6.0), th.accent))
+        ov_ops.push(.FillRect(geom.Rect::new(mr.x - 3.0, mr.bottom() - 3.0, 6.0, 6.0), th.accent))
+        ov_ops.push(.FillRect(geom.Rect::new(mr.right() - 3.0, mr.bottom() - 3.0, 6.0, 6.0), th.accent))
+    }
+
+    mut art_frame := ui.div()
+        .absolute()
+        .size(draw_w, draw_h)
+        .border(1.0, th.border_strong)
+        .shadow(st.DropShadow::new(0.0, 18.0, 42.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.58)))
+        .clip_content()
+        .key("pensel_artwork_frame")
+        .child(ui.canvas(move bg_ops).absolute().size(draw_w, draw_h))
+        .child(ui.texture_target(id.TextureId::new(state.comp_tex_id)).absolute().size(draw_w, draw_h))
+        .child(ui.canvas(move ov_ops).absolute().size(draw_w, draw_h))
+    art_frame.style.inset_left = .Px(ox)
+    art_frame.style.inset_top = .Px(oy)
+
+    // Floating centered Warm-Espresso Liquid Glass Studio Pill (matching pensel.jpg!)
+    glass_hud := st.Glass {
+        enabled: true,
+        blur_sigma: 16.0,
+        saturation: 1.35,
+        refraction: 0.12,
+        dispersion: 0.08,
+        tint: th.glass_tint,
+        rim: th.glass_rim,
+    }
+    act_name := if state.active_layer >= 0 && state.active_layer < state.layers.len {
+        state.layers[state.active_layer].name.clone()
+    } else {
+        "None"
+    }
+    act_blend := if state.active_layer >= 0 && state.active_layer < state.layers.len {
+        st_app.blend_label(state.layers[state.active_layer].blend)
+    } else {
+        "Normal"
+    }
+    zoom_pct := i32((state.world.zoom * 100.0).round())
+    hud_w: f32 = 430.0
+    mut hud := ui.row()
+        .absolute()
+        .size(hud_w, 34.0)
+        .px_py(14.0, 0.0)
+        .gap(10.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(14.0)
+        .squircle(4.0)
+        .with_glass(glass_hud)
+        .border(1.0, th.border_strong)
+        .with_z(15)
+        .child(ui.text(f"{zoom_pct}%").font_size(th.font_size_xs).bold().mono().text_color(th.text_primary).no_wrap())
+        .child(ui.div().size(1.0, 14.0).bg(th.border_default))
+        .child(ui.text(f"Soft {state.tool.label()}").font_size(th.font_size_xs).text_color(th.text_secondary).no_wrap())
+        .child(ui.div().size(1.0, 14.0).bg(th.border_default))
+        .child(ctrl.badge(th, act_name, .Accent))
+        .child(ui.text(act_blend).font_size(th.font_size_xs).mono().text_color(th.accent).no_wrap())
+        .child(ui.div().size(1.0, 14.0).bg(th.border_default))
+        .child(ui.text("GPU Metal").font_size(th.font_size_xs).bold().text_color(th.text_primary).no_wrap())
+    hud.style.inset_left = .Px(if vp_w > hud_w { (vp_w - hud_w) * 0.5 } else { 14.0 })
+    hud.style.inset_bottom = .Px(18.0)
+
+    canvas_cur := if state.tool == .Hand { input.CursorKind.Grab } else { input.CursorKind.Crosshair }
+
+    ui.div()
+        .size(vp_w, vp_h)
+        .bg(th.bg_base)
+        .clip_content()
+        .cursor(canvas_cur)
+        .on_drag(st_app.ID_CANVAS_DRAG)
+        .on_scroll(st_app.ID_CANVAS_SCROLL)
+        .key("pensel_canvas_stage")
+        .child(ui.canvas(move stage_bg_ops).absolute().size(vp_w, vp_h))
+        .child(move art_frame)
+        .child(move hud)
+}
+
+fn build_right_panel(state: &st_app.PenselState, th: &theme.Theme) -> ui.Node {
+    // 1. Color Picker (from stilrent.kit.inputs)
+    picker := inputs.color_picker(
+        th,
+        &state.color_picker,
+        st_app.ID_PICKER_HUE,
+        st_app.ID_PICKER_SAT,
+        st_app.ID_PICKER_VAL,
+        st_app.ID_PICKER_ALPHA,
+        st_app.ID_SWATCH_BASE,
+    )
+
+    // 2. Live RGB Histogram (rendered via extra.charts.emit_histogram paint hook!)
+    hist_box := ui.col()
+        .w_pct(100.0)
+        .gap(4.0)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text("RGB HISTOGRAM").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text("LIVE GPU").font_size(10.0).mono().text_color(th.success).no_wrap())
+        )
+        .child(
+            ui.canvas_hook(st_app.ID_HISTOGRAM_HOOK)
+                .w_pct(100.0)
+                .h(68.0)
+                .bg(th.bg_base)
+                .border(1.0, th.border_subtle)
+                .rounded(th.radius_md)
+                .clip_rounded(th.radius_md)
+                .key("pensel_histogram")
+        )
+
+    // 3. Multi-Layer Stack & Blend Controls
+    mut blend_labels: []string = []
+    blend_labels.push("Norm")
+    blend_labels.push("Mult")
+    blend_labels.push("Scrn")
+    blend_labels.push("Ovly")
+    blend_labels.push("Add")
+
+    cur_blend := if state.active_layer >= 0 && state.active_layer < state.layers.len {
+        st_app.blend_index(state.layers[state.active_layer].blend)
+    } else { 0 }
+    cur_op := if state.active_layer >= 0 && state.active_layer < state.layers.len {
+        state.layers[state.active_layer].opacity
+    } else { 1.0 }
+
+    blend_bar := ctrl.segmented_control(th, &blend_labels, cur_blend, st_app.ID_BLEND_BASE)
+    op_slider := ctrl.slider(th, cur_op, 232.0, "Layer Opacity", fmt_pct(cur_op), st_app.ID_SLIDER_OPACITY)
+
+    // Layer cards listed top-to-bottom (paint order reversed!)
+    mut layer_list := ui.col().w_pct(100.0).gap(4.0).flex_1().clip_content()
+    mut li := state.layers.len - 1
+    while li >= 0 {
+        l := &state.layers[li]
+        is_act := li == state.active_layer
+        row_bg := if is_act { th.bg_selected } else { th.bg_elevated }
+        row_bc := if is_act { th.border_focus } else { th.border_subtle }
+
+        // Crisp vector SDF eye visibility icon (avoids missing SF Pro Unicode glyphs)
+        mut eye_ops: []ui.CanvasOp = []
+        eye_c := if l.visible { th.accent } else { th.text_disabled }
+        eye_ops.push(.CubicBezier(
+            geom.Vec2::new(2.0, 9.0),
+            geom.Vec2::new(6.0, 3.5),
+            geom.Vec2::new(12.0, 3.5),
+            geom.Vec2::new(16.0, 9.0),
+            1.4,
+            eye_c,
+        ))
+        eye_ops.push(.CubicBezier(
+            geom.Vec2::new(2.0, 9.0),
+            geom.Vec2::new(6.0, 14.5),
+            geom.Vec2::new(12.0, 14.5),
+            geom.Vec2::new(16.0, 9.0),
+            1.4,
+            eye_c,
+        ))
+        if l.visible {
+            eye_ops.push(.FillCircle(geom.Vec2::new(9.0, 9.0), 2.5, eye_c))
+        } else {
+            eye_ops.push(.Line(geom.Vec2::new(3.0, 15.0), geom.Vec2::new(15.0, 3.0), 1.4, th.text_disabled))
+        }
+
+        eye_btn := ui.div()
+            .size(22.0, 22.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(4.0)
+            .hover_bg(th.bg_hover)
+            .cursor(.Pointer)
+            .on_click(st_app.ID_LAYER_VIS_BASE + u64(li))
+            .child(ui.canvas(move eye_ops).size(18.0, 18.0))
+
+        // Crisp vector SDF padlock icon
+        mut lock_ops: []ui.CanvasOp = []
+        lock_c := if l.locked { th.warning } else { th.text_muted.with_alpha(0.55) }
+        lock_ops.push(.StrokeRoundedRect(geom.Rect::new(4.0, 8.0, 8.0, 6.0), geom.CornerRadii::all(1.5), 1.3, lock_c))
+        if l.locked {
+            lock_ops.push(.FillRoundedRect(geom.Rect::new(4.0, 8.0, 8.0, 6.0), geom.CornerRadii::all(1.5), lock_c.with_alpha(0.35)))
+            lock_ops.push(.CubicBezier(
+                geom.Vec2::new(5.5, 8.0),
+                geom.Vec2::new(5.5, 3.5),
+                geom.Vec2::new(10.5, 3.5),
+                geom.Vec2::new(10.5, 8.0),
+                1.3,
+                lock_c,
+            ))
+        } else {
+            lock_ops.push(.CubicBezier(
+                geom.Vec2::new(5.5, 8.0),
+                geom.Vec2::new(5.5, 3.5),
+                geom.Vec2::new(10.5, 3.5),
+                geom.Vec2::new(11.5, 5.5),
+                1.2,
+                lock_c,
+            ))
+        }
+
+        lock_btn := ui.div()
+            .size(20.0, 20.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(4.0)
+            .hover_bg(th.bg_hover)
+            .cursor(.Pointer)
+            .on_click(st_app.ID_LAYER_LOCK_BASE + u64(li))
+            .child(ui.canvas(move lock_ops).size(16.0, 16.0))
+
+        thumb := ui.div()
+            .size(22.0, 18.0)
+            .rounded(4.0)
+            .bg(l.thumb_color)
+            .border(1.0, th.border_strong)
+
+        card := ui.row()
+            .w_pct(100.0)
+            .h(34.0)
+            .px_py(6.0, 4.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(6.0)
+            .bg(row_bg)
+            .border(if is_act { 1.5 } else { 1.0 }, row_bc)
+            .cursor(.Pointer)
+            .on_click(st_app.ID_LAYER_SELECT_BASE + u64(li))
+            .child(move eye_btn)
+            .child(move thumb)
+            .child(
+                ui.col()
+                    .flex_1()
+                    .gap(1.0)
+                    .child(ui.text(l.name.clone()).font_size(th.font_size_xs).bold().text_color(th.text_primary).ellipsis())
+                    .child(ui.text(f"{st_app.blend_label(l.blend)} · {fmt_pct(l.opacity)}").font_size(10.0).text_color(if is_act { th.accent } else { th.text_muted }).no_wrap())
+            )
+            .child(move lock_btn)
+
+        layer_list.push_child(move card)
+        li -= 1
+    }
+
+    layer_actions := ui.row()
+        .w_pct(100.0)
+        .gap(4.0)
+        .child(ctrl.button_sized(th, "+ New", .Secondary, .Sm, st_app.ID_LAYER_ADD).flex_1())
+        .child(ctrl.button_sized(th, "Dup", .Secondary, .Sm, st_app.ID_LAYER_DUP))
+        .child(ctrl.button_sized(th, "↑", .Ghost, .Sm, st_app.ID_LAYER_UP))
+        .child(ctrl.button_sized(th, "↓", .Ghost, .Sm, st_app.ID_LAYER_DOWN))
+        .child(ctrl.button_sized(th, "Del", .Danger, .Sm, st_app.ID_LAYER_DEL))
+
+    ui.col()
+        .w(260.0)
+        .h_pct(100.0)
+        .p(12.0)
+        .gap(9.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .clip_content()
+        .key("pensel_right_panel")
+        .child(move picker)
+        .child(move hist_box)
+        .child(ctrl.divider_h(th))
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text("LAYERS").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, f"{state.layers.len}", .Neutral))
+        )
+        .child(move blend_bar)
+        .child(move op_slider)
+        .child(move layer_list)
+        .child(move layer_actions)
+}
+
+fn build_status_bar(state: &st_app.PenselState, th: &theme.Theme) -> ui.Node {
+    mut left: []ui.Node = []
+    left.push(ctrl.status_item(th, if state.dark_mode { "● Warm Espresso Atelier" } else { "● Parchment Atelier" }, .Accent, 0))
+    left.push(ctrl.status_item(th, state.status_msg.clone(), .Neutral, 0))
+
+    mut right: []ui.Node = []
+    right.push(ctrl.status_item(th, f"Layers: {state.layers.len}", .Info, 0))
+    right.push(ctrl.status_item(th, f"Strokes: {state.stroke_count}", .Neutral, 0))
+    right.push(ctrl.status_item(th, "Metal Compute · RGBA8", .Accent, 0))
+
+    ctrl.status_bar(th, move left, move right).key("pensel_status_bar")
+}
+
+pub fn build_view(state: &mut st_app.PenselState, win_w: f32, win_h: f32) -> ui.Node {
+    th := state.current_theme()
+    toolbar := build_top_toolbar(state, &th)
+    status := build_status_bar(state, &th)
+
+    body_h := if win_h > 68.0 { win_h - 68.0 } else { 400.0 }
+    center_w := if win_w > 484.0 { win_w - 484.0 } else { 320.0 }
+
+    left := build_left_panel(state, &th)
+    center := build_center_canvas(state, &th, center_w, body_h)
+    right := build_right_panel(state, &th)
+
+    workspace := ui.row()
+        .w(win_w)
+        .h(body_h)
+        .bg(th.bg_base)
+        .clip_content()
+        .child(move left)
+        .child(move center)
+        .child(move right)
+
+    mut root := ui.col()
+        .size(win_w, win_h)
+        .bg(th.bg_base)
+        .clip_content()
+        .key("pensel_root")
+        .child(move toolbar)
+        .child(move workspace)
+        .child(move status)
+
+    if state.palette.open {
+        root.push_child(
+            ov.command_palette(
+                &th,
+                &state.palette,
+                &state.commands,
+                st_app.ID_PALETTE_INPUT,
+                st_app.ID_PALETTE_DISMISS,
+                st_app.ID_PALETTE_ITEM_BASE,
+            )
+        )
+    }
+
+    root
+}

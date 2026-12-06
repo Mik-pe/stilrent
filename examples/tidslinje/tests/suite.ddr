@@ -1,0 +1,222 @@
+// Tidslinje Headless Verification & Regression Test Suite (100% pure Dunder, zero unsafe).
+// Covers: cubic-Bezier keyframe interpolation & presets (incl. Spring overshoot),
+// clip snap_span / trim / split / UndoStack, tangent handle drag updating evaluated transform,
+// PNG frame export + decode round-trip, layout invariants, and 2880x1800 2x Retina snapshot.
+
+capability filesystem
+
+import ..src.app as tapp
+import ..src.model as m
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.png as png
+import stilrent.runtime.headless as hd
+import sys
+
+@test
+fn test_bezier_keyframe_interpolation_and_presets() {
+    comp := m.Composition::demo()
+
+    // Verify Hero Card (track 1) evaluated at multiple frames
+    t_start := comp.eval_track(1, 18.0)
+    t_mid := comp.eval_track(1, 64.0)
+    t_peak := comp.eval_track(1, 150.0)
+    t_late := comp.eval_track(1, 390.0)
+
+    assert(t_start.active)
+    assert((t_start.scale - 0.45).abs() < 0.01)
+    assert(t_peak.active)
+    assert((t_late.scale - 1.24).abs() < 0.01)
+
+    // Segment 0 on Hero Card scale uses .Spring (cp1_y = 1.34) -> surges past 1.0 mid-segment!
+    assert(t_mid.scale > 1.0)
+
+    // Compare Linear vs EaseInOut vs Spring on an identical 0->100 track
+    mut lin := m.KeyframeTrack::new(0.0)
+    lin.add_key(0, 0.0, .Linear)
+    lin.add_key(100, 100.0, .Linear)
+
+    mut io := m.KeyframeTrack::new(0.0)
+    io.add_key(0, 0.0, .EaseInOut)
+    io.add_key(100, 100.0, .Linear)
+
+    mut spr := m.KeyframeTrack::new(0.0)
+    spr.add_key(0, 0.0, .Spring)
+    spr.add_key(100, 100.0, .Linear)
+
+    v_lin := lin.eval(25.0)
+    v_io := io.eval(25.0)
+    v_spr := spr.eval(45.0)
+
+    assert((v_lin - 25.0).abs() < 0.5)
+    assert(v_io < 18.0)
+    assert(v_spr > 100.0)
+
+    // Verify Glass Lower-Third blur_sigma animates smoothly across frames
+    g_start := comp.eval_track(3, 72.0)
+    g_mid := comp.eval_track(3, 150.0)
+    assert(g_start.active && g_mid.active)
+    assert((g_start.blur_sigma - 4.0).abs() < 0.1)
+    assert((g_mid.blur_sigma - 22.0).abs() < 0.1)
+
+    // Verify Solo / Mute isolation
+    mut solo_comp := comp.clone()
+    solo_comp.tracks[1].solo = true
+    assert(solo_comp.eval_track(1, 150.0).active)
+    assert(!solo_comp.eval_track(2, 150.0).active)
+}
+
+@test
+fn test_clip_snap_trim_split_and_undo() {
+    mut editor := tapp.TidslinjeApp::new(1440.0, 900.0)
+    // Track 1 (Hero Card) clip 0 is [18..450]; Track 2 (Kinetic Title) clip 0 starts at 48.
+    // Drag Hero Card clip 0 near frame 45 with snap_enabled -> snap_span must magnetically snap to 48!
+    fb := editor.comp.move_clip_snapped(1, 0, 45.0, true, 8.0)
+    assert(fb.snapped)
+    assert(fb.new_start == 48)
+    assert((fb.guide_frame - 48.0).abs() < 0.5)
+
+    // Trim left & right with min duration respected
+    editor.comp.trim_clip_left(1, 0, 60)
+    assert(editor.comp.tracks[1].clips[0].start_frame == 60)
+    editor.comp.trim_clip_right(1, 0, 420)
+    assert(editor.comp.tracks[1].clips[0].end_frame == 420)
+
+    // Split at playhead (f150) via command + verify Undo/Redo
+    before_clips := editor.comp.tracks[1].clips.len
+    editor.comp.selected_track = 1
+    editor.comp.set_playhead(150.0)
+    editor.run_command(5) // Split Selected Clip at Playhead
+    assert(editor.comp.tracks[1].clips.len == before_clips + 1)
+    assert(editor.comp.tracks[1].clips[0].end_frame == 150)
+    assert(editor.comp.tracks[1].clips[1].start_frame == 150)
+
+    // Undo restores original clip count, Redo restores the split
+    assert(editor.do_undo())
+    assert(editor.comp.tracks[1].clips.len == before_clips)
+    assert(editor.do_redo())
+    assert(editor.comp.tracks[1].clips.len == before_clips + 1)
+}
+
+@test
+fn test_tangent_handle_drag_updates_evaluated_transform() {
+    mut editor := tapp.TidslinjeApp::new(1440.0, 900.0)
+    // Selected track = 1 (Hero Card), channel = Scale, segment 0 spans f18 (0.45) -> f110 (1.12)
+    sample_frame: f32 = 55.0
+    before_scale := editor.comp.eval_track(1, sample_frame).scale
+
+    // Drag CP1 tangent handle sharply downward (slow ease-in) and CP2 flat
+    editor.drag_selected_tangent(false, 0.85, 0.02)
+    editor.drag_selected_tangent(true, 0.92, 0.15)
+
+    after_scale := editor.comp.eval_track(1, sample_frame).scale
+    seg_preset := editor.comp.tracks[1].scale.keys[0].preset
+    assert(seg_preset == .Custom)
+    assert((before_scale - after_scale).abs() > 0.25)
+    assert(after_scale < before_scale)
+}
+
+@test
+fn test_headless_ui_export_png_layout_and_retina_snapshot() {
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(a) => a,
+        .Err(e) => { print(f"HeadlessApp::new failed: {e}"); assert(false); return },
+    }
+    defer { hd_app.dispose() }
+    hd_app.set_clear_color(color.Color::hex(0x0b0e14))
+
+    mut editor := tapp.TidslinjeApp::new(1440.0, 900.0)
+
+    // Render initial showcase frame at f150 (00:02:30 @ 60fps)
+    tree := editor.view()
+    match hd_app.render_frame(&tree) {
+        .Ok(_) => {},
+        .Err(e) => { print(f"render_frame failed: {e}"); assert(false); return },
+    }
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => { print(f"layout invariants failed: {e}"); assert(false); return },
+    }
+
+    // Save 2880x1800 2x Retina showcase PNG
+    showcase_path := "/Users/mikpe/.gemini/antigravity/brain/48d519c2-8359-4b73-a4e3-fe1a149c7bae/scratch/tidslinje_showcase.png"
+    match hd_app.snapshot_png(showcase_path) {
+        .Ok((pw, ph)) => {
+            assert(pw == 2880)
+            assert(ph == 1800)
+        },
+        .Err(e) => { print(f"snapshot_png failed: {e}"); assert(false); return },
+    }
+
+    // Verify rendered pixels inside Preview Monitor stage, Glass Lower-Third, and Bezier Curve Editor
+    match hd_app.rect_of("preview_stage") {
+        .Some(r) => {
+            cx := i32((r.x + r.w * 0.5) * 2.0)
+            cy := i32((r.y + r.h * 0.5) * 2.0)
+            (pr, pg, pb, pa) := hd_app.pixel_at(cx, cy)
+            assert(pa == u8(255))
+            assert(i32(pr) + i32(pg) + i32(pb) > 40)
+        },
+        .None => { print("preview_stage key not found"); assert(false) },
+    }
+
+    match hd_app.rect_of("glass_lower_third") {
+        .Some(r) => {
+            assert(r.w > 200.0 && r.h > 40.0)
+        },
+        .None => { print("glass_lower_third key not found"); assert(false) },
+    }
+
+    match hd_app.rect_of("bezier_curve_canvas") {
+        .Some(r) => {
+            assert(r.w > 300.0 && r.h > 200.0)
+        },
+        .None => { print("bezier_curve_canvas key not found"); assert(false) },
+    }
+
+    // Exercise interactive UI: click '>' button to advance playhead by 1 frame
+    match hd_app.click_id("btn_next") {
+        .Ok(evs) => {
+            for i in 0..evs.len { _ := editor.handle_event(&evs[i]) }
+        },
+        .Err(e) => { print(f"click btn_next failed: {e}"); assert(false) },
+    }
+    assert((editor.comp.playhead_frame - 151.0).abs() < 0.1)
+
+    // Test pure-Dunder Export Frame PNG and verify PNG file decodes cleanly!
+    export_png_path := "/Users/mikpe/.gemini/antigravity/brain/48d519c2-8359-4b73-a4e3-fe1a149c7bae/scratch/tidslinje_exported_frame.png"
+    assert(editor.export_current_frame(export_png_path.clone()))
+    raw_bytes := match sys.read_bytes(export_png_path) {
+        .Ok(b) => b,
+        .Err(e) => { print(f"read_bytes failed: {e.message()}"); assert(false); return },
+    }
+    match png.decode_png(&raw_bytes) {
+        .Ok(img) => {
+            assert(img.width == 640)
+            assert(img.height == 360)
+            assert(img.rgba.len == 640 * 360 * 4)
+        },
+        .Err(e) => { print(f"Exported PNG decode failed: {e}"); assert(false) },
+    }
+
+    // Exercise interactive Curve Editor drag & re-render
+    match hd_app.rect_of("bezier_curve_canvas") {
+        .Some(r) => {
+            from_pt := geom.Vec2::new(r.x + 120.0, r.y + 80.0)
+            to_pt := geom.Vec2::new(r.x + 180.0, r.y + 140.0)
+            drag_evs := hd_app.drag(from_pt, to_pt, 4)
+            for i in 0..drag_evs.len { _ := editor.handle_event(&drag_evs[i]) }
+        },
+        .None => {},
+    }
+
+    tree2 := editor.view()
+    match hd_app.render_frame(&tree2) {
+        .Ok(_) => {},
+        .Err(e) => { print(f"post-interaction render_frame failed: {e}"); assert(false); return },
+    }
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => { print(f"post-interaction layout invariants failed: {e}"); assert(false); return },
+    }
+}

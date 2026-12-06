@@ -1,0 +1,197 @@
+// Headless verification suite for Ritning (Stilrent Flagship App #16).
+// Verifies [[wikilink]] & backlink/unlinked indexing, live Markdown editing, checklist toggling,
+// force-directed graph physics convergence & node dragging, full-text search, Cmd+K Quick Switcher,
+// layout invariants across all modes & themes, and 2880x1800 2x Retina PNG snapshot.
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.app as rapp
+
+fn contains_sub(hay: &str, needle: &str) -> bool {
+    hb := hay.as_bytes()
+    nb := needle.as_bytes()
+    if nb.len == 0 || nb.len > hb.len { return false }
+    limit := hb.len - nb.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+@test
+fn test_vault_wikilinks_backlinks_and_unlinked_mentions() {
+    app := rapp.RitningApp::open_demo(1440.0, 900.0)
+    assert(app.vault.notes.len >= 14, "expected at least 14 interconnected research notes")
+    assert(app.vault.total_links > 30, "expected rich wikilink graph (>30 links)")
+    assert(app.vault.all_tags.len >= 6, "expected >=6 extracted vault tags")
+
+    // Hub note 0 ("Stilrent Architecture") has both outgoing links and incoming backlinks
+    hub := &app.vault.notes[0]
+    assert(hub.outgoing.len >= 6, "hub note should have >=6 outgoing wikilinks")
+    assert(hub.backlinks.len >= 5, "hub note should have >=5 incoming backlinks")
+
+    // Headless Testing should detect the unlinked mention inside Audio DSP
+    ht_idx := app.vault.find_note_by_title("Headless Testing")
+    assert(ht_idx >= 0, "Headless Testing note missing")
+    assert(app.vault.notes[ht_idx].unlinked.len >= 1, "expected unlinked mention of Headless Testing in Audio DSP")
+}
+
+@test
+fn test_live_markdown_editing_updates_preview_and_backlinks() {
+    mut app := rapp.RitningApp::open_demo(1440.0, 900.0)
+    audio_idx := app.vault.find_note_by_title("Audio DSP")
+    assert(audio_idx >= 0, "Audio DSP note missing")
+    audio_bl_before := app.vault.notes[audio_idx].backlinks.len
+    edges_before := app.graph.edges.len
+
+    // Edit note 0 live to add a new section + [[Audio DSP]] wikilink
+    updated := app.vault.notes[0].markdown.clone() + "\n## Live Edit Section\n\nNow linked directly to [[Audio DSP]].\n"
+    app.set_active_markdown(updated)
+
+    audio_bl_after := app.vault.notes[audio_idx].backlinks.len
+    assert(audio_bl_after == audio_bl_before + 1, "Audio DSP backlinks should increase after live edit")
+    assert(app.graph.edges.len >= edges_before + 1, "Knowledge graph edges should update live")
+
+    // Verify new H2 heading appears in parsed document outline
+    mut saw_heading := false
+    for i in 0..app.vault.notes[0].doc.headings.len {
+        if app.vault.notes[0].doc.headings[i].text == "Live Edit Section" {
+            saw_heading = true
+        }
+    }
+    assert(saw_heading, "live edit heading missing from parsed MarkdownDoc")
+}
+
+@test
+fn test_interactive_checklist_toggle_mutates_markdown() {
+    mut app := rapp.RitningApp::open_demo(1440.0, 900.0)
+    assert(app.vault.notes[0].tasks_total == 4, "expected 4 checklist items in Stilrent Architecture")
+    assert(app.vault.notes[0].tasks_done == 2, "expected 2 completed items initially")
+
+    // Click task #2 (`- [ ] Profile 50k spans...`) via UI event
+    click_t2 := ui.UiEvent.Click(rapp.ID_TASK_TOGGLE_BASE + 2, .Left, 1)
+    app.handle_event(&click_t2)
+    assert(app.vault.notes[0].tasks_done == 3, "checklist click should mark task #2 complete")
+    assert(contains_sub(app.vault.notes[0].markdown.as_str(), "- [x] Profile 50k spans"), "markdown source should flip to [x]")
+
+    // Toggle back to unchecked
+    app.handle_event(&click_t2)
+    assert(app.vault.notes[0].tasks_done == 2, "second click should toggle task #2 back to unchecked")
+}
+
+@test
+fn test_force_directed_graph_convergence_and_node_drag() {
+    mut app := rapp.RitningApp::open_demo(1440.0, 900.0)
+    assert(app.graph.nodes.len == app.vault.notes.len, "1 graph node per vault note")
+    assert(app.graph.edges.len > 20, "expected >20 deduplicated graph edges")
+
+    // Physics settled during init -> kinetic energy should be low & finite
+    ke := app.graph.kinetic_energy()
+    assert(ke < 50.0, "force-directed graph should settle to low kinetic energy")
+
+    // Hit-test & drag node 1 via event pipeline
+    n1 := &app.graph.nodes[1]
+    orig_x := n1.x
+    orig_y := n1.y
+    local_pt := app.graph.camera.world_to_screen(geom.Vec2::new(n1.x, n1.y))
+    hit := app.graph.hit_test_node(local_pt)
+    assert(hit == 1, "expected hit-test on graph node 1")
+
+    start_pos := geom.Vec2::new(app.graph_rect.x + local_pt.x, app.graph_rect.y + local_pt.y)
+    end_pos := geom.Vec2::new(start_pos.x + 56.0, start_pos.y + 34.0)
+    e1 := ui.UiEvent.DragStart(rapp.ID_GRAPH_CANVAS, start_pos)
+    e2 := ui.UiEvent.DragMove(rapp.ID_GRAPH_CANVAS, end_pos, geom.Vec2::new(56.0, 34.0))
+    e3 := ui.UiEvent.DragEnd(rapp.ID_GRAPH_CANVAS, end_pos)
+    app.handle_event(&e1)
+    app.handle_event(&e2)
+    app.handle_event(&e3)
+
+    assert(app.graph.nodes[1].pinned, "dragged node should become pinned")
+    assert(app.graph.nodes[1].x > orig_x + 10.0, "dragged node X should move")
+    assert(app.graph.nodes[1].y > orig_y + 10.0, "dragged node Y should move")
+    assert(app.active_note == 1, "clicking/dragging graph node should select that note")
+}
+
+@test
+fn test_full_text_search_wikilink_navigation_and_palette() {
+    mut app := rapp.RitningApp::open_demo(1440.0, 900.0)
+
+    // Full-text search
+    hits := app.vault.search("squircle")
+    assert(hits.len >= 2, "expected >=2 notes mentioning squircle")
+
+    // Click wikilink pill to navigate directly to Metal SDF Pipeline (index 1)
+    wiki_click := ui.UiEvent.Click(rapp.ID_WIKILINK_BASE + 1, .Left, 1)
+    app.handle_event(&wiki_click)
+    assert(app.active_note == 1, "wikilink click should open Metal SDF Pipeline")
+
+    // Cmd+K Quick Switcher -> type "SQLite Engine" -> Return opens SQLite Engine
+    cmd_k := ui.UiEvent.Key(.Char(input.KEY_K), 40, input.Modifiers::from_bits(input.MOD_CMD))
+    app.handle_event(&cmd_k)
+    assert(app.palette.open, "Cmd+K should open Quick Switcher")
+    txt := ui.UiEvent.Text("SQLite Engine")
+    app.handle_event(&txt)
+    ret := ui.UiEvent.Key(.Return, 36, input.Modifiers::none())
+    app.handle_event(&ret)
+    assert(!app.palette.open, "Return should close Quick Switcher")
+    assert(app.vault.notes[app.active_note].title == "SQLite Engine", "Quick Switcher should jump to SQLite Engine")
+}
+
+@test
+fn test_headless_retina_snapshot_paper_and_obsidian() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, "HeadlessApp::new failed: " + e); return }
+    }
+    defer { h.dispose() }
+
+    mut app := rapp.RitningApp::open_demo(1440.0, 900.0)
+    assert(!app.dark_mode, "Ritning should boot in Warm Nordic Paper Daylight theme")
+
+    // 1. Reader mode layout invariants
+    ev_reader := ui.UiEvent.Click(rapp.ID_BTN_MODE_READER, .Left, 1)
+    app.handle_event(&ev_reader)
+    h.set_clear_color(app.current_theme().bg_base)
+    root_reader := app.view()
+    match h.render_frame(&root_reader) { .Ok(_) => {} .Err(e) => assert(false, "reader render: " + e) }
+    match h.assert_layout_invariants() { .Ok(_) => {} .Err(e) => assert(false, "reader invariants: " + e) }
+
+    // 2. Graph-only mode + Dark Forest Obsidian layout invariants
+    ev_graph := ui.UiEvent.Click(rapp.ID_BTN_MODE_GRAPH, .Left, 1)
+    ev_theme := ui.UiEvent.Click(rapp.ID_BTN_THEME, .Left, 1)
+    app.handle_event(&ev_graph)
+    app.handle_event(&ev_theme)
+    h.set_clear_color(app.current_theme().bg_base)
+    root_dark := app.view()
+    match h.render_frame(&root_dark) { .Ok(_) => {} .Err(e) => assert(false, "dark graph render: " + e) }
+    match h.assert_layout_invariants() { .Ok(_) => {} .Err(e) => assert(false, "dark graph invariants: " + e) }
+
+    // 3. Back to Flagship Warm Nordic Paper Split mode (Editor + Preview + Docked Force-Directed Graph)
+    ev_split := ui.UiEvent.Click(rapp.ID_BTN_MODE_SPLIT, .Left, 1)
+    app.handle_event(&ev_theme) // back to Paper
+    app.handle_event(&ev_split)
+    h.set_clear_color(app.current_theme().bg_base)
+    root_paper := app.view()
+    match h.render_frame(&root_paper) { .Ok(_) => {} .Err(e) => assert(false, "paper split render: " + e) }
+    match h.assert_layout_invariants() { .Ok(_) => {} .Err(e) => assert(false, "paper split invariants: " + e) }
+
+    t := h.last_timings()
+    assert(t.instance_count > 120, "expected rich GPU scene (>120 instances)")
+
+    out_path := "/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/ritning_snapshot.png"
+    match h.snapshot_png(out_path) {
+        .Ok((pw, ph)) => {
+            assert(pw == 2880, "expected 2880px width at 2x Retina")
+            assert(ph == 1800, "expected 1800px height at 2x Retina")
+        }
+        .Err(e) => assert(false, "snapshot_png failed: " + e)
+    }
+}

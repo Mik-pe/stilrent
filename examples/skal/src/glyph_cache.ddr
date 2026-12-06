@@ -1,0 +1,132 @@
+// Skal Monospace CoreText Glyph Cache for Single-Draw-Call GPU CellGrid Rendering.
+// Pre-rasterizes ASCII + Latin-1 + Box-Drawing (U+2500..U+259F) + Symbols into the
+// MetalRenderer's R8Unorm GlyphAtlas and builds an O(1)-indexed TermGlyphBox table.
+
+import stilrent.metal.coretext as ct
+import stilrent.metal.renderer as mren
+import stilrent.pro.terminal as term
+
+pub const GLYPH_TABLE_LEN: i32 = 10240 // Covers U+0000..U+27FF (ASCII, Latin-1, Arrows, Box-Drawing, Block, Dingbats)
+
+pub struct GlyphCache {
+    table: []term.TermGlyphBox,
+    font_size: f32,
+    scale: f32,
+    cell_w: f32,
+    cell_h: f32,
+    baseline_y: f32,
+    atlas_gen: u32,
+    ready: bool,
+}
+
+impl GlyphCache {
+    pub fn new() -> Self {
+        Self {
+            table: [],
+            font_size: 13.0,
+            scale: 2.0,
+            cell_w: 8.0,
+            cell_h: 18.0,
+            baseline_y: 13.5,
+            atlas_gen: 0,
+            ready: false,
+        }
+    }
+
+    pub fn cell_w(&self) -> f32 { self.cell_w }
+    pub fn cell_h(&self) -> f32 { self.cell_h }
+
+    pub fn ensure_baked(&mut self, renderer: &mut mren.MetalRenderer, font_size: f32, scale: f32) {
+        s := if scale > 0.0 { scale } else { 2.0 }
+        fs := if font_size < 9.0 { f32(9.0) } else if font_size > 26.0 { f32(26.0) } else { font_size }
+        if self.ready &&
+            (self.font_size - fs).abs() < 0.01 &&
+            (self.scale - s).abs() < 0.01 &&
+            self.atlas_gen == renderer.atlas.generation {
+            return
+        }
+
+        self.font_size = fs
+        self.scale = s
+
+        metrics := renderer.font_metrics(ct.FONT_MONO_REGULAR, fs)
+        // Measure monospace 'M' advance for crisp integer-aligned cell metrics
+        sample_m := "M"
+        adv := renderer.measure_text(ct.FONT_MONO_REGULAR, fs, &sample_m)
+        cw := if adv > 4.0 { (adv * s).round_ties_even() / s } else { (fs * 0.62).ceil() }
+        raw_h := (metrics.ascent + metrics.descent + metrics.leading + 2.5).ceil()
+        ch := if raw_h > fs + 2.0 { raw_h } else { (fs * 1.38).ceil() }
+        pad_top := ((ch - (metrics.ascent + metrics.descent)) * 0.5).floor()
+        base_y := pad_top + metrics.ascent
+
+        self.cell_w = cw
+        self.cell_h = ch
+        self.baseline_y = base_y
+
+        self.table.clear()
+        self.table.reserve(GLYPH_TABLE_LEN)
+        empty := term.TermGlyphBox::empty()
+        for _ in 0..GLYPH_TABLE_LEN {
+            self.table.push(empty)
+        }
+
+        // 1. Printable ASCII (33..126)
+        for cp in 33..127 {
+            self.bake_cp(renderer, u32(cp))
+        }
+
+        // 2. Common Latin-1 & Nordic symbols (U+00A0..U+00FF: ° ± · × å ä ö Å Ä Ö é)
+        for cp in 0x00a1..0x0100 {
+            self.bake_cp(renderer, u32(cp))
+        }
+
+        // 3. Punctuation / Bullets / Ellipsis / Arrows / Mac glyphs
+        extra_cps: [u32; 34] = [
+            0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026, // – — ‘ ’ “ ” • …
+            0x2190, 0x2191, 0x2192, 0x2193, 0x21b5, 0x21e7,                 // ← ↑ → ↓ ↵ ⇧
+            0x2318, 0x2325, 0x232b, 0x23ce,                                 // ⌘ ⌥ ⌫ ⏎
+            0x25a0, 0x25a1, 0x25aa, 0x25b6, 0x25b8, 0x25bc, 0x25be,         // ■ □ ▪ ▶ ▸ ▼ ▾
+            0x25c6, 0x25cb, 0x25cf, 0x2605, 0x26a1,                         // ◆ ○ ● ★ ⚡
+            0x2713, 0x2714, 0x2717, 0x276f,                                 // ✓ ✔ ✗ ❯
+        ]
+        for i in 0..34 {
+            self.bake_cp(renderer, extra_cps[i])
+        }
+        self.bake_cp(renderer, 0x279c) // ➜
+
+        // 4. Box Drawing (U+2500..U+257F) & Block Elements (U+2580..U+259F)
+        for cp in 0x2500..0x25a0 {
+            self.bake_cp(renderer, u32(cp))
+        }
+
+        self.atlas_gen = renderer.atlas.generation
+        self.ready = true
+    }
+
+    pub fn ensure_cp(&mut self, renderer: &mut mren.MetalRenderer, cp: u32) {
+        if cp <= 32 || i32(cp) >= self.table.len { return }
+        if self.table[i32(cp)].glyph_rect[2] > 0.0 { return }
+        self.bake_cp(renderer, cp)
+    }
+
+    fn bake_cp(&mut self, renderer: &mut mren.MetalRenderer, cp: u32) {
+        if i32(cp) < 0 || i32(cp) >= self.table.len { return }
+        g := renderer.atlas.get_or_rasterize(
+            &mut renderer.fonts,
+            ct.FONT_MONO_REGULAR,
+            self.font_size,
+            self.scale,
+            cp,
+        )
+        if !g.valid { return }
+        inv_s := 1.0 / self.scale
+        gw := f32(g.width_px) * inv_s
+        gh := f32(g.height_px) * inv_s
+        off_x := g.bearing_x_px * inv_s
+        off_y := self.baseline_y - g.bearing_y_px * inv_s
+        self.table[i32(cp)] = term.TermGlyphBox {
+            uv_rect: [g.u0, g.v0, g.u1, g.v1],
+            glyph_rect: [off_x, off_y, gw, gh],
+        }
+    }
+}

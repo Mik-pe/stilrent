@@ -1,0 +1,335 @@
+// Forma Vector Design Studio — Comprehensive Headless Verification Suite
+// Tests: shape creation & undo/redo, Bezier Pen & handle drag, marquee multi-select + 8-handle gizmo resize,
+// smart snap guides & align/distribute, SVG export validation, 1,000-shape SpatialIndex stress,
+// and full 1440x900 2x Retina headless UI rendering + layout invariants + PNG snapshot.
+
+capability filesystem
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.png as png
+import stilrent.pro.world_canvas as wcanvas
+import stilrent.runtime.headless as hd
+import stilrent.scene.scene as sc
+import sys
+import ..src.canvas_view as cview
+import ..src.engine as engine
+import ..src.model as model
+import ..src.panels as panels
+import ..src.svg_export as svg_exp
+
+fn str_contains(hay: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    limit := hay.len - needle.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+@test
+fn test_shape_creation_duplicate_group_and_undo_redo() {
+    vp := geom.Rect::new(0.0, 0.0, 924.0, 828.0)
+    mut eng := engine.FormaEngine::new_showcase(vp)
+    initial_count := eng.doc.nodes.len
+
+    // Create Rect/Squircle, Ellipse, and Text shapes
+    r_id := eng.create_shape_at(.Rect, geom.Rect::new(120.0, 120.0, 140.0, 90.0))
+    e_id := eng.create_shape_at(.Ellipse, geom.Rect::new(300.0, 140.0, 80.0, 80.0))
+    t_id := eng.create_shape_at(.Text, geom.Rect::new(120.0, 240.0, 160.0, 28.0))
+    assert(eng.doc.nodes.len == initial_count + 3)
+
+    // Duplicate selected shape (Cmd+D)
+    eng.select_only(r_id)
+    dups := eng.duplicate_selected()
+    assert(dups.len == 1)
+    assert(eng.doc.nodes.len == initial_count + 4)
+
+    // Group two shapes (Cmd+G)
+    eng.select_only(r_id)
+    eng.toggle_select(e_id)
+    grp := eng.group_selected()
+    assert(grp.is_some())
+    assert(eng.doc.nodes.len == initial_count + 5)
+
+    // Toggle lock & visibility
+    eng.toggle_lock(t_id)
+    t_idx := eng.doc.find_index(t_id)
+    assert(t_idx >= 0 && eng.doc.nodes[t_idx].locked)
+    eng.toggle_visibility(t_id)
+    assert(!eng.doc.nodes[t_idx].visible)
+
+    // Undo multiple steps back and verify restoration
+    assert(eng.undo_action()) // undo visibility
+    assert(eng.doc.nodes[eng.doc.find_index(t_id)].visible)
+    assert(eng.undo_action()) // undo lock
+    assert(!eng.doc.nodes[eng.doc.find_index(t_id)].locked)
+    assert(eng.undo_action()) // undo group
+    assert(eng.doc.nodes.len == initial_count + 4)
+
+    // Redo restores group
+    assert(eng.redo_action())
+    assert(eng.doc.nodes.len == initial_count + 5)
+}
+
+@test
+fn test_bezier_pen_creation_and_handle_drag() {
+    vp := geom.Rect::new(0.0, 0.0, 1000.0, 800.0)
+    mut eng := engine.FormaEngine::new_showcase(vp)
+    eng.camera.reset()
+    eng.tool = .Pen
+
+    // Place 2 anchors with Pen tool and drag out tangent handles
+    p0 := geom.Vec2::new(200.0, 300.0)
+    eng.pointer_down(p0, false, false)
+    eng.pointer_move(geom.Vec2::new(240.0, 260.0), false, false)
+    eng.pointer_up(geom.Vec2::new(240.0, 260.0))
+
+    p1 := geom.Vec2::new(420.0, 340.0)
+    eng.pointer_down(p1, false, false)
+    eng.pointer_move(geom.Vec2::new(460.0, 300.0), false, false)
+    eng.pointer_up(geom.Vec2::new(460.0, 300.0))
+
+    pen_id := eng.pen_active_id
+    assert(pen_id != 0)
+    idx := eng.doc.find_index(pen_id)
+    assert(idx >= 0)
+    assert(eng.doc.nodes[idx].kind == .Bezier)
+    assert(eng.doc.nodes[idx].bezier_nodes.len == 2)
+    assert((eng.doc.nodes[idx].bezier_nodes[0].out_handle.x - 240.0).abs() < 1.5)
+    assert((eng.doc.nodes[idx].bezier_nodes[0].out_handle.y - 260.0).abs() < 1.5)
+
+    // Switch to Select tool and drag the existing Bezier out_handle directly!
+    eng.tool = .Select
+    eng.pen_active_id = 0
+    handle_screen := eng.camera.world_to_screen(eng.doc.nodes[idx].bezier_nodes[0].out_handle)
+    eng.pointer_down(handle_screen, false, false)
+    assert(eng.drag_mode == .BezierOutHandle)
+    new_h := geom.Vec2::new(280.0, 210.0)
+    eng.pointer_move(new_h, false, false)
+    eng.pointer_up(new_h)
+
+    idx2 := eng.doc.find_index(pen_id)
+    assert((eng.doc.nodes[idx2].bezier_nodes[0].out_handle.x - 280.0).abs() < 1.5)
+    assert((eng.doc.nodes[idx2].bezier_nodes[0].out_handle.y - 210.0).abs() < 1.5)
+    // Symmetric in_handle mirrored around anchor (200, 300) -> (120, 390)
+    assert((eng.doc.nodes[idx2].bezier_nodes[0].in_handle.x - 120.0).abs() < 1.5)
+    assert((eng.doc.nodes[idx2].bezier_nodes[0].in_handle.y - 390.0).abs() < 1.5)
+}
+
+@test
+fn test_marquee_multiselect_and_gizmo_resize() {
+    vp := geom.Rect::new(0.0, 0.0, 1000.0, 800.0)
+    mut eng := engine.FormaEngine::new_showcase(vp)
+    eng.camera.reset()
+
+    // Create 2 clean shapes in an empty region (1200..1600)
+    id1 := eng.create_shape_at(.Rect, geom.Rect::new(1220.0, 100.0, 100.0, 80.0))
+    id2 := eng.create_shape_at(.Rect, geom.Rect::new(1360.0, 120.0, 100.0, 80.0))
+    eng.camera.pan_world(1150.0, 0.0)
+    eng.clear_selection()
+    eng.tool = .Select
+
+    // Marquee box drag covering both shapes
+    m_start := eng.camera.world_to_screen(geom.Vec2::new(1200.0, 80.0))
+    m_end := eng.camera.world_to_screen(geom.Vec2::new(1480.0, 220.0))
+    eng.pointer_down(m_start, false, false)
+    assert(eng.drag_mode == .Marquee)
+    eng.pointer_move(m_end, false, false)
+    eng.pointer_up(m_end)
+
+    assert(eng.doc.is_selected(id1))
+    assert(eng.doc.is_selected(id2))
+    assert(eng.doc.selected_ids.len == 2)
+
+    // 8-Handle TransformGizmo SE resize with aspect lock (`shift = true`)
+    before_union := eng.doc.selection_bounds().unwrap()
+    se_screen := eng.camera.world_to_screen(geom.Vec2::new(before_union.right(), before_union.bottom()))
+    eng.pointer_down(se_screen, false, false)
+    assert(eng.drag_mode == .Gizmo)
+    assert(eng.gizmo.handle == .SE)
+
+    // Grow SE handle by (+120, +60) with aspect lock
+    target_screen := geom.Vec2::new(se_screen.x + 120.0, se_screen.y + 60.0)
+    eng.pointer_move(target_screen, true, false)
+    eng.pointer_up(target_screen)
+
+    after_union := eng.doc.selection_bounds().unwrap()
+    assert(after_union.w > before_union.w + 100.0)
+    assert(after_union.h > before_union.h + 40.0)
+    // Verify aspect ratio preserved
+    r_before := before_union.w / before_union.h
+    r_after := after_union.w / after_union.h
+    assert((r_before - r_after).abs() < 0.05)
+}
+
+@test
+fn test_smart_snap_guides_and_align_distribute() {
+    vp := geom.Rect::new(0.0, 0.0, 1000.0, 800.0)
+    mut eng := engine.FormaEngine::new_showcase(vp)
+    eng.camera.reset()
+
+    // Place 3 boxes to test smart snap & distribute
+    b1 := eng.create_shape_at(.Rect, geom.Rect::new(2000.0, 100.0, 80.0, 60.0))
+    b2 := eng.create_shape_at(.Rect, geom.Rect::new(2120.0, 220.0, 80.0, 60.0))
+    b3 := eng.create_shape_at(.Rect, geom.Rect::new(2360.0, 150.0, 80.0, 60.0))
+    _ := b1
+    _ := b3
+
+    // Select b2 and compute smart snap near b1.x = 2000 (within 4px threshold)
+    eng.select_only(b2)
+    res := eng.compute_smart_snap(geom.Rect::new(2003.5, 220.0, 80.0, 60.0))
+    assert((res.snapped_rect.x - 2000.0).abs() < 0.5)
+    assert(eng.active_guides.len >= 1)
+
+    // Align Top across all 3 boxes & Distribute Horizontally
+    eng.select_only(b1)
+    eng.toggle_select(b2)
+    eng.toggle_select(b3)
+    eng.align_selected(3) // Top -> y = 100
+    assert((eng.doc.nodes[eng.doc.find_index(b2)].bounds.y - 100.0).abs() < 0.5)
+    assert((eng.doc.nodes[eng.doc.find_index(b3)].bounds.y - 100.0).abs() < 0.5)
+
+    eng.distribute_selected(true)
+    x1 := eng.doc.nodes[eng.doc.find_index(b1)].bounds.x
+    x2 := eng.doc.nodes[eng.doc.find_index(b2)].bounds.x
+    x3 := eng.doc.nodes[eng.doc.find_index(b3)].bounds.x
+    gap12 := x2 - (x1 + 80.0)
+    gap23 := x3 - (x2 + 80.0)
+    assert((gap12 - gap23).abs() < 0.5)
+}
+
+@test
+fn test_svg_export_validation() {
+    doc := model.FormaDoc::create_showcase()
+    svg := svg_exp.export_document_svg(&doc)
+    assert(svg.len > 1500)
+    assert(str_contains(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\""))
+    assert(str_contains(&svg, "<defs>"))
+    assert(str_contains(&svg, "<linearGradient"))
+    assert(str_contains(&svg, "<radialGradient"))
+    assert(str_contains(&svg, "<clipPath"))
+    assert(str_contains(&svg, "<feDropShadow"))
+    assert(str_contains(&svg, "<rect"))
+    assert(str_contains(&svg, "<ellipse"))
+    assert(str_contains(&svg, "<path"))
+    assert(str_contains(&svg, " C "))
+    assert(str_contains(&svg, "<text"))
+    assert(str_contains(&svg, "</svg>"))
+}
+
+@test
+fn test_spatial_index_1000_shapes_stress_and_zoom() {
+    vp := geom.Rect::new(244.0, 46.0, 924.0, 828.0)
+    mut eng := engine.FormaEngine::new_showcase(vp)
+    eng.doc = model.FormaDoc::empty("1000 Shape Stress")
+
+    // Insert 1,000 vector shapes in a 40x25 grid
+    for i in 0..1000 {
+        gx := i % 40
+        gy := i / 40
+        id := eng.doc.alloc_id()
+        n := model.DesignNode::base(
+            id,
+            0,
+            f"Tile {i}",
+            .Rect,
+            geom.Rect::new(f32(gx) * 50.0, f32(gy) * 50.0, 36.0, 36.0),
+            i + 1,
+        )
+        _ := eng.doc.add_node(move n)
+    }
+    eng.rebuild_spatial_index()
+    assert(eng.spatial.count() == 1000)
+
+    // O(1) topmost picking: tile (gx=20, gy=12) -> index = 12*40 + 20 = 500 -> id = 501
+    hit := eng.spatial.pick_topmost(geom.Vec2::new(1018.0, 618.0))
+    assert(hit == .Some(u64(501)))
+
+    // Frustum culling query over 4x3 region
+    mut visible: []u64 = []
+    eng.spatial.query_rect(geom.Rect::new(0.0, 0.0, 185.0, 135.0), &mut visible)
+    assert(visible.len == 12)
+
+    // Cursor-anchored zoom invariant across 10%-1600%
+    anchor := geom.Vec2::new(620.0, 410.0)
+    before := eng.camera.screen_to_world(anchor)
+    eng.camera.set_zoom_at(anchor, 4.0)
+    after := eng.camera.screen_to_world(anchor)
+    assert((before.x - after.x).abs() < 1e-2)
+    assert((before.y - after.y).abs() < 1e-2)
+    // Zoom clamp limits (10% .. 1600%)
+    eng.camera.set_zoom_at(anchor, 0.01)
+    assert((eng.camera.zoom - 0.10).abs() < 1e-4)
+    eng.camera.set_zoom_at(anchor, 99.0)
+    assert((eng.camera.zoom - 16.0).abs() < 1e-4)
+}
+
+@test
+fn test_headless_ui_invariants_and_retina_png_snapshot() {
+    win_w: f32 = 1440.0
+    win_h: f32 = 900.0
+    canvas_vp := geom.Rect::new(244.0, 46.0, win_w - 244.0 - 272.0, win_h - 46.0 - 26.0)
+    mut eng := engine.FormaEngine::new_showcase(canvas_vp)
+
+    mut app := hd.HeadlessApp::new(win_w, win_h, 2.0).unwrap()
+    app.set_clear_color(eng.active_theme().bg_base)
+
+    // Render pass 1
+    root1 := panels.build_forma_root(&eng)
+    mut hook1 := fn[&eng](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == cview.CANVAS_PAINT_HOOK_ID {
+            th := eng.active_theme()
+            cview.paint_world_canvas(&eng, &th, rect, gpu)
+        }
+    }
+    app.render_frame_with_hook(&root1, &mut hook1).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    // Sync exact laid-out canvas rect & refit artboards
+    cv_rect := app.rect_of("forma_canvas_viewport").unwrap()
+    assert(cv_rect.w > 850.0 && cv_rect.h > 750.0)
+    eng.set_viewport(cv_rect)
+    eng.zoom_to_fit()
+    eng.compute_showcase_alignment_guides()
+
+    // Test interactive toolbar click (switch to Pen tool then back to Select)
+    evs_pen := app.click_id("tool_5").unwrap()
+    for i in 0..evs_pen.len { panels.handle_forma_event(&mut eng, &evs_pen[i], geom.Vec2::zero()) }
+    assert(eng.tool == .Pen)
+    evs_sel := app.click_id("tool_0").unwrap()
+    for i in 0..evs_sel.len { panels.handle_forma_event(&mut eng, &evs_sel[i], geom.Vec2::zero()) }
+    assert(eng.tool == .Select)
+
+    // Final crisp 1440x900 2x Retina render (2880x1800 physical px)
+    root2 := panels.build_forma_root(&eng)
+    mut hook2 := fn[&eng](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == cview.CANVAS_PAINT_HOOK_ID {
+            th := eng.active_theme()
+            cview.paint_world_canvas(&eng, &th, rect, gpu)
+        }
+    }
+    app.render_frame_with_hook(&root2, &mut hook2).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    // Verify rendered pixels are rich and non-blank across panels & canvas
+    (r_tb, g_tb, b_tb, a_tb) := app.pixel_at(400, 40)
+    assert(a_tb == u8(255) && (i32(r_tb) + i32(g_tb) + i32(b_tb) > 20))
+
+    // Export 2x Retina PNG snapshot & validate PNG header/dimensions
+    out_png := "/Users/mikpe/.gemini/antigravity/brain/f0d3e799-d30e-487a-86b7-8f6aed89b95f/scratch/forma_showcase.png"
+    (pw, ph) := app.snapshot_png(out_png.clone()).unwrap()
+    assert(pw == 2880 && ph == 1800)
+
+    raw_bytes := sys.read_bytes(out_png).unwrap()
+    decoded := png.decode_png(&raw_bytes).unwrap()
+    assert(decoded.width == 2880 && decoded.height == 1800)
+
+    app.dispose()
+}

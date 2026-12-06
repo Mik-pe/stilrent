@@ -1,0 +1,1557 @@
+// Skal GPU-Accelerated Terminal Multiplexer — Core App State, DockTree Splits/Tabs,
+// Event Routing, Command Palette, Frosted-Glass Chrome, Search Overlay & Status Bar.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.dock.model as dmodel
+import stilrent.dock.view as dview
+import stilrent.kit.controls as ctrl
+import stilrent.kit.overlays as overlays
+import stilrent.metal.renderer as mren
+import stilrent.pro.terminal as term
+import stilrent.runtime.keymap as km
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .demo as demo
+import .glyph_cache as gcache
+import .pane as pane
+import .themes as themes
+
+// --- Deterministic Interaction IDs ---
+
+const ID_NEW_TAB: u64            = 1001
+const ID_SPLIT_H: u64            = 1002
+const ID_SPLIT_V: u64            = 1003
+const ID_CLOSE_PANE: u64         = 1004
+const ID_TOGGLE_SEARCH: u64      = 1005
+const ID_OPEN_PALETTE: u64       = 1006
+const ID_CYCLE_THEME: u64        = 1007
+const ID_FONT_DEC: u64           = 1008
+const ID_FONT_INC: u64           = 1009
+const ID_FONT_RESET: u64         = 1010
+const ID_SEARCH_PREV: u64        = 1020
+const ID_SEARCH_NEXT: u64        = 1021
+const ID_SEARCH_CASE: u64        = 1022
+const ID_SEARCH_CLOSE: u64       = 1023
+const ID_SEARCH_INPUT: u64       = 1024
+const ID_SCROLL_BOTTOM: u64      = 1025
+const ID_PALETTE_DISMISS: u64    = 1030
+const ID_PALETTE_INPUT: u64      = 1031
+const ID_PALETTE_ITEM_BASE: u64  = 2000
+
+// Workspace tab buttons (top frosted-glass bar)
+const ID_WS_TAB_BASE: u64        = 3000
+const ID_WS_NEW_TAB: u64         = 3999
+
+// Terminal pane interaction bases (+ tab_id)
+const PAINT_PANE_BASE: u64       = 100_000
+const CLICK_TERM_BASE: u64       = 200_000
+const DRAG_TERM_BASE: u64        = 300_000
+const SCROLL_TERM_BASE: u64      = 400_000
+const FOCUS_TERM_BASE: u64       = 500_000
+
+// Command Palette command IDs
+const CMD_SPLIT_H: u64           = 1
+const CMD_SPLIT_V: u64           = 2
+const CMD_NEW_TAB: u64           = 3
+const CMD_CLOSE_PANE: u64        = 4
+const CMD_NEXT_PANE: u64         = 5
+const CMD_FIND: u64              = 6
+const CMD_CURSOR_BLOCK: u64      = 7
+const CMD_CURSOR_BAR: u64        = 8
+const CMD_CURSOR_UNDER: u64      = 9
+const CMD_FONT_INC: u64          = 10
+const CMD_FONT_DEC: u64          = 11
+const CMD_FONT_RESET: u64        = 12
+const CMD_THEME_NORDIC: u64      = 13
+const CMD_THEME_TOKYO: u64       = 14
+const CMD_THEME_SOLARIZED: u64   = 15
+const CMD_THEME_GLASS: u64       = 16
+const CMD_CLEAR_SCROLLBACK: u64  = 17
+const CMD_COPY_SELECTION: u64    = 18
+const CMD_PASTE_CLIPBOARD: u64   = 19
+
+pub const TITLEBAR_H: f32 = 42.0
+pub const STATUSBAR_H: f32 = 28.0
+
+pub struct SkalWorkspaceTab {
+    id: u64,
+    name: string,
+    tree: dmodel.DockTree,
+    drag: dview.DockDragState,
+    panes: []pane.TerminalPane,
+}
+
+pub struct SkalApp {
+    workspaces: []SkalWorkspaceTab,
+    active_ws: i32,
+    next_ws_id: u64,
+
+    theme: themes.SkalTheme,
+    glyphs: gcache.GlyphCache,
+    font_size: f32,
+    cursor_style: term.TermCursorStyle,
+    live_pty_mode: bool,
+
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+    last_frame_ms: f64,
+    last_fps: f64,
+
+    // Command Palette
+    palette: overlays.CommandPaletteState,
+    commands: []overlays.CommandItem,
+
+    // Clipboard bridge (WindowedApp syncs with NSPasteboard; headless uses this directly)
+    clipboard_text: string,
+    pending_clipboard_write: Option<string>,
+    pending_clipboard_paste: bool,
+    status_toast: string,
+    needs_redraw: bool,
+    last_scroll_y: f32,
+}
+
+fn build_command_items() -> []overlays.CommandItem {
+    mut cmds: []overlays.CommandItem = []
+    cmds.push(overlays.CommandItem::new(CMD_SPLIT_H, "Split Pane Horizontally (Right)", "Split", "⌘D"))
+    cmds.push(overlays.CommandItem::new(CMD_SPLIT_V, "Split Pane Vertically (Down)", "Split", "⌘⇧D"))
+    cmds.push(overlays.CommandItem::new(CMD_NEW_TAB, "New Terminal Tab", "Tab", "⌘T"))
+    cmds.push(overlays.CommandItem::new(CMD_CLOSE_PANE, "Close Active Pane / Tab", "Tab", "⌘W"))
+    cmds.push(overlays.CommandItem::new(CMD_NEXT_PANE, "Focus Next Split Pane", "Split", "⌘]"))
+    cmds.push(overlays.CommandItem::new(CMD_FIND, "Find in Scrollback", "Search", "⌘F"))
+    cmds.push(overlays.CommandItem::new(CMD_CURSOR_BLOCK, "Cursor Style: Block", "Cursor", ""))
+    cmds.push(overlays.CommandItem::new(CMD_CURSOR_BAR, "Cursor Style: Bar (Beam)", "Cursor", ""))
+    cmds.push(overlays.CommandItem::new(CMD_CURSOR_UNDER, "Cursor Style: Underline", "Cursor", ""))
+    cmds.push(overlays.CommandItem::new(CMD_FONT_INC, "Increase Font Size", "View", "⌘+"))
+    cmds.push(overlays.CommandItem::new(CMD_FONT_DEC, "Decrease Font Size", "View", "⌘-"))
+    cmds.push(overlays.CommandItem::new(CMD_FONT_RESET, "Reset Font Size (13pt)", "View", "⌘0"))
+    cmds.push(overlays.CommandItem::new(CMD_THEME_NORDIC, "Theme: Nordic Dark", "Theme", ""))
+    cmds.push(overlays.CommandItem::new(CMD_THEME_TOKYO, "Theme: Tokyo Night", "Theme", ""))
+    cmds.push(overlays.CommandItem::new(CMD_THEME_SOLARIZED, "Theme: Solarized Light", "Theme", ""))
+    cmds.push(overlays.CommandItem::new(CMD_THEME_GLASS, "Theme: Frosted Glass", "Theme", ""))
+    cmds.push(overlays.CommandItem::new(CMD_CLEAR_SCROLLBACK, "Clear Scrollback Buffer", "Terminal", "⌘⇧K"))
+    cmds.push(overlays.CommandItem::new(CMD_COPY_SELECTION, "Copy Selection to Clipboard", "Edit", "⌘C"))
+    cmds.push(overlays.CommandItem::new(CMD_PASTE_CLIPBOARD, "Paste from Clipboard", "Edit", "⌘V"))
+    cmds
+}
+
+pub fn register_skal_keymap(keymap: &mut km.Keymap) {
+    cmd := input.Modifiers::none().with_cmd()
+    cmd_shift := cmd.with_shift()
+    keymap.bind("", km.KeyStroke::vk(input.KEY_D, cmd), "split_horizontal")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_D, cmd_shift), "split_vertical")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_T, cmd), "new_tab")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_W, cmd), "close_tab")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_RBRACKET, cmd), "next_pane")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_EQUAL, cmd), "font_increase")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_MINUS, cmd), "font_decrease")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_0, cmd), "font_reset")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_C, cmd), "copy_selection")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_V, cmd), "paste_clipboard")
+    keymap.bind("", km.KeyStroke::vk(input.KEY_K, cmd_shift), "clear_scrollback")
+}
+
+fn pop_last_utf8_char(s: string) -> string {
+    if s.len == 0 { return "" }
+    mut end := s.len - 1
+    while end > 0 && s[end].bit_and(0xc0) == 0x80 {
+        end -= 1
+    }
+    if end <= 0 { return "" }
+    s[0..end]
+}
+
+fn cursor_style_label(style: term.TermCursorStyle) -> string {
+    match style {
+        .Block => "Block",
+        .Bar => "Bar",
+        .Underline => "Underline",
+    }
+}
+
+fn format_one_decimal(v: f64) -> string {
+    tenths := i64((v * 10.0).round_ties_even())
+    whole := tenths / 10
+    frac := tenths % 10
+    f_abs := if frac < 0 { -frac } else { frac }
+    f"{whole}.{f_abs}"
+}
+
+impl SkalApp {
+    pub fn new_live(theme_id: themes.SkalThemeId, cwd: string) -> Self {
+        th := themes.theme_by_id(theme_id)
+        mut tree := dmodel.DockTree::new()
+        tree.set_metrics(4.0, 30.0)
+        tab_id := tree.alloc_tab_id()
+        p0 := pane.TerminalPane::spawn_live(tab_id, cwd, 100, 34, &th)
+        _ := tree.add_tab(0, dmodel.DockTab::new(tab_id, p0.display_title()).with_icon("❯"))
+
+        mut panes: []pane.TerminalPane = []
+        panes.push(move p0)
+
+        mut ws_list: []SkalWorkspaceTab = []
+        ws_list.push(SkalWorkspaceTab {
+            id: 1,
+            name: "1: main",
+            tree: move tree,
+            drag: dview.DockDragState::new(),
+            panes: move panes,
+        })
+
+        Self {
+            workspaces: move ws_list,
+            active_ws: 0,
+            next_ws_id: 2,
+            theme: move th,
+            glyphs: gcache.GlyphCache::new(),
+            font_size: 13.0,
+            cursor_style: .Block,
+            live_pty_mode: true,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            scale: 2.0,
+            last_frame_ms: 1.4,
+            last_fps: 120.0,
+            palette: overlays.CommandPaletteState::new(),
+            commands: build_command_items(),
+            clipboard_text: "",
+            pending_clipboard_write: .None,
+            pending_clipboard_paste: false,
+            status_toast: "",
+            needs_redraw: true,
+            last_scroll_y: 0.0,
+        }
+    }
+
+    // Pre-populated gorgeous 3-pane split workspace for --headless-snapshot & visual showcase!
+    pub fn new_showcase(theme_id: themes.SkalThemeId) -> Self {
+        th := themes.theme_by_id(theme_id)
+        mut tree := dmodel.DockTree::new()
+        tree.set_metrics(4.0, 30.0)
+
+        // Left pane (focused): dev shell with TrueColor ls + dunder test + live search bar
+        t1 := tree.alloc_tab_id()
+        mut p1 := pane.TerminalPane::new_offline(t1, "zsh · stilrent", "zsh", "/Users/mikpe/dev/stilrent", 90, 40, &th)
+        demo.populate_dev_shell_pane(&mut p1)
+        _ := tree.add_tab(0, dmodel.DockTab::new(t1, p1.display_title()).with_icon("$"))
+
+        // Second tab in left pane (shows multi-tab richness!)
+        t1b := tree.alloc_tab_id()
+        mut p1b := pane.TerminalPane::new_offline(t1b, "dunder watch", "zsh", "/Users/mikpe/dev/stilrent", 90, 40, &th)
+        p1b.term.feed_str("\x1b]0;dunder watch\x07\x1b[32mWatching 7 files...\x1b[0m\r\n")
+        _ := tree.add_tab(0, dmodel.DockTab::new(t1b, "dunder watch").with_icon("*"))
+        _ := tree.activate_tab(0, 0)
+
+        // Split Horizontally (54% left / 46% right) -> Top-Right: Git log & diff
+        t2 := tree.alloc_tab_id()
+        mut p2 := pane.TerminalPane::new_offline(t2, "git log & diff", "git", "/Users/mikpe/dev/stilrent", 76, 19, &th)
+        demo.populate_git_pane(&mut p2)
+        right_pane := tree.split_horizontal(0, 0.54, dmodel.DockTab::new(t2, p2.display_title()).with_icon("+"))
+
+        // Split Right Pane Vertically (52% top / 48% bottom) -> Bottom-Right: htop/btop telemetry
+        t3 := tree.alloc_tab_id()
+        mut p3 := pane.TerminalPane::new_offline(t3, "btop · Metal GPU", "btop", "/Users/mikpe/dev/stilrent", 76, 17, &th)
+        demo.populate_htop_pane(&mut p3)
+        _ := tree.split_vertical(right_pane, 0.52, dmodel.DockTab::new(t3, p3.display_title()).with_icon("#"))
+
+        // Focus left pane (pane_id of first leaf)
+        leaves := tree.leaf_ids()
+        if leaves.len > 0 {
+            _ := tree.focus_pane(leaves[0])
+        }
+
+        mut panes1: []pane.TerminalPane = []
+        panes1.push(move p1)
+        panes1.push(move p1b)
+        panes1.push(move p2)
+        panes1.push(move p3)
+
+        // Second workspace tab so top frosted-glass tab bar shows multi-workspace capability
+        mut tree2 := dmodel.DockTree::new()
+        tree2.set_metrics(4.0, 30.0)
+        t4 := tree2.alloc_tab_id()
+        mut p4 := pane.TerminalPane::new_offline(t4, "bench — 120Hz", "zsh", "/Users/mikpe/dev/stilrent", 100, 34, &th)
+        p4.term.feed_str("\x1b[1;36mSkal 120Hz Metal Benchmark Workspace\x1b[0m\r\n")
+        _ := tree2.add_tab(0, dmodel.DockTab::new(t4, "bench — 120Hz").with_icon("❯"))
+        mut panes2: []pane.TerminalPane = []
+        panes2.push(move p4)
+
+        mut ws_list: []SkalWorkspaceTab = []
+        ws_list.push(SkalWorkspaceTab {
+            id: 1,
+            name: "1: stilrent-dev",
+            tree: move tree,
+            drag: dview.DockDragState::new(),
+            panes: move panes1,
+        })
+        ws_list.push(SkalWorkspaceTab {
+            id: 2,
+            name: "2: metal-bench",
+            tree: move tree2,
+            drag: dview.DockDragState::new(),
+            panes: move panes2,
+        })
+
+        Self {
+            workspaces: move ws_list,
+            active_ws: 0,
+            next_ws_id: 3,
+            theme: move th,
+            glyphs: gcache.GlyphCache::new(),
+            font_size: 13.0,
+            cursor_style: .Block,
+            live_pty_mode: false,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            scale: 2.0,
+            last_frame_ms: 1.4,
+            last_fps: 120.0,
+            palette: overlays.CommandPaletteState::new(),
+            commands: build_command_items(),
+            clipboard_text: "",
+            pending_clipboard_write: .None,
+            pending_clipboard_paste: false,
+            status_toast: "",
+            needs_redraw: true,
+            last_scroll_y: 0.0,
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        for wi in 0..self.workspaces.len {
+            for pi in 0..self.workspaces[wi].panes.len {
+                self.workspaces[wi].panes[pi].close_pty()
+            }
+        }
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32, scale: f32) {
+        if w > 0.0 { self.viewport_w = w }
+        if h > 0.0 { self.viewport_h = h }
+        if scale > 0.0 { self.scale = scale }
+    }
+
+    pub fn clear_color(&self) -> color.Color {
+        self.theme.ui.bg_base
+    }
+
+    pub fn consume_redraw(&mut self) -> bool {
+        r := self.needs_redraw
+        self.needs_redraw = false
+        r
+    }
+
+    pub fn take_clipboard_write(&mut self) -> Option<string> {
+        out := self.pending_clipboard_write.clone()
+        self.pending_clipboard_write = .None
+        out
+    }
+
+    pub fn take_paste_request(&mut self) -> bool {
+        req := self.pending_clipboard_paste
+        self.pending_clipboard_paste = false
+        req
+    }
+
+    pub fn apply_paste_text(&mut self, text: string) {
+        if text.len == 0 { return }
+        self.clipboard_text = text.clone()
+        idx := self.active_pane_index()
+        if idx >= 0 {
+            self.workspaces[self.active_ws].panes[idx].send_paste(text)
+            self.needs_redraw = true
+        }
+    }
+
+    pub fn ensure_glyphs(&mut self, renderer: &mut mren.MetalRenderer) {
+        self.glyphs.ensure_baked(renderer, self.font_size, self.scale)
+    }
+
+    // Poll all live macOS PTYs across workspaces & sync dynamic OSC titles back to DockTree tabs!
+    pub fn poll_all_ptys(&mut self) -> bool {
+        mut any_changed := false
+        for wi in 0..self.workspaces.len {
+            for pi in 0..self.workspaces[wi].panes.len {
+                if self.workspaces[wi].panes[pi].poll_pty() {
+                    any_changed = true
+                    tid := self.workspaces[wi].panes[pi].tab_id
+                    title := self.workspaces[wi].panes[pi].display_title()
+                    _ := self.workspaces[wi].tree.set_tab_title(tid, title)
+                }
+            }
+        }
+        if any_changed {
+            self.needs_redraw = true
+        }
+        any_changed
+    }
+
+    pub fn active_tab_id(&self) -> u64 {
+        ws := &self.workspaces[self.active_ws]
+        fp := ws.tree.focused_pane()
+        match ws.tree.tab_group(fp) {
+            .Some(g) => g.active_tab_id(),
+            .None => 0,
+        }
+    }
+
+    pub fn active_pane_index(&self) -> i32 {
+        tid := self.active_tab_id()
+        self.find_pane_index(self.active_ws, tid)
+    }
+
+    fn find_pane_index(&self, ws_idx: i32, tab_id: u64) -> i32 {
+        if ws_idx < 0 || ws_idx >= self.workspaces.len || tab_id == 0 { return -1 }
+        panes := &self.workspaces[ws_idx].panes
+        for i in 0..panes.len {
+            if panes[i].tab_id == tab_id {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn pane_count(&self) -> i32 {
+        self.workspaces[self.active_ws].tree.leaf_count()
+    }
+
+    pub fn total_tab_count(&self) -> i32 {
+        self.workspaces[self.active_ws].panes.len
+    }
+
+    fn spawn_or_create_pane(&self, tab_id: u64, label: string) -> pane.TerminalPane {
+        if self.live_pty_mode {
+            mut p := pane.TerminalPane::spawn_live(tab_id, "", 80, 24, &self.theme)
+            p.term.cursor_style = self.cursor_style
+            return p
+        }
+        mut p := pane.TerminalPane::new_offline(tab_id, label.clone(), "zsh", "/Users/mikpe/dev/stilrent", 80, 24, &self.theme)
+        p.term.cursor_style = self.cursor_style
+        p.term.feed_str(f"\x1b]0;{label}\x07\x1b[1;36m~/dev/stilrent\x1b[0m \x1b[32m❯\x1b[0m ")
+        p
+    }
+
+    // --- Multiplexer Commands ---
+
+    pub fn split_active(&mut self, axis: dmodel.SplitAxis) -> bool {
+        ws_idx := self.active_ws
+        fp := self.workspaces[ws_idx].tree.focused_pane()
+        if !self.workspaces[ws_idx].tree.is_leaf(fp) { return false }
+        tid := self.workspaces[ws_idx].tree.alloc_tab_id()
+        label := f"zsh #{tid}"
+        new_pane := self.spawn_or_create_pane(tid, label)
+        title := new_pane.display_title()
+        new_leaf := self.workspaces[ws_idx].tree.split_pane(
+            fp,
+            axis,
+            0.5,
+            dmodel.DockTab::new(tid, title).with_icon("❯"),
+        )
+        if new_leaf < 0 {
+            return false
+        }
+        self.workspaces[ws_idx].panes.push(move new_pane)
+        self.needs_redraw = true
+        true
+    }
+
+    pub fn new_tab_in_focused_pane(&mut self) -> u64 {
+        ws_idx := self.active_ws
+        fp := self.workspaces[ws_idx].tree.focused_pane()
+        tid := self.workspaces[ws_idx].tree.alloc_tab_id()
+        label := f"zsh #{tid}"
+        new_pane := self.spawn_or_create_pane(tid, label)
+        title := new_pane.display_title()
+        if self.workspaces[ws_idx].tree.add_tab(fp, dmodel.DockTab::new(tid, title).with_icon("❯")) {
+            self.workspaces[ws_idx].panes.push(move new_pane)
+            self.needs_redraw = true
+            return tid
+        }
+        0
+    }
+
+    pub fn new_workspace_tab(&mut self) {
+        ws_id := self.next_ws_id
+        self.next_ws_id += 1
+        mut tree := dmodel.DockTree::new()
+        tree.set_metrics(4.0, 30.0)
+        tid := tree.alloc_tab_id()
+        label := f"zsh — ws {ws_id}"
+        p := self.spawn_or_create_pane(tid, label)
+        _ := tree.add_tab(0, dmodel.DockTab::new(tid, p.display_title()).with_icon("❯"))
+        mut panes: []pane.TerminalPane = []
+        panes.push(move p)
+        self.workspaces.push(SkalWorkspaceTab {
+            id: ws_id,
+            name: f"{ws_id}: shell",
+            tree: move tree,
+            drag: dview.DockDragState::new(),
+            panes: move panes,
+        })
+        self.active_ws = self.workspaces.len - 1
+        self.needs_redraw = true
+    }
+
+    pub fn close_active_tab_or_pane(&mut self) -> bool {
+        ws_idx := self.active_ws
+        fp := self.workspaces[ws_idx].tree.focused_pane()
+        mut active_idx := -1
+        mut tab_id: u64 = 0
+        mut tab_len := 0
+        match self.workspaces[ws_idx].tree.tab_group(fp) {
+            .Some(g) => {
+                active_idx = g.active
+                tab_id = g.active_tab_id()
+                tab_len = g.tabs.len
+            },
+            .None => {},
+        }
+        if active_idx < 0 || tab_id == 0 { return false }
+        // Don't leave the sole root pane completely empty if it's the only tab in the workspace
+        if self.workspaces[ws_idx].tree.leaf_count() == 1 && tab_len <= 1 {
+            return false
+        }
+        if self.workspaces[ws_idx].tree.close_tab(fp, active_idx) {
+            self.remove_pane_by_tab_id(ws_idx, tab_id)
+            self.needs_redraw = true
+            return true
+        }
+        false
+    }
+
+    fn remove_pane_by_tab_id(&mut self, ws_idx: i32, tab_id: u64) {
+        idx := self.find_pane_index(ws_idx, tab_id)
+        if idx >= 0 {
+            self.workspaces[ws_idx].panes[idx].close_pty()
+            _ := self.workspaces[ws_idx].panes.remove(idx)
+        }
+    }
+
+    pub fn focus_next_pane(&mut self) {
+        _ := self.workspaces[self.active_ws].tree.focus_next_pane()
+        self.needs_redraw = true
+    }
+
+    pub fn set_theme(&mut self, id: themes.SkalThemeId) {
+        self.theme = themes.theme_by_id(id)
+        for wi in 0..self.workspaces.len {
+            for pi in 0..self.workspaces[wi].panes.len {
+                self.workspaces[wi].panes[pi].apply_theme(&self.theme)
+            }
+        }
+        self.needs_redraw = true
+    }
+
+    pub fn set_cursor_style(&mut self, style: term.TermCursorStyle) {
+        self.cursor_style = style
+        for wi in 0..self.workspaces.len {
+            for pi in 0..self.workspaces[wi].panes.len {
+                self.workspaces[wi].panes[pi].term.cursor_style = style
+            }
+        }
+        self.needs_redraw = true
+    }
+
+    pub fn adjust_font_size(&mut self, delta: f32) {
+        mut next := self.font_size + delta
+        if next < 9.0 { next = 9.0 }
+        if next > 26.0 { next = 26.0 }
+        self.font_size = next
+        self.needs_redraw = true
+    }
+
+    pub fn reset_font_size(&mut self) {
+        self.font_size = 13.0
+        self.needs_redraw = true
+    }
+
+    pub fn toggle_search(&mut self) {
+        idx := self.active_pane_index()
+        if idx < 0 { return }
+        p := &mut self.workspaces[self.active_ws].panes[idx]
+        if p.search_open {
+            p.close_search()
+        } else {
+            p.open_search()
+        }
+        self.needs_redraw = true
+    }
+
+    pub fn copy_active_selection(&mut self) -> string {
+        idx := self.active_pane_index()
+        if idx < 0 { return "" }
+        sel := self.workspaces[self.active_ws].panes[idx].term.selected_text()
+        if sel.len > 0 {
+            self.clipboard_text = sel.clone()
+            self.pending_clipboard_write = .Some(sel.clone())
+            self.status_toast = f"Copied {sel.len} bytes"
+            self.needs_redraw = true
+        }
+        sel
+    }
+
+    pub fn clear_active_scrollback(&mut self) {
+        idx := self.active_pane_index()
+        if idx >= 0 {
+            self.workspaces[self.active_ws].panes[idx].clear_scrollback()
+            self.needs_redraw = true
+        }
+    }
+
+    pub fn execute_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        if cmd_id == CMD_SPLIT_H { _ := self.split_active(.Horizontal) }
+        else if cmd_id == CMD_SPLIT_V { _ := self.split_active(.Vertical) }
+        else if cmd_id == CMD_NEW_TAB { _ := self.new_tab_in_focused_pane() }
+        else if cmd_id == CMD_CLOSE_PANE { _ := self.close_active_tab_or_pane() }
+        else if cmd_id == CMD_NEXT_PANE { self.focus_next_pane() }
+        else if cmd_id == CMD_FIND { self.toggle_search() }
+        else if cmd_id == CMD_CURSOR_BLOCK { self.set_cursor_style(.Block) }
+        else if cmd_id == CMD_CURSOR_BAR { self.set_cursor_style(.Bar) }
+        else if cmd_id == CMD_CURSOR_UNDER { self.set_cursor_style(.Underline) }
+        else if cmd_id == CMD_FONT_INC { self.adjust_font_size(1.0) }
+        else if cmd_id == CMD_FONT_DEC { self.adjust_font_size(-1.0) }
+        else if cmd_id == CMD_FONT_RESET { self.reset_font_size() }
+        else if cmd_id == CMD_THEME_NORDIC { self.set_theme(.NordicDark) }
+        else if cmd_id == CMD_THEME_TOKYO { self.set_theme(.TokyoNight) }
+        else if cmd_id == CMD_THEME_SOLARIZED { self.set_theme(.SolarizedLight) }
+        else if cmd_id == CMD_THEME_GLASS { self.set_theme(.FrostedGlass) }
+        else if cmd_id == CMD_CLEAR_SCROLLBACK { self.clear_active_scrollback() }
+        else if cmd_id == CMD_COPY_SELECTION { _ := self.copy_active_selection() }
+        else if cmd_id == CMD_PASTE_CLIPBOARD { self.pending_clipboard_paste = true }
+        self.needs_redraw = true
+    }
+
+    // --- Event Handling ---
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        // 1. Let DockTree handle sash drag, tab select/close/reorder, and split icon buttons first
+        ws_idx := self.active_ws
+        ws_ref := &mut self.workspaces[ws_idx]
+        dock_act := dview.dock_handle_event(
+            &mut ws_ref.tree,
+            &mut ws_ref.drag,
+            ev,
+        )
+        match dock_act {
+            .None => {},
+            .Handled => {
+                self.needs_redraw = true
+                return
+            },
+            .TabActivated(_pane_id, _tab_id) => {
+                self.needs_redraw = true
+                return
+            },
+            .TabClosed(_pane_id, closed_tab_id) => {
+                self.remove_pane_by_tab_id(ws_idx, closed_tab_id)
+                self.needs_redraw = true
+                return
+            },
+            .SplitRequested(pane_id, axis) => {
+                _ := self.workspaces[ws_idx].tree.focus_pane(pane_id)
+                _ := self.split_active(axis)
+                return
+            },
+            .SidebarToggled(_, _) => {
+                self.needs_redraw = true
+                return
+            },
+        }
+
+        // 2. Dispatch high-level UiEvents
+        match ev {
+            .Resize(sz, scale) => {
+                self.set_viewport(sz.w, sz.h, scale)
+                self.needs_redraw = true
+            },
+            .Tick(_now_ms) => {
+                _ := self.poll_all_ptys()
+            },
+            .Action(act) => {
+                self.handle_action(act.clone())
+            },
+            .Click(cid, _btn, _clicks) => {
+                self.handle_click(cid)
+            },
+            .DragStart(did, pos) => {
+                if did >= DRAG_TERM_BASE && did < SCROLL_TERM_BASE {
+                    tid := did - DRAG_TERM_BASE
+                    _ := self.workspaces[self.active_ws].tree.activate_tab_by_id(tid)
+                    idx := self.find_pane_index(self.active_ws, tid)
+                    if idx >= 0 {
+                        self.workspaces[self.active_ws].panes[idx].begin_mouse_selection(pos)
+                        self.needs_redraw = true
+                    }
+                }
+            },
+            .DragMove(did, pos, _delta) => {
+                if did >= DRAG_TERM_BASE && did < SCROLL_TERM_BASE {
+                    tid := did - DRAG_TERM_BASE
+                    idx := self.find_pane_index(self.active_ws, tid)
+                    if idx >= 0 {
+                        self.workspaces[self.active_ws].panes[idx].update_mouse_selection(pos)
+                        self.needs_redraw = true
+                    }
+                }
+            },
+            .DragEnd(did, pos) => {
+                if did >= DRAG_TERM_BASE && did < SCROLL_TERM_BASE {
+                    tid := did - DRAG_TERM_BASE
+                    idx := self.find_pane_index(self.active_ws, tid)
+                    if idx >= 0 {
+                        self.workspaces[self.active_ws].panes[idx].update_mouse_selection(pos)
+                        self.needs_redraw = true
+                    }
+                }
+            },
+            .Scroll(sid, new_off) => {
+                if sid >= SCROLL_TERM_BASE && sid < FOCUS_TERM_BASE {
+                    tid := sid - SCROLL_TERM_BASE
+                    idx := self.find_pane_index(self.active_ws, tid)
+                    if idx >= 0 {
+                        dy := new_off.y - self.last_scroll_y
+                        self.last_scroll_y = new_off.y
+                        lines := if dy > 0.5 { -3 } else if dy < -0.5 { 3 } else { 0 }
+                        if lines != 0 {
+                            self.workspaces[self.active_ws].panes[idx].term.scroll_lines(lines)
+                            self.needs_redraw = true
+                        }
+                    }
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                self.handle_key(code, raw_vk, mods)
+            },
+            .Text(txt) => {
+                self.handle_text(txt.clone())
+            },
+            _ => {},
+        }
+    }
+
+    fn handle_action(&mut self, act: string) {
+        if act == "command_palette" {
+            self.palette.toggle(&self.commands)
+            self.needs_redraw = true
+        } else if act == "find" {
+            self.toggle_search()
+        } else if act == "split_horizontal" {
+            _ := self.split_active(.Horizontal)
+        } else if act == "split_vertical" {
+            _ := self.split_active(.Vertical)
+        } else if act == "new_tab" {
+            _ := self.new_tab_in_focused_pane()
+        } else if act == "close_tab" {
+            _ := self.close_active_tab_or_pane()
+        } else if act == "next_pane" {
+            self.focus_next_pane()
+        } else if act == "font_increase" {
+            self.adjust_font_size(1.0)
+        } else if act == "font_decrease" {
+            self.adjust_font_size(-1.0)
+        } else if act == "font_reset" {
+            self.reset_font_size()
+        } else if act == "copy_selection" {
+            _ := self.copy_active_selection()
+        } else if act == "paste_clipboard" {
+            self.pending_clipboard_paste = true
+        } else if act == "clear_scrollback" {
+            self.clear_active_scrollback()
+        }
+    }
+
+    fn handle_click(&mut self, cid: u64) {
+        if cid == ID_NEW_TAB { _ := self.new_tab_in_focused_pane() }
+        else if cid == ID_SPLIT_H { _ := self.split_active(.Horizontal) }
+        else if cid == ID_SPLIT_V { _ := self.split_active(.Vertical) }
+        else if cid == ID_CLOSE_PANE { _ := self.close_active_tab_or_pane() }
+        else if cid == ID_TOGGLE_SEARCH { self.toggle_search() }
+        else if cid == ID_OPEN_PALETTE {
+            self.palette.toggle(&self.commands)
+            self.needs_redraw = true
+        }
+        else if cid == ID_CYCLE_THEME { self.set_theme(themes.next_theme_id(self.theme.id)) }
+        else if cid == ID_FONT_DEC { self.adjust_font_size(-1.0) }
+        else if cid == ID_FONT_INC { self.adjust_font_size(1.0) }
+        else if cid == ID_FONT_RESET { self.reset_font_size() }
+        else if cid == ID_PALETTE_DISMISS {
+            self.palette.open = false
+            self.needs_redraw = true
+        }
+        else if cid == ID_WS_NEW_TAB {
+            self.new_workspace_tab()
+        }
+        else if cid >= ID_WS_TAB_BASE && cid < ID_WS_NEW_TAB {
+            ws_id := cid - ID_WS_TAB_BASE
+            for i in 0..self.workspaces.len {
+                if self.workspaces[i].id == ws_id {
+                    self.active_ws = i
+                    self.needs_redraw = true
+                    break
+                }
+            }
+        }
+        else if cid == ID_SEARCH_PREV {
+            idx := self.active_pane_index()
+            if idx >= 0 {
+                self.workspaces[self.active_ws].panes[idx].search_prev()
+                self.needs_redraw = true
+            }
+        }
+        else if cid == ID_SEARCH_NEXT {
+            idx := self.active_pane_index()
+            if idx >= 0 {
+                self.workspaces[self.active_ws].panes[idx].search_next()
+                self.needs_redraw = true
+            }
+        }
+        else if cid == ID_SEARCH_CASE {
+            idx := self.active_pane_index()
+            if idx >= 0 {
+                self.workspaces[self.active_ws].panes[idx].toggle_search_case()
+                self.needs_redraw = true
+            }
+        }
+        else if cid == ID_SEARCH_CLOSE {
+            idx := self.active_pane_index()
+            if idx >= 0 {
+                self.workspaces[self.active_ws].panes[idx].close_search()
+                self.needs_redraw = true
+            }
+        }
+        else if cid == ID_SCROLL_BOTTOM {
+            idx := self.active_pane_index()
+            if idx >= 0 {
+                self.workspaces[self.active_ws].panes[idx].term.scroll_to_bottom()
+                self.needs_redraw = true
+            }
+        }
+        else if cid >= ID_PALETTE_ITEM_BASE && cid < ID_WS_TAB_BASE {
+            cmd_id := cid - ID_PALETTE_ITEM_BASE
+            self.execute_command(cmd_id)
+        }
+        else if cid >= CLICK_TERM_BASE && cid < DRAG_TERM_BASE {
+            tid := cid - CLICK_TERM_BASE
+            _ := self.workspaces[self.active_ws].tree.activate_tab_by_id(tid)
+            idx := self.find_pane_index(self.active_ws, tid)
+            if idx >= 0 {
+                self.workspaces[self.active_ws].panes[idx].term.clear_selection()
+            }
+            self.needs_redraw = true
+        }
+    }
+
+    fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        // Never forward Cmd+... shortcuts as raw PTY keystrokes
+        if mods.cmd() {
+            return
+        }
+
+        // 1. Command Palette keyboard navigation
+        if self.palette.open {
+            match code {
+                .Escape => {
+                    self.palette.open = false
+                    self.needs_redraw = true
+                },
+                .Up => {
+                    self.palette.move_up()
+                    self.needs_redraw = true
+                },
+                .Down => {
+                    self.palette.move_down()
+                    self.needs_redraw = true
+                },
+                .Return => {
+                    match self.palette.selected_command_id(&self.commands) {
+                        .Some(cmd_id) => { self.execute_command(cmd_id) },
+                        .None => { self.palette.open = false },
+                    }
+                    self.needs_redraw = true
+                },
+                .Backspace => {
+                    next_q := pop_last_utf8_char(self.palette.query.clone())
+                    self.palette.set_query(next_q, &self.commands)
+                    self.needs_redraw = true
+                },
+                _ => {},
+            }
+            return
+        }
+
+        // 2. Active pane interactive search bar navigation
+        idx := self.active_pane_index()
+        if idx < 0 { return }
+        if self.workspaces[self.active_ws].panes[idx].search_open {
+            match code {
+                .Escape => {
+                    self.workspaces[self.active_ws].panes[idx].close_search()
+                    self.needs_redraw = true
+                    return
+                },
+                .Return => {
+                    if mods.shift() {
+                        self.workspaces[self.active_ws].panes[idx].search_prev()
+                    } else {
+                        self.workspaces[self.active_ws].panes[idx].search_next()
+                    }
+                    self.needs_redraw = true
+                    return
+                },
+                .Backspace => {
+                    cur_q := self.workspaces[self.active_ws].panes[idx].search_query.clone()
+                    self.workspaces[self.active_ws].panes[idx].set_search_query(pop_last_utf8_char(cur_q))
+                    self.needs_redraw = true
+                    return
+                },
+                _ => {},
+            }
+            return
+        }
+
+        // 3. Forward Ctrl+letter & special keys directly to active PTY
+        if mods.ctrl() {
+            ctrl_ch := vk_to_ascii_letter(raw_vk)
+            if ctrl_ch.len > 0 {
+                self.workspaces[self.active_ws].panes[idx].send_key(code, mods, ctrl_ch)
+                self.needs_redraw = true
+                return
+            }
+        }
+        // Shift+PageUp/PageDown scrolls local scrollback
+        if mods.shift() && code == .PageUp {
+            rows := self.workspaces[self.active_ws].panes[idx].term.rows
+            self.workspaces[self.active_ws].panes[idx].term.scroll_lines(rows / 2)
+            self.needs_redraw = true
+            return
+        }
+        if mods.shift() && code == .PageDown {
+            rows := self.workspaces[self.active_ws].panes[idx].term.rows
+            self.workspaces[self.active_ws].panes[idx].term.scroll_lines(-(rows / 2))
+            self.needs_redraw = true
+            return
+        }
+
+        match code {
+            .Return | .Tab | .Backspace | .Escape | .Delete |
+            .Up | .Down | .Left | .Right | .Home | .End | .PageUp | .PageDown => {
+                self.workspaces[self.active_ws].panes[idx].send_key(code, mods, "")
+                self.needs_redraw = true
+            },
+            _ => {},
+        }
+    }
+
+    fn handle_text(&mut self, txt: string) {
+        if txt.len == 0 { return }
+        if self.palette.open {
+            next_q := self.palette.query.clone() + txt
+            self.palette.set_query(next_q, &self.commands)
+            self.needs_redraw = true
+            return
+        }
+        idx := self.active_pane_index()
+        if idx < 0 { return }
+        if self.workspaces[self.active_ws].panes[idx].search_open {
+            next_q := self.workspaces[self.active_ws].panes[idx].search_query.clone() + txt
+            self.workspaces[self.active_ws].panes[idx].set_search_query(next_q)
+            self.needs_redraw = true
+            return
+        }
+        self.workspaces[self.active_ws].panes[idx].send_key(.Unknown(0), input.Modifiers::none(), txt)
+        self.needs_redraw = true
+    }
+
+    // --- Paint Hook for GPU Single-Draw-Call CellGrids ---
+
+    pub fn paint_hook(&mut self, paint_id: u64, rect: geom.Rect, gpu_scene: &mut sc.GpuScene) {
+        if paint_id < PAINT_PANE_BASE { return }
+        tab_id := paint_id - PAINT_PANE_BASE
+        ws_idx := self.active_ws
+        idx := self.find_pane_index(ws_idx, tab_id)
+        if idx < 0 { return }
+
+        // Inset slightly inside pane container so terminal cells have clean visual padding
+        inner := geom.Rect::new(
+            rect.x + 8.0,
+            rect.y + 6.0,
+            if rect.w > 16.0 { rect.w - 16.0 } else { rect.w },
+            if rect.h > 12.0 { rect.h - 12.0 } else { rect.h },
+        )
+        focused := tab_id == self.active_tab_id() && !self.palette.open
+        self.workspaces[ws_idx].panes[idx].emit_to_scene(
+            gpu_scene,
+            inner,
+            &self.glyphs,
+            &self.theme,
+            focused,
+        )
+    }
+
+    // --- Declarative UI Tree ---
+
+    pub fn build_ui(&mut self) -> ui.Node {
+        th := &self.theme.ui
+        titlebar := self.build_titlebar()
+        statusbar := self.build_statusbar()
+
+        dock_h := if self.viewport_h > TITLEBAR_H + STATUSBAR_H + 40.0 {
+            self.viewport_h - TITLEBAR_H - STATUSBAR_H
+        } else {
+            400.0
+        }
+        dock_vp := geom.Rect::new(0.0, 0.0, self.viewport_w, dock_h)
+
+        mut slots := dview.DockSlots::new()
+        active_tid := self.active_tab_id()
+        ws_idx := self.active_ws
+        for pi in 0..self.workspaces[ws_idx].panes.len {
+            p := &self.workspaces[ws_idx].panes[pi]
+            is_act := p.tab_id == active_tid
+            slots.set_tab(p.tab_id, self.build_pane_body(p, is_act))
+        }
+
+        mut dcfg := dview.DockViewConfig::default()
+        dcfg.show_sidebar_rails = false
+        dcfg.show_pane_split_buttons = false
+        dcfg.focused_border_width = 1.5
+        dcfg.tab_min_width = 160.0
+        dcfg.tab_max_width = 260.0
+
+        ws_render := &mut self.workspaces[ws_idx]
+        dock_node := dview.render_dock(
+            &ws_render.tree,
+            &mut ws_render.drag,
+            dock_vp,
+            th,
+            &dcfg,
+            move slots,
+        )
+
+        mut root := ui.col()
+            .size(self.viewport_w, self.viewport_h)
+            .bg(th.bg_base)
+            .clip_content()
+            .key("skal_root")
+            .child(move titlebar)
+            .child(
+                ui.div()
+                    .w(self.viewport_w)
+                    .h(dock_h)
+                    .bg(th.bg_base)
+                    .clip_content()
+                    .child(move dock_node)
+            )
+            .child(move statusbar)
+
+        if self.palette.open {
+            pal := overlays.command_palette(
+                th,
+                &self.palette,
+                &self.commands,
+                ID_PALETTE_INPUT,
+                ID_PALETTE_DISMISS,
+                ID_PALETTE_ITEM_BASE,
+            )
+            root.push_child(move pal)
+        }
+
+        root
+    }
+
+    fn build_titlebar(&self) -> ui.Node {
+        th := &self.theme.ui
+
+        // Subtle ambient gradient behind the frosted glass bar so Metal blur & rim glow richly!
+        grad := st.LinearGradient::two(90.0, self.theme.backdrop_top, self.theme.backdrop_bottom)
+        glass := st.Glass {
+            enabled: self.theme.use_glass_chrome,
+            blur_sigma: 18.0,
+            saturation: 1.45,
+            refraction: 0.16,
+            dispersion: 0.10,
+            tint: th.glass_tint,
+            rim: th.glass_rim,
+        }
+
+        // Workspace tabs strip
+        mut ws_tabs := ui.row().gap(4.0).items(.Center)
+        for i in 0..self.workspaces.len {
+            ws := &self.workspaces[i]
+            is_cur := i == self.active_ws
+            tab_bg := if is_cur { th.bg_surface } else { color.Color::transparent() }
+            tab_bc := if is_cur { th.accent.with_alpha(0.55) } else { color.Color::transparent() }
+            tab_fg := if is_cur { th.text_primary } else { th.text_secondary }
+            ws_tabs.push_child(
+                ui.row()
+                    .h(26.0)
+                    .px_py(10.0, 0.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .squircle(4.0)
+                    .bg(tab_bg)
+                    .border(1.0, tab_bc)
+                    .hover_bg(if is_cur { th.bg_surface } else { th.bg_hover })
+                    .cursor(.Pointer)
+                    .on_click(ID_WS_TAB_BASE + ws.id)
+                    .key(f"skal_ws_tab_{ws.id}")
+                    .child(
+                        ui.div()
+                            .size(6.0, 6.0)
+                            .rounded(3.0)
+                            .bg(if is_cur { th.accent } else { th.text_muted.with_alpha(0.5) })
+                    )
+                    .child(ui.text(ws.name.clone()).font_size(th.font_size_sm).bold().text_color(tab_fg).no_wrap())
+            )
+        }
+        ws_tabs.push_child(
+            ui.row()
+                .size(24.0, 24.0)
+                .items(.Center)
+                .justify(.Center)
+                .rounded(6.0)
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(ID_WS_NEW_TAB)
+                .key("skal_ws_new_btn")
+                .child(ui.text("+").font_size(14.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+
+        // Right-side quick controls: crisp vector split/search buttons, font zoom, theme preset, palette
+        font_pt := i32(self.font_size.round_ties_even())
+        controls_row := ui.row()
+            .gap(6.0)
+            .items(.Center)
+            .child(split_icon_button(th, true, ID_SPLIT_H, "skal_btn_split_h"))
+            .child(split_icon_button(th, false, ID_SPLIT_V, "skal_btn_split_v"))
+            .child(search_icon_button(th, self.is_active_search_open(), ID_TOGGLE_SEARCH, "skal_btn_search"))
+            .child(
+                ui.row()
+                    .h(24.0)
+                    .px_py(4.0, 0.0)
+                    .gap(4.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(th.bg_base.with_alpha(0.65))
+                    .border(1.0, th.border_subtle)
+                    .child(
+                        ui.row()
+                            .size(18.0, 18.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(4.0)
+                            .hover_bg(th.bg_hover)
+                            .cursor(.Pointer)
+                            .on_click(ID_FONT_DEC)
+                            .child(ui.text("−").font_size(11.0).text_color(th.text_secondary).no_wrap())
+                    )
+                    .child(
+                        ui.div()
+                            .px_py(3.0, 0.0)
+                            .cursor(.Pointer)
+                            .on_click(ID_FONT_RESET)
+                            .child(ui.text(f"{font_pt}pt").font_size(th.font_size_xs).mono().text_color(th.text_secondary).no_wrap())
+                    )
+                    .child(
+                        ui.row()
+                            .size(18.0, 18.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(4.0)
+                            .hover_bg(th.bg_hover)
+                            .cursor(.Pointer)
+                            .on_click(ID_FONT_INC)
+                            .child(ui.text("+").font_size(11.0).text_color(th.text_secondary).no_wrap())
+                    )
+            )
+            .child(
+                ui.row()
+                    .h(24.0)
+                    .px_py(9.0, 0.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(th.bg_elevated.with_alpha(0.85))
+                    .border(1.0, th.border_default)
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_CYCLE_THEME)
+                    .key("skal_btn_theme")
+                    .child(ui.div().size(7.0, 7.0).rounded(4.0).bg(th.accent))
+                    .child(ui.text(self.theme.name.clone()).font_size(th.font_size_xs).bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(
+                ui.row()
+                    .h(24.0)
+                    .px_py(8.0, 0.0)
+                    .gap(5.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(th.accent_muted)
+                    .border(1.0, th.accent.with_alpha(0.45))
+                    .hover_bg(th.accent.with_alpha(0.32))
+                    .cursor(.Pointer)
+                    .on_click(ID_OPEN_PALETTE)
+                    .key("skal_btn_palette")
+                    .child(ui.text("⌘⇧P").font_size(th.font_size_xs).mono().bold().text_color(th.accent).no_wrap())
+            )
+
+        // Subtle traffic-light accent dots + Skal emblem on the left
+        brand := ui.row()
+            .gap(8.0)
+            .items(.Center)
+            .child(
+                ui.row()
+                    .gap(6.0)
+                    .items(.Center)
+                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0xff5f57)))
+                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0xfebc2e)))
+                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0x28c840)))
+            )
+            .child(ui.div().w(1.0).h(16.0).bg(th.border_subtle))
+            .child(
+                ui.row()
+                    .px_py(7.0, 3.0)
+                    .gap(5.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(th.accent.with_alpha(0.16))
+                    .border(1.0, th.accent.with_alpha(0.38))
+                    .child(ui.text(">_").font_size(th.font_size_xs).mono().bold().text_color(th.accent).no_wrap())
+                    .child(ui.text("SKAL").font_size(th.font_size_xs).bold().text_color(th.text_primary).no_wrap())
+            )
+
+        mut bar := ui.row()
+            .w(self.viewport_w)
+            .h(TITLEBAR_H)
+            .px_py(14.0, 0.0)
+            .gap(12.0)
+            .items(.Center)
+            .border(1.0, th.border_subtle)
+            .gradient(st.FillGradient.Linear(grad))
+            .with_glass(glass)
+            .with_z(10)
+            .key("skal_titlebar")
+            .child(move brand)
+            .child(move ws_tabs)
+            .child(ui.spacer())
+            .child(move controls_row)
+        bar
+    }
+
+    fn is_active_search_open(&self) -> bool {
+        idx := self.active_pane_index()
+        if idx < 0 { return false }
+        self.workspaces[self.active_ws].panes[idx].search_open
+    }
+
+    fn build_pane_body(&self, p: &pane.TerminalPane, is_active: bool) -> ui.Node {
+        th := &self.theme.ui
+        mut col := ui.col()
+            .flex_1()
+            .w_pct(100.0)
+            .bg(self.theme.term_bg)
+            .clip_content()
+
+        // 1. Interactive Scrollback Search Bar (docked cleanly above CellGrid -> zero occlusion!)
+        if p.search_open {
+            total := p.search_matches.len
+            cur_num := if total > 0 && p.search_active_idx >= 0 { p.search_active_idx + 1 } else { 0 }
+            count_str := if p.search_query.len == 0 {
+                "Type to search"
+            } else if total == 0 {
+                "0 matches"
+            } else {
+                f"{cur_num} / {total}"
+            }
+            count_tone := if total > 0 { ctrl.BadgeTone.Warning } else { ctrl.BadgeTone.Neutral }
+
+            search_bar := ui.row()
+                .w_pct(100.0)
+                .h(34.0)
+                .px_py(10.0, 0.0)
+                .gap(8.0)
+                .items(.Center)
+                .bg(th.bg_elevated)
+                .border(1.0, if is_active { th.accent.with_alpha(0.5) } else { th.border_subtle })
+                .key(f"skal_search_bar_{p.tab_id}")
+                .child(ui.text("FIND").font_size(10.0).bold().text_color(th.accent).no_wrap())
+                .child(
+                    ui.row()
+                        .flex_1()
+                        .h(24.0)
+                        .px_py(8.0, 0.0)
+                        .items(.Center)
+                        .rounded(5.0)
+                        .bg(th.bg_base)
+                        .border(1.0, th.border_focus.with_alpha(0.7))
+                        .on_click(ID_SEARCH_INPUT)
+                        .child(
+                            ui.text(if p.search_query.len > 0 { p.search_query.clone() } else { "Search scrollback..." })
+                                .font_size(th.font_size_sm)
+                                .mono()
+                                .text_color(if p.search_query.len > 0 { th.text_primary } else { th.text_muted })
+                                .no_wrap()
+                        )
+                )
+                .child(ctrl.badge(th, count_str, count_tone))
+                .child(
+                    ui.row()
+                        .h(22.0)
+                        .px_py(6.0, 0.0)
+                        .items(.Center)
+                        .rounded(4.0)
+                        .bg(if p.search_case_sensitive { th.bg_selected } else { color.Color::transparent() })
+                        .border(1.0, if p.search_case_sensitive { th.accent } else { th.border_subtle })
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(ID_SEARCH_CASE)
+                        .child(ui.text("Aa").font_size(th.font_size_xs).mono().bold().text_color(if p.search_case_sensitive { th.accent } else { th.text_secondary }).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .size(22.0, 22.0)
+                        .items(.Center)
+                        .justify(.Center)
+                        .rounded(4.0)
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(ID_SEARCH_PREV)
+                        .child(ui.text("↑").font_size(th.font_size_xs).text_color(th.text_secondary).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .size(22.0, 22.0)
+                        .items(.Center)
+                        .justify(.Center)
+                        .rounded(4.0)
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(ID_SEARCH_NEXT)
+                        .child(ui.text("↓").font_size(th.font_size_xs).text_color(th.text_secondary).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .size(22.0, 22.0)
+                        .items(.Center)
+                        .justify(.Center)
+                        .rounded(4.0)
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(ID_SEARCH_CLOSE)
+                        .child(ui.text("×").font_size(th.font_size_sm).text_color(th.text_muted).no_wrap())
+                )
+            col.push_child(move search_bar)
+        }
+
+        // 2. Scrollback offset indicator banner (only shown when scrolled up into history)
+        if p.term.scroll_offset > 0 {
+            sb_banner := ui.row()
+                .w_pct(100.0)
+                .h(22.0)
+                .px_py(10.0, 0.0)
+                .gap(8.0)
+                .items(.Center)
+                .bg(th.warning.with_alpha(0.16))
+                .border(1.0, th.warning.with_alpha(0.35))
+                .child(ui.text(f"↑ Scrolled back {p.term.scroll_offset} lines (of {p.term.scrollback_len()})").font_size(th.font_size_xs).mono().text_color(th.warning).no_wrap())
+                .child(ui.spacer())
+                .child(
+                    ui.div()
+                        .px_py(6.0, 1.0)
+                        .rounded(4.0)
+                        .bg(th.warning.with_alpha(0.25))
+                        .cursor(.Pointer)
+                        .on_click(ID_SCROLL_BOTTOM)
+                        .child(ui.text("Jump to Live ↓").font_size(10.0).bold().text_color(th.warning).no_wrap())
+                )
+            col.push_child(move sb_banner)
+        }
+
+        // 3. GPU CellGrid Terminal Canvas Surface (z=5: above z=0 pane backgrounds, below z=10 glass titlebar, z=20 sashes & z=500 modals)
+        term_surface := ui.canvas_hook(PAINT_PANE_BASE + p.tab_id)
+            .flex_1()
+            .w_pct(100.0)
+            .bg(self.theme.term_bg)
+            .cursor(.IBeam)
+            .on_click(CLICK_TERM_BASE + p.tab_id)
+            .on_drag(DRAG_TERM_BASE + p.tab_id)
+            .on_scroll(SCROLL_TERM_BASE + p.tab_id)
+            .focusable(FOCUS_TERM_BASE + p.tab_id, 0)
+            .with_z(5)
+            .key(f"skal_term_{p.tab_id}")
+
+        col.push_child(move term_surface)
+        col
+    }
+
+    fn build_statusbar(&self) -> ui.Node {
+        th := &self.theme.ui
+        idx := self.active_pane_index()
+
+        mut shell_str := "zsh"
+        mut pid_val := 0
+        mut cols := 80
+        mut rows := 24
+        mut sb_len := 0
+        mut cur_row := 1
+        mut cur_col := 1
+        mut live_dot := th.info
+        mut bpaste := false
+        mut alt_scr := false
+
+        if idx >= 0 {
+            p := &self.workspaces[self.active_ws].panes[idx]
+            shell_str = p.shell_name.clone()
+            pid_val = p.pid()
+            cols = p.term.cols
+            rows = p.term.rows
+            sb_len = p.term.scrollback_len()
+            cur_row = p.term.cursor_row + 1
+            cur_col = p.term.cursor_col + 1
+            bpaste = p.term.bracketed_paste()
+            alt_scr = p.term.in_alt_screen()
+            if p.is_live() {
+                live_dot = th.success
+            }
+        }
+
+        pid_label := if pid_val > 0 { f"{shell_str} · pid {pid_val}" } else { shell_str }
+        pane_cnt := self.pane_count()
+        pane_word := if pane_cnt == 1 { "pane" } else { "panes" }
+        frame_str := format_one_decimal(self.last_frame_ms)
+        fps_int := i32(self.last_fps.round_ties_even())
+
+        mut left := ui.row()
+            .gap(10.0)
+            .items(.Center)
+            .child(
+                ui.row()
+                    .gap(5.0)
+                    .items(.Center)
+                    .child(ui.div().size(7.0, 7.0).rounded(4.0).bg(live_dot))
+                    .child(ui.text(pid_label).font_size(th.font_size_xs).mono().bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
+            .child(ui.text(f"{pane_cnt} {pane_word}").font_size(th.font_size_xs).text_color(th.text_secondary).no_wrap())
+
+        if bpaste {
+            left.push_child(ctrl.badge(th, "BPaste", .Info))
+        }
+        if alt_scr {
+            left.push_child(ctrl.badge(th, "AltScr", .Accent))
+        }
+        if self.status_toast.len > 0 {
+            left.push_child(ui.text(self.status_toast.clone()).font_size(th.font_size_xs).text_color(th.success).no_wrap())
+        }
+
+        right := ui.row()
+            .gap(12.0)
+            .items(.Center)
+            .child(ui.text(f"{cols}×{rows}").font_size(th.font_size_xs).mono().text_color(th.text_secondary).no_wrap())
+            .child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
+            .child(ui.text(f"SB {sb_len}/50k").font_size(th.font_size_xs).mono().text_color(th.text_muted).no_wrap())
+            .child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
+            .child(ui.text(f"Ln {cur_row}, Col {cur_col} · {cursor_style_label(self.cursor_style)}").font_size(th.font_size_xs).mono().text_color(th.text_secondary).no_wrap())
+            .child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
+            .child(
+                ui.row()
+                    .gap(5.0)
+                    .items(.Center)
+                    .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(th.success))
+                    .child(ui.text(f"Metal {fps_int}Hz · {frame_str}ms").font_size(th.font_size_xs).mono().bold().text_color(th.accent).no_wrap())
+            )
+
+        ui.row()
+            .w(self.viewport_w)
+            .h(STATUSBAR_H)
+            .px_py(12.0, 0.0)
+            .items(.Center)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .key("skal_statusbar")
+            .child(move left)
+            .child(ui.spacer())
+            .child(move right)
+    }
+}
+
+fn split_icon_button(th: &theme.Theme, horizontal: bool, click_id: u64, key_name: string) -> ui.Node {
+    fg := th.text_secondary
+    mut ops: []ui.CanvasOp = []
+    ops.push(.StrokeRoundedRect(geom.Rect::new(1.0, 2.0, 12.0, 10.0), geom.CornerRadii::all(2.0), 1.3, fg))
+    if horizontal {
+        ops.push(.Line(geom.Vec2::new(7.0, 2.0), geom.Vec2::new(7.0, 12.0), 1.3, fg))
+    } else {
+        ops.push(.Line(geom.Vec2::new(1.0, 7.0), geom.Vec2::new(13.0, 7.0), 1.3, fg))
+    }
+    ui.row()
+        .size(26.0, 24.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(6.0)
+        .bg(th.bg_base.with_alpha(0.5))
+        .border(1.0, th.border_subtle)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .key(key_name)
+        .child(ui.canvas(move ops).size(14.0, 14.0))
+}
+
+fn search_icon_button(th: &theme.Theme, active: bool, click_id: u64, key_name: string) -> ui.Node {
+    fg := if active { th.accent } else { th.text_secondary }
+    bg := if active { th.bg_selected } else { th.bg_base.with_alpha(0.5) }
+    bc := if active { th.accent.with_alpha(0.6) } else { th.border_subtle }
+    mut ops: []ui.CanvasOp = []
+    ops.push(.StrokeCircle(geom.Vec2::new(6.0, 6.0), 4.0, 1.4, fg))
+    ops.push(.Line(geom.Vec2::new(9.0, 9.0), geom.Vec2::new(12.5, 12.5), 1.5, fg))
+    ui.row()
+        .size(26.0, 24.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(6.0)
+        .bg(bg)
+        .border(1.0, bc)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .key(key_name)
+        .child(ui.canvas(move ops).size(14.0, 14.0))
+}
+
+fn vk_to_ascii_letter(vk: u16) -> string {
+    if vk == input.KEY_A { return "a" }
+    if vk == input.KEY_B { return "b" }
+    if vk == input.KEY_C { return "c" }
+    if vk == input.KEY_D { return "d" }
+    if vk == input.KEY_E { return "e" }
+    if vk == input.KEY_F { return "f" }
+    if vk == input.KEY_G { return "g" }
+    if vk == input.KEY_H { return "h" }
+    if vk == input.KEY_I { return "i" }
+    if vk == input.KEY_J { return "j" }
+    if vk == input.KEY_K { return "k" }
+    if vk == input.KEY_L { return "l" }
+    if vk == input.KEY_M { return "m" }
+    if vk == input.KEY_N { return "n" }
+    if vk == input.KEY_O { return "o" }
+    if vk == input.KEY_P { return "p" }
+    if vk == input.KEY_Q { return "q" }
+    if vk == input.KEY_R { return "r" }
+    if vk == input.KEY_S { return "s" }
+    if vk == input.KEY_T { return "t" }
+    if vk == input.KEY_U { return "u" }
+    if vk == input.KEY_V { return "v" }
+    if vk == input.KEY_W { return "w" }
+    if vk == input.KEY_X { return "x" }
+    if vk == input.KEY_Y { return "y" }
+    if vk == input.KEY_Z { return "z" }
+    ""
+}

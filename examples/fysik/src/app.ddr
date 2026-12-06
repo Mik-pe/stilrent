@@ -1,0 +1,640 @@
+// Fysik: 100,000-Particle GPU Compute Sandbox with Translucent Liquid Glass Floating HUD!
+
+capability unsafe
+
+import .sim as sim
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.id as id
+import stilrent.core.input as input
+import stilrent.kit.controls as controls
+import stilrent.kit.data as data
+import stilrent.kit.overlays as overlays
+import stilrent.metal.renderer as mren
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+
+// Interaction IDs
+pub const ID_MODE_BASE: u64         = 100
+pub const ID_BRUSH_BASE: u64        = 110
+pub const ID_PLAY_BTN: u64          = 120
+pub const ID_STEP_BTN: u64          = 121
+pub const ID_RESET_BTN: u64         = 122
+pub const ID_CLOTH_BTN: u64         = 123
+pub const ID_PALETTE_BTN: u64       = 124
+pub const ID_ADD_OBSTACLE_BTN: u64  = 125
+pub const ID_CLR_OBSTACLE_BTN: u64  = 126
+pub const ID_VIEWPORT_DRAG: u64     = 200
+pub const ID_VIEWPORT_CLICK: u64    = 201
+pub const ID_SLIDER_GRAVITY: u64    = 300
+pub const ID_SLIDER_SWIRL: u64      = 301
+pub const ID_SLIDER_DAMPING: u64    = 302
+pub const ID_SLIDER_GLOW: u64       = 303
+pub const ID_SLIDER_BLUR: u64       = 304
+pub const ID_SLIDER_REFRACT: u64    = 305
+pub const ID_SLIDER_DISPERSE: u64   = 306
+pub const ID_PALETTE_INPUT: u64     = 600
+pub const ID_PALETTE_DISMISS: u64   = 601
+pub const ID_PALETTE_ITEM_BASE: u64 = 700
+
+fn fmt_f32_2(v: f32) -> string {
+    scaled := i32((v * 100.0).round())
+    neg := scaled < 0
+    abs_s := if neg { -scaled } else { scaled }
+    whole := abs_s / 100
+    frac := abs_s % 100
+    sign := if neg { "-" } else { "" }
+    if frac < 10 { f"{sign}{whole}.0{frac}" } else { f"{sign}{whole}.{frac}" }
+}
+
+fn build_palette_items() -> []overlays.CommandItem {
+    mut items: []overlays.CommandItem = []
+    items.push(overlays.CommandItem::new(1, "Mode: Vortex Nebula (100k)", "Physics", "1"))
+    items.push(overlays.CommandItem::new(2, "Mode: 2D Fluid Fountain (100k)", "Physics", "2"))
+    items.push(overlays.CommandItem::new(3, "Mode: Attractor Galaxy (100k)", "Physics", "3"))
+    items.push(overlays.CommandItem::new(4, "Mode: Dipole Curl Flow (100k)", "Physics", "4"))
+    items.push(overlays.CommandItem::new(10, "Brush: Attract Gravity Well", "Brush", "A"))
+    items.push(overlays.CommandItem::new(11, "Brush: Repel Shockwave", "Brush", "R"))
+    items.push(overlays.CommandItem::new(12, "Brush: Vortex Swirl", "Brush", "V"))
+    items.push(overlays.CommandItem::new(13, "Brush: Paint SDF Obstacle", "Brush", "O"))
+    items.push(overlays.CommandItem::new(20, "Toggle Verlet Cloth Overlay", "Scene", "C"))
+    items.push(overlays.CommandItem::new(21, "Add Glowing SDF Obstacle", "Scene", ""))
+    items.push(overlays.CommandItem::new(22, "Clear All Obstacles", "Scene", ""))
+    items.push(overlays.CommandItem::new(23, "Reset 100k Particles", "Physics", "Space"))
+    items
+}
+
+pub struct FysikApp {
+    gpu_sim: Option<sim.GpuParticleEngine>,
+    sim_tex_id: id.TextureId,
+    cloth: sim.ClothMesh,
+    show_cloth: bool,
+
+    view_w: f32,
+    view_h: f32,
+    mode: u32,
+    brush_tool: u32, // 1=attract, 2=repel, 3=vortex, 4=obstacle
+    brush_active: bool,
+    brush_pos_norm: geom.Vec2,
+
+    playing: bool,
+    sim_time: f32,
+    step_count: u64,
+
+    // Physics parameters
+    gravity: f32,
+    swirl: f32,
+    damping: f32,
+    glow: f32,
+
+    // Live Liquid Glass optical parameters (control the floating HUD's real Metal compute blur!)
+    glass_blur: f32,
+    glass_saturation: f32,
+    glass_refraction: f32,
+    glass_dispersion: f32,
+
+    obstacles: []sim.Obstacle,
+    compute_history: []f32,
+    last_compute_ms: f32,
+
+    palette: overlays.CommandPaletteState,
+    palette_items: []overlays.CommandItem,
+}
+
+impl FysikApp {
+    pub fn new(w: f32, h: f32) -> Self {
+        mut obs: []sim.Obstacle = []
+        obs.push(sim.Obstacle { nx: 0.34, ny: 0.56, radius: 0.075, kind: 0.0 })
+        obs.push(sim.Obstacle { nx: 0.62, ny: 0.42, radius: 0.062, kind: 0.0 })
+
+        mut hist: []f32 = []
+        // Seed initial telemetry baseline
+        for i in 0..24 {
+            hist.push(0.45 + f32(i % 5) * 0.04)
+        }
+
+        Self {
+            gpu_sim: .None,
+            sim_tex_id: id.TextureId::invalid(),
+            cloth: sim.ClothMesh::new(36.0, 96.0, 11, 8, 22.0),
+            show_cloth: true,
+            view_w: w,
+            view_h: h,
+            mode: sim.MODE_VORTEX,
+            brush_tool: sim.BRUSH_ATTRACT,
+            brush_active: false,
+            brush_pos_norm: geom.Vec2::new(0.48, 0.50),
+            playing: true,
+            sim_time: 0.0,
+            step_count: 0,
+            gravity: 0.35,
+            swirl: 1.45,
+            damping: 0.986,
+            glow: 1.45,
+            glass_blur: 18.0,
+            glass_saturation: 1.55,
+            glass_refraction: 0.32,
+            glass_dispersion: 0.40,
+            obstacles: move obs,
+            compute_history: move hist,
+            last_compute_ms: 0.52,
+            palette: overlays.CommandPaletteState::new(),
+            palette_items: build_palette_items(),
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        match &mut self.gpu_sim {
+            .Some(g) => g.dispose(),
+            .None => {},
+        }
+        self.gpu_sim = .None
+    }
+
+    pub fn make_uniforms(&self, dt: f32) -> sim.SimUniforms {
+        mut obs_arr: [[f32; 4]; 12] = [[0.0, 0.0, 0.0, 0.0]; 12]
+        oc := if self.obstacles.len > 12 { 12 } else { self.obstacles.len }
+        for i in 0..oc {
+            o := self.obstacles[i]
+            obs_arr[i] = [o.nx, o.ny, o.radius, o.kind]
+        }
+        active_bmode := if self.brush_active && self.brush_tool != sim.BRUSH_OBSTACLE {
+            self.brush_tool
+        } else {
+            sim.BRUSH_NONE
+        }
+        sim.SimUniforms {
+            dt: dt,
+            time_s: self.sim_time,
+            mode: self.mode,
+            count: u32(sim.PARTICLE_COUNT),
+            gravity: self.gravity,
+            swirl: self.swirl,
+            damping: self.damping,
+            glow: self.glow,
+            brush_x: self.brush_pos_norm.x,
+            brush_y: self.brush_pos_norm.y,
+            brush_radius: 0.22,
+            brush_strength: 1.25,
+            brush_mode: active_bmode,
+            obstacle_count: u32(oc),
+            tex_w: u32(sim.SIM_TEX_W),
+            tex_h: u32(sim.SIM_TEX_H),
+            obstacles: obs_arr,
+        }
+    }
+
+    pub fn ensure_gpu(&mut self, renderer: &mut mren.MetalRenderer) -> Result<(), string> {
+        if self.gpu_sim.is_none() {
+            eng := sim.GpuParticleEngine::new(renderer.device(), renderer.command_queue())?
+            tex := eng.texture()
+            self.sim_tex_id = id.TextureId::new(renderer.images.register_external(tex, sim.SIM_TEX_W, sim.SIM_TEX_H))
+            self.gpu_sim = .Some(move eng)
+        }
+        .Ok
+    }
+
+    pub fn step_simulation(&mut self, renderer: &mut mren.MetalRenderer, dt: f32, substeps: i32) {
+        match self.ensure_gpu(renderer) {
+            .Ok(_) => {},
+            .Err(_) => { return },
+        }
+        for _ in 0..substeps {
+            self.sim_time += dt
+            u := self.make_uniforms(dt)
+            match &mut self.gpu_sim {
+                .Some(eng) => {
+                    _ := eng.step_gpu(u)
+                    self.last_compute_ms = eng.last_compute_ms
+                },
+                .None => {},
+            }
+            if self.show_cloth {
+                self.cloth.step(dt, self.sim_time, 0.85 + self.gravity * 0.6, &self.obstacles, self.view_w, self.view_h)
+            }
+            self.step_count += 1
+        }
+        if self.compute_history.len >= 36 {
+            mut next_h: []f32 = []
+            for i in 1..self.compute_history.len {
+                next_h.push(self.compute_history[i])
+            }
+            self.compute_history = move next_h
+        }
+        self.compute_history.push(self.last_compute_ms)
+    }
+
+    pub fn set_mode(&mut self, m: u32) {
+        self.mode = m
+        if m == sim.MODE_FLUID {
+            self.gravity = 1.15
+            self.swirl = 0.85
+            self.damping = 0.992
+            self.glow = 1.35
+        } else if m == sim.MODE_GALAXY {
+            self.gravity = 0.0
+            self.swirl = 1.60
+            self.damping = 0.996
+            self.glow = 1.65
+        } else if m == sim.MODE_FLOW {
+            self.gravity = 0.0
+            self.swirl = 1.85
+            self.damping = 0.980
+            self.glow = 1.45
+        } else {
+            self.gravity = 0.35
+            self.swirl = 1.45
+            self.damping = 0.986
+            self.glow = 1.45
+        }
+        match &mut self.gpu_sim {
+            .Some(eng) => eng.seed_particles(m),
+            .None => {},
+        }
+    }
+
+    pub fn reset_sim(&mut self) {
+        self.sim_time = 0.0
+        self.cloth = sim.ClothMesh::new(36.0, 96.0, 11, 8, 22.0)
+        match &mut self.gpu_sim {
+            .Some(eng) => eng.seed_particles(self.mode),
+            .None => {},
+        }
+    }
+
+    pub fn add_obstacle(&mut self, nx: f32, ny: f32, r: f32) {
+        if self.obstacles.len < 12 {
+            self.obstacles.push(sim.Obstacle { nx: nx, ny: ny, radius: r, kind: 0.0 })
+        }
+    }
+
+    fn execute_palette_cmd(&mut self, cid: u64) {
+        self.palette.open = false
+        if cid >= 1 && cid <= 4 {
+            self.set_mode(u32(cid - 1))
+        } else if cid >= 10 && cid <= 13 {
+            self.brush_tool = u32(cid - 9)
+        } else if cid == 20 {
+            self.show_cloth = !self.show_cloth
+        } else if cid == 21 {
+            idx := self.obstacles.len
+            self.add_obstacle(0.32 + f32(idx % 4) * 0.11, 0.35 + f32((idx / 4) % 3) * 0.16, 0.06)
+        } else if cid == 22 {
+            self.obstacles.clear()
+        } else if cid == 23 {
+            self.reset_sim()
+        }
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        if self.palette.open {
+            match ev {
+                .Key(code, _, _) => {
+                    match code {
+                        .Escape => { self.palette.open = false; return },
+                        .Up => { self.palette.move_up(); return },
+                        .Down => { self.palette.move_down(); return },
+                        .Return => {
+                            match self.palette.selected_command_id(&self.palette_items) {
+                                .Some(cid) => self.execute_palette_cmd(cid),
+                                .None => { self.palette.open = false },
+                            }
+                            return
+                        },
+                        .Backspace => {
+                            if self.palette.query.len > 0 {
+                                nq := self.palette.query[0..(self.palette.query.len - 1)]
+                                self.palette.set_query(nq, &self.palette_items)
+                            }
+                            return
+                        },
+                        _ => {},
+                    }
+                },
+                .Text(s) => {
+                    nq := self.palette.query.clone() + s.clone()
+                    self.palette.set_query(nq, &self.palette_items)
+                    return
+                },
+                _ => {},
+            }
+        }
+
+        match ev {
+            .Resize(sz, _) => {
+                if sz.w > 100.0 && sz.h > 100.0 {
+                    self.view_w = sz.w
+                    self.view_h = sz.h
+                }
+            },
+            .Action(act) => {
+                if act == "command_palette" {
+                    self.palette.toggle(&self.palette_items)
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                if mods.cmd() && raw_vk == input.KEY_K {
+                    self.palette.toggle(&self.palette_items)
+                } else {
+                    match code {
+                        .Space => { self.playing = !self.playing },
+                        _ => {},
+                    }
+                }
+            },
+            .Click(cid, _, _) => {
+                if cid >= ID_MODE_BASE && cid < ID_MODE_BASE + 4 {
+                    self.set_mode(u32(cid - ID_MODE_BASE))
+                } else if cid >= ID_BRUSH_BASE && cid < ID_BRUSH_BASE + 4 {
+                    self.brush_tool = u32(cid - ID_BRUSH_BASE) + 1
+                } else if cid == ID_PLAY_BTN {
+                    self.playing = !self.playing
+                } else if cid == ID_RESET_BTN {
+                    self.reset_sim()
+                } else if cid == ID_CLOTH_BTN {
+                    self.show_cloth = !self.show_cloth
+                } else if cid == ID_PALETTE_BTN {
+                    self.palette.toggle(&self.palette_items)
+                } else if cid == ID_ADD_OBSTACLE_BTN {
+                    idx := self.obstacles.len
+                    self.add_obstacle(0.38 + f32(idx % 4) * 0.08, 0.36 + f32((idx / 4) % 3) * 0.14, 0.058)
+                } else if cid == ID_CLR_OBSTACLE_BTN {
+                    self.obstacles.clear()
+                } else if cid == ID_PALETTE_DISMISS {
+                    self.palette.open = false
+                } else if cid >= ID_PALETTE_ITEM_BASE && cid < ID_PALETTE_ITEM_BASE + 100 {
+                    self.execute_palette_cmd(cid - ID_PALETTE_ITEM_BASE)
+                }
+            },
+            .DragStart(did, pos) => {
+                if did == ID_VIEWPORT_DRAG {
+                    nx := pos.x / (if self.view_w > 1.0 { self.view_w } else { 1440.0 })
+                    ny := pos.y / (if self.view_h > 1.0 { self.view_h } else { 900.0 })
+                    self.brush_pos_norm = geom.Vec2::new(nx, ny)
+                    if self.brush_tool == sim.BRUSH_OBSTACLE {
+                        self.add_obstacle(nx, ny, 0.055)
+                    } else {
+                        self.brush_active = true
+                    }
+                }
+            },
+            .DragMove(did, pos, delta) => {
+                if did == ID_VIEWPORT_DRAG {
+                    nx := pos.x / (if self.view_w > 1.0 { self.view_w } else { 1440.0 })
+                    ny := pos.y / (if self.view_h > 1.0 { self.view_h } else { 900.0 })
+                    self.brush_pos_norm = geom.Vec2::new(nx, ny)
+                } else if did == ID_SLIDER_GRAVITY {
+                    v := self.gravity + (delta.x / 240.0) * 3.0
+                    self.gravity = if v < -1.0 { -1.0 } else if v > 2.0 { 2.0 } else { v }
+                } else if did == ID_SLIDER_SWIRL {
+                    v := self.swirl + (delta.x / 240.0) * 3.0
+                    self.swirl = if v < 0.0 { 0.0 } else if v > 3.0 { 3.0 } else { v }
+                } else if did == ID_SLIDER_DAMPING {
+                    v := self.damping + (delta.x / 240.0) * 0.1
+                    self.damping = if v < 0.90 { 0.90 } else if v > 0.999 { 0.999 } else { v }
+                } else if did == ID_SLIDER_GLOW {
+                    v := self.glow + (delta.x / 240.0) * 2.5
+                    self.glow = if v < 0.3 { 0.3 } else if v > 2.8 { 2.8 } else { v }
+                } else if did == ID_SLIDER_BLUR {
+                    v := self.glass_blur + (delta.x / 240.0) * 32.0
+                    self.glass_blur = if v < 2.0 { 2.0 } else if v > 34.0 { 34.0 } else { v }
+                } else if did == ID_SLIDER_REFRACT {
+                    v := self.glass_refraction + (delta.x / 240.0) * 1.0
+                    self.glass_refraction = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+                } else if did == ID_SLIDER_DISPERSE {
+                    v := self.glass_dispersion + (delta.x / 240.0) * 1.0
+                    self.glass_dispersion = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+                }
+            },
+            .DragEnd(did, _) => {
+                if did == ID_VIEWPORT_DRAG {
+                    self.brush_active = false
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn hud_glass(&self) -> st.Glass {
+        st.Glass {
+            enabled: true,
+            blur_sigma: self.glass_blur,
+            saturation: self.glass_saturation,
+            refraction: self.glass_refraction,
+            dispersion: self.glass_dispersion,
+            tint: color.Color::rgba(0.08, 0.11, 0.18, 0.42),
+            rim: color.Color::rgba(0.90, 0.96, 1.0, 0.55),
+        }
+    }
+
+    fn build_vector_overlay(&self) -> ui.Node {
+        mut ops: []ui.CanvasOp = []
+
+        // 1. Render interactive Verlet Cloth / Spring-Mass mesh
+        if self.show_cloth {
+            for li in 0..self.cloth.links.len {
+                lk := self.cloth.links[li]
+                pa := self.cloth.nodes[lk.a].pos
+                pb := self.cloth.nodes[lk.b].pos
+                ops.push(.Line(pa, pb, 1.5, color.Color::rgba(0.38, 0.86, 0.98, 0.65)))
+            }
+            for ni in 0..self.cloth.nodes.len {
+                nd := self.cloth.nodes[ni]
+                if nd.pinned {
+                    ops.push(.FillCircle(nd.pos, 4.5, color.Color::hex(0xfbbf24)))
+                    ops.push(.StrokeCircle(nd.pos, 4.5, 1.25, color.Color::white()))
+                } else {
+                    ops.push(.FillCircle(nd.pos, 2.0, color.Color::rgba(0.82, 0.95, 1.0, 0.8)))
+                }
+            }
+        }
+
+        // 2. Crisp SDF obstacle halos & labels
+        for oi in 0..self.obstacles.len {
+            ob := self.obstacles[oi]
+            cx := ob.nx * self.view_w
+            cy := ob.ny * self.view_h
+            rad := ob.radius * self.view_h
+            ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), rad, 2.0, color.Color::rgba(0.36, 0.80, 1.0, 0.85)))
+            ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), rad + 5.0, 1.0, color.Color::rgba(0.36, 0.80, 1.0, 0.28)))
+            ops.push(.Text(geom.Vec2::new(cx - 22.0, cy - 6.0), f"SDF #{oi + 1}", 10.5, 4, color.Color::rgba(0.82, 0.95, 1.0, 0.88)))
+        }
+
+        // 3. Active brush field ring
+        if self.brush_active {
+            bx := self.brush_pos_norm.x * self.view_w
+            by := self.brush_pos_norm.y * self.view_h
+            bc := if self.brush_tool == sim.BRUSH_REPEL { color.Color::hex(0xf43f5e) } else { color.Color::hex(0x34d399) }
+            ops.push(.StrokeCircle(geom.Vec2::new(bx, by), 0.22 * self.view_h, 1.5, bc.with_alpha(0.6)))
+        }
+
+        ui.canvas(move ops)
+            .absolute()
+            .inset_px(0.0, 0.0, 0.0, 0.0)
+            .size_full()
+            .cursor(.Crosshair)
+            .on_drag(ID_VIEWPORT_DRAG)
+            .on_click(ID_VIEWPORT_CLICK)
+    }
+
+    pub fn view(&mut self) -> ui.Node {
+        th := theme.Theme::dark()
+        glass := self.hud_glass()
+
+        // 1. Full-bleed 100,000-particle Metal Compute surface!
+        bg_layer := if self.sim_tex_id.is_valid() {
+            ui.texture_target(self.sim_tex_id)
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .size_full()
+        } else {
+            ui.div()
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .size_full()
+                .bg(color.Color::hex(0x090c14))
+        }
+
+        // 2. Top Translucent Liquid Glass Floating Toolbar (z_layer = 20)
+        modes := ["Vortex Nebula", "Fluid Fountain", "Galaxy", "Dipole Flow"]
+        brushes := ["Attract", "Repel", "Vortex", "Obstacle"]
+        bar_w := if self.view_w > 64.0 { self.view_w - 32.0 } else { 1000.0 }
+        top_bar := ui.row()
+            .absolute()
+            .inset_px(16.0, 16.0, 0.0, 16.0)
+            .w(bar_w)
+            .h(48.0)
+            .px_py(14.0, 6.0)
+            .gap(10.0)
+            .items(.Center)
+            .rounded(16.0)
+            .squircle(4.5)
+            .with_glass(glass)
+            .border(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.22))
+            .shadow(st.DropShadow::new(0.0, 10.0, 28.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.55)))
+            .with_z(20)
+            .child(
+                ui.row()
+                    .gap(7.0)
+                    .items(.Center)
+                    .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(color.Color::hex(0x38bdf8)))
+                    .child(ui.text("Fysik").font_size(15.0).bold().text_color(color.Color::white()).no_wrap())
+                    .child(controls.badge(&th, "100K GPU", .Info))
+            )
+            .child(controls.segmented_control(&th, &modes, i32(self.mode), ID_MODE_BASE))
+            .child(controls.segmented_control(&th, &brushes, i32(self.brush_tool) - 1, ID_BRUSH_BASE))
+            .child(ui.spacer())
+            .child(controls.button_sized(&th, if self.playing { "Pause" } else { "Play" }, .Primary, .Sm, ID_PLAY_BTN))
+            .child(controls.button_sized(&th, if self.show_cloth { "Cloth: ON" } else { "Cloth" }, .Secondary, .Sm, ID_CLOTH_BTN))
+            .child(controls.button_sized(&th, "Reset", .Secondary, .Sm, ID_RESET_BTN))
+            .child(controls.button_sized(&th, "⌘K", .Ghost, .Sm, ID_PALETTE_BTN))
+
+        // 3. Right Translucent Liquid Glass Physics & Optics Inspector (z_layer = 20)
+        insp_w: f32 = 284.0
+        insp_h: f32 = 508.0
+        insp_x := if self.view_w > insp_w + 32.0 { self.view_w - insp_w - 16.0 } else { 16.0 }
+        inspector := ui.col()
+            .absolute()
+            .inset_px(78.0, 0.0, 0.0, insp_x)
+            .w(insp_w)
+            .h(insp_h)
+            .p(14.0)
+            .gap(10.0)
+            .rounded(18.0)
+            .squircle(4.5)
+            .with_glass(glass)
+            .border(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.24))
+            .shadow(st.DropShadow::new(0.0, 14.0, 34.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.58)))
+            .with_z(20)
+            .child(
+                ui.row()
+                    .items(.Center)
+                    .child(ui.text("GPU PHYSICS").font_size(th.font_size_xs).bold().text_color(color.Color::rgba(0.95, 0.98, 1.0, 0.9)).no_wrap())
+                    .child(ui.spacer())
+                    .child(controls.badge(&th, "Metal Compute", .Accent))
+            )
+            .child(controls.slider(&th, (self.gravity + 1.0) / 3.0, 254.0, "Gravity", fmt_f32_2(self.gravity), ID_SLIDER_GRAVITY))
+            .child(controls.slider(&th, self.swirl / 3.0, 254.0, "Swirl / Curl", fmt_f32_2(self.swirl), ID_SLIDER_SWIRL))
+            .child(controls.slider(&th, (self.damping - 0.90) / 0.099, 254.0, "Damping", fmt_f32_2(self.damping), ID_SLIDER_DAMPING))
+            .child(controls.slider(&th, (self.glow - 0.3) / 2.5, 254.0, "HDR Glow", fmt_f32_2(self.glow), ID_SLIDER_GLOW))
+            .child(controls.divider_h(&th))
+            .child(
+                ui.row()
+                    .items(.Center)
+                    .child(ui.text("LIQUID GLASS HUD").font_size(th.font_size_xs).bold().text_color(color.Color::rgba(0.95, 0.98, 1.0, 0.9)).no_wrap())
+                    .child(ui.spacer())
+                    .child(controls.badge(&th, "2-Pass Blur", .Info))
+            )
+            .child(controls.slider(&th, (self.glass_blur - 2.0) / 32.0, 254.0, "Blur Sigma", f"{i32(self.glass_blur.round())}px", ID_SLIDER_BLUR))
+            .child(controls.slider(&th, self.glass_refraction, 254.0, "Refraction", fmt_f32_2(self.glass_refraction), ID_SLIDER_REFRACT))
+            .child(controls.slider(&th, self.glass_dispersion, 254.0, "Dispersion", fmt_f32_2(self.glass_dispersion), ID_SLIDER_DISPERSE))
+            .child(controls.divider_h(&th))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .gap(8.0)
+                    .child(controls.button_sized(&th, "+ SDF Obstacle", .Secondary, .Sm, ID_ADD_OBSTACLE_BTN))
+                    .child(ui.spacer())
+                    .child(controls.button_sized(&th, "Clear", .Danger, .Sm, ID_CLR_OBSTACLE_BTN))
+            )
+
+        // 4. Bottom-Left Translucent Liquid Glass GPU Telemetry Card (z_layer = 20)
+        tele_w: f32 = 292.0
+        tele_h: f32 = 108.0
+        tele_y := if self.view_h > tele_h + 32.0 { self.view_h - tele_h - 16.0 } else { 16.0 }
+        telemetry := ui.col()
+            .absolute()
+            .inset_px(tele_y, 0.0, 0.0, 16.0)
+            .w(tele_w)
+            .h(tele_h)
+            .p(12.0)
+            .gap(8.0)
+            .rounded(16.0)
+            .squircle(4.5)
+            .with_glass(glass)
+            .border(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.22))
+            .shadow(st.DropShadow::new(0.0, 10.0, 26.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.55)))
+            .with_z(20)
+            .child(
+                ui.row()
+                    .items(.Center)
+                    .child(ui.text("COMPUTE TELEMETRY").font_size(th.font_size_xs).bold().text_color(color.Color::rgba(0.95, 0.98, 1.0, 0.9)).no_wrap())
+                    .child(ui.spacer())
+                    .child(controls.badge(&th, f"{fmt_f32_2(self.last_compute_ms)} ms", .Success))
+            )
+            .child(data.sparkline(&th, &self.compute_history, 266.0, 36.0, color.Color::hex(0x38bdf8), true))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .gap(8.0)
+                    .items(.Center)
+                    .child(ui.text("100,000 particles").font_size(th.font_size_xs).mono().text_color(color.Color::hex(0xbae6fd)).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text(f"{self.obstacles.len} SDF · {self.cloth.nodes.len} cloth").font_size(th.font_size_xs).mono().text_color(th.text_secondary).no_wrap())
+            )
+
+        mut root := ui.div()
+            .size_full()
+            .bg(color.Color::hex(0x090c14))
+            .child(move bg_layer)
+            .child(self.build_vector_overlay())
+            .child(move top_bar)
+            .child(move inspector)
+            .child(move telemetry)
+
+        if self.palette.open {
+            root.push_child(
+                overlays.command_palette(
+                    &th,
+                    &self.palette,
+                    &self.palette_items,
+                    ID_PALETTE_INPUT,
+                    ID_PALETTE_DISMISS,
+                    ID_PALETTE_ITEM_BASE,
+                )
+            )
+        }
+        root
+    }
+}

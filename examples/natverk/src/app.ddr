@@ -1,0 +1,1228 @@
+// Nätverk: Full interactive studio state, live Metal shader compilation & preview,
+// infinite WorldCanvas node graph renderer, inspector, generated MSL tab, and Cmd+K palette.
+
+capability unsafe
+
+import .codegen as cg
+import .graph as gr
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.id as id
+import stilrent.core.input as input
+import stilrent.core.undo as undo
+import stilrent.edit.editor as editor
+import stilrent.kit.controls as controls
+import stilrent.kit.data as data
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as overlays
+import stilrent.metal.custom_shader as cshader
+import stilrent.metal.renderer as mren
+import stilrent.objc as objc
+import stilrent.pro.world_canvas as wcanvas
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+
+// Interaction ID namespaces
+pub const ID_PRESET_BASE: u64       = 100
+pub const ID_ADD_PALETTE_BTN: u64   = 120
+pub const ID_FIT_BTN: u64           = 121
+pub const ID_UNDO_BTN: u64          = 122
+pub const ID_REDO_BTN: u64          = 123
+pub const ID_PLAY_BTN: u64          = 124
+pub const ID_THEME_BTN: u64         = 125
+pub const ID_KNIFE_BTN: u64         = 126
+pub const ID_RIGHT_TAB_BASE: u64    = 140
+pub const ID_LIB_SEARCH: u64        = 160
+pub const ID_LIB_ADD_BASE: u64      = 200
+pub const ID_CANVAS_CLICK: u64      = 300
+pub const ID_CANVAS_DRAG: u64       = 301
+pub const ID_CANVAS_SCROLL: u64     = 302
+pub const ID_PARAM_SLIDER_BASE: u64 = 400
+pub const ID_DELETE_NODE_BTN: u64   = 420
+pub const ID_DISCONNECT_BTN: u64    = 421
+pub const ID_MSL_EDITOR_FOCUS: u64  = 500
+pub const ID_MSL_EDITOR_SCROLL: u64 = 501
+pub const ID_PALETTE_INPUT: u64     = 600
+pub const ID_PALETTE_DISMISS: u64   = 601
+pub const ID_PALETTE_ITEM_BASE: u64 = 700
+
+const PREVIEW_W: i32 = 512
+const PREVIEW_H: i32 = 320
+
+enum CanvasDragMode {
+    None,
+    Pan,
+    MoveNode(u32, geom.Vec2),           // node_id, grab_offset_world
+    ConnectWire(u32, i32, geom.Vec2),   // from_node, from_port, cur_world_pt
+    CutKnife(geom.Vec2, geom.Vec2),     // start_world, cur_world
+}
+
+pub struct NatverkApp {
+    graph: gr.ShaderGraph,
+    history: undo.UndoStack<gr.ShaderGraph>,
+    active_preset: i32,
+    theme_mode: theme.ThemeMode,
+    camera: wcanvas.WorldCanvas,
+    canvas_rect: geom.Rect,
+
+    selected_node_id: u32,
+    drag_mode: CanvasDragMode,
+    knife_tool: bool,
+    param_drag_start: [f32; 3],
+
+    right_tab: i32, // 0 = Inspector, 1 = Generated MSL
+    lib_search: inputs.TextInputState,
+    palette: overlays.CommandPaletteState,
+    palette_items: []overlays.CommandItem,
+
+    // Live Metal GPU shader pipeline & preview texture
+    custom_shader: Option<cshader.CustomShaderPipeline>,
+    preview_tex_id: id.TextureId,
+    compiled_rev: u64,
+    compile_ok: bool,
+    compile_error: string,
+    msl_source: string,
+    msl_lines: i32,
+    msl_editor: editor.CodeEditorState,
+    preview_time: f32,
+    playing: bool,
+    status_toast: string,
+}
+
+fn build_palette_items() -> []overlays.CommandItem {
+    mut items: []overlays.CommandItem = []
+    items.push(overlays.CommandItem::new(1, "Add Screen UV", "Inputs", ""))
+    items.push(overlays.CommandItem::new(2, "Add Time", "Inputs", ""))
+    items.push(overlays.CommandItem::new(3, "Add FBM Noise", "Noise", ""))
+    items.push(overlays.CommandItem::new(4, "Add Domain Warp", "Noise", ""))
+    items.push(overlays.CommandItem::new(5, "Add Cyber Grid", "Noise", ""))
+    items.push(overlays.CommandItem::new(6, "Add SDF Circle", "SDF", ""))
+    items.push(overlays.CommandItem::new(7, "Add SDF Rounded Box", "SDF", ""))
+    items.push(overlays.CommandItem::new(8, "Add SDF Smooth Union", "SDF", ""))
+    items.push(overlays.CommandItem::new(9, "Add SDF Surface Shade", "SDF", ""))
+    items.push(overlays.CommandItem::new(10, "Add Sin / Cos Wave", "Math", ""))
+    items.push(overlays.CommandItem::new(11, "Add Math Combine", "Math", ""))
+    items.push(overlays.CommandItem::new(12, "Add Mix Color", "Color", ""))
+    items.push(overlays.CommandItem::new(13, "Add Color Ramp", "Color", ""))
+    items.push(overlays.CommandItem::new(20, "Preset: Aurora Plasma", "Preset", "1"))
+    items.push(overlays.CommandItem::new(21, "Preset: Liquid Metal SDF", "Preset", "2"))
+    items.push(overlays.CommandItem::new(22, "Preset: Fractal Terrain", "Preset", "3"))
+    items.push(overlays.CommandItem::new(23, "Preset: Cyber Grid", "Preset", "4"))
+    items.push(overlays.CommandItem::new(30, "Zoom to Fit Graph", "View", "F"))
+    items.push(overlays.CommandItem::new(31, "Toggle Dark / Light Theme", "View", ""))
+    items.push(overlays.CommandItem::new(32, "Toggle Generated MSL Tab", "View", ""))
+    items
+}
+
+fn palette_node_kind(cmd_id: u64) -> Option<gr.NodeKind> {
+    match cmd_id {
+        1 => .Some(.Uv),
+        2 => .Some(.Time),
+        3 => .Some(.NoiseFbm),
+        4 => .Some(.Warp),
+        5 => .Some(.GridPattern),
+        6 => .Some(.SdfCircle),
+        7 => .Some(.SdfBox),
+        8 => .Some(.SdfUnion),
+        9 => .Some(.SdfShade),
+        10 => .Some(.SinCos),
+        11 => .Some(.MathOp),
+        12 => .Some(.Mix),
+        13 => .Some(.ColorRamp),
+        _ => .None,
+    }
+}
+
+fn fmt_f32_2(v: f32) -> string {
+    scaled := i32((v * 100.0).round())
+    neg := scaled < 0
+    abs_s := if neg { -scaled } else { scaled }
+    whole := abs_s / 100
+    frac := abs_s % 100
+    sign := if neg { "-" } else { "" }
+    if frac < 10 { f"{sign}{whole}.0{frac}" } else { f"{sign}{whole}.{frac}" }
+}
+
+fn contains_ci(hay: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    limit := hay.len - needle.len
+    for i in 0..(limit + 1) {
+        mut ok := true
+        for k in 0..needle.len {
+            mut a := hay[i + k]
+            mut b := needle[k]
+            if a >= u8(65) && a <= u8(90) { a += u8(32) }
+            if b >= u8(65) && b <= u8(90) { b += u8(32) }
+            if a != b { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+impl NatverkApp {
+    pub fn new(win_w: f32, win_h: f32) -> Self {
+        g := gr.preset_aurora_plasma()
+        c_rect := geom.Rect::new(204.0, 44.0, win_w - 204.0 - 388.0, win_h - 44.0 - 24.0)
+        mut cam := wcanvas.WorldCanvas::new(geom.Rect::new(0.0, 0.0, c_rect.w, c_rect.h))
+        cam.set_zoom_limits(0.25, 2.5)
+        cam.zoom_to_fit(g.bounding_box(), 44.0)
+
+        mut sel_id: u32 = 0
+        if g.nodes.len >= 4 {
+            sel_id = g.nodes[3].id // Select FBM Noise node initially so Inspector is rich!
+        }
+
+        mut app := Self {
+            graph: move g,
+            history: undo.UndoStack::new(64),
+            active_preset: 0,
+            theme_mode: .Dark,
+            camera: move cam,
+            canvas_rect: c_rect,
+            selected_node_id: sel_id,
+            drag_mode: .None,
+            knife_tool: false,
+            param_drag_start: [0.0, 0.0, 0.0],
+            right_tab: 0,
+            lib_search: inputs.TextInputState::new("", "Filter nodes..."),
+            palette: overlays.CommandPaletteState::new(),
+            palette_items: build_palette_items(),
+            custom_shader: .None,
+            preview_tex_id: id.TextureId::invalid(),
+            compiled_rev: 0,
+            compile_ok: false,
+            compile_error: "",
+            msl_source: "",
+            msl_lines: 0,
+            msl_editor: editor.CodeEditorState::new("// Generating MSL...\n", .Msl),
+            preview_time: 1.85,
+            playing: true,
+            status_toast: "",
+        }
+        app.regenerate_msl_only()
+        app
+    }
+
+    pub fn dispose(&mut self) {
+        match &mut self.custom_shader {
+            .Some(cs) => cs.dispose(),
+            .None => {},
+        }
+        self.custom_shader = .None
+    }
+
+    pub fn current_theme(&self) -> theme.Theme {
+        match self.theme_mode {
+            .Dark => theme.Theme::dark(),
+            .Light => theme.Theme::light(),
+            .HighContrast => theme.Theme::high_contrast(),
+        }
+    }
+
+    pub fn fit_graph(&mut self) {
+        self.camera.zoom_to_fit(self.graph.bounding_box(), 44.0)
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        self.history.push(self.graph.clone())
+    }
+
+    pub fn undo(&mut self) -> bool {
+        match self.history.undo(self.graph.clone()) {
+            .Some(prev) => {
+                self.graph = move prev
+                self.graph.revision += 1
+                self.regenerate_msl_only()
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        match self.history.redo(self.graph.clone()) {
+            .Some(next) => {
+                self.graph = move next
+                self.graph.revision += 1
+                self.regenerate_msl_only()
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn load_preset(&mut self, idx: i32) {
+        self.push_undo_snapshot()
+        self.active_preset = idx
+        self.graph = gr.preset_by_index(idx)
+        self.selected_node_id = if self.graph.nodes.len > 3 { self.graph.nodes[3].id } else if self.graph.nodes.len > 0 { self.graph.nodes[0].id } else { u32(0) }
+        self.fit_graph()
+        self.compiled_rev = 0
+        self.regenerate_msl_only()
+    }
+
+    pub fn regenerate_msl_only(&mut self) {
+        match cg.generate_msl(&self.graph) {
+            .Ok(res) => {
+                self.msl_source = res.msl_source.clone()
+                self.msl_lines = res.line_count
+                self.msl_editor = editor.CodeEditorState::new(res.msl_source, .Msl)
+                self.msl_editor.read_only = true
+            },
+            .Err(e) => {
+                self.compile_ok = false
+                self.compile_error = e
+            },
+        }
+    }
+
+    // Compiles any dirty graph into live Metal PSO and renders one animated frame into the offscreen TextureTarget!
+    pub fn sync_gpu_preview(&mut self, renderer: &mut mren.MetalRenderer) {
+        if self.custom_shader.is_none() {
+            self.custom_shader = .Some(renderer.create_custom_shader())
+        }
+
+        if self.compiled_rev != self.graph.revision {
+            self.regenerate_msl_only()
+            match &mut self.custom_shader {
+                .Some(cs) => {
+                    match cs.compile_fragment(self.msl_source.clone()) {
+                        .Ok(_) => {
+                            self.compile_ok = true
+                            self.compile_error = ""
+                        },
+                        .Err(e) => {
+                            self.compile_ok = false
+                            self.compile_error = e
+                        },
+                    }
+                },
+                .None => {},
+            }
+            self.compiled_rev = self.graph.revision
+        }
+
+        // Encode live Metal preview texture
+        match &mut self.custom_shader {
+            .Some(cs) => {
+                if cs.is_ready() {
+                    unsafe {
+                        pool := objc.pool_push()
+                        cmd := objc.msg_ptr(renderer.command_queue(), objc.sel(c"commandBuffer"))
+                        if !cmd.is_null() {
+                            u := cshader.CustomShaderUniforms {
+                                resolution_x: f32(PREVIEW_W),
+                                resolution_y: f32(PREVIEW_H),
+                                time_s: self.preview_time,
+                                delta_s: 0.016,
+                                mouse_x: 0.5,
+                                mouse_y: 0.5,
+                                mouse_down: 0.0,
+                                frame_index: 1.0,
+                                params0: [0.0, 0.0, 0.0, 0.0],
+                                params1: [0.0, 0.0, 0.0, 0.0],
+                                params2: [0.0, 0.0, 0.0, 0.0],
+                                params3: [0.0, 0.0, 0.0, 0.0],
+                            }
+                            _ := cs.encode(cmd, PREVIEW_W, PREVIEW_H, u)
+                            objc.msg_void(cmd, objc.sel(c"commit"))
+                            objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+                        }
+                        objc.pool_pop(pool)
+                    }
+                    tex := cs.texture()
+                    if !tex.is_null() {
+                        if !self.preview_tex_id.is_valid() {
+                            self.preview_tex_id = id.TextureId::new(renderer.images.register_external(tex, PREVIEW_W, PREVIEW_H))
+                        } else {
+                            _ := renderer.images.update_external(self.preview_tex_id.raw, tex, PREVIEW_W, PREVIEW_H)
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    fn execute_palette_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        match palette_node_kind(cmd_id) {
+            .Some(kind) => {
+                self.push_undo_snapshot()
+                vis := self.camera.visible_world_rect()
+                pos := geom.Vec2::new(vis.x + vis.w * 0.5 - 89.0, vis.y + vis.h * 0.5 - 50.0)
+                nid := self.graph.add_node(kind, pos)
+                self.selected_node_id = nid
+                self.status_toast = f"Added {gr.node_kind_title(kind)}"
+                return
+            },
+            .None => {},
+        }
+        if cmd_id >= 20 && cmd_id <= 23 {
+            self.load_preset(i32(cmd_id - 20))
+        } else if cmd_id == 30 {
+            self.fit_graph()
+        } else if cmd_id == 31 {
+            self.theme_mode = if self.theme_mode == .Dark { .Light } else { .Dark }
+        } else if cmd_id == 32 {
+            self.right_tab = if self.right_tab == 0 { 1 } else { 0 }
+        }
+    }
+
+    // Hit-test output port in world space (16px radius)
+    fn hit_output_port(&self, world_pt: geom.Vec2) -> Option<(u32, i32)> {
+        tol: f32 = 16.0 / f32(self.camera.zoom)
+        mut i := self.graph.nodes.len - 1
+        while i >= 0 {
+            nd := &self.graph.nodes[i]
+            outs := gr.node_outputs(nd.kind)
+            for pi in 0..outs.len {
+                pp := nd.output_port_pos(pi)
+                if (pp.x - world_pt.x).abs() <= tol && (pp.y - world_pt.y).abs() <= tol {
+                    return .Some((nd.id, pi))
+                }
+            }
+            i -= 1
+        }
+        .None
+    }
+
+    // Magnetic snap to nearest input port in world space (24px snap radius)
+    fn snap_input_port(&self, world_pt: geom.Vec2, exclude_node: u32) -> Option<(u32, i32, geom.Vec2)> {
+        tol: f32 = 24.0 / f32(self.camera.zoom)
+        mut best_d: f32 = tol * tol
+        mut found: Option<(u32, i32, geom.Vec2)> = .None
+        for i in 0..self.graph.nodes.len {
+            nd := &self.graph.nodes[i]
+            if nd.id == exclude_node { continue }
+            ins := gr.node_inputs(nd.kind)
+            for pi in 0..ins.len {
+                pp := nd.input_port_pos(pi)
+                dx := pp.x - world_pt.x
+                dy := pp.y - world_pt.y
+                d2 := dx * dx + dy * dy
+                if d2 <= best_d {
+                    best_d = d2
+                    found = .Some((nd.id, pi, pp))
+                }
+            }
+        }
+        found
+    }
+
+    fn hit_node(&self, world_pt: geom.Vec2) -> Option<u32> {
+        mut i := self.graph.nodes.len - 1
+        while i >= 0 {
+            if self.graph.nodes[i].rect().contains(world_pt) {
+                return .Some(self.graph.nodes[i].id)
+            }
+            i -= 1
+        }
+        .None
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        // Library search input
+        _ := self.lib_search.handle_event(ev, ID_LIB_SEARCH)
+
+        // Command palette keyboard handling when open
+        if self.palette.open {
+            match ev {
+                .Key(code, _, _) => {
+                    match code {
+                        .Escape => { self.palette.open = false; return },
+                        .Up => { self.palette.move_up(); return },
+                        .Down => { self.palette.move_down(); return },
+                        .Return => {
+                            match self.palette.selected_command_id(&self.palette_items) {
+                                .Some(cid) => self.execute_palette_command(cid),
+                                .None => { self.palette.open = false },
+                            }
+                            return
+                        },
+                        .Backspace => {
+                            if self.palette.query.len > 0 {
+                                nq := self.palette.query[0..(self.palette.query.len - 1)]
+                                self.palette.set_query(nq, &self.palette_items)
+                            }
+                            return
+                        },
+                        _ => {},
+                    }
+                },
+                .Text(s) => {
+                    nq := self.palette.query.clone() + s.clone()
+                    self.palette.set_query(nq, &self.palette_items)
+                    return
+                },
+                _ => {},
+            }
+        }
+
+        match ev {
+            .Tick(now_ms) => {
+                if self.playing {
+                    self.preview_time = f32(now_ms * 0.001) + 1.85
+                }
+            },
+            .Resize(sz, _) => {
+                cw := if sz.w > 640.0 { sz.w - 204.0 - 388.0 } else { 400.0 }
+                ch := if sz.h > 200.0 { sz.h - 44.0 - 24.0 } else { 300.0 }
+                self.canvas_rect = geom.Rect::new(204.0, 44.0, cw, ch)
+                self.camera.set_viewport(geom.Rect::new(0.0, 0.0, cw, ch))
+            },
+            .Action(act) => {
+                if act == "command_palette" {
+                    self.palette.toggle(&self.palette_items)
+                } else if act == "undo" {
+                    _ := self.undo()
+                } else if act == "redo" {
+                    _ := self.redo()
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                if mods.cmd() && raw_vk == input.KEY_K {
+                    self.palette.toggle(&self.palette_items)
+                } else if mods.cmd() && raw_vk == input.KEY_Z {
+                    if mods.shift() { _ := self.redo() } else { _ := self.undo() }
+                } else if !self.lib_search.focused {
+                    match code {
+                        .Backspace | .Delete => {
+                            if self.selected_node_id != 0 {
+                                self.push_undo_snapshot()
+                                _ := self.graph.remove_node(self.selected_node_id)
+                            }
+                        },
+                        .Char(ch) => {
+                            if ch == u16(102) || raw_vk == input.KEY_F { self.fit_graph() }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .Click(cid, _, clicks) => {
+                if cid >= ID_PRESET_BASE && cid < ID_PRESET_BASE + 4 {
+                    self.load_preset(i32(cid - ID_PRESET_BASE))
+                } else if cid == ID_ADD_PALETTE_BTN {
+                    self.palette.toggle(&self.palette_items)
+                } else if cid == ID_FIT_BTN {
+                    self.fit_graph()
+                } else if cid == ID_UNDO_BTN {
+                    _ := self.undo()
+                } else if cid == ID_REDO_BTN {
+                    _ := self.redo()
+                } else if cid == ID_PLAY_BTN {
+                    self.playing = !self.playing
+                } else if cid == ID_THEME_BTN {
+                    self.theme_mode = if self.theme_mode == .Dark { .Light } else { .Dark }
+                } else if cid == ID_KNIFE_BTN {
+                    self.knife_tool = !self.knife_tool
+                } else if cid == ID_RIGHT_TAB_BASE {
+                    self.right_tab = 0
+                } else if cid == ID_RIGHT_TAB_BASE + 1 {
+                    self.right_tab = 1
+                } else if cid == ID_PALETTE_DISMISS {
+                    self.palette.open = false
+                } else if cid >= ID_PALETTE_ITEM_BASE && cid < ID_PALETTE_ITEM_BASE + 100 {
+                    self.execute_palette_command(cid - ID_PALETTE_ITEM_BASE)
+                } else if cid >= ID_LIB_ADD_BASE && cid < ID_LIB_ADD_BASE + 16 {
+                    kind := gr.node_kind_from_code(i32(cid - ID_LIB_ADD_BASE))
+                    self.push_undo_snapshot()
+                    vis := self.camera.visible_world_rect()
+                    nid := self.graph.add_node(kind, geom.Vec2::new(vis.x + vis.w * 0.45, vis.y + vis.h * 0.42))
+                    self.selected_node_id = nid
+                } else if cid == ID_DELETE_NODE_BTN && self.selected_node_id != 0 {
+                    self.push_undo_snapshot()
+                    _ := self.graph.remove_node(self.selected_node_id)
+                } else if cid == ID_DISCONNECT_BTN && self.selected_node_id != 0 {
+                    self.push_undo_snapshot()
+                    idx := self.graph.node_index(self.selected_node_id)
+                    if idx >= 0 {
+                        ins := gr.node_inputs(self.graph.nodes[idx].kind)
+                        for pi in 0..ins.len {
+                            self.graph.disconnect_input(self.selected_node_id, pi)
+                        }
+                    }
+                } else if cid == ID_CANVAS_CLICK && clicks >= 2 {
+                    self.palette.toggle(&self.palette_items)
+                }
+            },
+            .Scroll(sid, offset) => {
+                if sid == ID_CANVAS_SCROLL {
+                    center := geom.Vec2::new(self.canvas_rect.w * 0.5, self.canvas_rect.h * 0.5)
+                    self.camera.zoom_wheel(center, offset.y)
+                }
+            },
+            .DragStart(did, pos) => {
+                if did == ID_CANVAS_DRAG {
+                    local := geom.Vec2::new(pos.x - self.canvas_rect.x, pos.y - self.canvas_rect.y)
+                    wpt := self.camera.screen_to_world(local)
+                    if self.knife_tool {
+                        self.drag_mode = .CutKnife(wpt, wpt)
+                    } else {
+                        match self.hit_output_port(wpt) {
+                            .Some((nid, pidx)) => {
+                                self.drag_mode = .ConnectWire(nid, pidx, wpt)
+                            },
+                            .None => {
+                                match self.hit_node(wpt) {
+                                    .Some(nid) => {
+                                        self.selected_node_id = nid
+                                        idx := self.graph.node_index(nid)
+                                        if idx >= 0 {
+                                            self.push_undo_snapshot()
+                                            off := geom.Vec2::new(wpt.x - self.graph.nodes[idx].pos.x, wpt.y - self.graph.nodes[idx].pos.y)
+                                            self.drag_mode = .MoveNode(nid, off)
+                                        }
+                                    },
+                                    .None => {
+                                        self.drag_mode = .Pan
+                                    },
+                                }
+                            },
+                        }
+                    }
+                } else if did >= ID_PARAM_SLIDER_BASE && did < ID_PARAM_SLIDER_BASE + 3 {
+                    idx := self.graph.node_index(self.selected_node_id)
+                    if idx >= 0 {
+                        self.push_undo_snapshot()
+                        self.param_drag_start = [self.graph.nodes[idx].p0, self.graph.nodes[idx].p1, self.graph.nodes[idx].p2]
+                    }
+                }
+            },
+            .DragMove(did, pos, delta) => {
+                if did == ID_CANVAS_DRAG {
+                    local := geom.Vec2::new(pos.x - self.canvas_rect.x, pos.y - self.canvas_rect.y)
+                    wpt := self.camera.screen_to_world(local)
+                    match self.drag_mode {
+                        .Pan => self.camera.pan(delta.x, delta.y),
+                        .MoveNode(nid, off) => {
+                            self.graph.move_node(nid, geom.Vec2::new(wpt.x - off.x, wpt.y - off.y))
+                        },
+                        .ConnectWire(fn_id, fp, _) => {
+                            self.drag_mode = .ConnectWire(fn_id, fp, wpt)
+                        },
+                        .CutKnife(s, _) => {
+                            self.drag_mode = .CutKnife(s, wpt)
+                        },
+                        .None => {},
+                    }
+                } else if did >= ID_PARAM_SLIDER_BASE && did < ID_PARAM_SLIDER_BASE + 3 {
+                    pi := i32(did - ID_PARAM_SLIDER_BASE)
+                    idx := self.graph.node_index(self.selected_node_id)
+                    if idx >= 0 {
+                        metas := gr.node_param_metas(self.graph.nodes[idx].kind)
+                        if pi < metas.len {
+                            m := &metas[pi]
+                            cur := if pi == 0 { self.graph.nodes[idx].p0 } else if pi == 1 { self.graph.nodes[idx].p1 } else { self.graph.nodes[idx].p2 }
+                            span := m.max_val - m.min_val
+                            next_v := cur + (delta.x / 320.0) * span
+                            clamped := if next_v < m.min_val { m.min_val } else if next_v > m.max_val { m.max_val } else { next_v }
+                            self.graph.set_param(self.selected_node_id, pi, clamped)
+                        }
+                    }
+                }
+            },
+            .DragEnd(did, pos) => {
+                if did == ID_CANVAS_DRAG {
+                    local := geom.Vec2::new(pos.x - self.canvas_rect.x, pos.y - self.canvas_rect.y)
+                    wpt := self.camera.screen_to_world(local)
+                    match self.drag_mode {
+                        .ConnectWire(fn_id, fp, _) => {
+                            match self.snap_input_port(wpt, fn_id) {
+                                .Some((tn_id, tp, _)) => {
+                                    self.push_undo_snapshot()
+                                    match self.graph.connect(fn_id, fp, tn_id, tp) {
+                                        .Ok(_) => { self.status_toast = "Connected wire" },
+                                        .Err(e) => { self.status_toast = e },
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .CutKnife(s, _) => {
+                            self.push_undo_snapshot()
+                            cut := self.graph.cut_wires_crossing(s, wpt)
+                            if cut > 0 { self.status_toast = f"Cut {cut} wire(s)" }
+                        },
+                        _ => {},
+                    }
+                    self.drag_mode = .None
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // --- Render infinite zoomable Node Graph Canvas + Minimap ---
+    fn build_graph_canvas(&self, th: &theme.Theme) -> ui.Node {
+        cw := self.canvas_rect.w
+        ch := self.canvas_rect.h
+        z := f32(self.camera.zoom)
+        vis := self.camera.visible_world_rect()
+
+        mut ops: []ui.CanvasOp = []
+        // 1. Dark canvas surface + infinite world-space grid lines
+        ops.push(.FillRect(geom.Rect::new(0.0, 0.0, cw, ch), th.bg_base))
+
+        minor_step: f32 = 32.0
+        major_step: f32 = 128.0
+        gx0 := (vis.x / minor_step).floor() * minor_step
+        gy0 := (vis.y / minor_step).floor() * minor_step
+        mut gx := gx0
+        while gx <= vis.x + vis.w + minor_step {
+            sp := self.camera.world_to_screen(geom.Vec2::new(gx, vis.y))
+            is_maj := ((gx / major_step) - (gx / major_step).round()).abs() < 0.01
+            lc := if is_maj { th.border_default.with_alpha(0.32) } else { th.border_subtle.with_alpha(0.22) }
+            ops.push(.Line(geom.Vec2::new(sp.x, 0.0), geom.Vec2::new(sp.x, ch), 1.0, lc))
+            gx += minor_step
+        }
+        mut gy := gy0
+        while gy <= vis.y + vis.h + minor_step {
+            sp := self.camera.world_to_screen(geom.Vec2::new(vis.x, gy))
+            is_maj := ((gy / major_step) - (gy / major_step).round()).abs() < 0.01
+            lc := if is_maj { th.border_default.with_alpha(0.32) } else { th.border_subtle.with_alpha(0.22) }
+            ops.push(.Line(geom.Vec2::new(0.0, sp.y), geom.Vec2::new(cw, sp.y), 1.0, lc))
+            gy += minor_step
+        }
+
+        // 2. Smooth GPU Cubic Bezier Wires (glow pass + crisp inner core)
+        for wi in 0..self.graph.wires.len {
+            w := self.graph.wires[wi]
+            fi := self.graph.node_index(w.from_node)
+            ti := self.graph.node_index(w.to_node)
+            if fi < 0 || ti < 0 { continue }
+            p0 := self.camera.world_to_screen(self.graph.nodes[fi].output_port_pos(w.from_port))
+            p3 := self.camera.world_to_screen(self.graph.nodes[ti].input_port_pos(w.to_port))
+            outs := gr.node_outputs(self.graph.nodes[fi].kind)
+            w_col := if w.from_port < outs.len { gr.port_type_color(outs[w.from_port].port_type) } else { th.accent }
+            dx := (p3.x - p0.x).abs() * 0.48
+            tang := if dx < 48.0 * z { 48.0 * z } else { dx }
+            p1 := geom.Vec2::new(p0.x + tang, p0.y)
+            p2 := geom.Vec2::new(p3.x - tang, p3.y)
+            ops.push(.CubicBezier(p0, p1, p2, p3, 5.5 * z, w_col.with_alpha(0.18)))
+            ops.push(.CubicBezier(p0, p1, p2, p3, 2.2 * z, w_col))
+        }
+
+        // 3. Node Cards (shadow, squircle body, category header, typed ports, inline param bars)
+        for ni in 0..self.graph.nodes.len {
+            nd := &self.graph.nodes[ni]
+            sr := self.camera.world_rect_to_screen(nd.rect())
+            if sr.x + sr.w < -40.0 || sr.y + sr.h < -40.0 || sr.x > cw + 40.0 || sr.y > ch + 40.0 {
+                continue
+            }
+            is_sel := nd.id == self.selected_node_id
+            acc := gr.node_kind_accent(nd.kind)
+            rad := 10.0 * z
+
+            // Soft drop shadow
+            ops.push(.DropShadow(
+                sr,
+                geom.CornerRadii::all(rad),
+                st.DropShadow::new(0.0, 8.0 * z, 16.0 * z, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.50)),
+            ))
+            // Card body
+            ops.push(.FillSquircle(sr, geom.CornerRadii::all(rad), 4.0, th.bg_elevated))
+            // Category accent header strip
+            hdr_h := 26.0 * z
+            ops.push(.FillRoundedRect(
+                geom.Rect::new(sr.x, sr.y, sr.w, hdr_h),
+                geom.CornerRadii::new(rad, rad, 0.0, 0.0),
+                acc.with_alpha(0.88),
+            ))
+            // Selection ring or subtle border
+            if is_sel {
+                ops.push(.StrokeRoundedRect(sr.expand(1.5), geom.CornerRadii::all(rad + 1.5), 2.5, th.accent.with_alpha(0.45)))
+                ops.push(.StrokeRoundedRect(sr, geom.CornerRadii::all(rad), 1.8, color.Color::white().with_alpha(0.9)))
+            } else {
+                ops.push(.StrokeRoundedRect(sr, geom.CornerRadii::all(rad), 1.0, th.border_strong))
+            }
+
+            // Header title + #id
+            if z >= 0.45 {
+                ops.push(.Text(geom.Vec2::new(sr.x + 9.0 * z, sr.y + 6.0 * z), nd.title.clone(), 12.0 * z, 1, color.Color::white()))
+                ops.push(.Text(geom.Vec2::new(sr.x + sr.w - 28.0 * z, sr.y + 7.0 * z), f"#{nd.id}", 10.0 * z, 4, color.Color::rgba(1.0, 1.0, 1.0, 0.72)))
+            }
+
+            // Input ports (left edge)
+            ins := gr.node_inputs(nd.kind)
+            for pi in 0..ins.len {
+                sp := self.camera.world_to_screen(nd.input_port_pos(pi))
+                pc := gr.port_type_color(ins[pi].port_type)
+                connected := self.graph.find_wire_for_input(nd.id, pi).is_some()
+                ops.push(.FillCircle(sp, 5.2 * z, if connected { pc } else { th.bg_base }))
+                ops.push(.StrokeCircle(sp, 5.2 * z, 1.6 * z, pc))
+                if z >= 0.55 {
+                    ops.push(.Text(geom.Vec2::new(sp.x + 9.0 * z, sp.y - 6.0 * z), ins[pi].name.clone(), 10.5 * z, 0, th.text_secondary))
+                }
+            }
+
+            // Output ports (right edge)
+            outs := gr.node_outputs(nd.kind)
+            for pi in 0..outs.len {
+                sp := self.camera.world_to_screen(nd.output_port_pos(pi))
+                pc := gr.port_type_color(outs[pi].port_type)
+                ops.push(.FillCircle(sp, 5.2 * z, pc))
+                ops.push(.StrokeCircle(sp, 5.2 * z, 1.4 * z, color.Color::white().with_alpha(0.85)))
+                if z >= 0.55 {
+                    ops.push(.Text(geom.Vec2::new(sp.x - 36.0 * z, sp.y - 6.0 * z), outs[pi].name.clone(), 10.5 * z, 0, th.text_primary))
+                }
+            }
+
+            // Inline compact parameter bars directly inside the node card
+            metas := gr.node_param_metas(nd.kind)
+            ports_max := if ins.len > outs.len { ins.len } else { outs.len }
+            param_y0 := sr.y + (34.0 + f32(ports_max) * 22.0) * z
+            if z >= 0.55 {
+                for mi in 0..metas.len {
+                    m := &metas[mi]
+                    val := if mi == 0 { nd.p0 } else if mi == 1 { nd.p1 } else { nd.p2 }
+                    span := if m.max_val > m.min_val { m.max_val - m.min_val } else { 1.0 }
+                    norm := (val - m.min_val) / span
+                    nc := if norm < 0.0 { f32(0.0) } else if norm > 1.0 { f32(1.0) } else { norm }
+                    by := param_y0 + f32(mi) * 18.0 * z
+                    bx := sr.x + 9.0 * z
+                    bw := sr.w - 18.0 * z
+                    bh := 13.0 * z
+                    ops.push(.FillRoundedRect(geom.Rect::new(bx, by, bw, bh), geom.CornerRadii::all(3.5 * z), th.bg_base.with_alpha(0.85)))
+                    if bw * nc > 1.0 {
+                        ops.push(.FillRoundedRect(geom.Rect::new(bx, by, bw * nc, bh), geom.CornerRadii::all(3.5 * z), acc.with_alpha(0.42)))
+                    }
+                    ops.push(.Text(geom.Vec2::new(bx + 4.0 * z, by + 1.0 * z), m.name.clone(), 9.5 * z, 0, th.text_secondary))
+                    ops.push(.Text(geom.Vec2::new(bx + bw - 34.0 * z, by + 1.0 * z), fmt_f32_2(val), 9.5 * z, 4, th.text_primary))
+                }
+            }
+        }
+
+        // 4. Active rubber-band wire or knife cut line
+        match self.drag_mode {
+            .ConnectWire(fn_id, fp, wpt) => {
+                fi := self.graph.node_index(fn_id)
+                if fi >= 0 {
+                    p0 := self.camera.world_to_screen(self.graph.nodes[fi].output_port_pos(fp))
+                    mut p3 := self.camera.world_to_screen(wpt)
+                    match self.snap_input_port(wpt, fn_id) {
+                        .Some((_, _, snap_w)) => {
+                            p3 = self.camera.world_to_screen(snap_w)
+                            ops.push(.StrokeCircle(p3, 9.0 * z, 2.0, th.success))
+                        },
+                        .None => {},
+                    }
+                    tang: f32 = 60.0 * z
+                    ops.push(.CubicBezier(p0, geom.Vec2::new(p0.x + tang, p0.y), geom.Vec2::new(p3.x - tang, p3.y), p3, 2.5, th.accent))
+                }
+            },
+            .CutKnife(s, e) => {
+                ops.push(.Line(self.camera.world_to_screen(s), self.camera.world_to_screen(e), 2.0, th.danger))
+            },
+            _ => {},
+        }
+
+        // 5. Minimap overlay (bottom-right of canvas)
+        mm_w: f32 = 172.0
+        mm_h: f32 = 104.0
+        mm_x := cw - mm_w - 14.0
+        mm_y := ch - mm_h - 14.0
+        if mm_x > 20.0 && mm_y > 20.0 {
+            mm_rect := geom.Rect::new(mm_x, mm_y, mm_w, mm_h)
+            ops.push(.FillRoundedRect(mm_rect, geom.CornerRadii::all(8.0), th.bg_overlay.with_alpha(0.92)))
+            ops.push(.StrokeRoundedRect(mm_rect, geom.CornerRadii::all(8.0), 1.0, th.border_strong))
+
+            bb := self.graph.bounding_box().expand(80.0)
+            sx := (mm_w - 12.0) / (if bb.w > 1.0 { bb.w } else { 1.0 })
+            sy := (mm_h - 12.0) / (if bb.h > 1.0 { bb.h } else { 1.0 })
+            ms := if sx < sy { sx } else { sy }
+            ox := mm_x + 6.0
+            oy := mm_y + 6.0
+
+            for wi in 0..self.graph.wires.len {
+                w := self.graph.wires[wi]
+                fi := self.graph.node_index(w.from_node)
+                ti := self.graph.node_index(w.to_node)
+                if fi >= 0 && ti >= 0 {
+                    a := self.graph.nodes[fi].output_port_pos(w.from_port)
+                    b := self.graph.nodes[ti].input_port_pos(w.to_port)
+                    ops.push(.Line(
+                        geom.Vec2::new(ox + (a.x - bb.x) * ms, oy + (a.y - bb.y) * ms),
+                        geom.Vec2::new(ox + (b.x - bb.x) * ms, oy + (b.y - bb.y) * ms),
+                        1.0,
+                        th.text_muted.with_alpha(0.55),
+                    ))
+                }
+            }
+            for ni in 0..self.graph.nodes.len {
+                nd := &self.graph.nodes[ni]
+                r := nd.rect()
+                mr := geom.Rect::new(ox + (r.x - bb.x) * ms, oy + (r.y - bb.y) * ms, r.w * ms, r.h * ms)
+                mc := if nd.id == self.selected_node_id { color.Color::white() } else { gr.node_kind_accent(nd.kind) }
+                ops.push(.FillRoundedRect(mr, geom.CornerRadii::all(2.0), mc))
+            }
+            // Camera viewport indicator on minimap
+            vx := ox + (vis.x - bb.x) * ms
+            vy := oy + (vis.y - bb.y) * ms
+            vw := vis.w * ms
+            vh := vis.h * ms
+            vr := geom.Rect::new(vx, vy, vw, vh).intersect(mm_rect.inset(geom.Edges::all(2.0)))
+            if !vr.is_empty() {
+                ops.push(.StrokeRoundedRect(vr, geom.CornerRadii::all(2.0), 1.25, th.info))
+            }
+        }
+
+        // Floating HUD pill bottom-left of canvas
+        zoom_pct := i32((self.camera.zoom * 100.0).round())
+        hint_pill := ui.row()
+            .absolute()
+            .inset_px(ch - 36.0, 0.0, 0.0, 14.0)
+            .w(318.0)
+            .h(24.0)
+            .px_py(10.0, 4.0)
+            .gap(10.0)
+            .items(.Center)
+            .rounded(8.0)
+            .bg(th.bg_overlay)
+            .border(1.0, th.border_default)
+            .child(ui.text(f"{zoom_pct}%").font_size(th.font_size_xs).bold().mono().text_color(th.info).no_wrap())
+            .child(ui.text("Drag nodes/ports · Scroll zoom · ⌘K add").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+
+        ui.div()
+            .key("graph_canvas")
+            .flex_1()
+            .h_pct(100.0)
+            .clip_content()
+            .child(
+                ui.canvas(move ops)
+                    .size_full()
+                    .cursor(if self.knife_tool { .Crosshair } else { .Grab })
+                    .on_click(ID_CANVAS_CLICK)
+                    .on_drag(ID_CANVAS_DRAG)
+                    .on_scroll(ID_CANVAS_SCROLL)
+            )
+            .child(move hint_pill)
+    }
+
+    fn build_left_library(&self, th: &theme.Theme) -> ui.Node {
+        mut sidebar := ui.col()
+            .w(204.0)
+            .h_pct(100.0)
+            .p(10.0)
+            .gap(8.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .items(.Center)
+                    .child(ui.text("NODE LIBRARY").font_size(th.font_size_xs).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(controls.badge(th, "13", .Neutral))
+            )
+            .child(inputs.search_bar(th, &self.lib_search, ID_LIB_SEARCH, 0, "", 182.0))
+
+        cats: [string; 4] = ["Inputs", "Noise & Warp", "SDF Shapes", "Color & Math"]
+        kinds: [gr.NodeKind; 13] = [
+            .Uv, .Time,
+            .NoiseFbm, .Warp, .GridPattern,
+            .SdfCircle, .SdfBox, .SdfUnion, .SdfShade,
+            .SinCos, .MathOp, .Mix, .ColorRamp,
+        ]
+
+        mut list := ui.col().flex_1().gap(6.0).clip_content()
+        for ci in 0..4 {
+            cat := cats[ci].clone()
+            mut group := ui.col().gap(2.0)
+            mut matched_any := false
+            for ki in 0..13 {
+                k := kinds[ki]
+                if gr.node_kind_category(k) != cat { continue }
+                title := gr.node_kind_title(k)
+                if !contains_ci(&title, &self.lib_search.value) { continue }
+                if !matched_any {
+                    group.push_child(
+                        ui.text(cat.clone())
+                            .font_size(th.font_size_xs - 0.5)
+                            .bold()
+                            .text_color(th.text_muted)
+                            .no_wrap()
+                    )
+                    matched_any = true
+                }
+                acc := gr.node_kind_accent(k)
+                group.push_child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .px_py(8.0, 5.0)
+                        .gap(7.0)
+                        .items(.Center)
+                        .rounded(6.0)
+                        .bg(th.bg_elevated.with_alpha(0.55))
+                        .border(1.0, th.border_subtle)
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(ID_LIB_ADD_BASE + u64(gr.node_kind_code(k)))
+                        .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(acc))
+                        .child(ui.text(title).font_size(th.font_size_xs).text_color(th.text_primary).no_wrap().flex_1())
+                        .child(ui.text("+").font_size(th.font_size_xs).bold().text_color(th.text_muted).no_wrap())
+                )
+            }
+            if matched_any {
+                list.push_child(move group)
+            }
+        }
+        sidebar.push_child(move list)
+        sidebar
+    }
+
+    fn build_right_panel(&mut self, th: &theme.Theme) -> ui.Node {
+        mut panel := ui.col()
+            .w(388.0)
+            .h_pct(100.0)
+            .p(12.0)
+            .gap(10.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+
+        // 1. Live Metal GPU Preview card
+        mut preview_box := ui.col()
+            .w_pct(100.0)
+            .rounded(12.0)
+            .squircle(4.0)
+            .bg(th.bg_base)
+            .border(1.0, th.border_strong)
+            .shadow(st.DropShadow::new(0.0, 8.0, 20.0, 0.0, th.shadow_color))
+            .clip_rounded(12.0)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .px_py(10.0, 6.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("LIVE METAL PREVIEW").font_size(th.font_size_xs).bold().text_color(th.text_secondary).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text(f"t={fmt_f32_2(self.preview_time)}s").font_size(th.font_size_xs).mono().text_color(th.text_muted).no_wrap())
+                    .child(controls.badge(th, if self.compile_ok { "GPU 120Hz" } else { "ERR" }, if self.compile_ok { .Success } else { .Danger }))
+            )
+
+        if self.preview_tex_id.is_valid() {
+            preview_box.push_child(
+                ui.texture_target(self.preview_tex_id)
+                    .w(362.0)
+                    .h(226.0)
+            )
+        } else {
+            preview_box.push_child(
+                ui.row()
+                    .size(362.0, 226.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .bg(th.bg_base)
+                    .child(ui.text("Compiling MSL shader...").font_size(th.font_size_sm).text_color(th.text_muted).no_wrap())
+            )
+        }
+
+        if !self.compile_ok && self.compile_error.len > 0 {
+            preview_box.push_child(
+                ui.div()
+                    .w_pct(100.0)
+                    .p(8.0)
+                    .bg(th.danger.with_alpha(0.18))
+                    .child(ui.text(self.compile_error.clone()).font_size(th.font_size_xs).mono().text_color(th.danger))
+            )
+        }
+        panel.push_child(move preview_box)
+
+        // 2. Tab Switcher: Inspector | Generated MSL
+        tabs := ["Node Inspector", f"Generated MSL ({self.msl_lines}L)"]
+        panel.push_child(controls.segmented_control(th, &tabs, self.right_tab, ID_RIGHT_TAB_BASE))
+
+        // 3. Active tab body
+        if self.right_tab == 0 {
+            mut insp := ui.col()
+                .flex_1()
+                .w_pct(100.0)
+                .p(12.0)
+                .gap(10.0)
+                .rounded(10.0)
+                .squircle(4.0)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_default)
+
+            idx := self.graph.node_index(self.selected_node_id)
+            if idx >= 0 {
+                nd := self.graph.nodes[idx].clone_node()
+                acc := gr.node_kind_accent(nd.kind)
+                insp.push_child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .gap(8.0)
+                        .items(.Center)
+                        .child(ui.div().size(10.0, 10.0).rounded(5.0).bg(acc))
+                        .child(ui.text(nd.title.clone()).font_size(th.font_size_md).bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.spacer())
+                        .child(controls.badge(th, gr.node_kind_category(nd.kind), .Accent))
+                        .child(ui.text(f"#{nd.id}").font_size(th.font_size_xs).mono().text_color(th.text_muted).no_wrap())
+                )
+                insp.push_child(controls.divider_h(th))
+
+                // Interactive parameter sliders
+                metas := gr.node_param_metas(nd.kind)
+                for mi in 0..metas.len {
+                    m := &metas[mi]
+                    val := if mi == 0 { nd.p0 } else if mi == 1 { nd.p1 } else { nd.p2 }
+                    span := if m.max_val > m.min_val { m.max_val - m.min_val } else { 1.0 }
+                    norm := (val - m.min_val) / span
+                    insp.push_child(controls.slider(th, norm, 336.0, m.name.clone(), fmt_f32_2(val), ID_PARAM_SLIDER_BASE + u64(mi)))
+                }
+
+                // Ports summary
+                ins := gr.node_inputs(nd.kind)
+                outs := gr.node_outputs(nd.kind)
+                insp.push_child(controls.divider_h(th))
+                insp.push_child(ui.text("PORTS").font_size(th.font_size_xs).bold().text_color(th.text_muted).no_wrap())
+                for pi in 0..ins.len {
+                    pt := ins[pi].port_type
+                    conn := self.graph.find_wire_for_input(nd.id, pi).is_some()
+                    insp.push_child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .gap(6.0)
+                            .items(.Center)
+                            .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(gr.port_type_color(pt)))
+                            .child(ui.text(f"in.{ins[pi].name}").font_size(th.font_size_xs).mono().text_color(th.text_primary).no_wrap())
+                            .child(ui.spacer())
+                            .child(ui.text(gr.port_type_name(pt)).font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+                            .child(controls.badge(th, if conn { "Wired" } else { "Default" }, if conn { .Success } else { .Neutral }))
+                    )
+                }
+                for pi in 0..outs.len {
+                    pt := outs[pi].port_type
+                    insp.push_child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .gap(6.0)
+                            .items(.Center)
+                            .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(gr.port_type_color(pt)))
+                            .child(ui.text(f"out.{outs[pi].name}").font_size(th.font_size_xs).mono().text_color(th.text_primary).no_wrap())
+                            .child(ui.spacer())
+                            .child(ui.text(gr.port_type_name(pt)).font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+                    )
+                }
+
+                insp.push_child(ui.spacer())
+                if nd.kind != .Output {
+                    insp.push_child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .gap(8.0)
+                            .child(controls.button_sized(th, "Disconnect Inputs", .Secondary, .Sm, ID_DISCONNECT_BTN))
+                            .child(ui.spacer())
+                            .child(controls.button_sized(th, "Delete Node", .Danger, .Sm, ID_DELETE_NODE_BTN))
+                    )
+                }
+            } else {
+                insp.push_child(ui.text("Select a node to inspect parameters").font_size(th.font_size_sm).text_color(th.text_muted))
+            }
+            panel.push_child(move insp)
+        } else {
+            // Generated MSL live syntax-highlighted code editor view!
+            ed_h := if self.canvas_rect.h > 360.0 { self.canvas_rect.h - 332.0 } else { 260.0 }
+            panel.push_child(
+                ui.div()
+                    .flex_1()
+                    .w_pct(100.0)
+                    .rounded(10.0)
+                    .border(1.0, th.border_default)
+                    .clip_rounded(10.0)
+                    .child(data.code_editor_view(th, &mut self.msl_editor, 362.0, ed_h, ID_MSL_EDITOR_FOCUS, ID_MSL_EDITOR_SCROLL, false))
+            )
+        }
+
+        panel
+    }
+
+    pub fn view(&mut self) -> ui.Node {
+        th := self.current_theme()
+
+        // Top Toolbar
+        presets := ["Aurora", "Liquid SDF", "Terrain", "Cyber Grid"]
+        mut tb_items: []ui.Node = []
+        tb_items.push(
+            ui.row()
+                .gap(8.0)
+                .items(.Center)
+                .child(ui.div().size(11.0, 11.0).rounded(5.5).bg(th.accent))
+                .child(ui.text("Nätverk").font_size(15.0).bold().text_color(th.text_primary).no_wrap())
+                .child(controls.badge(th, "MSL Studio", .Accent))
+        )
+        tb_items.push(controls.divider_v(&th))
+        tb_items.push(controls.segmented_control(&th, &presets, self.active_preset, ID_PRESET_BASE))
+        tb_items.push(ui.spacer())
+        tb_items.push(controls.button_with_shortcut(&th, "+ Add Node", "⌘K", .Primary, ID_ADD_PALETTE_BTN))
+        tb_items.push(controls.button_sized(&th, if self.knife_tool { "Knife: ON" } else { "Knife" }, if self.knife_tool { .Danger } else { .Secondary }, .Sm, ID_KNIFE_BTN))
+        tb_items.push(controls.button_sized(&th, "Fit", .Secondary, .Sm, ID_FIT_BTN))
+        tb_items.push(controls.button_sized(&th, "Undo", .Ghost, .Sm, ID_UNDO_BTN))
+        tb_items.push(controls.button_sized(&th, "Redo", .Ghost, .Sm, ID_REDO_BTN))
+        tb_items.push(controls.button_sized(&th, if self.playing { "Pause" } else { "Play" }, .Secondary, .Sm, ID_PLAY_BTN))
+        tb_items.push(controls.icon_button(&th, if self.theme_mode == .Dark { "☀" } else { "☾" }, false, ID_THEME_BTN))
+
+        tb := ui.row()
+            .w_pct(100.0)
+            .h(44.0)
+            .px_py(10.0, 6.0)
+            .gap(6.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .children(move tb_items)
+
+        // Bottom Status Bar
+        mut sb_left: []ui.Node = []
+        sb_left.push(controls.status_item(&th, f"Graph: {self.graph.name}", .Info, 0))
+        sb_left.push(controls.status_item(&th, f"{self.graph.nodes.len} nodes · {self.graph.wires.len} wires", .Neutral, 0))
+        sb_left.push(controls.status_item(
+            &th,
+            if self.compile_ok { f"MSL OK ({self.msl_lines} lines)" } else { "MSL Compile Error" },
+            if self.compile_ok { .Success } else { .Danger },
+            ID_RIGHT_TAB_BASE + 1,
+        ))
+        if self.status_toast.len > 0 {
+            sb_left.push(controls.status_item(&th, self.status_toast.clone(), .Accent, 0))
+        }
+
+        mut sb_right: []ui.Node = []
+        sb_right.push(controls.status_item(&th, f"Undo {self.history.undo_len()} / Redo {self.history.redo_len()}", .Neutral, 0))
+        sb_right.push(controls.status_item(&th, "100% Pure Dunder · Metal", .Accent, 0))
+
+        mut root := ui.col()
+            .size_full()
+            .bg(th.bg_base)
+            .child(move tb)
+            .child(
+                ui.row()
+                    .flex_1()
+                    .w_pct(100.0)
+                    .clip_content()
+                    .child(self.build_left_library(&th))
+                    .child(self.build_graph_canvas(&th))
+                    .child(self.build_right_panel(&th))
+            )
+            .child(controls.status_bar(&th, move sb_left, move sb_right))
+
+        if self.palette.open {
+            root.push_child(
+                overlays.command_palette(
+                    &th,
+                    &self.palette,
+                    &self.palette_items,
+                    ID_PALETTE_INPUT,
+                    ID_PALETTE_DISMISS,
+                    ID_PALETTE_ITEM_BASE,
+                )
+            )
+        }
+        root
+    }
+}

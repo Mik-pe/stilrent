@@ -1,0 +1,237 @@
+// Skal — Flagship GPU-Accelerated Terminal Multiplexer (Ghostty/WezTerm/Warp-class)
+// Written 100% in pure Dunder using Stilrent!
+//
+// Dual Mode:
+//   Default: launches live macOS /bin/zsh PTY sessions in a native 120Hz ProMotion Metal window.
+//   --headless-snapshot <path.png> [--theme nordic|tokyo|solarized|glass]:
+//       renders a 1440x900 2x Retina (2880x1800 px) offscreen Metal PNG showcasing
+//       Skal's 3-pane nested split workspace (TrueColor ls/test + live search, git log/diff, htop/btop).
+
+capability filesystem, stdio
+
+import stilrent.core.clock as clock
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.runtime.windowed as win
+import stilrent.scene.scene as sc
+import std.sys as sys
+import .app as app
+import .themes as themes
+
+fn run_headless_snapshot(out_path: string, theme_id: themes.SkalThemeId) -> i32 {
+    mut skal := app.SkalApp::new_showcase(theme_id)
+    defer { skal.dispose() }
+    skal.set_viewport(1440.0, 900.0, 2.0)
+
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(h) => h,
+        .Err(e) => {
+            _ := sys.eprint(f"skal: headless init failed: {e}")
+            return 1
+        },
+    }
+    defer { hd_app.dispose() }
+
+    hd_app.set_clear_color(skal.clear_color())
+    skal.ensure_glyphs(&mut hd_app.renderer)
+
+    // Render 2 frames so pane rects & auto-sized PTY grids settle with exact metrics
+    for _ in 0..2 {
+        root := skal.build_ui()
+        mut hook := fn[&mut skal](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+            skal.paint_hook(pid, rect, s)
+        }
+        match hd_app.render_frame_with_hook(&root, &mut hook) {
+            .Ok(_) => {},
+            .Err(e) => {
+                _ := sys.eprint(f"skal: render_frame failed: {e}")
+                return 1
+            },
+        }
+        timings := hd_app.last_timings()
+        frame_ms := timings.frame_us / 1000.0
+        if frame_ms > 0.05 {
+            skal.last_frame_ms = frame_ms
+            skal.last_fps = if frame_ms < 8.33 { 120.0 } else { 1000.0 / frame_ms }
+        }
+    }
+
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => {
+            _ := sys.eprint(f"skal: layout invariant failed: {e}")
+            return 1
+        },
+    }
+
+    match hd_app.snapshot_png(out_path.clone()) {
+        .Ok((pw, ph)) => {
+            _ := sys.eprint(f"skal: wrote {out_path} ({pw}x{ph} px)")
+            0
+        },
+        .Err(e) => {
+            _ := sys.eprint(f"skal: snapshot_png failed: {e}")
+            1
+        },
+    }
+}
+
+fn run_windowed(theme_id: themes.SkalThemeId) -> i32 {
+    mut skal := app.SkalApp::new_live(theme_id, "")
+    defer { skal.dispose() }
+
+    mut cfg := win.WindowedConfig::default("Skal — GPU Terminal Multiplexer", 1440.0, 900.0)
+    cfg.clear_color = skal.clear_color()
+
+    mut wapp := match win.WindowedApp::new(&cfg) {
+        .Ok(w) => w,
+        .Err(e) => {
+            _ := sys.eprint(f"skal: WindowedApp::new failed: {e}")
+            return 1
+        },
+    }
+    defer { wapp.dispose() }
+
+    app.register_skal_keymap(&mut wapp.keymap)
+    skal.set_viewport(wapp.window.width(), wapp.window.height(), wapp.window.scale())
+    skal.ensure_glyphs(&mut wapp.renderer)
+
+    while wapp.is_running() && !wapp.app.should_quit() {
+        mut raw_events: []input.InputEvent = []
+        // Short 8ms poll interval keeps live PTY output ultra-responsive at 120Hz while idle CPU stays low
+        timeout := if wapp.surface.motion.is_active() || wapp.dirty { 0.004 } else { 0.008 }
+        wapp.app.wait_window_events(timeout, &mut wapp.window, &mut raw_events)
+
+        now_ms := wapp.elapsed_ms()
+        dt_secs := if now_ms > wapp.last_frame_ms { f32((now_ms - wapp.last_frame_ms) * 0.001) } else { f32(0.0) }
+        wapp.last_frame_ms = now_ms
+
+        mut ui_events: []ui.UiEvent = []
+        for i in 0..raw_events.len {
+            ev := &raw_events[i]
+            wapp.dirty = true
+            match ev {
+                .Close => {
+                    wapp.quit()
+                    break
+                },
+                .Resize(w, h) => {
+                    ui_events.push(.Resize(geom.Size::new(w, h), wapp.window.scale()))
+                },
+                .ScaleChange(s) => {
+                    ui_events.push(.Resize(wapp.window.logical_size(), s))
+                },
+                .KeyDown(code, vk, _, mods, _) => {
+                    match wapp.keymap.dispatch(&wapp.contexts, code, vk, mods, now_ms) {
+                        .Some(act) => {
+                            if act == "quit" {
+                                wapp.quit()
+                                break
+                            }
+                            ui_events.push(.Action(move act))
+                        },
+                        .None => {},
+                    }
+                },
+                _ => {},
+            }
+            wapp.interaction.process_input(ev, &mut wapp.surface, now_ms, &mut ui_events)
+        }
+        if !wapp.is_running() { break }
+
+        if wapp.surface.motion.step(now_ms) { wapp.dirty = true }
+        if wapp.surface.step_scroll_glide(dt_secs) { wapp.dirty = true }
+
+        for i in 0..ui_events.len {
+            skal.handle_event(&ui_events[i])
+        }
+        skal.handle_event(&ui.UiEvent.Tick(now_ms))
+
+        // Sync NSPasteboard clipboard requests cleanly
+        match skal.take_clipboard_write() {
+            .Some(txt) => { _ := wapp.clipboard_write(txt) },
+            .None => {},
+        }
+        if skal.take_paste_request() {
+            match wapp.clipboard_read() {
+                .Some(txt) => { skal.apply_paste_text(txt) },
+                .None => {},
+            }
+        }
+
+        if skal.consume_redraw() {
+            wapp.dirty = true
+        }
+        wapp.set_clear_color(skal.clear_color())
+        wapp.window.set_cursor(wapp.interaction.active_cursor())
+
+        if wapp.dirty {
+            wapp.dirty = false
+            t0 := clock.monotonic_ns()
+            skal.set_viewport(wapp.window.width(), wapp.window.height(), wapp.window.scale())
+            skal.ensure_glyphs(&mut wapp.renderer)
+            root := skal.build_ui()
+            mut hook := fn[&mut skal](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+                skal.paint_hook(pid, rect, s)
+            }
+            wapp.pipeline.run_frame(
+                &root,
+                wapp.window.width(),
+                wapp.window.height(),
+                wapp.window.scale(),
+                f32(now_ms * 0.001),
+                &mut wapp.surface,
+                &mut wapp.interaction,
+                &mut wapp.renderer,
+                &mut wapp.scene,
+                &mut hook,
+            )
+            drawable := wapp.window.next_drawable()
+            if !drawable.is_null() {
+                (pw, ph) := wapp.window.pixel_size()
+                match wapp.renderer.render_to_drawable(&mut wapp.scene, wapp.clear_color, drawable, pw, ph) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        _ := sys.eprint(f"skal: Metal present error: {e}")
+                    },
+                }
+            }
+            t1 := clock.monotonic_ns()
+            ms := f64(t1 - t0) / 1_000_000.0
+            if ms > 0.05 {
+                skal.last_frame_ms = ms
+                skal.last_fps = if ms < 8.33 { 120.0 } else { 1000.0 / ms }
+            }
+        }
+    }
+    0
+}
+
+fn main() -> i32 {
+    argc := sys.arg_count()
+    mut snapshot_path := ""
+    mut theme_id := themes.SkalThemeId.NordicDark
+
+    mut i: i32 = 1
+    while i < argc {
+        arg := sys.arg(i)
+        if arg == "--headless-snapshot" && i + 1 < argc {
+            snapshot_path = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if arg == "--theme" && i + 1 < argc {
+            theme_id = themes.theme_from_name(sys.arg(i + 1))
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    if snapshot_path.len > 0 {
+        return run_headless_snapshot(snapshot_path, theme_id)
+    }
+    run_windowed(theme_id)
+}

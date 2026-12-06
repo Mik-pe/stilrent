@@ -1,0 +1,359 @@
+// Fysik: 100,000-Particle Apple Silicon Metal Compute Simulation + Interactive Verlet Cloth Mesh
+
+capability unsafe
+
+import std.math as math
+import stilrent.core.clock as clock
+import stilrent.core.geom as geom
+import stilrent.metal.ffi as mffi
+import stilrent.objc as objc
+import std.ffi as ffi
+
+const PARTICLES_MSL: string = @embed_file("src/particles.metal")
+
+pub const PARTICLE_COUNT: i32 = 100000
+pub const SIM_TEX_W: i32 = 1280
+pub const SIM_TEX_H: i32 = 800
+
+pub const MODE_VORTEX: u32 = 0
+pub const MODE_FLUID: u32  = 1
+pub const MODE_GALAXY: u32 = 2
+pub const MODE_FLOW: u32   = 3
+
+pub const BRUSH_NONE: u32     = 0
+pub const BRUSH_ATTRACT: u32  = 1
+pub const BRUSH_REPEL: u32    = 2
+pub const BRUSH_VORTEX: u32   = 3
+pub const BRUSH_OBSTACLE: u32 = 4
+
+@repr(C, align(16))
+pub struct Particle {
+    pos_x: f32,
+    pos_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    life: f32,
+    mass: f32,
+    hue: f32,
+    pad: f32,
+}
+
+@repr(C, align(16))
+pub struct SimUniforms {
+    dt: f32,
+    time_s: f32,
+    mode: u32,
+    count: u32,
+    gravity: f32,
+    swirl: f32,
+    damping: f32,
+    glow: f32,
+    brush_x: f32,
+    brush_y: f32,
+    brush_radius: f32,
+    brush_strength: f32,
+    brush_mode: u32,
+    obstacle_count: u32,
+    tex_w: u32,
+    tex_h: u32,
+    obstacles: [[f32; 4]; 12],
+}
+
+pub struct Obstacle {
+    nx: f32,     // normalized 0..1
+    ny: f32,     // normalized 0..1
+    radius: f32, // normalized height units
+    kind: f32,   // 0=circle
+}
+
+fn lcg_next(state: &mut u64) -> f32 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    f32(state.shr(40).bit_and(0xffffff)) / 16777216.0
+}
+
+pub struct GpuParticleEngine {
+    device: objc.Id,
+    queue: objc.Id,
+    clear_cpso: objc.Id,
+    step_cpso: objc.Id,
+    resolve_cpso: objc.Id,
+    particle_buf: objc.Id,
+    accum_buf: objc.Id,
+    output_tex: objc.Id,
+    count: i32,
+    last_compute_ms: f32,
+}
+
+impl GpuParticleEngine {
+    pub fn new(device: objc.Id, queue: objc.Id) -> Result<Self, string> {
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            lib := mffi.compile_library(device, PARTICLES_MSL)?
+            defer { objc.release(lib) }
+
+            clear_cpso := mffi.new_compute_pipeline(device, lib, "fysik_clear_accum")?
+            step_cpso := mffi.new_compute_pipeline(device, lib, "fysik_step_and_splat")?
+            resolve_cpso := mffi.new_compute_pipeline(device, lib, "fysik_resolve_hdr")?
+
+            p_bytes := usize(PARTICLE_COUNT) * size_of(Particle)
+            particle_buf := mffi.new_buffer_empty(device, p_bytes)
+            accum_bytes := usize(SIM_TEX_W * SIM_TEX_H * 3) * 4
+            accum_buf := mffi.new_buffer_empty(device, accum_bytes)
+
+            tex := mffi.new_texture_2d(
+                device,
+                mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                SIM_TEX_W,
+                SIM_TEX_H,
+                mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_WRITE),
+                mffi.MTL_STORAGE_MODE_PRIVATE,
+            )
+            if particle_buf.is_null() || accum_buf.is_null() || tex.is_null() {
+                objc.release(tex); objc.release(accum_buf); objc.release(particle_buf)
+                objc.release(resolve_cpso); objc.release(step_cpso); objc.release(clear_cpso)
+                return .Err("failed to allocate GPU particle compute buffers/texture")
+            }
+
+            mut eng := Self {
+                device: objc.retain(device),
+                queue: objc.retain(queue),
+                clear_cpso: clear_cpso,
+                step_cpso: step_cpso,
+                resolve_cpso: resolve_cpso,
+                particle_buf: particle_buf,
+                accum_buf: accum_buf,
+                output_tex: tex,
+                count: PARTICLE_COUNT,
+                last_compute_ms: 0.0,
+            }
+            eng.seed_particles(MODE_VORTEX)
+            .Ok(move eng)
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            objc.release(self.output_tex)
+            objc.release(self.accum_buf)
+            objc.release(self.particle_buf)
+            objc.release(self.resolve_cpso)
+            objc.release(self.step_cpso)
+            objc.release(self.clear_cpso)
+            objc.release(self.queue)
+            objc.release(self.device)
+        }
+    }
+
+    pub fn texture(&self) -> objc.Id { self.output_tex }
+
+    pub fn seed_particles(&mut self, mode: u32) {
+        unsafe {
+            ptr := mffi.msg_buf_contents(self.particle_buf, objc.sel(c"contents")).cast<Particle>()
+            if ptr.is_null() { return }
+            mut rng: u64 = 0x517cc1b727220a95
+            aspect := f32(SIM_TEX_W) / f32(SIM_TEX_H)
+            for i in 0..self.count {
+                r1 := lcg_next(&mut rng)
+                r2 := lcg_next(&mut rng)
+                r3 := lcg_next(&mut rng)
+                mut px: f32 = 0.5
+                mut py: f32 = 0.5
+                mut vx: f32 = 0.0
+                mut vy: f32 = 0.0
+                mut hue: f32 = r3
+                if mode == MODE_VORTEX || mode == MODE_GALAXY {
+                    // Spiral galaxy / nebula arms
+                    arm := f32(i % 4) * (f32(math.PI) * 0.5)
+                    rad := 0.04 + (r1 * r1) * 0.44
+                    ang := f64(arm + rad * 7.5 + (r2 - 0.5) * 0.85)
+                    px = 0.48 + f32(math.cos(ang)) * rad / aspect
+                    py = 0.50 + f32(math.sin(ang)) * rad
+                    spd := 0.25 + rad * 0.75
+                    vx = -f32(math.sin(ang)) * spd
+                    vy = f32(math.cos(ang)) * spd
+                    hue = rad * 1.4 + f32(i % 4) * 0.12
+                } else if mode == MODE_FLUID {
+                    px = 0.18 + r1 * 0.62
+                    py = 0.18 + r2 * 0.72
+                    vx = (r3 - 0.5) * 0.35
+                    vy = -0.35 - r2 * 0.55
+                    hue = r2 * 0.8
+                } else {
+                    px = 0.08 + r1 * 0.84
+                    py = 0.08 + r2 * 0.84
+                    vx = (r3 - 0.5) * 0.2
+                    vy = (r1 - 0.5) * 0.2
+                    hue = (px + py) * 0.5
+                }
+                ptr.add(usize(i)).write(Particle {
+                    pos_x: px,
+                    pos_y: py,
+                    vel_x: vx,
+                    vel_y: vy,
+                    life: 0.2 + r2 * 0.8,
+                    mass: 0.5 + r3,
+                    hue: hue,
+                    pad: 0.0,
+                })
+            }
+        }
+    }
+
+    pub fn read_particle(&self, idx: i32) -> Particle {
+        unsafe {
+            ptr := mffi.msg_buf_contents(self.particle_buf, objc.sel(c"contents")).cast<Particle>()
+            ptr.add(usize(idx)).read()
+        }
+    }
+
+    pub fn step_gpu(&mut self, uniforms: SimUniforms) -> bool {
+        t0 := clock.monotonic_ns()
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            cmd := objc.msg_ptr(self.queue, objc.sel(c"commandBuffer"))
+            if cmd.is_null() { return false }
+            cenc := objc.msg_ptr(cmd, objc.sel(c"computeCommandEncoder"))
+            if cenc.is_null() { return false }
+
+            u := uniforms
+
+            // 1. Clear HDR RGB accumulation buffer
+            total_u32 := usize(SIM_TEX_W * SIM_TEX_H * 3)
+            tg1d := mffi.MTLSize { width: 256, height: 1, depth: 1 }
+            clear_groups := mffi.MTLSize { width: (total_u32 + 255) / 256, height: 1, depth: 1 }
+            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.clear_cpso)
+            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 0)
+            mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 1)
+            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), clear_groups, tg1d)
+
+            // 2. Step all 100,000 particles + SDF obstacle collisions + HDR atomic splat
+            p_groups := mffi.MTLSize { width: (usize(self.count) + 255) / 256, height: 1, depth: 1 }
+            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.step_cpso)
+            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.particle_buf, 0, 0)
+            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 1)
+            mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 2)
+            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), p_groups, tg1d)
+
+            // 3. Resolve HDR accumulation + 3x3 bloom + ACES tonemap into BGRA8Unorm output_tex
+            tg2d := mffi.MTLSize { width: 16, height: 16, depth: 1 }
+            res_groups := mffi.MTLSize { width: usize((SIM_TEX_W + 15) / 16), height: usize((SIM_TEX_H + 15) / 16), depth: 1 }
+            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.resolve_cpso)
+            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 0)
+            mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.output_tex, 0)
+            mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 1)
+            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), res_groups, tg2d)
+
+            objc.msg_void(cenc, objc.sel(c"endEncoding"))
+            objc.msg_void(cmd, objc.sel(c"commit"))
+            objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+        }
+        t1 := clock.monotonic_ns()
+        self.last_compute_ms = f32(f64(t1 - t0) / 1_000_000.0)
+        true
+    }
+}
+
+// --- Interactive Verlet Cloth / Spring-Mass Mesh ---
+
+pub struct ClothNode {
+    pos: geom.Vec2,
+    prev: geom.Vec2,
+    pinned: bool,
+}
+
+pub struct ClothLink {
+    a: i32,
+    b: i32,
+    rest: f32,
+}
+
+pub struct ClothMesh {
+    cols: i32,
+    rows: i32,
+    nodes: []ClothNode,
+    links: []ClothLink,
+}
+
+impl ClothMesh {
+    pub fn new(origin_x: f32, origin_y: f32, cols: i32, rows: i32, spacing: f32) -> Self {
+        mut nodes: []ClothNode = []
+        mut links: []ClothLink = []
+        for r in 0..rows {
+            for c in 0..cols {
+                p := geom.Vec2::new(origin_x + f32(c) * spacing, origin_y + f32(r) * spacing)
+                pin := r == 0 && (c == 0 || c == cols - 1 || c == cols / 2)
+                nodes.push(ClothNode { pos: p, prev: p, pinned: pin })
+            }
+        }
+        for r in 0..rows {
+            for c in 0..cols {
+                idx := r * cols + c
+                if c + 1 < cols {
+                    links.push(ClothLink { a: idx, b: idx + 1, rest: spacing })
+                }
+                if r + 1 < rows {
+                    links.push(ClothLink { a: idx, b: idx + cols, rest: spacing })
+                }
+            }
+        }
+        Self { cols: cols, rows: rows, nodes: move nodes, links: move links }
+    }
+
+    pub fn step(&mut self, dt: f32, time_s: f32, gravity_y: f32, obstacles: &[]Obstacle, view_w: f32, view_h: f32) {
+        dt2 := dt * dt
+        for i in 0..self.nodes.len {
+            if self.nodes[i].pinned { continue }
+            p := self.nodes[i].pos
+            prev := self.nodes[i].prev
+            vx := (p.x - prev.x) * 0.985
+            vy := (p.y - prev.y) * 0.985
+            wind := f32(math.sin(f64(time_s * 2.4 + p.y * 0.02))) * 120.0
+            nx := p.x + vx + wind * dt2
+            ny := p.y + vy + gravity_y * 420.0 * dt2
+            self.nodes[i].prev = p
+            self.nodes[i].pos = geom.Vec2::new(nx, ny)
+        }
+        // 4 constraint relaxation passes
+        for _ in 0..4 {
+            for li in 0..self.links.len {
+                lk := self.links[li]
+                pa := self.nodes[lk.a].pos
+                pb := self.nodes[lk.b].pos
+                dx := pb.x - pa.x
+                dy := pb.y - pa.y
+                d := (dx * dx + dy * dy).sqrt()
+                if d > 0.0001 {
+                    diff := (d - lk.rest) / d
+                    if !self.nodes[lk.a].pinned && !self.nodes[lk.b].pinned {
+                        self.nodes[lk.a].pos = geom.Vec2::new(pa.x + dx * diff * 0.5, pa.y + dy * diff * 0.5)
+                        self.nodes[lk.b].pos = geom.Vec2::new(pb.x - dx * diff * 0.5, pb.y - dy * diff * 0.5)
+                    } else if !self.nodes[lk.a].pinned {
+                        self.nodes[lk.a].pos = geom.Vec2::new(pa.x + dx * diff, pa.y + dy * diff)
+                    } else if !self.nodes[lk.b].pinned {
+                        self.nodes[lk.b].pos = geom.Vec2::new(pb.x - dx * diff, pb.y - dy * diff)
+                    }
+                }
+            }
+            // Deflect cloth nodes against obstacles
+            for i in 0..self.nodes.len {
+                if self.nodes[i].pinned { continue }
+                for oi in 0..obstacles.len {
+                    ob := obstacles[oi]
+                    ox := ob.nx * view_w
+                    oy := ob.ny * view_h
+                    rad := ob.radius * view_h + 4.0
+                    dx := self.nodes[i].pos.x - ox
+                    dy := self.nodes[i].pos.y - oy
+                    d := (dx * dx + dy * dy).sqrt()
+                    if d < rad && d > 0.001 {
+                        self.nodes[i].pos = geom.Vec2::new(ox + (dx / d) * rad, oy + (dy / d) * rad)
+                    }
+                }
+            }
+        }
+    }
+}

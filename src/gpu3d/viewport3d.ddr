@@ -1,0 +1,645 @@
+// Pure-Dunder Metal 3D Depth-Buffered Viewport (PBR GGX / Normals / Albedo / Wireframe
+// + Live Custom MSL Vertex/Fragment Shader Hot-Reload).
+// Renders into a BGRA8Unorm MTLTexture ready for Stilrent TextureTarget / ImageCache.
+// Zero AppKit linkage — 100% headless-safe.
+
+capability unsafe, filesystem
+
+import .math3d as m3
+import .mesh as mesh
+import ..core.color as color
+import ..core.png as png
+import ..metal.ffi as mffi
+import ..objc as objc
+import std.ffi as ffi
+
+const MTL_PRIMITIVE_LINE: usize = 1
+const MTL_PRIMITIVE_TRIANGLE: usize = 3
+const MTL_INDEX_TYPE_U32: usize = 1
+const MTL_COMPARE_LESS: usize = 1
+const MTL_CULL_NONE: usize = 0
+const MTL_CULL_BACK: usize = 2
+const MTL_WINDING_CCW: usize = 1
+const MTL_FILL_SOLID: usize = 0
+const MTL_FILL_LINES: usize = 1
+
+@link("objc")
+extern "C" {
+    @link_name("objc_msgSend")
+    fn msg_draw_indexed(
+        enc: objc.Id,
+        sel: objc.Sel,
+        prim: usize,
+        index_count: usize,
+        index_type: usize,
+        index_buf: objc.Id,
+        index_offset: usize,
+    )
+}
+
+@derive(Eq, Hash, Display)
+pub enum ShadeMode {
+    PbrGgx,
+    Normals,
+    Albedo,
+    Wireframe,
+    Custom,
+}
+
+impl ShadeMode {
+    fn to_f32(&self) -> f32 {
+        match self {
+            .PbrGgx => 0.0,
+            .Normals => 1.0,
+            .Albedo => 2.0,
+            .Wireframe => 3.0,
+            .Custom => 0.0,
+        }
+    }
+}
+
+pub struct Render3DParams {
+    shade_mode: ShadeMode,
+    base_color: color.Color,
+    clear_color: color.Color,
+    light_dir: m3.Vec3,
+    metallic: f32,
+    roughness: f32,
+    time_secs: f32,
+    show_grid: bool,
+    show_axes: bool,
+    backface_cull: bool,
+}
+
+impl Render3DParams {
+    pub fn default() -> Self {
+        Self {
+            shade_mode: .PbrGgx,
+            base_color: color.Color::hex(0x3b82f6),
+            clear_color: color.Color::hex(0x11151e),
+            light_dir: m3.Vec3::new(0.6, 0.85, 0.55).normalize(),
+            metallic: 0.72,
+            roughness: 0.24,
+            time_secs: 0.0,
+            show_grid: true,
+            show_axes: true,
+            backface_cull: false,
+        }
+    }
+}
+
+// 272 bytes, 16-byte aligned — matches MSL Uniforms3D 1:1.
+@repr(C, align(16))
+struct Uniforms3D {
+    mvp: m3.Mat4,
+    model: m3.Mat4,
+    camera_pos: [f32; 4],
+    light_dir: [f32; 4],
+    base_color: [f32; 4],
+    material: [f32; 4], // metallic, roughness, shade_mode, time_secs
+}
+
+const DEFAULT_3D_MSL: string = r#"""
+#include <metal_stdlib>
+using namespace metal;
+
+struct Vertex3D {
+    float4 pos;
+    float4 normal;
+    float4 uv_aux;
+};
+
+struct Uniforms3D {
+    float4x4 mvp;
+    float4x4 model;
+    float4 camera_pos;
+    float4 light_dir;
+    float4 base_color;
+    float4 material; // x=metallic, y=roughness, z=shade_mode, w=time
+};
+
+struct VSOut {
+    float4 position [[position]];
+    float3 world_pos;
+    float3 world_normal;
+    float2 uv;
+    float4 vert_color;
+};
+
+vertex VSOut v3d_main(
+    const device Vertex3D* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    Vertex3D v = verts[vid];
+    VSOut out;
+    float4 wp = u.model * float4(v.pos.xyz, 1.0);
+    out.position = u.mvp * float4(v.pos.xyz, 1.0);
+    out.world_pos = wp.xyz;
+    float3x3 m3 = float3x3(u.model[0].xyz, u.model[1].xyz, u.model[2].xyz);
+    out.world_normal = normalize(m3 * v.normal.xyz);
+    out.uv = v.uv_aux.xy;
+    out.vert_color = v.normal;
+    return out;
+}
+
+static inline float3 aces_tonemap(float3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+fragment float4 f3d_main(
+    VSOut in [[stage_in]],
+    constant Uniforms3D& u [[buffer(1)]]
+) {
+    float mode = u.material.z;
+    float3 N = normalize(in.world_normal);
+
+    // Mode 1: World-space Normal Visualization
+    if (mode > 0.5 && mode < 1.5) {
+        return float4(N * 0.5 + 0.5, 1.0);
+    }
+
+    // Mode 2: Flat Albedo
+    if (mode > 1.5 && mode < 2.5) {
+        return float4(u.base_color.rgb, 1.0);
+    }
+
+    // Mode 3: Wireframe Neon Highlight
+    if (mode > 2.5) {
+        return float4(mix(u.base_color.rgb, float3(0.45, 0.85, 1.0), 0.55), 1.0);
+    }
+
+    // Mode 0: Cook-Torrance GGX PBR + Studio 3-point Hemisphere IBL
+    float3 V = normalize(u.camera_pos.xyz - in.world_pos);
+    float3 L = normalize(u.light_dir.xyz);
+    float3 H = normalize(V + L);
+
+    float metallic = clamp(u.material.x, 0.0, 1.0);
+    float roughness = clamp(u.material.y, 0.06, 1.0);
+    float3 albedo = u.base_color.rgb;
+
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    float3 F0 = mix(float3(0.04), albedo, metallic);
+    float3 F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom_d = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * denom_d * denom_d, 0.0001);
+
+    float k = ((roughness + 1.0) * (roughness + 1.0)) / 8.0;
+    float G_v = NdotV / (NdotV * (1.0 - k) + k);
+    float G_l = NdotL / (NdotL * (1.0 - k) + k);
+    float G = G_v * G_l;
+
+    float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001);
+    float3 kD = (1.0 - F) * (1.0 - metallic);
+    float3 key_rad = float3(2.8, 2.7, 2.55);
+    float3 Lo = (kD * albedo / 3.14159265 + spec) * key_rad * NdotL;
+
+    // Cool fill light from opposite side
+    float3 L2 = normalize(float3(-0.7, 0.3, -0.6));
+    float NdotL2 = max(dot(N, L2), 0.0);
+    Lo += (kD * albedo / 3.14159265) * float3(0.55, 0.75, 1.15) * NdotL2;
+
+    // Studio hemisphere ambient + subtle Fresnel rim
+    float hemi = N.y * 0.5 + 0.5;
+    float3 sky_col = mix(float3(0.08, 0.10, 0.14), float3(0.32, 0.42, 0.58), hemi);
+    float3 R = reflect(-V, N);
+    float env_spec = pow(max(R.y * 0.5 + 0.5, 0.0), mix(32.0, 4.0, roughness));
+    float3 ambient = sky_col * albedo * (1.0 - metallic * 0.65) * 0.55 + F0 * env_spec * (0.4 + 0.6 * metallic);
+
+    float rim = pow(1.0 - NdotV, 3.2) * 0.25;
+    float3 color_lin = ambient + Lo + float3(0.35, 0.65, 1.0) * rim;
+    float3 mapped = pow(aces_tonemap(color_lin), float3(1.0 / 2.2));
+    return float4(mapped, 1.0);
+}
+
+fragment float4 f3d_lines(VSOut in [[stage_in]]) {
+    return float4(in.vert_color.rgb * in.vert_color.a, in.vert_color.a);
+}
+"""#
+
+unsafe fn make_3d_pipeline(
+    device: objc.Id,
+    lib: objc.Id,
+    vs_name: string,
+    fs_name: string,
+    blend: bool,
+) -> Result<objc.Id, string> {
+    vs := mffi.new_function(lib, vs_name.clone())
+    fs := mffi.new_function(lib, fs_name.clone())
+    if vs.is_null() || fs.is_null() {
+        objc.release(vs)
+        objc.release(fs)
+        return .Err(f"missing 3D shader function(s): {vs_name} / {fs_name}")
+    }
+    defer { objc.release(vs); objc.release(fs) }
+
+    desc := objc.new_obj(c"MTLRenderPipelineDescriptor")
+    if desc.is_null() { return .Err("failed to allocate MTLRenderPipelineDescriptor") }
+    defer { objc.release(desc) }
+
+    objc.msg_set_ptr(desc, objc.sel(c"setVertexFunction:"), vs)
+    objc.msg_set_ptr(desc, objc.sel(c"setFragmentFunction:"), fs)
+    objc.msg_set_usize(desc, objc.sel(c"setDepthAttachmentPixelFormat:"), mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT)
+
+    atts := objc.msg_ptr(desc, objc.sel(c"colorAttachments"))
+    c0 := objc.msg_ptr_usize(atts, objc.sel(c"objectAtIndexedSubscript:"), 0)
+    objc.msg_set_usize(c0, objc.sel(c"setPixelFormat:"), mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM)
+    objc.msg_set_usize(c0, objc.sel(c"setWriteMask:"), mffi.MTL_COLOR_WRITE_ALL)
+    if blend {
+        objc.msg_set_bool(c0, objc.sel(c"setBlendingEnabled:"), 1)
+        objc.msg_set_usize(c0, objc.sel(c"setRgbBlendOperation:"), mffi.MTL_BLEND_OP_ADD)
+        objc.msg_set_usize(c0, objc.sel(c"setAlphaBlendOperation:"), mffi.MTL_BLEND_OP_ADD)
+        objc.msg_set_usize(c0, objc.sel(c"setSourceRGBBlendFactor:"), mffi.MTL_BLEND_ONE)
+        objc.msg_set_usize(c0, objc.sel(c"setDestinationRGBBlendFactor:"), mffi.MTL_BLEND_ONE_MINUS_SRC_ALPHA)
+        objc.msg_set_usize(c0, objc.sel(c"setSourceAlphaBlendFactor:"), mffi.MTL_BLEND_ONE)
+        objc.msg_set_usize(c0, objc.sel(c"setDestinationAlphaBlendFactor:"), mffi.MTL_BLEND_ONE_MINUS_SRC_ALPHA)
+    }
+
+    mut err := ffi.null_mut<ffi.c_void>()
+    pso := objc.msg_ptr_2ptrs(
+        device,
+        objc.sel(c"newRenderPipelineStateWithDescriptor:error:"),
+        desc,
+        addr_of(&mut err).cast<ffi.c_void>(),
+    )
+    if pso.is_null() {
+        return .Err(f"3D pipeline '{vs_name}/{fs_name}' failed: {objc.nserror_message(err)}")
+    }
+    .Ok(pso)
+}
+
+unsafe fn make_depth_state(device: objc.Id) -> objc.Id {
+    desc := objc.new_obj(c"MTLDepthStencilDescriptor")
+    if desc.is_null() { return ffi.null_mut<ffi.c_void>() }
+    defer { objc.release(desc) }
+    objc.msg_set_usize(desc, objc.sel(c"setDepthCompareFunction:"), MTL_COMPARE_LESS)
+    objc.msg_set_bool(desc, objc.sel(c"setDepthWriteEnabled:"), 1)
+    objc.msg_ptr_ptr(device, objc.sel(c"newDepthStencilStateWithDescriptor:"), desc)
+}
+
+@resource(dispose)
+pub opaque struct Viewport3D {
+    device: objc.Id,
+    queue: objc.Id,
+    width: i32,
+    height: i32,
+    color_tex: objc.Id,
+    depth_tex: objc.Id,
+    depth_state: objc.Id,
+    pso_solid: objc.Id,
+    pso_lines: objc.Id,
+    custom_pso: objc.Id,
+    last_shader_error: string,
+    grid_mesh: mesh.Mesh3D,
+    axis_mesh: mesh.Mesh3D,
+}
+
+impl Viewport3D {
+    pub fn new(device: objc.Id, queue: objc.Id, width_in: i32, height_in: i32) -> Result<Self, string> {
+        w := if width_in > 0 { width_in } else { 512 }
+        h := if height_in > 0 { height_in } else { 512 }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            lib := mffi.compile_library(device, DEFAULT_3D_MSL)?
+            defer { objc.release(lib) }
+
+            pso_solid := make_3d_pipeline(device, lib, "v3d_main", "f3d_main", false)?
+            pso_lines := match make_3d_pipeline(device, lib, "v3d_main", "f3d_lines", true) {
+                .Ok(p) => p,
+                .Err(e) => { objc.release(pso_solid); return .Err(e) },
+            }
+            depth_state := make_depth_state(device)
+            if depth_state.is_null() {
+                objc.release(pso_solid)
+                objc.release(pso_lines)
+                return .Err("failed to create MTLDepthStencilState")
+            }
+
+            color_tex := mffi.new_texture_2d(
+                device,
+                mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                w,
+                h,
+                mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_RENDER_TARGET),
+                mffi.MTL_STORAGE_MODE_SHARED,
+            )
+            depth_tex := mffi.new_texture_2d(
+                device,
+                mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+                w,
+                h,
+                mffi.MTL_TEXTURE_USAGE_RENDER_TARGET,
+                mffi.MTL_STORAGE_MODE_PRIVATE,
+            )
+            if color_tex.is_null() || depth_tex.is_null() {
+                objc.release(color_tex)
+                objc.release(depth_tex)
+                objc.release(depth_state)
+                objc.release(pso_solid)
+                objc.release(pso_lines)
+                return .Err("failed to allocate Viewport3D color/depth textures")
+            }
+
+            .Ok(Self {
+                device: objc.retain(device),
+                queue: objc.retain(queue),
+                width: w,
+                height: h,
+                color_tex: color_tex,
+                depth_tex: depth_tex,
+                depth_state: depth_state,
+                pso_solid: pso_solid,
+                pso_lines: pso_lines,
+                custom_pso: ffi.null_mut<ffi.c_void>(),
+                last_shader_error: "",
+                grid_mesh: mesh.mesh_grid_floor(8, 0.5),
+                axis_mesh: mesh.mesh_axis_gizmo(1.4),
+            })
+        }
+    }
+
+    pub fn width(&self) -> i32 { self.width }
+    pub fn height(&self) -> i32 { self.height }
+    pub fn texture(&self) -> objc.Id { self.color_tex }
+    pub fn last_shader_error(&self) -> string { self.last_shader_error.clone() }
+    pub fn has_custom_shader(&self) -> bool { !self.custom_pso.is_null() }
+
+    pub fn resize(&mut self, width_in: i32, height_in: i32) -> Result<(), string> {
+        w := if width_in > 0 { width_in } else { 1 }
+        h := if height_in > 0 { height_in } else { 1 }
+        if w == self.width && h == self.height { return .Ok(()) }
+        unsafe {
+            new_color := mffi.new_texture_2d(
+                self.device,
+                mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                w,
+                h,
+                mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_RENDER_TARGET),
+                mffi.MTL_STORAGE_MODE_SHARED,
+            )
+            new_depth := mffi.new_texture_2d(
+                self.device,
+                mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+                w,
+                h,
+                mffi.MTL_TEXTURE_USAGE_RENDER_TARGET,
+                mffi.MTL_STORAGE_MODE_PRIVATE,
+            )
+            if new_color.is_null() || new_depth.is_null() {
+                objc.release(new_color)
+                objc.release(new_depth)
+                return .Err("failed to resize Viewport3D textures")
+            }
+            objc.release(self.color_tex)
+            objc.release(self.depth_tex)
+            self.color_tex = new_color
+            self.depth_tex = new_depth
+            self.width = w
+            self.height = h
+        }
+        .Ok(())
+    }
+
+    // Hot-reloads a custom MSL vertex/fragment shader pair.
+    // On compile error, preserves any previously working custom_pso and returns compiler diagnostics.
+    pub fn hot_reload_shader(&mut self, msl_source: string, vs_name: string, fs_name: string) -> Result<(), string> {
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            lib := match mffi.compile_library(self.device, msl_source) {
+                .Ok(l) => l,
+                .Err(e) => {
+                    self.last_shader_error = e.clone()
+                    return .Err(e)
+                },
+            }
+            defer { objc.release(lib) }
+
+            pso := match make_3d_pipeline(self.device, lib, vs_name, fs_name, false) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    self.last_shader_error = e.clone()
+                    return .Err(e)
+                },
+            }
+            objc.release(self.custom_pso)
+            self.custom_pso = pso
+            self.last_shader_error = ""
+        }
+        .Ok(())
+    }
+
+    pub fn clear_custom_shader(&mut self) {
+        unsafe { objc.release(self.custom_pso) }
+        self.custom_pso = ffi.null_mut<ffi.c_void>()
+        self.last_shader_error = ""
+    }
+
+    unsafe fn draw_mesh_encoded(
+        &self,
+        enc: objc.Id,
+        m: &mesh.Mesh3D,
+        uniforms: Uniforms3D,
+    ) {
+        if m.vertices.len == 0 || m.indices.len == 0 { return }
+        vbytes := usize(m.vertices.len) * size_of(mesh.Vertex3D)
+        ibytes := usize(m.indices.len) * size_of(u32)
+        vbuf := mffi.new_buffer_bytes(self.device, addr_of(&m.vertices[0]).cast<ffi.c_void>(), vbytes)
+        ibuf := mffi.new_buffer_bytes(self.device, addr_of(&m.indices[0]).cast<ffi.c_void>(), ibytes)
+        if vbuf.is_null() || ibuf.is_null() {
+            objc.release(vbuf)
+            objc.release(ibuf)
+            return
+        }
+        defer { objc.release(vbuf); objc.release(ibuf) }
+
+        u_local := uniforms
+        mffi.msg_bind_buffer(enc, objc.sel(c"setVertexBuffer:offset:atIndex:"), vbuf, 0, 0)
+        mffi.msg_bind_bytes(enc, objc.sel(c"setVertexBytes:length:atIndex:"), addr_of(&u_local).cast<ffi.c_void>(), size_of(Uniforms3D), 1)
+        mffi.msg_bind_bytes(enc, objc.sel(c"setFragmentBytes:length:atIndex:"), addr_of(&u_local).cast<ffi.c_void>(), size_of(Uniforms3D), 1)
+
+        prim := if m.is_lines { MTL_PRIMITIVE_LINE } else { MTL_PRIMITIVE_TRIANGLE }
+        msg_draw_indexed(
+            enc,
+            objc.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
+            prim,
+            usize(m.indices.len),
+            MTL_INDEX_TYPE_U32,
+            ibuf,
+            0,
+        )
+    }
+
+    // Renders a 3D mesh (+ optional studio grid floor & XYZ axis gizmo) into `self.color_tex`.
+    pub fn render_mesh(
+        &self,
+        m: &mesh.Mesh3D,
+        model_mat: m3.Mat4,
+        camera: &m3.OrbitCamera,
+        params: &Render3DParams,
+    ) -> Result<(), string> {
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            cmd := objc.msg_ptr(self.queue, objc.sel(c"commandBuffer"))
+            if cmd.is_null() { return .Err("failed to create Metal commandBuffer") }
+
+            rpd := objc.msg_ptr(objc.cls(c"MTLRenderPassDescriptor"), objc.sel(c"renderPassDescriptor"))
+            if rpd.is_null() { return .Err("failed to create MTLRenderPassDescriptor") }
+
+            c_atts := objc.msg_ptr(rpd, objc.sel(c"colorAttachments"))
+            c0 := objc.msg_ptr_usize(c_atts, objc.sel(c"objectAtIndexedSubscript:"), 0)
+            objc.msg_set_ptr(c0, objc.sel(c"setTexture:"), self.color_tex)
+            objc.msg_set_usize(c0, objc.sel(c"setLoadAction:"), mffi.MTL_LOAD_ACTION_CLEAR)
+            objc.msg_set_usize(c0, objc.sel(c"setStoreAction:"), mffi.MTL_STORE_ACTION_STORE)
+            mffi.msg_set_clear_color(
+                c0,
+                objc.sel(c"setClearColor:"),
+                mffi.MTLClearColor {
+                    red: f64(params.clear_color.r),
+                    green: f64(params.clear_color.g),
+                    blue: f64(params.clear_color.b),
+                    alpha: f64(params.clear_color.a),
+                },
+            )
+
+            d_att := objc.msg_ptr(rpd, objc.sel(c"depthAttachment"))
+            objc.msg_set_ptr(d_att, objc.sel(c"setTexture:"), self.depth_tex)
+            objc.msg_set_usize(d_att, objc.sel(c"setLoadAction:"), mffi.MTL_LOAD_ACTION_CLEAR)
+            objc.msg_set_usize(d_att, objc.sel(c"setStoreAction:"), mffi.MTL_STORE_ACTION_DONT_CARE)
+            objc.msg_set_f64(d_att, objc.sel(c"setClearDepth:"), 1.0)
+
+            enc := objc.msg_ptr_ptr(cmd, objc.sel(c"renderCommandEncoderWithDescriptor:"), rpd)
+            if enc.is_null() { return .Err("failed to create 3D renderCommandEncoder") }
+
+            mffi.msg_set_viewport(
+                enc,
+                objc.sel(c"setViewport:"),
+                mffi.MTLViewport {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: f64(self.width),
+                    height: f64(self.height),
+                    znear: 0.0,
+                    zfar: 1.0,
+                },
+            )
+            objc.msg_set_ptr(enc, objc.sel(c"setDepthStencilState:"), self.depth_state)
+            objc.msg_set_usize(enc, objc.sel(c"setFrontFacingWinding:"), MTL_WINDING_CCW)
+
+            aspect := f32(self.width) / f32(self.height)
+            vp := camera.view_proj(aspect)
+            eye := camera.eye_pos()
+            ldir := params.light_dir.normalize()
+
+            // 1. Optional studio floor grid & XYZ axis gizmo
+            if params.show_grid || params.show_axes {
+                objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.pso_lines)
+                objc.msg_set_usize(enc, objc.sel(c"setCullMode:"), MTL_CULL_NONE)
+                objc.msg_set_usize(enc, objc.sel(c"setTriangleFillMode:"), MTL_FILL_SOLID)
+                grid_model := m3.Mat4::translation(m3.Vec3::new(0.0, -1.1, 0.0))
+                line_u := Uniforms3D {
+                    mvp: vp.mul(grid_model),
+                    model: grid_model,
+                    camera_pos: eye.to_array4(1.0),
+                    light_dir: ldir.to_array4(0.0),
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    material: [0.0, 1.0, 0.0, params.time_secs],
+                }
+                if params.show_grid {
+                    self.draw_mesh_encoded(enc, &self.grid_mesh, line_u)
+                }
+                if params.show_axes {
+                    axis_u := Uniforms3D {
+                        mvp: vp,
+                        model: m3.Mat4::identity(),
+                        camera_pos: eye.to_array4(1.0),
+                        light_dir: ldir.to_array4(0.0),
+                        base_color: [1.0, 1.0, 1.0, 1.0],
+                        material: [0.0, 1.0, 0.0, params.time_secs],
+                    }
+                    self.draw_mesh_encoded(enc, &self.axis_mesh, axis_u)
+                }
+            }
+
+            // 2. Main 3D mesh
+            pso := if params.shade_mode == .Custom && !self.custom_pso.is_null() {
+                self.custom_pso
+            } else {
+                self.pso_solid
+            }
+            objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), pso)
+            objc.msg_set_usize(enc, objc.sel(c"setCullMode:"), if params.backface_cull { MTL_CULL_BACK } else { MTL_CULL_NONE })
+            objc.msg_set_usize(
+                enc,
+                objc.sel(c"setTriangleFillMode:"),
+                if params.shade_mode == .Wireframe { MTL_FILL_LINES } else { MTL_FILL_SOLID },
+            )
+
+            mesh_u := Uniforms3D {
+                mvp: vp.mul(model_mat),
+                model: model_mat,
+                camera_pos: eye.to_array4(1.0),
+                light_dir: ldir.to_array4(0.0),
+                base_color: [params.base_color.r, params.base_color.g, params.base_color.b, params.base_color.a],
+                material: [params.metallic, params.roughness, params.shade_mode.to_f32(), params.time_secs],
+            }
+            self.draw_mesh_encoded(enc, m, mesh_u)
+
+            objc.msg_void(enc, objc.sel(c"endEncoding"))
+            objc.msg_void(cmd, objc.sel(c"commit"))
+            objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+        }
+        .Ok(())
+    }
+
+    pub fn readback_bgra(&self, out_bytes: &mut []u8) {
+        unsafe {
+            mffi.readback_texture_2d(self.color_tex, self.width, self.height, 4, out_bytes)
+        }
+    }
+
+    @requires(filesystem)
+    pub fn write_png(&self, path: string) -> Result<(), string> {
+        mut bgra: []u8 = []
+        self.readback_bgra(&mut bgra)
+        png.write_bgra_file(path, self.width, self.height, &bgra)
+    }
+
+    fn dispose(&mut self) {
+        unsafe {
+            objc.release(self.custom_pso)
+            objc.release(self.pso_lines)
+            objc.release(self.pso_solid)
+            objc.release(self.depth_state)
+            objc.release(self.depth_tex)
+            objc.release(self.color_tex)
+            objc.release(self.queue)
+            objc.release(self.device)
+        }
+        self.custom_pso = ffi.null_mut<ffi.c_void>()
+        self.pso_lines = ffi.null_mut<ffi.c_void>()
+        self.pso_solid = ffi.null_mut<ffi.c_void>()
+        self.depth_state = ffi.null_mut<ffi.c_void>()
+        self.depth_tex = ffi.null_mut<ffi.c_void>()
+        self.color_tex = ffi.null_mut<ffi.c_void>()
+        self.queue = ffi.null_mut<ffi.c_void>()
+        self.device = ffi.null_mut<ffi.c_void>()
+    }
+}

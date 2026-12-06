@@ -1,0 +1,1685 @@
+// Databas Relational Database Workbench UI + Event Controller:
+// Real `libsqlite3` query execution, multi-tab SQL Editor (`CodeEditorState`),
+// Interactive ER-Diagram (`WorldCanvas` + GPU `CubicBezier` FK wires),
+// `VirtualGrid2D` type-colored result table, and `EXPLAIN QUERY PLAN` visual tree.
+
+import stilrent.core.clock as clock
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.edit.editor as ed
+import stilrent.extra.sqlite as sqlite
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as kdata
+import stilrent.kit.overlays as ov
+import stilrent.pro.virtual_grid as vgrid
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .schema as sch
+
+// Interaction IDs
+pub const ID_BTN_RUN: u64 = 1001
+pub const ID_BTN_EXPLAIN: u64 = 1002
+pub const ID_BTN_MODE_SPLIT: u64 = 1003
+pub const ID_BTN_MODE_SQL: u64 = 1004
+pub const ID_BTN_MODE_ER: u64 = 1005
+pub const ID_BTN_EXPORT_CSV: u64 = 1006
+pub const ID_BTN_EXPORT_JSON: u64 = 1007
+pub const ID_BTN_THEME: u64 = 1008
+pub const ID_BTN_PALETTE: u64 = 1009
+pub const ID_BTN_REFRESH: u64 = 1010
+
+pub const ID_PRESET_BASE: u64 = 1100
+pub const ID_SQL_TAB_BASE: u64 = 1200
+pub const ID_SQL_TAB_ADD: u64 = 1299
+
+pub const ID_BOTTOM_RESULTS: u64 = 1300
+pub const ID_BOTTOM_EXPLAIN: u64 = 1301
+pub const ID_BOTTOM_DDL: u64 = 1302
+pub const ID_BOTTOM_HISTORY: u64 = 1303
+
+pub const ID_ER_CANVAS: u64 = 1400
+pub const ID_ER_ZOOM_FIT: u64 = 1401
+pub const ID_ER_ZOOM_IN: u64 = 1402
+pub const ID_ER_ZOOM_OUT: u64 = 1403
+
+pub const ID_EDITOR_FOCUS: u64 = 1500
+pub const ID_EDITOR_SCROLL: u64 = 1501
+pub const ID_RESULT_GRID: u64 = 1600
+pub const ID_TREE_SCROLL: u64 = 1700
+pub const ID_TREE_ROW_BASE: u64 = 2000
+pub const ID_TREE_TOGGLE_BASE: u64 = 3000
+
+pub const ID_PALETTE_FOCUS: u64 = 4000
+pub const ID_PALETTE_DISMISS: u64 = 4001
+pub const ID_PALETTE_ITEM_BASE: u64 = 4100
+
+const TOOLBAR_H: f32 = 44.0
+const STATUS_H: f32 = 30.0
+const SIDEBAR_W: f32 = 248.0
+const TOP_PANE_H: f32 = 394.0
+
+@derive(Eq, Hash, Display)
+pub enum WorkspaceMode {
+    Split,
+    SqlOnly,
+    ErOnly,
+}
+
+@derive(Eq, Hash, Display)
+pub enum BottomTab {
+    Results,
+    Explain,
+    Ddl,
+    History,
+}
+
+pub struct SqlTab {
+    title: string,
+    editor: ed.CodeEditorState,
+}
+
+pub struct HistoryEntry {
+    sql: string,
+    rows: i32,
+    elapsed_ms: f64,
+    ok: bool,
+}
+
+fn build_palette_commands() -> []ov.CommandItem {
+    mut cmds: []ov.CommandItem = []
+    cmds.push(ov.CommandItem::new(1, "Run Active SQL Query", "Query", "Cmd+Enter"))
+    cmds.push(ov.CommandItem::new(2, "Show EXPLAIN QUERY PLAN Tree", "Query", "Cmd+E"))
+    cmds.push(ov.CommandItem::new(3, "Workspace: Split SQL + ER Diagram", "View", "Cmd+1"))
+    cmds.push(ov.CommandItem::new(4, "Workspace: SQL Editor Only", "View", "Cmd+2"))
+    cmds.push(ov.CommandItem::new(5, "Workspace: ER Diagram Only", "View", "Cmd+3"))
+    cmds.push(ov.CommandItem::new(6, "Preset: Top Enterprise LTV (3-Table JOIN)", "Preset", ""))
+    cmds.push(ov.CommandItem::new(7, "Preset: Warehouse Load & Capacity", "Preset", ""))
+    cmds.push(ov.CommandItem::new(8, "Preset: Priority Orders (Composite Index)", "Preset", ""))
+    cmds.push(ov.CommandItem::new(9, "Preset: Recent Trigger Audit Log", "Preset", ""))
+    cmds.push(ov.CommandItem::new(10, "Export Results as CSV", "Export", ""))
+    cmds.push(ov.CommandItem::new(11, "Export Results as JSON", "Export", ""))
+    cmds.push(ov.CommandItem::new(12, "ER Diagram: Zoom to Fit", "Canvas", "F"))
+    cmds.push(ov.CommandItem::new(13, "Toggle Dark / Light Theme", "Appearance", "Cmd+T"))
+    cmds.push(ov.CommandItem::new(14, "Refresh Schema Introspection", "Database", ""))
+    cmds
+}
+
+fn tree_row_with_badge(move mut row: kdata.TreeRow, badge: string, tone: ctrl.BadgeTone) -> kdata.TreeRow {
+    row.badge = badge.clone()
+    row.badge_tone = tone
+    row
+}
+
+fn format_ms(ms: f64) -> string {
+    scaled := i64((ms * 100.0).round())
+    whole := scaled / 100
+    frac := scaled % 100
+    fs := if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+    whole.to_string() + "." + fs + " ms"
+}
+
+fn str_contains(hay: &str, needle: &str) -> bool {
+    hb := hay.as_bytes()
+    nb := needle.as_bytes()
+    if nb.len == 0 || nb.len > hb.len { return false }
+    limit := hb.len - nb.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+pub struct DatabasApp {
+    db: sqlite.SqliteDb,
+    schema: sch.DatabaseSchema,
+    er: sch.ErDiagram,
+
+    // Workspace state
+    theme_mode: theme.ThemeMode,
+    workspace_mode: WorkspaceMode,
+    bottom_tab: BottomTab,
+    viewport_w: f32,
+    viewport_h: f32,
+
+    // Cached layout bounds for canvas hit-testing
+    er_rect: geom.Rect,
+    result_grid_rect: geom.Rect,
+
+    // Schema explorer expansion
+    sec_tables_open: bool,
+    sec_views_open: bool,
+    sec_indexes_open: bool,
+    sec_triggers_open: bool,
+    expanded_tables: []bool,
+    selected_table: i32,
+    selected_ddl: string,
+
+    // Multi-tab SQL editor
+    tabs: []SqlTab,
+    active_tab: i32,
+
+    // Query execution outputs
+    result: sqlite.QueryResult,
+    result_grid: vgrid.VirtualGrid2D,
+    explain_steps: []sqlite.ExplainStep,
+    last_error: string,
+    last_elapsed_ms: f64,
+    last_changes: i32,
+    history: []HistoryEntry,
+
+    // Export outputs & status
+    last_csv: string,
+    last_json: string,
+    status_notice: string,
+
+    // Command palette
+    palette_items: []ov.CommandItem,
+    palette: ov.CommandPaletteState,
+}
+
+impl DatabasApp {
+    pub fn open_demo(viewport_w: f32, viewport_h: f32) -> Result<Self, string> {
+        mut db := sqlite.SqliteDb::open_memory()?
+        sch.seed_demo_database(&mut db)?
+        Self::from_db(move db, "aerospace_ops.db (SQLite 3)", viewport_w, viewport_h)
+    }
+
+    pub fn open_file(path: string, viewport_w: f32, viewport_h: f32) -> Result<Self, string> {
+        db := sqlite.SqliteDb::open(path.clone())?
+        Self::from_db(move db, path, viewport_w, viewport_h)
+    }
+
+    fn from_db(move db: sqlite.SqliteDb, label: string, viewport_w: f32, viewport_h: f32) -> Result<Self, string> {
+        schema := sch.introspect_schema(&db, label)?
+        er := sch.ErDiagram::build_from_schema(&schema)
+
+        mut exp_tables: []bool = []
+        for i in 0..schema.tables.len {
+            // Expand `customers` & `orders` by default so columns & PK/FK badges shine in sidebar
+            nm := schema.tables[i].name.as_str()
+            exp_tables.push(nm == "customers" || nm == "orders")
+        }
+
+        mut tabs: []SqlTab = []
+        (t0, s0) := sch.preset_sql(0)
+        mut e0 := ed.CodeEditorState::new(s0, .Sql)
+        e0.set_metrics(19.0, 8.0, 42.0)
+        tabs.push(SqlTab { title: t0, editor: move e0 })
+
+        (t1, s1) := sch.preset_sql(1)
+        mut e1 := ed.CodeEditorState::new(s1, .Sql)
+        e1.set_metrics(19.0, 8.0, 42.0)
+        tabs.push(SqlTab { title: t1, editor: move e1 })
+
+        mut rg := vgrid.VirtualGrid2D::new(0, 0, 130.0, 26.0)
+        rg.set_headers(46.0, 28.0)
+
+        first_ddl := if schema.tables.len > 0 { schema.tables[0].ddl.clone() } else { "" }
+
+        mut app := Self {
+            db: move db,
+            schema: move schema,
+            er: move er,
+            theme_mode: .Light, // Default: Midnight Petrol-Teal Sidebar + Luminous Porcelain Split (matching databas.jpg!)
+            workspace_mode: .Split,
+            bottom_tab: .Results,
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            er_rect: geom.Rect::zero(),
+            result_grid_rect: geom.Rect::zero(),
+            sec_tables_open: true,
+            sec_views_open: true,
+            sec_indexes_open: true,
+            sec_triggers_open: true,
+            expanded_tables: move exp_tables,
+            selected_table: 1,
+            selected_ddl: first_ddl,
+            tabs: move tabs,
+            active_tab: 0,
+            result: sqlite.QueryResult { columns: [], rows: [] },
+            result_grid: move rg,
+            explain_steps: [],
+            last_error: "",
+            last_elapsed_ms: 0.0,
+            last_changes: 0,
+            history: [],
+            last_csv: "",
+            last_json: "",
+            status_notice: "Connected — real libsqlite3 engine ready",
+            palette_items: build_palette_commands(),
+            palette: ov.CommandPaletteState::new(),
+        }
+        app.sync_layout_rects()
+        app.er.zoom_to_fit(app.er_rect.size())
+        app.run_active_query()
+        .Ok(move app)
+    }
+
+    pub fn close(&mut self) {
+        self.db.close()
+    }
+
+    pub fn current_theme(&self) -> theme.Theme {
+        match self.theme_mode {
+            .Dark => {
+                mut d := theme.Theme::dark()
+                d.accent = color.Color::hex(0x14b8a6)
+                d.accent_hover = color.Color::hex(0x2dd4bf)
+                d.warning = color.Color::hex(0xd9a441)
+                d.info = color.Color::hex(0x2dd4bf)
+                d
+            }
+            .Light => {
+                // Luminous Porcelain Workspace + Deep Petrol-Teal Primary Accents (matching docs/concept-art/databas.jpg)
+                mut th := theme.Theme::light()
+                th.bg_base = color.Color::hex(0xffffff)
+                th.bg_surface = color.Color::hex(0xf8fafc)
+                th.bg_elevated = color.Color::hex(0xf1f5f9)
+                th.bg_overlay = color.Color::hexa(0xfffffff5)
+                th.bg_hover = color.Color::hex(0xe8eff5)
+                th.bg_active = color.Color::hex(0xdbe6ee)
+                th.bg_selected = color.Color::hexa(0x0d3b461a)
+
+                th.border_subtle = color.Color::hex(0xe2e8f0)
+                th.border_default = color.Color::hex(0xcbd5e1)
+                th.border_strong = color.Color::hex(0x94a3b8)
+                th.border_focus = color.Color::hex(0x0d3b46)
+
+                th.text_primary = color.Color::hex(0x0f172a)
+                th.text_secondary = color.Color::hex(0x334155)
+                th.text_muted = color.Color::hex(0x64748b)
+                th.text_on_accent = color.Color::hex(0xffffff)
+
+                th.accent = color.Color::hex(0x0d3b46)        // Deep Petrol-Teal Run/Active buttons
+                th.accent_hover = color.Color::hex(0x155260)
+                th.accent_muted = color.Color::hexa(0x0d3b4618)
+                th.success = color.Color::hex(0x0f8b8d)       // Signature Teal INDEX SEARCH badge
+                th.warning = color.Color::hex(0xb8860b)       // Warm Brass Gold PK
+                th.info = color.Color::hex(0x0e7490)          // Cyan-Teal FK
+
+                // Crisp editorial SQL syntax highlighting on pure white porcelain (matching databas.jpg!)
+                th.syntax_keyword = color.Color::hex(0x1d4ed8)
+                th.syntax_string = color.Color::hex(0x0d9488)
+                th.syntax_number = color.Color::hex(0xc27803)
+                th.syntax_comment = color.Color::hex(0x64748b)
+                th.syntax_type = color.Color::hex(0x0f766e)
+                th.syntax_func = color.Color::hex(0x0e7490)
+                th
+            }
+            .HighContrast => theme.Theme::high_contrast(),
+        }
+    }
+
+    // Signature Midnight Petrol-Teal Schema Explorer Sidebar (`#0D2B33` w/ warm Brass PK & Cyan FK)
+    fn petrol_sidebar_theme(&self, base_th: &theme.Theme) -> theme.Theme {
+        if self.theme_mode == .Dark {
+            mut d := theme.Theme::dark()
+            d.bg_base = color.Color::hex(0x091e24)
+            d.bg_surface = color.Color::hex(0x0b242b)
+            d.bg_elevated = color.Color::hex(0x11323b)
+            d.bg_hover = color.Color::hex(0x173f4a)
+            d.bg_selected = color.Color::hex(0x1d4d5a)
+            d.warning = color.Color::hex(0xe5b95c)
+            d.info = color.Color::hex(0x2dd4bf)
+            d.accent = color.Color::hex(0x2dd4bf)
+            return d
+        }
+        mut sb := theme.Theme::dark()
+        sb.bg_base = color.Color::hex(0x0d2b33)          // Midnight Petrol-Teal
+        sb.bg_surface = color.Color::hex(0x0d2b33)
+        sb.bg_elevated = color.Color::hex(0x133842)
+        sb.bg_hover = color.Color::hex(0x194652)
+        sb.bg_active = color.Color::hex(0x1f5563)
+        sb.bg_selected = color.Color::hex(0x1b4d5a)
+        sb.border_subtle = color.Color::rgba(1.0, 1.0, 1.0, 0.10)
+        sb.border_default = color.Color::rgba(1.0, 1.0, 1.0, 0.16)
+        sb.text_primary = color.Color::hex(0xf1f5f9)
+        sb.text_secondary = color.Color::hex(0xc5dce3)
+        sb.text_muted = color.Color::hex(0x7fa4b0)
+        sb.accent = color.Color::hex(0x2dd4bf)
+        sb.warning = color.Color::hex(0xe8bd60)          // Warm Brass Gold PK
+        sb.info = color.Color::hex(0x2dd4bf)             // Crisp Cyan-Teal FK
+        sb.success = color.Color::hex(0x34d399)
+        _ := base_th
+        sb
+    }
+
+    pub fn sync_layout_rects(&mut self) {
+        main_w := if self.viewport_w - SIDEBAR_W > 200.0 { self.viewport_w - SIDEBAR_W } else { 200.0 }
+        main_h := if self.viewport_h - TOOLBAR_H - STATUS_H > 200.0 { self.viewport_h - TOOLBAR_H - STATUS_H } else { 200.0 }
+
+        top_h := match self.workspace_mode {
+            .ErOnly => main_h - 140.0,
+            _ => if TOP_PANE_H < main_h * 0.55 { TOP_PANE_H } else { main_h * 0.5 },
+        }
+        er_w := match self.workspace_mode {
+            .Split => main_w * 0.48,
+            .ErOnly => main_w,
+            .SqlOnly => 0.0,
+        }
+        er_x := SIDEBAR_W + (main_w - er_w)
+        self.er_rect = geom.Rect::new(er_x, TOOLBAR_H + 34.0, er_w, if top_h > 40.0 { top_h - 34.0 } else { 40.0 })
+        self.er.camera.set_viewport(geom.Rect::new(0.0, 0.0, self.er_rect.w, self.er_rect.h))
+
+        bot_y := TOOLBAR_H + top_h + 36.0
+        bot_h := if self.viewport_h - STATUS_H - bot_y - 26.0 > 60.0 {
+            self.viewport_h - STATUS_H - bot_y - 26.0
+        } else { 60.0 }
+        self.result_grid_rect = geom.Rect::new(SIDEBAR_W, bot_y, main_w, bot_h)
+        self.result_grid.set_viewport(main_w, bot_h)
+    }
+
+    pub fn refresh_schema(&mut self) {
+        label := self.schema.db_label.clone()
+        match sch.introspect_schema(&self.db, label) {
+            .Ok(sc) => {
+                self.schema = move sc
+                self.er = sch.ErDiagram::build_from_schema(&self.schema)
+                self.er.zoom_to_fit(self.er_rect.size())
+                self.expanded_tables.clear()
+                for i in 0..self.schema.tables.len {
+                    self.expanded_tables.push(i < 2)
+                }
+                self.status_notice = "Schema refreshed (" + self.schema.tables.len.to_string() + " tables)"
+            }
+            .Err(e) => {
+                self.last_error = e
+            }
+        }
+    }
+
+    pub fn active_sql(&self) -> string {
+        self.tabs[self.active_tab].editor.buffer.to_string()
+    }
+
+    pub fn set_active_sql(&mut self, title: string, sql: string) {
+        mut e := ed.CodeEditorState::new(sql, .Sql)
+        e.set_metrics(19.0, 8.0, 42.0)
+        self.tabs[self.active_tab] = SqlTab { title: title.clone(), editor: move e }
+    }
+
+    pub fn run_sql(&mut self, sql: string) {
+        t0 := clock.monotonic_ns()
+        self.last_error = ""
+
+        // Capture real EXPLAIN QUERY PLAN for SELECT/WITH queries
+        self.explain_steps.clear()
+        match self.db.explain_query_plan(sql.clone()) {
+            .Ok(steps) => { self.explain_steps = move steps }
+            .Err(_) => {}
+        }
+
+        match self.db.query(sql.clone()) {
+            .Ok(res) => {
+                t1 := clock.monotonic_ns()
+                self.last_elapsed_ms = f64(t1 - t0) / 1_000_000.0
+                self.last_changes = self.db.changes()
+                rc := res.rows.len
+                cc := res.columns.len
+                self.result = move res
+                self.result_grid.set_dimensions(i64(rc), cc)
+                for c in 0..cc {
+                    // Auto-size columns cleanly to fill result viewport harmoniously
+                    mut w: f32 = f32(self.result.columns[c].len) * 9.4 + 42.0
+                    if w < 120.0 { w = 120.0 }
+                    if self.result.rows.len > 0 && c < self.result.rows[0].len {
+                        vlen := f32(self.result.rows[0][c].to_display().len) * 8.6 + 38.0
+                        if vlen > w { w = vlen }
+                    }
+                    if w > 260.0 { w = 260.0 }
+                    self.result_grid.set_col_width(c, w)
+                }
+                if rc > 0 && cc > 0 {
+                    self.result_grid.select_cell(0, 0, false)
+                }
+                self.history.push(HistoryEntry { sql: sql.clone(), rows: rc, elapsed_ms: self.last_elapsed_ms, ok: true })
+                self.status_notice = "Query OK — " + rc.to_string() + " rows in " + format_ms(self.last_elapsed_ms)
+            }
+            .Err(e) => {
+                t1 := clock.monotonic_ns()
+                self.last_elapsed_ms = f64(t1 - t0) / 1_000_000.0
+                self.last_error = e.clone()
+                self.history.push(HistoryEntry { sql: sql.clone(), rows: 0, elapsed_ms: self.last_elapsed_ms, ok: false })
+                self.status_notice = "SQL Error: " + e
+            }
+        }
+    }
+
+    pub fn run_active_query(&mut self) {
+        sql := self.active_sql()
+        self.run_sql(sql)
+    }
+
+    pub fn exec_mutation(&mut self, sql: string) -> Result<i32, string> {
+        self.db.exec(sql)?
+        chg := self.db.changes()
+        self.refresh_schema()
+        .Ok(chg)
+    }
+
+    pub fn export_results_csv(&mut self) -> string {
+        mut out := ""
+        for c in 0..self.result.columns.len {
+            if c > 0 { out = out + "," }
+            out = out + self.result.columns[c].clone()
+        }
+        for r in 0..self.result.rows.len {
+            out = out + "\n"
+            row := &self.result.rows[r]
+            for c in 0..row.len {
+                if c > 0 { out = out + "," }
+                out = out + row[c].to_display()
+            }
+        }
+        self.last_csv = out.clone()
+        self.status_notice = "Exported CSV (" + out.len.to_string() + " bytes)"
+        out
+    }
+
+    pub fn export_results_json(&mut self) -> string {
+        mut out := "[\n"
+        for r in 0..self.result.rows.len {
+            if r > 0 { out = out + ",\n" }
+            out = out + "  {"
+            row := &self.result.rows[r]
+            for c in 0..row.len {
+                if c > 0 { out = out + ", " }
+                cname := if c < self.result.columns.len { self.result.columns[c].clone() } else { "col" + c.to_string() }
+                val_json := match &row[c] {
+                    .Null => "null",
+                    .Int(v) => v.to_string(),
+                    .Float(v) => v.to_string(),
+                    .Text(s) => "\"" + s.clone() + "\"",
+                    .Blob(b) => "\"<blob:" + b.len.to_string() + ">\"",
+                }
+                out = out + "\"" + cname + "\": " + val_json
+            }
+            out = out + "}"
+        }
+        out = out + "\n]"
+        self.last_json = out.clone()
+        self.status_notice = "Exported JSON (" + out.len.to_string() + " bytes)"
+        out
+    }
+
+    pub fn execute_palette_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        if cmd_id == 1 {
+            self.run_active_query()
+        } else if cmd_id == 2 {
+            self.run_active_query()
+            self.bottom_tab = .Explain
+        } else if cmd_id == 3 {
+            self.workspace_mode = .Split
+            self.sync_layout_rects()
+        } else if cmd_id == 4 {
+            self.workspace_mode = .SqlOnly
+            self.sync_layout_rects()
+        } else if cmd_id == 5 {
+            self.workspace_mode = .ErOnly
+            self.sync_layout_rects()
+            self.er.zoom_to_fit(self.er_rect.size())
+        } else if cmd_id >= 6 && cmd_id <= 9 {
+            (title, sql) := sch.preset_sql(i32(cmd_id - 6))
+            self.set_active_sql(title, sql)
+            self.run_active_query()
+        } else if cmd_id == 10 {
+            _ := self.export_results_csv()
+        } else if cmd_id == 11 {
+            _ := self.export_results_json()
+        } else if cmd_id == 12 {
+            self.er.zoom_to_fit(self.er_rect.size())
+        } else if cmd_id == 13 {
+            self.theme_mode = match self.theme_mode { .Dark => .Light, _ => .Dark }
+        } else if cmd_id == 14 {
+            self.refresh_schema()
+        }
+    }
+
+    // --- Event Handling ---
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        match ev {
+            .Resize(sz, _) => {
+                self.viewport_w = sz.w
+                self.viewport_h = sz.h
+                self.sync_layout_rects()
+            }
+            .Action(name) => {
+                if name == "command_palette" {
+                    self.palette.toggle(&self.palette_items)
+                }
+            }
+            .Click(cid, _btn, _clicks) => {
+                self.handle_click(cid)
+            }
+            .DragStart(did, pos) => {
+                if did == ID_ER_CANVAS {
+                    local := geom.Vec2::new(pos.x - self.er_rect.x, pos.y - self.er_rect.y)
+                    hit := self.er.hit_test_card(local)
+                    if hit >= 0 {
+                        self.er.selected_card = hit
+                        self.er.dragging_card = hit
+                        wp := self.er.camera.screen_to_world(local)
+                        self.er.drag_offset = geom.Vec2::new(wp.x - self.er.cards[hit].x, wp.y - self.er.cards[hit].y)
+                        self.er.panning = false
+                    } else {
+                        self.er.dragging_card = -1
+                        self.er.panning = true
+                    }
+                } else if did == ID_RESULT_GRID {
+                    local := geom.Vec2::new(pos.x - self.result_grid_rect.x, pos.y - self.result_grid_rect.y)
+                    match self.result_grid.hit_test(local) {
+                        .ColDivider(col) => { _ := self.result_grid.begin_col_resize(col, local.x) }
+                        .Cell(r, c) => self.result_grid.select_cell(r, c, false)
+                        .RowHeader(r) => self.result_grid.select_row(r, false)
+                        _ => {}
+                    }
+                }
+            }
+            .DragMove(did, pos, delta) => {
+                if did == ID_ER_CANVAS {
+                    local := geom.Vec2::new(pos.x - self.er_rect.x, pos.y - self.er_rect.y)
+                    if self.er.dragging_card >= 0 && self.er.dragging_card < self.er.cards.len {
+                        wp := self.er.camera.screen_to_world(local)
+                        idx := self.er.dragging_card
+                        self.er.cards[idx].x = wp.x - self.er.drag_offset.x
+                        self.er.cards[idx].y = wp.y - self.er.drag_offset.y
+                    } else if self.er.panning {
+                        self.er.camera.pan(delta.x, delta.y)
+                    }
+                } else if did == ID_RESULT_GRID {
+                    local := geom.Vec2::new(pos.x - self.result_grid_rect.x, pos.y - self.result_grid_rect.y)
+                    if self.result_grid.is_resizing() {
+                        _ := self.result_grid.update_col_resize(local.x)
+                    }
+                }
+            }
+            .DragEnd(did, _pos) => {
+                if did == ID_ER_CANVAS {
+                    self.er.dragging_card = -1
+                    self.er.panning = false
+                } else if did == ID_RESULT_GRID {
+                    self.result_grid.end_col_resize()
+                }
+            }
+            .Scroll(sid, delta) => {
+                if sid == ID_RESULT_GRID {
+                    self.result_grid.scroll_by(f64(-delta.x), f64(-delta.y))
+                } else if sid == ID_ER_CANVAS {
+                    self.er.camera.pan(delta.x, delta.y)
+                }
+            }
+            .Key(code, vk, mods) => {
+                self.handle_key(code, vk, mods)
+            }
+            .Text(s) => {
+                if self.palette.open {
+                    nq := self.palette.query.clone() + s.clone()
+                    self.palette.set_query(nq, &self.palette_items)
+                } else {
+                    ie := input.InputEvent.TextInput(s.clone())
+                    _ := self.tabs[self.active_tab].editor.handle_event(&ie, 0)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_click(&mut self, cid: u64) {
+        if cid == ID_PALETTE_DISMISS { self.palette.open = false; return }
+        if cid >= ID_PALETTE_ITEM_BASE && cid < ID_PALETTE_ITEM_BASE + 100 {
+            self.execute_palette_command(cid - ID_PALETTE_ITEM_BASE)
+            return
+        }
+        if cid == ID_BTN_PALETTE { self.palette.toggle(&self.palette_items); return }
+        if cid == ID_BTN_RUN { self.run_active_query(); self.bottom_tab = .Results; return }
+        if cid == ID_BTN_EXPLAIN { self.run_active_query(); self.bottom_tab = .Explain; return }
+        if cid == ID_BTN_MODE_SPLIT { self.workspace_mode = .Split; self.sync_layout_rects(); self.er.zoom_to_fit(self.er_rect.size()); return }
+        if cid == ID_BTN_MODE_SQL { self.workspace_mode = .SqlOnly; self.sync_layout_rects(); return }
+        if cid == ID_BTN_MODE_ER { self.workspace_mode = .ErOnly; self.sync_layout_rects(); self.er.zoom_to_fit(self.er_rect.size()); return }
+        if cid == ID_BTN_EXPORT_CSV { _ := self.export_results_csv(); return }
+        if cid == ID_BTN_EXPORT_JSON { _ := self.export_results_json(); return }
+        if cid == ID_BTN_THEME { self.theme_mode = match self.theme_mode { .Dark => .Light, _ => .Dark }; return }
+        if cid == ID_BTN_REFRESH { self.refresh_schema(); return }
+        if cid == ID_BOTTOM_RESULTS { self.bottom_tab = .Results; return }
+        if cid == ID_BOTTOM_EXPLAIN { self.bottom_tab = .Explain; return }
+        if cid == ID_BOTTOM_DDL { self.bottom_tab = .Ddl; return }
+        if cid == ID_BOTTOM_HISTORY { self.bottom_tab = .History; return }
+        if cid == ID_ER_ZOOM_FIT { self.er.zoom_to_fit(self.er_rect.size()); return }
+        if cid == ID_ER_ZOOM_IN { self.er.camera.zoom_by(geom.Vec2::new(self.er_rect.w * 0.5, self.er_rect.h * 0.5), 1.2); return }
+        if cid == ID_ER_ZOOM_OUT { self.er.camera.zoom_by(geom.Vec2::new(self.er_rect.w * 0.5, self.er_rect.h * 0.5), 0.83); return }
+
+        if cid >= ID_PRESET_BASE && cid < ID_PRESET_BASE + 10 {
+            (title, sql) := sch.preset_sql(i32(cid - ID_PRESET_BASE))
+            self.set_active_sql(title, sql)
+            self.run_active_query()
+            return
+        }
+        if cid == ID_SQL_TAB_ADD {
+            idx := self.tabs.len
+            mut e := ed.CodeEditorState::new("SELECT * FROM orders ORDER BY id DESC LIMIT 25;", .Sql)
+            e.set_metrics(19.0, 8.0, 42.0)
+            self.tabs.push(SqlTab { title: "Query " + (idx + 1).to_string(), editor: move e })
+            self.active_tab = idx
+            return
+        }
+        if cid >= ID_SQL_TAB_BASE && cid < ID_SQL_TAB_ADD {
+            idx := i32(cid - ID_SQL_TAB_BASE)
+            if idx >= 0 && idx < self.tabs.len {
+                self.active_tab = idx
+            }
+            return
+        }
+
+        // Schema explorer tree clicks & toggles
+        if cid >= ID_TREE_TOGGLE_BASE && cid < ID_PALETTE_FOCUS {
+            raw := cid - ID_TREE_TOGGLE_BASE
+            if raw == 1 { self.sec_tables_open = !self.sec_tables_open }
+            else if raw == 2 { self.sec_views_open = !self.sec_views_open }
+            else if raw == 3 { self.sec_indexes_open = !self.sec_indexes_open }
+            else if raw == 4 { self.sec_triggers_open = !self.sec_triggers_open }
+            else if raw >= 100 && raw < 200 {
+                ti := i32(raw - 100)
+                if ti >= 0 && ti < self.expanded_tables.len {
+                    self.expanded_tables[ti] = !self.expanded_tables[ti]
+                }
+            }
+            return
+        }
+        if cid >= ID_TREE_ROW_BASE && cid < ID_TREE_TOGGLE_BASE {
+            raw := cid - ID_TREE_ROW_BASE
+            if raw >= 100 && raw < 200 {
+                ti := i32(raw - 100)
+                if ti >= 0 && ti < self.schema.tables.len {
+                    self.selected_table = ti
+                    self.er.selected_card = ti
+                    tname := self.schema.tables[ti].name.clone()
+                    self.selected_ddl = self.schema.tables[ti].ddl.clone()
+                    self.set_active_sql(tname.clone(), "SELECT * FROM " + tname + " LIMIT 50;")
+                    self.run_active_query()
+                }
+            }
+        }
+    }
+
+    fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers) {
+        if self.palette.open {
+            match code {
+                .Escape => { self.palette.open = false }
+                .Up => self.palette.move_up()
+                .Down => self.palette.move_down()
+                .Return => {
+                    match self.palette.selected_command_id(&self.palette_items) {
+                        .Some(cid) => self.execute_palette_command(cid),
+                        .None => { self.palette.open = false }
+                    }
+                }
+                .Backspace => {
+                    if self.palette.query.len > 0 {
+                        nq := self.palette.query.as_str()[0..(self.palette.query.len - 1)].to_string()
+                        self.palette.set_query(nq, &self.palette_items)
+                    }
+                }
+                _ => {}
+            }
+            return
+        }
+        if mods.cmd() && code == .Char(input.KEY_K) {
+            self.palette.toggle(&self.palette_items)
+            return
+        }
+        if mods.cmd() && code == .Return {
+            self.run_active_query()
+            return
+        }
+        if mods.cmd() && code == .Char(input.KEY_E) {
+            self.run_active_query()
+            self.bottom_tab = .Explain
+            return
+        }
+        ie := input.InputEvent.KeyDown(code, vk, false, mods, "")
+        _ := self.tabs[self.active_tab].editor.handle_event(&ie, 0)
+    }
+
+    // --- UI Tree Construction ---
+
+    pub fn view(&mut self) -> ui.Node {
+        self.sync_layout_rects()
+        th := self.current_theme()
+
+        mut root := ui.col()
+            .size_full()
+            .bg(th.bg_base)
+            .key("databas_root")
+            .child(self.view_toolbar(&th))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .flex_1()
+                    .child(self.view_schema_sidebar(&th))
+                    .child(self.view_main_panes(&th))
+            )
+            .child(self.view_status_bar(&th))
+
+        if self.palette.open {
+            root.push_child(
+                ov.command_palette(
+                    &th,
+                    &self.palette,
+                    &self.palette_items,
+                    ID_PALETTE_FOCUS,
+                    ID_PALETTE_DISMISS,
+                    ID_PALETTE_ITEM_BASE,
+                )
+            )
+        }
+        root
+    }
+
+    fn view_toolbar(&self, th: &theme.Theme) -> ui.Node {
+        petrol := if self.theme_mode == .Dark { color.Color::hex(0x2dd4bf) } else { color.Color::hex(0x0d3b46) }
+        ui.row()
+            .w_pct(100.0)
+            .h(TOOLBAR_H)
+            .px_py(12.0, 6.0)
+            .gap(6.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .key("toolbar")
+            .child(
+                ui.row()
+                    .px_py(9.0, 5.0)
+                    .gap(7.0)
+                    .items(.Center)
+                    .rounded(7.0)
+                    .squircle(4.2)
+                    .bg(petrol.with_alpha(0.12))
+                    .border(1.0, petrol.with_alpha(0.35))
+                    .child(ui.div().size(8.0, 8.0).rounded(3.0).bg(petrol))
+                    .child(ui.text("Databas").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(ctrl.badge(th, self.schema.db_label.clone(), .Neutral))
+            .child(ctrl.divider_v(th))
+            .child(ctrl.button_with_shortcut(th, "Run", "⌘⏎", .Primary, ID_BTN_RUN).key("run_btn"))
+            .child(ctrl.button_sized(th, "Explain", .Secondary, .Sm, ID_BTN_EXPLAIN).key("explain_btn"))
+            .child(ctrl.divider_v(th))
+            .child(ctrl.button_sized(th, "LTV Join", .Ghost, .Sm, ID_PRESET_BASE + 0))
+            .child(ctrl.button_sized(th, "Warehouses", .Ghost, .Sm, ID_PRESET_BASE + 1))
+            .child(ctrl.button_sized(th, "Priority", .Ghost, .Sm, ID_PRESET_BASE + 2))
+            .child(ctrl.button_sized(th, "Audit", .Ghost, .Sm, ID_PRESET_BASE + 3))
+            .child(ui.spacer())
+            // Workspace layout mode
+            .child(ctrl.button_sized(th, "Split", if self.workspace_mode == .Split { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_SPLIT))
+            .child(ctrl.button_sized(th, "SQL", if self.workspace_mode == .SqlOnly { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_SQL))
+            .child(ctrl.button_sized(th, "ER", if self.workspace_mode == .ErOnly { .Primary } else { .Secondary }, .Sm, ID_BTN_MODE_ER).key("er_mode_btn"))
+            .child(ctrl.divider_v(th))
+            .child(ctrl.button_sized(th, "CSV", .Ghost, .Sm, ID_BTN_EXPORT_CSV))
+            .child(ctrl.button_sized(th, "JSON", .Ghost, .Sm, ID_BTN_EXPORT_JSON))
+            .child(ctrl.button_sized(th, if self.theme_mode == .Dark { "Light" } else { "Dark" }, .Secondary, .Sm, ID_BTN_THEME))
+            .child(ctrl.button_with_shortcut(th, "Cmd", "⌘K", .Secondary, ID_BTN_PALETTE))
+    }
+
+    fn view_schema_sidebar(&self, th: &theme.Theme) -> ui.Node {
+        sb_th := self.petrol_sidebar_theme(th)
+        mut rows: []kdata.TreeRow = []
+
+        // Tables group
+        rows.push(tree_row_with_badge(
+            kdata.TreeRow::branch(1, 0, "Tables", "", self.sec_tables_open, false),
+            self.schema.tables.len.to_string(),
+            .Accent,
+        ))
+        if self.sec_tables_open {
+            for i in 0..self.schema.tables.len {
+                t := &self.schema.tables[i]
+                exp := i < self.expanded_tables.len && self.expanded_tables[i]
+                sel := i == self.selected_table
+                rows.push(tree_row_with_badge(
+                    kdata.TreeRow::branch(u64(100 + i), 1, t.name.clone(), "", exp, sel),
+                    t.row_count.to_string(),
+                    .Neutral,
+                ))
+                if exp {
+                    for c in 0..t.columns.len {
+                        col := &t.columns[c]
+                        tag := if col.is_pk { "PK" } else if col.is_fk { "FK" } else { col.col_type.clone() }
+                        tone := if col.is_pk { ctrl.BadgeTone.Warning } else if col.is_fk { ctrl.BadgeTone.Info } else { ctrl.BadgeTone.Neutral }
+                        rows.push(tree_row_with_badge(
+                            kdata.TreeRow::leaf(u64(500 + i * 32 + c), 2, col.name.clone(), "•", false),
+                            tag,
+                            tone,
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Views group
+        rows.push(tree_row_with_badge(
+            kdata.TreeRow::branch(2, 0, "Views", "", self.sec_views_open, false),
+            self.schema.views.len.to_string(),
+            .Info,
+        ))
+        if self.sec_views_open {
+            for i in 0..self.schema.views.len {
+                rows.push(kdata.TreeRow::leaf(u64(200 + i), 1, self.schema.views[i].name.clone(), "•", false))
+            }
+        }
+
+        // Indexes group
+        rows.push(tree_row_with_badge(
+            kdata.TreeRow::branch(3, 0, "Indexes", "", self.sec_indexes_open, false),
+            self.schema.indexes.len.to_string(),
+            .Success,
+        ))
+        if self.sec_indexes_open {
+            for i in 0..self.schema.indexes.len {
+                rows.push(kdata.TreeRow::leaf(u64(300 + i), 1, self.schema.indexes[i].name.clone(), "•", false))
+            }
+        }
+
+        // Triggers group
+        rows.push(tree_row_with_badge(
+            kdata.TreeRow::branch(4, 0, "Triggers", "", self.sec_triggers_open, false),
+            self.schema.triggers.len.to_string(),
+            .Warning,
+        ))
+        if self.sec_triggers_open {
+            for i in 0..self.schema.triggers.len {
+                rows.push(kdata.TreeRow::leaf(u64(400 + i), 1, self.schema.triggers[i].name.clone(), "•", false))
+            }
+        }
+
+        ui.col()
+            .w(SIDEBAR_W)
+            .h_pct(100.0)
+            .bg(sb_th.bg_surface)
+            .border(1.0, sb_th.border_subtle)
+            .key("schema_sidebar")
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(34.0)
+                    .px_py(10.0, 6.0)
+                    .items(.Center)
+                    .bg(sb_th.bg_elevated)
+                    .border(1.0, sb_th.border_subtle)
+                    .child(ui.text("SCHEMA EXPLORER").font_size(10.5).bold().mono().text_color(sb_th.text_secondary).no_wrap())
+                    .child(ui.spacer())
+                    .child(ctrl.icon_button(&sb_th, "↻", false, ID_BTN_REFRESH))
+            )
+            .child(self.view_petrol_tree(&sb_th, &rows))
+    }
+
+    fn view_petrol_tree(&self, sb_th: &theme.Theme, rows: &[]kdata.TreeRow) -> ui.Node {
+        mut list := ui.scroll_y(ID_TREE_SCROLL).flex_1().w_pct(100.0).p(4.0).gap(1.0)
+        for i in 0..rows.len {
+            r := &rows[i]
+            bg := if r.selected { sb_th.bg_selected } else { color.Color::transparent() }
+            fg := if r.selected || r.depth == 0 {
+                sb_th.text_primary
+            } else {
+                sb_th.text_secondary
+            }
+
+            mut row := ui.row()
+                .w_pct(100.0)
+                .h(25.0)
+                .px_py(6.0, 2.0)
+                .gap(4.0)
+                .items(.Center)
+                .rounded(sb_th.radius_sm)
+                .bg(bg)
+                .hover_bg(if r.selected { sb_th.bg_selected } else { sb_th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(ID_TREE_ROW_BASE + r.id)
+
+            for _ in 0..r.depth {
+                row.push_child(
+                    ui.row()
+                        .w(13.0)
+                        .h(25.0)
+                        .justify(.Center)
+                        .child(ui.div().w(1.0).h(25.0).bg(sb_th.border_subtle))
+                )
+            }
+
+            if r.has_children {
+                chev := if r.expanded { "▾" } else { "▸" }
+                row.push_child(
+                    ui.div()
+                        .w(14.0)
+                        .h(18.0)
+                        .items(.Center)
+                        .justify(.Center)
+                        .rounded(3.0)
+                        .hover_bg(sb_th.bg_active)
+                        .on_click(ID_TREE_TOGGLE_BASE + r.id)
+                        .child(ui.text(chev).font_size(sb_th.font_size_xs).text_color(sb_th.text_muted).no_wrap())
+                )
+            } else {
+                row.push_child(ui.div().w(14.0).h(1.0))
+            }
+
+            if r.icon.len > 0 {
+                row.push_child(ui.text(r.icon.clone()).font_size(sb_th.font_size_xs).text_color(sb_th.text_muted).no_wrap())
+            }
+            lbl_node := if r.depth == 0 || r.selected {
+                ui.text(r.label.clone()).font_size(sb_th.font_size_sm).bold().text_color(fg).ellipsis().flex_1()
+            } else {
+                ui.text(r.label.clone()).font_size(sb_th.font_size_sm).text_color(fg).ellipsis().flex_1()
+            }
+            row.push_child(move lbl_node)
+
+            if r.badge.len > 0 {
+                if r.badge == "PK" {
+                    // Solid warm Brass Gold PK pill (matching databas.jpg!)
+                    row.push_child(
+                        ui.div()
+                            .px_py(6.0, 1.5)
+                            .rounded(4.0)
+                            .bg(color.Color::hex(0xe8c468))
+                            .child(ui.text("PK").font_size(9.5).bold().mono().text_color(color.Color::hex(0x2b1d04)).no_wrap())
+                    )
+                } else if r.badge == "FK" {
+                    // Solid bright Cyan-Teal FK pill (matching databas.jpg!)
+                    row.push_child(
+                        ui.div()
+                            .px_py(6.0, 1.5)
+                            .rounded(4.0)
+                            .bg(color.Color::hex(0x2dd4bf))
+                            .child(ui.text("FK").font_size(9.5).bold().mono().text_color(color.Color::hex(0x042f2e)).no_wrap())
+                    )
+                } else if r.depth == 2 {
+                    // Understated mono column type tag so PK/FK badges pop
+                    row.push_child(
+                        ui.text(r.badge.clone())
+                            .font_size(9.5)
+                            .mono()
+                            .text_color(sb_th.text_muted)
+                            .no_wrap()
+                    )
+                } else {
+                    row.push_child(ctrl.badge(sb_th, r.badge.clone(), r.badge_tone))
+                }
+            }
+            list.push_child(move row)
+        }
+        list
+    }
+
+    fn view_main_panes(&mut self, th: &theme.Theme) -> ui.Node {
+        main_w := if self.viewport_w - SIDEBAR_W > 200.0 { self.viewport_w - SIDEBAR_W } else { 200.0 }
+        main_h := if self.viewport_h - TOOLBAR_H - STATUS_H > 200.0 { self.viewport_h - TOOLBAR_H - STATUS_H } else { 200.0 }
+        top_h := match self.workspace_mode {
+            .ErOnly => main_h - 140.0,
+            _ => if TOP_PANE_H < main_h * 0.55 { TOP_PANE_H } else { main_h * 0.5 },
+        }
+
+        mut top_row := ui.row().w_pct(100.0).h(top_h).key("top_workspace")
+
+        if self.workspace_mode != .ErOnly {
+            sql_w := if self.workspace_mode == .Split { main_w * 0.52 } else { main_w }
+            top_row.push_child(self.view_sql_editor_pane(th, sql_w, top_h))
+        }
+        if self.workspace_mode != .SqlOnly {
+            er_w := if self.workspace_mode == .Split { main_w * 0.48 } else { main_w }
+            top_row.push_child(self.view_er_diagram_pane(th, er_w, top_h))
+        }
+
+        ui.col()
+            .flex_1()
+            .h_pct(100.0)
+            .child(move top_row)
+            .child(self.view_bottom_results_dock(th))
+    }
+
+    fn view_sql_editor_pane(&mut self, th: &theme.Theme, pane_w: f32, pane_h: f32) -> ui.Node {
+        mut tab_bar := ui.row()
+            .w_pct(100.0)
+            .h(34.0)
+            .px_py(8.0, 4.0)
+            .gap(4.0)
+            .items(.Center)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+
+        for i in 0..self.tabs.len {
+            act := i == self.active_tab
+            tab_bar.push_child(
+                ui.div()
+                    .px_py(9.0, 4.0)
+                    .rounded(5.0)
+                    .bg(if act { th.bg_base } else { color.Color::transparent() })
+                    .hover_bg(th.bg_hover)
+                    .border(1.0, if act { th.accent.with_alpha(0.55) } else { color.Color::transparent() })
+                    .cursor(.Pointer)
+                    .on_click(ID_SQL_TAB_BASE + u64(i))
+                    .child(
+                        ui.text(self.tabs[i].title.clone())
+                            .font_size(11.5)
+                            .bold()
+                            .text_color(if act { th.text_primary } else { th.text_muted })
+                            .no_wrap()
+                    )
+            )
+        }
+        tab_bar.push_child(ctrl.icon_button(th, "+", false, ID_SQL_TAB_ADD))
+        tab_bar.push_child(ui.spacer())
+        tab_bar.push_child(ctrl.badge(th, "SQLite", .Info))
+
+        ed_h := if pane_h - 34.0 > 60.0 { pane_h - 34.0 } else { 60.0 }
+        editor_node := kdata.code_editor_view(
+            th,
+            &mut self.tabs[self.active_tab].editor,
+            pane_w,
+            ed_h,
+            ID_EDITOR_FOCUS,
+            ID_EDITOR_SCROLL,
+            false,
+        )
+
+        ui.col()
+            .w(pane_w)
+            .h(pane_h)
+            .border(1.0, th.border_subtle)
+            .key("sql_editor_pane")
+            .child(move tab_bar)
+            .child(move editor_node)
+    }
+
+    fn view_er_diagram_pane(&self, th: &theme.Theme, pane_w: f32, pane_h: f32) -> ui.Node {
+        ops := self.build_er_canvas_ops(th, pane_w, pane_h - 34.0)
+        zoom_pct := i32((self.er.camera.zoom * 100.0).round()).to_string() + "%"
+
+        ui.col()
+            .w(pane_w)
+            .h(pane_h)
+            .border(1.0, th.border_subtle)
+            .key("er_diagram_pane")
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(34.0)
+                    .px_py(10.0, 4.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("ER Diagram").font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+                    .child(ctrl.badge(th, self.schema.all_fks.len.to_string() + " FKs", .Accent))
+                    .child(ui.spacer())
+                    .child(ui.text(zoom_pct).font_size(11.0).mono().text_color(th.text_muted).no_wrap())
+                    .child(ctrl.button_sized(th, "Fit", .Ghost, .Sm, ID_ER_ZOOM_FIT))
+                    .child(ctrl.button_sized(th, "+", .Ghost, .Sm, ID_ER_ZOOM_IN))
+                    .child(ctrl.button_sized(th, "-", .Ghost, .Sm, ID_ER_ZOOM_OUT))
+            )
+            .child(
+                ui.canvas(move ops)
+                    .w(pane_w)
+                    .flex_1()
+                    .key("er_canvas")
+                    .cursor(.Grab)
+                    .on_drag(ID_ER_CANVAS)
+                    .on_scroll(ID_ER_CANVAS)
+            )
+    }
+
+    // GPU ER-Diagram Painter: dot grid + glowing CubicBezier FK wires w/ 1:N pills + draggable table cards!
+    fn build_er_canvas_ops(&self, th: &theme.Theme, w: f32, h: f32) -> []ui.CanvasOp {
+        mut ops: []ui.CanvasOp = []
+        is_dark := self.theme_mode == .Dark
+        bg := if is_dark { color.Color::hex(0x0d1016) } else { color.Color::hex(0xf4f6fa) }
+        dot_c := if is_dark { color.Color::rgba(1.0, 1.0, 1.0, 0.08) } else { color.Color::rgba(0.0, 0.0, 0.0, 0.10) }
+
+        ops.push(ui.CanvasOp.FillRect(geom.Rect::new(0.0, 0.0, w, h), bg))
+        ops.push(ui.CanvasOp.PushClip(geom.Rect::new(0.0, 0.0, w, h), 0.0))
+
+        // Subtle engineering dot grid
+        mut gx: f32 = 20.0
+        while gx < w {
+            mut gy: f32 = 20.0
+            while gy < h {
+                ops.push(ui.CanvasOp.FillCircle(geom.Vec2::new(gx, gy), 1.0, dot_c))
+                gy += 24.0
+            }
+            gx += 24.0
+        }
+
+        z := f32(self.er.camera.zoom)
+
+        // 1. Draw GPU CubicBezier Foreign-Key Relationship Wires behind table cards
+        for i in 0..self.schema.all_fks.len {
+            fk := &self.schema.all_fks[i]
+            src_ci := self.er.card_for_table(fk.from_table.as_str())
+            dst_ci := self.er.card_for_table(fk.to_table.as_str())
+            if src_ci < 0 || dst_ci < 0 { continue }
+
+            scard := &self.er.cards[src_ci]
+            dcard := &self.er.cards[dst_ci]
+
+            // Locate exact FK column row on source card
+            mut src_row_i: i32 = 1
+            stbl := &self.schema.tables[scard.table_idx]
+            for c in 0..stbl.columns.len {
+                if stbl.columns[c].name == fk.from_col { src_row_i = c; break }
+            }
+
+            src_y_w := scard.y + 30.0 + (f32(src_row_i) + 0.5) * 20.0
+            dst_y_w := dcard.y + 30.0 + 10.0 // PK id row
+
+            go_right := dcard.x >= scard.x
+            src_x_w := if go_right { scard.x + scard.w } else { scard.x }
+            dst_x_w := if go_right { dcard.x } else { dcard.x + dcard.w }
+
+            p0 := self.er.camera.world_to_screen(geom.Vec2::new(src_x_w, src_y_w))
+            p3 := self.er.camera.world_to_screen(geom.Vec2::new(dst_x_w, dst_y_w))
+            dx := (p3.x - p0.x).abs() * 0.48
+            ctrl_dx := if dx > 34.0 { dx } else { 34.0 }
+            p1 := geom.Vec2::new(if go_right { p0.x + ctrl_dx } else { p0.x - ctrl_dx }, p0.y)
+            p2 := geom.Vec2::new(if go_right { p3.x - ctrl_dx } else { p3.x + ctrl_dx }, p3.y)
+
+            wire_col := if is_dark {
+                if src_ci == self.er.selected_card || dst_ci == self.er.selected_card {
+                    color.Color::hex(0x2dd4bf)
+                } else {
+                    th.text_muted.with_alpha(0.65)
+                }
+            } else {
+                if src_ci == self.er.selected_card || dst_ci == self.er.selected_card {
+                    color.Color::hex(0x0f766e)
+                } else {
+                    color.Color::hex(0x2a8c94).with_alpha(0.75)
+                }
+            }
+            ops.push(ui.CanvasOp.CubicBezier(p0, p1, p2, p3, 2.0, wire_col))
+            ops.push(ui.CanvasOp.FillCircle(p0, 3.5, wire_col))
+            ops.push(ui.CanvasOp.FillCircle(p3, 3.5, color.Color::hex(0xd9a441)))
+
+            // 1:N cardinality pill at midpoint (solid Petrol-Teal pill in Porcelain Split mode!)
+            mid := geom.Vec2::new((p0.x + p3.x) * 0.5, (p0.y + p3.y) * 0.5)
+            pill := geom.Rect::new(mid.x - 14.0, mid.y - 8.5, 28.0, 17.0)
+            pill_bg := if is_dark { th.bg_elevated } else { color.Color::hex(0x147d82) }
+            pill_fg := if is_dark { wire_col } else { color.Color::white() }
+            ops.push(ui.CanvasOp.FillRoundedRect(pill, geom.CornerRadii::all(8.5), pill_bg))
+            if is_dark {
+                ops.push(ui.CanvasOp.StrokeRoundedRect(pill, geom.CornerRadii::all(8.5), 1.0, wire_col.with_alpha(0.6)))
+            }
+            ops.push(ui.CanvasOp.Text(geom.Vec2::new(pill.x + 5.0, pill.y + 3.0), "1:N", 9.0, 5, pill_fg))
+        }
+
+        // 2. Draw Table Cards (crisp white cards w/ solid Deep Petrol-Teal header in Porcelain mode!)
+        for i in 0..self.er.cards.len {
+            c := &self.er.cards[i]
+            t := &self.schema.tables[c.table_idx]
+            tl := self.er.camera.world_to_screen(geom.Vec2::new(c.x, c.y))
+            cw := c.w * z
+            ch := c.h * z
+            card_r := geom.Rect::new(tl.x, tl.y, cw, ch)
+            sel := i == self.er.selected_card
+
+            ops.push(ui.CanvasOp.DropShadow(
+                card_r,
+                geom.CornerRadii::all(8.0),
+                st.DropShadow::new(0.0, 6.0, 16.0, 0.0, color.Color::rgba(0.04, 0.10, 0.14, if is_dark { 0.42 } else { 0.14 })),
+            ))
+            card_bg := if is_dark { th.bg_surface } else { color.Color::white() }
+            card_bc := if sel {
+                if is_dark { color.Color::hex(0x2dd4bf) } else { color.Color::hex(0x0d3b46) }
+            } else {
+                th.border_default
+            }
+            ops.push(ui.CanvasOp.FillRoundedRect(card_r, geom.CornerRadii::all(8.0), card_bg))
+            ops.push(ui.CanvasOp.StrokeRoundedRect(
+                card_r,
+                geom.CornerRadii::all(8.0),
+                if sel { 1.75 } else { 1.0 },
+                card_bc,
+            ))
+
+            // Solid Deep Petrol-Teal header band in Porcelain Split mode (matching databas.jpg!)
+            hdr_h := 28.0 * z
+            hdr_r := geom.Rect::new(tl.x, tl.y, cw, hdr_h)
+            hdr_bg := if is_dark { color.Color::hex(0x0f3842) } else { color.Color::hex(0x0d3b46) }
+            ops.push(ui.CanvasOp.FillRoundedRect(hdr_r, geom.CornerRadii::top(8.0), hdr_bg))
+
+            ops.push(ui.CanvasOp.PushClip(card_r.inset(geom.Edges::all(2.0)), 6.0))
+            ops.push(ui.CanvasOp.Text(
+                geom.Vec2::new(tl.x + 8.0 * z, tl.y + 6.0 * z),
+                t.name.clone(),
+                if 11.5 * z > 8.5 { 11.5 * z } else { 8.5 },
+                1,
+                color.Color::white(),
+            ))
+            rc_lbl := t.row_count.to_string()
+            ops.push(ui.CanvasOp.Text(
+                geom.Vec2::new(tl.x + cw - f32(rc_lbl.len) * 6.5 * z - 8.0 * z, tl.y + 7.0 * z),
+                rc_lbl,
+                if 10.0 * z > 8.0 { 10.0 * z } else { 8.0 },
+                4,
+                color.Color::hex(0x7dd3fc),
+            ))
+
+            // Column rows with warm Brass Gold PK & Cyan-Teal FK pill badges!
+            row_h := 20.0 * z
+            fs := if 10.5 * z > 8.0 { 10.5 * z } else { 8.0 }
+            for k in 0..t.columns.len {
+                col := &t.columns[k]
+                ry := tl.y + hdr_h + f32(k) * row_h + 3.0 * z
+                if col.is_pk {
+                    pk_r := geom.Rect::new(tl.x + 5.0 * z, ry - 1.0 * z, 20.0 * z, 14.0 * z)
+                    ops.push(ui.CanvasOp.FillRoundedRect(pk_r, geom.CornerRadii::all(3.5), color.Color::hex(0xe8c468)))
+                    ops.push(ui.CanvasOp.Text(geom.Vec2::new(tl.x + 8.0 * z, ry), "PK", fs * 0.84, 5, color.Color::hex(0x3b2805)))
+                } else if col.is_fk {
+                    fk_r := geom.Rect::new(tl.x + 5.0 * z, ry - 1.0 * z, 20.0 * z, 14.0 * z)
+                    ops.push(ui.CanvasOp.FillRoundedRect(fk_r, geom.CornerRadii::all(3.5), color.Color::hex(0x2dd4bf)))
+                    ops.push(ui.CanvasOp.Text(geom.Vec2::new(tl.x + 8.0 * z, ry), "FK", fs * 0.84, 5, color.Color::hex(0x063838)))
+                }
+                ops.push(ui.CanvasOp.Text(
+                    geom.Vec2::new(tl.x + 30.0 * z, ry),
+                    col.name.clone(),
+                    fs,
+                    if col.is_pk { 1 } else { 0 },
+                    if col.is_pk { th.text_primary } else { th.text_secondary },
+                ))
+                // Short type hint on right
+                short_ty := if col.col_type == "INTEGER" { "INT" } else if col.col_type == "REAL" { "REAL" } else { "TXT" }
+                ops.push(ui.CanvasOp.Text(
+                    geom.Vec2::new(tl.x + cw - 30.0 * z, ry),
+                    short_ty,
+                    fs * 0.88,
+                    4,
+                    th.text_muted,
+                ))
+            }
+            ops.push(ui.CanvasOp.PopClip)
+        }
+
+        ops.push(ui.CanvasOp.PopClip)
+        ops
+    }
+
+    // --- Bottom Results & EXPLAIN QUERY PLAN Dock ---
+
+    fn view_bottom_results_dock(&mut self, th: &theme.Theme) -> ui.Node {
+        has_index := self.plan_uses_index()
+        plan_badge_txt := if self.explain_steps.len == 0 {
+            "No Plan"
+        } else if has_index {
+            "INDEX SEARCH"
+        } else {
+            "FULL SCAN"
+        }
+        plan_tone := if self.explain_steps.len == 0 {
+            ctrl.BadgeTone.Neutral
+        } else if has_index {
+            ctrl.BadgeTone.Success
+        } else {
+            ctrl.BadgeTone.Warning
+        }
+
+        mut tab_bar := ui.row()
+            .w_pct(100.0)
+            .h(36.0)
+            .px_py(10.0, 5.0)
+            .gap(6.0)
+            .items(.Center)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .child(ctrl.button_sized(
+                th,
+                "Results (" + self.result.rows.len.to_string() + ")",
+                if self.bottom_tab == .Results { .Primary } else { .Ghost },
+                .Sm,
+                ID_BOTTOM_RESULTS,
+            ))
+            .child(ctrl.button_sized(
+                th,
+                "EXPLAIN PLAN (" + self.explain_steps.len.to_string() + ")",
+                if self.bottom_tab == .Explain { .Primary } else { .Ghost },
+                .Sm,
+                ID_BOTTOM_EXPLAIN,
+            ).key("explain_tab_btn"))
+            .child(ctrl.button_sized(
+                th,
+                "Table DDL",
+                if self.bottom_tab == .Ddl { .Primary } else { .Ghost },
+                .Sm,
+                ID_BOTTOM_DDL,
+            ))
+            .child(ctrl.button_sized(
+                th,
+                "History (" + self.history.len.to_string() + ")",
+                if self.bottom_tab == .History { .Primary } else { .Ghost },
+                .Sm,
+                ID_BOTTOM_HISTORY,
+            ))
+            .child(ui.spacer())
+
+        if self.last_error.len > 0 {
+            tab_bar.push_child(ctrl.badge(th, "ERROR: " + self.last_error.clone(), .Danger))
+        } else {
+            if self.explain_steps.len > 0 && has_index {
+                // Iconic solid Petrol-Teal INDEX SEARCH pill (matching databas.jpg!)
+                tab_bar.push_child(
+                    ui.div()
+                        .px_py(9.0, 3.0)
+                        .rounded(999.0)
+                        .bg(color.Color::hex(0x147d82))
+                        .child(ui.text("INDEX SEARCH").font_size(10.0).bold().mono().text_color(color.Color::white()).no_wrap())
+                )
+            } else {
+                tab_bar.push_child(ctrl.badge(th, plan_badge_txt, plan_tone))
+            }
+            tab_bar.push_child(ctrl.badge(th, format_ms(self.last_elapsed_ms), .Neutral))
+        }
+
+        body := match self.bottom_tab {
+            .Results => self.view_results_grid(th),
+            .Explain => self.view_explain_plan(th),
+            .Ddl => self.view_ddl_tab(th),
+            .History => self.view_history_tab(th),
+        }
+
+        ui.col()
+            .w_pct(100.0)
+            .flex_1()
+            .bg(th.bg_base)
+            .border(1.0, th.border_subtle)
+            .key("bottom_dock")
+            .child(move tab_bar)
+            .child(move body)
+    }
+
+    fn plan_uses_index(&self) -> bool {
+        for i in 0..self.explain_steps.len {
+            if str_contains(self.explain_steps[i].detail.as_str(), "USING INDEX") ||
+                str_contains(self.explain_steps[i].detail.as_str(), "USING INTEGER PRIMARY KEY") {
+                return true
+            }
+        }
+        false
+    }
+
+    fn view_results_grid(&mut self, th: &theme.Theme) -> ui.Node {
+        ops := self.build_result_grid_ops(th)
+
+        // Compact selected-row inspector strip at bottom of results
+        sel_r := i32(self.result_grid.active_cell.row)
+        mut row_preview := "Click any row to inspect • Drag column headers to resize"
+        if sel_r >= 0 && sel_r < self.result.rows.len {
+            row := &self.result.rows[sel_r]
+            mut parts := "Row #" + (sel_r + 1).to_string() + ":  "
+            limit := if row.len > 5 { 5 } else { row.len }
+            for c in 0..limit {
+                if c > 0 { parts = parts + "   ·   " }
+                cname := if c < self.result.columns.len { self.result.columns[c].clone() } else { "c" + c.to_string() }
+                parts = parts + cname + "=" + row[c].to_display()
+            }
+            row_preview = parts
+        }
+
+        ui.col()
+            .w_pct(100.0)
+            .flex_1()
+            .child(
+                ui.canvas(move ops)
+                    .w_pct(100.0)
+                    .flex_1()
+                    .key("result_grid_canvas")
+                    .on_drag(ID_RESULT_GRID)
+                    .on_scroll(ID_RESULT_GRID)
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(26.0)
+                    .px_py(10.0, 4.0)
+                    .items(.Center)
+                    .bg(th.bg_surface)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text(row_preview).font_size(11.0).mono().text_color(th.text_secondary).ellipsis().flex_1())
+            )
+    }
+
+    fn build_result_grid_ops(&mut self, th: &theme.Theme) -> []ui.CanvasOp {
+        mut ops: []ui.CanvasOp = []
+        vr := self.result_grid.visible_range()
+        gw := self.result_grid.viewport_w
+        gh := self.result_grid.viewport_h
+        rh_w := self.result_grid.row_header_width
+        ch_h := self.result_grid.col_header_height
+        is_dark := self.theme_mode == .Dark
+        grid_line := if is_dark { color.Color::rgba(1.0, 1.0, 1.0, 0.06) } else { color.Color::rgba(0.0, 0.0, 0.0, 0.08) }
+        zebra := if is_dark { color.Color::rgba(1.0, 1.0, 1.0, 0.02) } else { color.Color::rgba(0.0, 0.0, 0.0, 0.02) }
+
+        ops.push(ui.CanvasOp.FillRect(geom.Rect::new(0.0, 0.0, gw, gh), th.bg_base))
+
+        // Data rows
+        mut r := vr.row_start
+        while r < vr.row_end {
+            ri := i32(r)
+            if ri >= self.result.rows.len { break }
+            is_sel_row := self.result_grid.active_cell.row == r
+            for c in vr.col_start..vr.col_end {
+                if c >= self.result.columns.len { break }
+                cr := self.result_grid.cell_rect(r, c)
+                if cr.is_empty() || cr.x >= gw || cr.y >= gh { continue }
+
+                bg := if is_sel_row {
+                    th.accent.with_alpha(if is_dark { 0.14 } else { 0.11 })
+                } else if (ri % 2) == 1 {
+                    zebra
+                } else {
+                    th.bg_base
+                }
+                ops.push(ui.CanvasOp.FillRect(cr, bg))
+                ops.push(ui.CanvasOp.StrokeRect(cr, 1.0, grid_line))
+
+                if c < self.result.rows[ri].len {
+                    val := &self.result.rows[ri][c]
+                    disp := val.to_display()
+                    ops.push(ui.CanvasOp.PushClip(cr.inset(geom.Edges::xy(5.0, 1.0)), 0.0))
+                    match val {
+                        .Null => {
+                            ops.push(ui.CanvasOp.Text(geom.Vec2::new(cr.x + 8.0, cr.y + 6.0), "NULL", 11.0, 4, th.text_muted))
+                        }
+                        .Int(_) => {
+                            est_w := f32(disp.len) * 7.2
+                            tx := if cr.right() - 8.0 - est_w > cr.x + 6.0 { cr.right() - 8.0 - est_w } else { cr.x + 6.0 }
+                            int_c := if is_dark { color.Color::hex(0x38bdf8) } else { color.Color::hex(0x0e5a6d) }
+                            ops.push(ui.CanvasOp.Text(geom.Vec2::new(tx, cr.y + 6.0), disp, 11.5, 4, int_c))
+                        }
+                        .Float(_) => {
+                            est_w := f32(disp.len) * 7.2
+                            tx := if cr.right() - 8.0 - est_w > cr.x + 6.0 { cr.right() - 8.0 - est_w } else { cr.x + 6.0 }
+                            flt_c := if is_dark { color.Color::hex(0x10b981) } else { color.Color::hex(0x0f766e) }
+                            ops.push(ui.CanvasOp.Text(geom.Vec2::new(tx, cr.y + 6.0), disp, 11.5, 4, flt_c))
+                        }
+                        _ => {
+                            is_pill := disp == "Enterprise" || disp == "Scale" || disp == "Pro" || disp == "DELIVERED" || disp == "SHIPPED" || disp == "PRIORITY"
+                            if is_pill {
+                                pbg := if disp == "Enterprise" || disp == "DELIVERED" {
+                                    if is_dark { color.Color::hexa(0x10b98126) } else { color.Color::hex(0xdcf5f2) }
+                                } else if disp == "PRIORITY" {
+                                    if is_dark { color.Color::hexa(0xf59e0b26) } else { color.Color::hex(0xfef3c7) }
+                                } else {
+                                    if is_dark { color.Color::hexa(0x94a3b820) } else { color.Color::hex(0xeef2f6) }
+                                }
+                                pfg := if disp == "Enterprise" || disp == "DELIVERED" {
+                                    if is_dark { color.Color::hex(0x34d399) } else { color.Color::hex(0x0f6b66) }
+                                } else if disp == "PRIORITY" {
+                                    if is_dark { color.Color::hex(0xfbbf24) } else { color.Color::hex(0x92400e) }
+                                } else {
+                                    if is_dark { th.text_secondary } else { color.Color::hex(0x334155) }
+                                }
+                                pw := f32(disp.len) * 6.8 + 14.0
+                                pr := geom.Rect::new(cr.x + 6.0, cr.y + 4.0, pw, cr.h - 8.0)
+                                ops.push(ui.CanvasOp.FillRoundedRect(pr, geom.CornerRadii::all(6.0), pbg))
+                                ops.push(ui.CanvasOp.Text(geom.Vec2::new(cr.x + 13.0, cr.y + 6.0), disp, 11.0, 1, pfg))
+                            } else {
+                                ops.push(ui.CanvasOp.Text(geom.Vec2::new(cr.x + 8.0, cr.y + 6.0), disp, 12.0, 0, th.text_primary))
+                            }
+                        }
+                    }
+                    ops.push(ui.CanvasOp.PopClip)
+                }
+            }
+            r += 1
+        }
+
+        // Column headers
+        ops.push(ui.CanvasOp.FillRect(geom.Rect::new(0.0, 0.0, gw, ch_h), th.bg_surface))
+        for c in vr.col_start..vr.col_end {
+            if c >= self.result.columns.len { break }
+            hr := self.result_grid.col_header_rect(c)
+            if hr.is_empty() || hr.x >= gw { continue }
+            ops.push(ui.CanvasOp.StrokeRect(hr, 1.0, grid_line))
+            ops.push(ui.CanvasOp.PushClip(hr.inset(geom.Edges::xy(5.0, 1.0)), 0.0))
+            ops.push(ui.CanvasOp.Text(
+                geom.Vec2::new(hr.x + 8.0, hr.y + 7.0),
+                self.result.columns[c].clone(),
+                11.5,
+                1,
+                th.text_secondary,
+            ))
+            ops.push(ui.CanvasOp.PopClip)
+        }
+
+        // Row number gutter
+        ops.push(ui.CanvasOp.FillRect(geom.Rect::new(0.0, ch_h, rh_w, gh - ch_h), th.bg_surface))
+        mut rr := vr.row_start
+        while rr < vr.row_end {
+            hr := self.result_grid.row_header_rect(rr)
+            if !hr.is_empty() && hr.y < gh {
+                ops.push(ui.CanvasOp.StrokeRect(hr, 1.0, grid_line))
+                lbl := (rr + 1).to_string()
+                tx := hr.right() - 8.0 - f32(lbl.len) * 6.5
+                ops.push(ui.CanvasOp.Text(
+                    geom.Vec2::new(if tx > 4.0 { tx } else { 4.0 }, hr.y + 6.0),
+                    lbl,
+                    11.0,
+                    4,
+                    th.text_muted,
+                ))
+            }
+            rr += 1
+        }
+
+        corner := geom.Rect::new(0.0, 0.0, rh_w, ch_h)
+        ops.push(ui.CanvasOp.FillRect(corner, th.bg_elevated))
+        ops.push(ui.CanvasOp.StrokeRect(corner, 1.0, grid_line))
+        ops
+    }
+
+    fn view_explain_plan(&self, th: &theme.Theme) -> ui.Node {
+        mut col := ui.col().w_pct(100.0).flex_1().p(14.0).gap(8.0)
+        col.push_child(
+            ui.row().w_pct(100.0).items(.Center).gap(8.0)
+                .child(ui.text("SQLite Query Execution Plan").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ctrl.badge(th, self.explain_steps.len.to_string() + " operations", .Accent))
+        )
+        for i in 0..self.explain_steps.len {
+            st_item := &self.explain_steps[i]
+            d := st_item.detail.as_str()
+            (tag, tone) := if str_contains(d, "USING INDEX") || str_contains(d, "PRIMARY KEY") {
+                ("INDEX SEARCH", ctrl.BadgeTone.Success)
+            } else if str_contains(d, "TEMP B-TREE") {
+                ("TEMP B-TREE", ctrl.BadgeTone.Info)
+            } else if str_contains(d, "SCAN") {
+                ("TABLE SCAN", ctrl.BadgeTone.Warning)
+            } else {
+                ("STEP", ctrl.BadgeTone.Neutral)
+            }
+            indent: f32 = if st_item.parent > 0 { 24.0 } else { 0.0 }
+            col.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .px_py(12.0 + indent, 8.0)
+                    .gap(10.0)
+                    .items(.Center)
+                    .rounded(7.0)
+                    .bg(th.bg_surface)
+                    .border(1.0, th.border_default)
+                    .child(ui.text("#" + st_item.id.to_string()).font_size(11.0).mono().text_color(th.text_muted).no_wrap())
+                    .child(ctrl.badge(th, tag, tone))
+                    .child(ui.text(st_item.detail.clone()).font_size(12.0).mono().text_color(th.text_primary).ellipsis().flex_1())
+            )
+        }
+        col
+    }
+
+    fn view_ddl_tab(&self, th: &theme.Theme) -> ui.Node {
+        ddl := if self.selected_ddl.len > 0 { self.selected_ddl.clone() } else { "-- Click any table in Schema Explorer to view its DDL" }
+        ui.col()
+            .w_pct(100.0)
+            .flex_1()
+            .p(14.0)
+            .gap(8.0)
+            .child(ui.text("Table Definition (DDL)").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+            .child(
+                ui.div()
+                    .w_pct(100.0)
+                    .p(12.0)
+                    .rounded(7.0)
+                    .bg(th.bg_surface)
+                    .border(1.0, th.border_default)
+                    .child(ui.text(ddl).font_size(12.0).mono().text_color(color.Color::hex(0x38bdf8)))
+            )
+    }
+
+    fn view_history_tab(&self, th: &theme.Theme) -> ui.Node {
+        mut col := ui.col().w_pct(100.0).flex_1().p(12.0).gap(6.0)
+        mut i := self.history.len - 1
+        while i >= 0 {
+            h := &self.history[i]
+            col.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .px_py(10.0, 6.0)
+                    .gap(8.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(th.bg_surface)
+                    .border(1.0, th.border_subtle)
+                    .child(ctrl.badge(th, if h.ok { "OK" } else { "ERR" }, if h.ok { .Success } else { .Danger }))
+                    .child(ui.text(h.rows.to_string() + " rows").font_size(11.0).mono().text_color(th.text_muted).w(66.0).no_wrap())
+                    .child(ui.text(format_ms(h.elapsed_ms)).font_size(11.0).mono().text_color(th.accent).w(68.0).no_wrap())
+                    .child(ui.text(h.sql.clone()).font_size(11.5).mono().text_color(th.text_primary).ellipsis().flex_1())
+            )
+            i -= 1
+        }
+        col
+    }
+
+    fn view_status_bar(&self, th: &theme.Theme) -> ui.Node {
+        emerald := color.Color::hex(0x10b981)
+        summary := self.schema.tables.len.to_string() + " tables · " +
+            self.schema.indexes.len.to_string() + " indexes · " +
+            self.schema.views.len.to_string() + " views · " +
+            self.schema.total_rows.to_string() + " rows"
+
+        ui.row()
+            .w_pct(100.0)
+            .h(STATUS_H)
+            .px_py(12.0, 4.0)
+            .gap(10.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .key("status_bar")
+            .child(ui.div().size(7.0, 7.0).rounded(4.0).bg(emerald))
+            .child(ui.text("SQLite 3 Live").font_size(11.0).bold().text_color(emerald).no_wrap())
+            .child(ctrl.divider_v(th))
+            .child(ui.text(self.status_notice.clone()).font_size(11.0).text_color(th.text_muted).ellipsis().flex_1())
+            .child(ui.text(summary).font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+    }
+}

@@ -1,0 +1,266 @@
+// Headless verification suite for Databas (Stilrent Flagship App #5).
+// Exercises real `libsqlite3` queries/triggers/EXPLAIN QUERY PLAN, interactive ER-Diagram,
+// VirtualGrid2D column resize, CSV/JSON export, Cmd+K Command Palette, and 2880x1800 Metal snapshot.
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.app as dapp
+import ..src.schema as sch
+
+fn contains_sub(hay: &str, needle: &str) -> bool {
+    hb := hay.as_bytes()
+    nb := needle.as_bytes()
+    if nb.len == 0 || nb.len > hb.len { return false }
+    limit := hb.len - nb.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+@test
+fn test_sqlite_introspection_and_join_queries() {
+    mut app := match dapp.DatabasApp::open_demo(1440.0, 900.0) {
+        .Ok(a) => a,
+        .Err(e) => { assert(false, "open_demo failed: " + e); return }
+    }
+    defer { app.close() }
+
+    assert(app.schema.tables.len == 7, "expected 7 relational tables")
+    assert(app.schema.views.len == 2, "expected 2 views")
+    assert(app.schema.indexes.len == 6, "expected 6 user indexes")
+    assert(app.schema.triggers.len == 1, "expected 1 audit trigger")
+    assert(app.schema.total_rows > 1200, "expected >1200 seeded rows")
+    assert(app.schema.all_fks.len == 6, "expected 6 foreign-key edges")
+
+    // Default active query is Preset 0 (3-table JOIN Top Enterprise LTV)
+    assert(app.last_error.len == 0, "default query error: " + app.last_error)
+    assert(app.result.rows.len > 0 && app.result.rows.len <= 25, "expected ranked customer rows")
+    assert(app.result.columns.len == 7, "expected 7 projected columns")
+
+    // Execute all 4 presets cleanly
+    for p in 0..4 {
+        (title, sql) := sch.preset_sql(p)
+        app.set_active_sql(title, sql)
+        app.run_active_query()
+        assert(app.last_error.len == 0, "preset " + p.to_string() + " failed: " + app.last_error)
+        assert(app.result.rows.len > 0, "preset " + p.to_string() + " returned 0 rows")
+    }
+}
+
+@test
+fn test_live_insert_update_and_trigger_audit() {
+    mut app := match dapp.DatabasApp::open_demo(1440.0, 900.0) {
+        .Ok(a) => a,
+        .Err(e) => { assert(false, "open_demo failed: " + e); return }
+    }
+    defer { app.close() }
+
+    audit_idx_before := app.schema.table_index("audit_log")
+    assert(audit_idx_before >= 0, "audit_log table missing")
+    audit_before := app.schema.tables[audit_idx_before].row_count
+
+    orders_idx_before := app.schema.table_index("orders")
+    orders_before := app.schema.tables[orders_idx_before].row_count
+
+    // Real SQLite INSERT fires `trg_order_audit` automatically!
+    ins := "INSERT INTO orders (id, customer_id, order_date, status, total_usd, priority) VALUES (9999, 1, '2026-12-06', 'PRIORITY', 48500.0, 1);"
+    match app.exec_mutation(ins) {
+        .Ok(chg) => assert(chg == 1, "expected 1 inserted row")
+        .Err(e) => assert(false, "insert failed: " + e)
+    }
+
+    audit_idx_after := app.schema.table_index("audit_log")
+    audit_after := app.schema.tables[audit_idx_after].row_count
+    orders_idx_after := app.schema.table_index("orders")
+    orders_after := app.schema.tables[orders_idx_after].row_count
+
+    assert(orders_after == orders_before + 1, "orders row count should increment by 1")
+    assert(audit_after == audit_before + 1, "trg_order_audit should insert 1 row into audit_log")
+
+    // Verify UPDATE also persists and is queryable
+    upd := "UPDATE orders SET status = 'SHIPPED', total_usd = 51200.0 WHERE id = 9999;"
+    match app.exec_mutation(upd) {
+        .Ok(chg) => assert(chg == 1, "expected 1 updated row")
+        .Err(e) => assert(false, "update failed: " + e)
+    }
+    app.run_sql("SELECT status, total_usd FROM orders WHERE id = 9999;")
+    assert(app.result.rows.len == 1, "expected 1 matching updated order")
+    assert(app.result.rows[0][0].to_display() == "SHIPPED", "status should update to SHIPPED")
+}
+
+@test
+fn test_explain_query_plan_index_detection() {
+    mut app := match dapp.DatabasApp::open_demo(1440.0, 900.0) {
+        .Ok(a) => a,
+        .Err(e) => { assert(false, "open_demo failed: " + e); return }
+    }
+    defer { app.close() }
+
+    // Preset 2 queries orders(status, priority) using composite index `idx_orders_status`
+    (title, sql) := sch.preset_sql(2)
+    app.set_active_sql(title, sql)
+    app.run_active_query()
+
+    assert(app.last_error.len == 0, "priority orders query failed")
+    assert(app.explain_steps.len > 0, "EXPLAIN QUERY PLAN returned 0 steps")
+
+    mut saw_index := false
+    for i in 0..app.explain_steps.len {
+        det := app.explain_steps[i].detail.as_str()
+        if contains_sub(det, "idx_orders_status") || contains_sub(det, "USING INDEX") {
+            saw_index = true
+        }
+    }
+    assert(saw_index, "expected EXPLAIN QUERY PLAN to report index usage")
+}
+
+@test
+fn test_er_diagram_fks_and_card_drag() {
+    mut app := match dapp.DatabasApp::open_demo(1440.0, 900.0) {
+        .Ok(a) => a,
+        .Err(e) => { assert(false, "open_demo failed: " + e); return }
+    }
+    defer { app.close() }
+
+    assert(app.er.cards.len == 7, "expected 7 ER cards")
+    assert(app.schema.all_fks.len == 6, "expected 6 ER FK edges")
+
+    // Hit-test the center of card 0 in screen-space local to er_rect
+    c0 := &app.er.cards[0]
+    orig_x := c0.x
+    orig_y := c0.y
+    world_center := geom.Vec2::new(c0.x + c0.w * 0.5, c0.y + c0.h * 0.5)
+    local_center := app.er.camera.world_to_screen(world_center)
+    hit := app.er.hit_test_card(local_center)
+    assert(hit == 0, "expected ER card 0 hit-test")
+
+    // Drag card 0 via DatabasApp event pipeline
+    start_pos := geom.Vec2::new(app.er_rect.x + local_center.x, app.er_rect.y + local_center.y)
+    end_pos := geom.Vec2::new(start_pos.x + 64.0, start_pos.y + 32.0)
+    ev_start := ui.UiEvent.DragStart(dapp.ID_ER_CANVAS, start_pos)
+    ev_move := ui.UiEvent.DragMove(dapp.ID_ER_CANVAS, end_pos, geom.Vec2::new(64.0, 32.0))
+    ev_end := ui.UiEvent.DragEnd(dapp.ID_ER_CANVAS, end_pos)
+    app.handle_event(&ev_start)
+    app.handle_event(&ev_move)
+    app.handle_event(&ev_end)
+
+    assert(app.er.cards[0].x > orig_x + 10.0, "expected ER card X to move on drag")
+    assert(app.er.cards[0].y > orig_y + 10.0, "expected ER card Y to move on drag")
+}
+
+@test
+fn test_result_grid_resize_csv_json_and_palette() {
+    mut app := match dapp.DatabasApp::open_demo(1440.0, 900.0) {
+        .Ok(a) => a,
+        .Err(e) => { assert(false, "open_demo failed: " + e); return }
+    }
+    defer { app.close() }
+
+    // Resize column 0 via VirtualGrid2D header divider drag
+    w0_before := app.result_grid.col_width(0)
+    div_x := app.result_grid.row_header_width + w0_before
+    start_pt := geom.Vec2::new(app.result_grid_rect.x + div_x, app.result_grid_rect.y + 10.0)
+    move_pt := geom.Vec2::new(start_pt.x + 50.0, start_pt.y)
+    e1 := ui.UiEvent.DragStart(dapp.ID_RESULT_GRID, start_pt)
+    e2 := ui.UiEvent.DragMove(dapp.ID_RESULT_GRID, move_pt, geom.Vec2::new(50.0, 0.0))
+    e3 := ui.UiEvent.DragEnd(dapp.ID_RESULT_GRID, move_pt)
+    app.handle_event(&e1)
+    app.handle_event(&e2)
+    app.handle_event(&e3)
+    w0_after := app.result_grid.col_width(0)
+    assert(w0_after > w0_before + 30.0, "expected column 0 width to grow after divider drag")
+
+    // CSV & JSON export
+    csv := app.export_results_csv()
+    json := app.export_results_json()
+    assert(contains_sub(csv.as_str(), "company,region,tier"), "CSV missing expected header")
+    assert(contains_sub(json.as_str(), "\"company\":"), "JSON missing company key")
+
+    // Cmd+K Command Palette -> search "EXPLAIN" -> Return executes command 2
+    cmd_k := ui.UiEvent.Key(.Char(input.KEY_K), 40, input.Modifiers::from_bits(input.MOD_CMD))
+    app.handle_event(&cmd_k)
+    assert(app.palette.open, "Cmd+K should open Command Palette")
+    txt := ui.UiEvent.Text("EXPLAIN")
+    app.handle_event(&txt)
+    ret := ui.UiEvent.Key(.Return, 36, input.Modifiers::none())
+    app.handle_event(&ret)
+    assert(!app.palette.open, "Return should close Command Palette")
+    assert(app.bottom_tab == dapp.BottomTab.Explain, "Command Palette should switch to Explain tab")
+}
+
+@test
+fn test_headless_retina_snapshot_and_layout_invariants() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, "HeadlessApp::new failed: " + e); return }
+    }
+    defer { h.dispose() }
+
+    mut app := match dapp.DatabasApp::open_demo(1440.0, 900.0) {
+        .Ok(a) => a,
+        .Err(e) => { assert(false, "open_demo failed: " + e); return }
+    }
+    defer { app.close() }
+
+    th := app.current_theme()
+    h.set_clear_color(th.bg_base)
+
+    // Render Split mode + verify layout invariants
+    root_split := app.view()
+    match h.render_frame(&root_split) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "render split failed: " + e)
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "split layout invariant failed: " + e)
+    }
+
+    // Exercise Explain tab + ER-Only mode layout invariants too
+    ev_exp := ui.UiEvent.Click(dapp.ID_BOTTOM_EXPLAIN, .Left, 1)
+    app.handle_event(&ev_exp)
+    root_exp := app.view()
+    match h.render_frame(&root_exp) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "render explain failed: " + e)
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "explain layout invariant failed: " + e)
+    }
+
+    // Back to Split + Results for the flagship Retina screenshot
+    ev_res := ui.UiEvent.Click(dapp.ID_BOTTOM_RESULTS, .Left, 1)
+    app.handle_event(&ev_res)
+    root_final := app.view()
+    match h.render_frame(&root_final) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "render final failed: " + e)
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "final layout invariant failed: " + e)
+    }
+
+    // Verify rendered GPU framebuffer has rich non-zero content
+    t := h.last_timings()
+    assert(t.instance_count > 100, "expected >100 GPU instances")
+
+    out_path := "/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/databas_snapshot.png"
+    match h.snapshot_png(out_path) {
+        .Ok((pw, ph)) => {
+            assert(pw == 2880, "expected 2880px width at 2x Retina")
+            assert(ph == 1800, "expected 1800px height at 2x Retina")
+        }
+        .Err(e) => assert(false, "snapshot_png failed: " + e)
+    }
+}

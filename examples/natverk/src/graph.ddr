@@ -1,0 +1,830 @@
+// Nätverk: Procedural Shader Node Graph data model, topology, cycle detection,
+// wire cutting, JSON serialization, and 4 built-in GPU shader presets.
+
+import std.json as json
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+
+@derive(Eq, Hash, Display)
+pub enum PortType {
+    Float,
+    Vec2,
+    Vec3,
+    Color,
+    Sdf,
+}
+
+pub fn port_type_color(pt: PortType) -> color.Color {
+    match pt {
+        .Float => color.Color::hex(0x34d399), // emerald
+        .Vec2 => color.Color::hex(0x38bdf8),  // sky
+        .Vec3 => color.Color::hex(0xa78bfa),  // violet
+        .Color => color.Color::hex(0xfbbf24), // amber
+        .Sdf => color.Color::hex(0xf43f5e),   // rose
+    }
+}
+
+pub fn port_type_name(pt: PortType) -> string {
+    match pt {
+        .Float => "Float",
+        .Vec2 => "Vec2",
+        .Vec3 => "Vec3",
+        .Color => "Color",
+        .Sdf => "SDF",
+    }
+}
+
+@derive(Eq, Hash, Display)
+pub enum NodeKind {
+    Uv,
+    Time,
+    SinCos,
+    NoiseFbm,
+    Warp,
+    SdfCircle,
+    SdfBox,
+    SdfUnion,
+    MathOp,
+    Mix,
+    ColorRamp,
+    SdfShade,
+    GridPattern,
+    Output,
+}
+
+pub fn node_kind_code(k: NodeKind) -> i32 {
+    match k {
+        .Uv => 0,
+        .Time => 1,
+        .SinCos => 2,
+        .NoiseFbm => 3,
+        .Warp => 4,
+        .SdfCircle => 5,
+        .SdfBox => 6,
+        .SdfUnion => 7,
+        .MathOp => 8,
+        .Mix => 9,
+        .ColorRamp => 10,
+        .SdfShade => 11,
+        .GridPattern => 12,
+        .Output => 13,
+    }
+}
+
+pub fn node_kind_from_code(c: i32) -> NodeKind {
+    match c {
+        0 => .Uv,
+        1 => .Time,
+        2 => .SinCos,
+        3 => .NoiseFbm,
+        4 => .Warp,
+        5 => .SdfCircle,
+        6 => .SdfBox,
+        7 => .SdfUnion,
+        8 => .MathOp,
+        9 => .Mix,
+        10 => .ColorRamp,
+        11 => .SdfShade,
+        12 => .GridPattern,
+        _ => .Output,
+    }
+}
+
+pub fn node_kind_title(k: NodeKind) -> string {
+    match k {
+        .Uv => "Screen UV",
+        .Time => "Time",
+        .SinCos => "Sin / Cos Wave",
+        .NoiseFbm => "FBM Noise",
+        .Warp => "Domain Warp",
+        .SdfCircle => "SDF Circle",
+        .SdfBox => "SDF Rounded Box",
+        .SdfUnion => "SDF Smooth Union",
+        .MathOp => "Math Combine",
+        .Mix => "Mix Color",
+        .ColorRamp => "Color Ramp",
+        .SdfShade => "SDF Surface Shade",
+        .GridPattern => "Cyber Grid",
+        .Output => "Shader Output",
+    }
+}
+
+pub fn node_kind_category(k: NodeKind) -> string {
+    match k {
+        .Uv | .Time => "Inputs",
+        .NoiseFbm | .Warp | .GridPattern => "Noise & Warp",
+        .SdfCircle | .SdfBox | .SdfUnion | .SdfShade => "SDF Shapes",
+        .SinCos | .MathOp | .Mix | .ColorRamp => "Color & Math",
+        .Output => "Output",
+    }
+}
+
+pub fn node_kind_accent(k: NodeKind) -> color.Color {
+    match k {
+        .Uv | .Time => color.Color::hex(0x0284c7),
+        .NoiseFbm | .Warp | .GridPattern => color.Color::hex(0x7c3aed),
+        .SdfCircle | .SdfBox | .SdfUnion | .SdfShade => color.Color::hex(0xe11d48),
+        .SinCos | .MathOp | .Mix | .ColorRamp => color.Color::hex(0xd97706),
+        .Output => color.Color::hex(0x059669),
+    }
+}
+
+pub struct PortSpec {
+    name: string,
+    port_type: PortType,
+}
+
+pub fn node_inputs(k: NodeKind) -> []PortSpec {
+    match k {
+        .Uv => [],
+        .Time => [],
+        .SinCos => [PortSpec { name: "x", port_type: .Float }],
+        .NoiseFbm => [
+            PortSpec { name: "uv", port_type: .Vec2 },
+            PortSpec { name: "time", port_type: .Float },
+        ],
+        .Warp => [
+            PortSpec { name: "uv", port_type: .Vec2 },
+            PortSpec { name: "time", port_type: .Float },
+        ],
+        .SdfCircle => [PortSpec { name: "uv", port_type: .Vec2 }],
+        .SdfBox => [PortSpec { name: "uv", port_type: .Vec2 }],
+        .SdfUnion => [
+            PortSpec { name: "a", port_type: .Sdf },
+            PortSpec { name: "b", port_type: .Sdf },
+        ],
+        .MathOp => [
+            PortSpec { name: "a", port_type: .Float },
+            PortSpec { name: "b", port_type: .Float },
+        ],
+        .Mix => [
+            PortSpec { name: "a", port_type: .Color },
+            PortSpec { name: "b", port_type: .Color },
+            PortSpec { name: "t", port_type: .Float },
+        ],
+        .ColorRamp => [PortSpec { name: "t", port_type: .Float }],
+        .SdfShade => [
+            PortSpec { name: "sdf", port_type: .Sdf },
+            PortSpec { name: "tint", port_type: .Color },
+        ],
+        .GridPattern => [
+            PortSpec { name: "uv", port_type: .Vec2 },
+            PortSpec { name: "time", port_type: .Float },
+        ],
+        .Output => [
+            PortSpec { name: "color", port_type: .Color },
+            PortSpec { name: "glow", port_type: .Float },
+        ],
+    }
+}
+
+pub fn node_outputs(k: NodeKind) -> []PortSpec {
+    match k {
+        .Uv => [PortSpec { name: "uv", port_type: .Vec2 }],
+        .Time => [PortSpec { name: "t", port_type: .Float }],
+        .SinCos => [PortSpec { name: "val", port_type: .Float }],
+        .NoiseFbm => [PortSpec { name: "val", port_type: .Float }],
+        .Warp => [PortSpec { name: "uv", port_type: .Vec2 }],
+        .SdfCircle => [PortSpec { name: "d", port_type: .Sdf }],
+        .SdfBox => [PortSpec { name: "d", port_type: .Sdf }],
+        .SdfUnion => [PortSpec { name: "d", port_type: .Sdf }],
+        .MathOp => [PortSpec { name: "out", port_type: .Float }],
+        .Mix => [PortSpec { name: "col", port_type: .Color }],
+        .ColorRamp => [PortSpec { name: "col", port_type: .Color }],
+        .SdfShade => [PortSpec { name: "col", port_type: .Color }],
+        .GridPattern => [PortSpec { name: "mask", port_type: .Float }],
+        .Output => [],
+    }
+}
+
+pub struct ParamMeta {
+    name: string,
+    min_val: f32,
+    max_val: f32,
+}
+
+pub fn node_param_metas(k: NodeKind) -> []ParamMeta {
+    match k {
+        .Uv => [
+            ParamMeta { name: "Scale", min_val: 0.25, max_val: 6.0 },
+            ParamMeta { name: "Offset X", min_val: -1.0, max_val: 1.0 },
+            ParamMeta { name: "Offset Y", min_val: -1.0, max_val: 1.0 },
+        ],
+        .Time => [
+            ParamMeta { name: "Speed", min_val: 0.0, max_val: 4.0 },
+            ParamMeta { name: "Phase", min_val: 0.0, max_val: 6.28 },
+        ],
+        .SinCos => [
+            ParamMeta { name: "Freq", min_val: 0.5, max_val: 12.0 },
+            ParamMeta { name: "Phase", min_val: 0.0, max_val: 6.28 },
+            ParamMeta { name: "Amp", min_val: 0.1, max_val: 2.0 },
+        ],
+        .NoiseFbm => [
+            ParamMeta { name: "Scale", min_val: 0.5, max_val: 10.0 },
+            ParamMeta { name: "Octaves", min_val: 1.0, max_val: 6.0 },
+            ParamMeta { name: "Gain", min_val: 0.2, max_val: 0.85 },
+        ],
+        .Warp => [
+            ParamMeta { name: "Strength", min_val: 0.0, max_val: 1.5 },
+            ParamMeta { name: "Freq", min_val: 0.5, max_val: 6.0 },
+            ParamMeta { name: "Swirl", min_val: 0.0, max_val: 3.0 },
+        ],
+        .SdfCircle => [
+            ParamMeta { name: "Radius", min_val: 0.08, max_val: 0.85 },
+            ParamMeta { name: "Center X", min_val: -0.7, max_val: 0.7 },
+            ParamMeta { name: "Center Y", min_val: -0.7, max_val: 0.7 },
+        ],
+        .SdfBox => [
+            ParamMeta { name: "Half W", min_val: 0.08, max_val: 0.85 },
+            ParamMeta { name: "Half H", min_val: 0.08, max_val: 0.85 },
+            ParamMeta { name: "Corner R", min_val: 0.0, max_val: 0.35 },
+        ],
+        .SdfUnion => [
+            ParamMeta { name: "Smooth K", min_val: 0.01, max_val: 0.6 },
+        ],
+        .MathOp => [
+            ParamMeta { name: "Mode (0=Add,1=Mul,2=Pow)", min_val: 0.0, max_val: 2.0 },
+            ParamMeta { name: "Bias", min_val: -1.0, max_val: 2.0 },
+        ],
+        .Mix => [
+            ParamMeta { name: "Factor", min_val: 0.0, max_val: 1.0 },
+        ],
+        .ColorRamp => [
+            ParamMeta { name: "Palette (0..3)", min_val: 0.0, max_val: 3.0 },
+            ParamMeta { name: "Hue Shift", min_val: 0.0, max_val: 1.0 },
+            ParamMeta { name: "Contrast", min_val: 0.4, max_val: 2.2 },
+        ],
+        .SdfShade => [
+            ParamMeta { name: "Glow", min_val: 0.02, max_val: 0.35 },
+            ParamMeta { name: "Contour Freq", min_val: 4.0, max_val: 40.0 },
+            ParamMeta { name: "Rim Spec", min_val: 0.0, max_val: 2.0 },
+        ],
+        .GridPattern => [
+            ParamMeta { name: "Density", min_val: 2.0, max_val: 24.0 },
+            ParamMeta { name: "Line Width", min_val: 0.01, max_val: 0.12 },
+            ParamMeta { name: "Scroll", min_val: 0.0, max_val: 2.0 },
+        ],
+        .Output => [
+            ParamMeta { name: "Vignette", min_val: 0.0, max_val: 1.0 },
+            ParamMeta { name: "Exposure", min_val: 0.4, max_val: 2.0 },
+        ],
+    }
+}
+
+pub fn default_params(k: NodeKind) -> (f32, f32, f32) {
+    match k {
+        .Uv => (1.0, 0.0, 0.0),
+        .Time => (1.0, 0.0, 0.0),
+        .SinCos => (3.0, 0.0, 1.0),
+        .NoiseFbm => (2.6, 5.0, 0.54),
+        .Warp => (0.58, 2.2, 1.25),
+        .SdfCircle => (0.34, -0.22, 0.05),
+        .SdfBox => (0.32, 0.24, 0.08),
+        .SdfUnion => (0.24, 0.0, 0.0),
+        .MathOp => (0.0, 0.0, 0.0),
+        .Mix => (0.5, 0.0, 0.0),
+        .ColorRamp => (0.0, 0.12, 1.15),
+        .SdfShade => (0.14, 18.0, 1.2),
+        .GridPattern => (10.0, 0.04, 0.6),
+        .Output => (0.28, 1.08, 0.0),
+    }
+}
+
+pub struct ShaderNode {
+    id: u32,
+    kind: NodeKind,
+    title: string,
+    pos: geom.Vec2,
+    width: f32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+}
+
+impl ShaderNode {
+    pub fn clone_node(&self) -> ShaderNode {
+        ShaderNode {
+            id: self.id,
+            kind: self.kind,
+            title: self.title.clone(),
+            pos: self.pos,
+            width: self.width,
+            p0: self.p0,
+            p1: self.p1,
+            p2: self.p2,
+        }
+    }
+
+    pub fn height(&self) -> f32 {
+        ins := node_inputs(self.kind)
+        outs := node_outputs(self.kind)
+        metas := node_param_metas(self.kind)
+        ports := if ins.len > outs.len { ins.len } else { outs.len }
+        // Header (28) + ports (22 each) + inline param bars (18 each) + bottom pad (12)
+        32.0 + f32(ports) * 22.0 + f32(metas.len) * 18.0 + 10.0
+    }
+
+    pub fn rect(&self) -> geom.Rect {
+        geom.Rect::new(self.pos.x, self.pos.y, self.width, self.height())
+    }
+
+    pub fn input_port_pos(&self, port_idx: i32) -> geom.Vec2 {
+        geom.Vec2::new(self.pos.x, self.pos.y + 42.0 + f32(port_idx) * 22.0)
+    }
+
+    pub fn output_port_pos(&self, port_idx: i32) -> geom.Vec2 {
+        geom.Vec2::new(self.pos.x + self.width, self.pos.y + 42.0 + f32(port_idx) * 22.0)
+    }
+}
+
+pub struct Wire {
+    id: u32,
+    from_node: u32,
+    from_port: i32,
+    to_node: u32,
+    to_port: i32,
+}
+
+pub struct ShaderGraph {
+    name: string,
+    nodes: []ShaderNode,
+    wires: []Wire,
+    next_node_id: u32,
+    next_wire_id: u32,
+    revision: u64,
+}
+
+fn seg_orient(a: geom.Vec2, b: geom.Vec2, c: geom.Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn segments_intersect(a: geom.Vec2, b: geom.Vec2, c: geom.Vec2, d: geom.Vec2) -> bool {
+    o1 := seg_orient(a, b, c)
+    o2 := seg_orient(a, b, d)
+    o3 := seg_orient(c, d, a)
+    o4 := seg_orient(c, d, b)
+    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
+impl ShaderGraph {
+    pub fn new(name: string) -> Self {
+        Self {
+            name: name.clone(),
+            nodes: [],
+            wires: [],
+            next_node_id: 1,
+            next_wire_id: 1,
+            revision: 1,
+        }
+    }
+
+    pub fn node_index(&self, node_id: u32) -> i32 {
+        for i in 0..self.nodes.len {
+            if self.nodes[i].id == node_id { return i }
+        }
+        -1
+    }
+
+    pub fn add_node(&mut self, kind: NodeKind, pos: geom.Vec2) -> u32 {
+        id := self.next_node_id
+        self.next_node_id += 1
+        (p0, p1, p2) := default_params(kind)
+        self.nodes.push(ShaderNode {
+            id: id,
+            kind: kind,
+            title: node_kind_title(kind),
+            pos: pos,
+            width: 178.0,
+            p0: p0,
+            p1: p1,
+            p2: p2,
+        })
+        self.revision += 1
+        id
+    }
+
+    pub fn remove_node(&mut self, node_id: u32) -> bool {
+        idx := self.node_index(node_id)
+        if idx < 0 { return false }
+        // Do not delete the Output node
+        if self.nodes[idx].kind == .Output { return false }
+        mut kept_nodes: []ShaderNode = []
+        for i in 0..self.nodes.len {
+            if i != idx { kept_nodes.push(self.nodes[i].clone_node()) }
+        }
+        self.nodes = move kept_nodes
+        mut kept_wires: []Wire = []
+        for i in 0..self.wires.len {
+            w := self.wires[i]
+            if w.from_node != node_id && w.to_node != node_id {
+                kept_wires.push(w)
+            }
+        }
+        self.wires = move kept_wires
+        self.revision += 1
+        true
+    }
+
+    pub fn move_node(&mut self, node_id: u32, pos: geom.Vec2) {
+        idx := self.node_index(node_id)
+        if idx >= 0 {
+            self.nodes[idx].pos = pos
+        }
+    }
+
+    pub fn set_param(&mut self, node_id: u32, param_idx: i32, value: f32) {
+        idx := self.node_index(node_id)
+        if idx < 0 { return }
+        if param_idx == 0 { self.nodes[idx].p0 = value }
+        else if param_idx == 1 { self.nodes[idx].p1 = value }
+        else if param_idx == 2 { self.nodes[idx].p2 = value }
+        self.revision += 1
+    }
+
+    // Check if `target` is reachable from `start` along existing directed wires (DFS)
+    fn can_reach(&self, start: u32, target: u32) -> bool {
+        if start == target { return true }
+        mut visited: []u32 = []
+        mut stack: []u32 = []
+        stack.push(start)
+        while stack.len > 0 {
+            cur := stack.pop()
+            if cur == target { return true }
+            mut seen := false
+            for vi in 0..visited.len {
+                if visited[vi] == cur { seen = true; break }
+            }
+            if seen { continue }
+            visited.push(cur)
+            for wi in 0..self.wires.len {
+                if self.wires[wi].from_node == cur {
+                    stack.push(self.wires[wi].to_node)
+                }
+            }
+        }
+        false
+    }
+
+    pub fn connect(&mut self, from_node: u32, from_port: i32, to_node: u32, to_port: i32) -> Result<u32, string> {
+        fi := self.node_index(from_node)
+        ti := self.node_index(to_node)
+        if fi < 0 || ti < 0 { return .Err("unknown node id") }
+        if from_node == to_node { return .Err("cannot connect node to itself") }
+        outs := node_outputs(self.nodes[fi].kind)
+        ins := node_inputs(self.nodes[ti].kind)
+        if from_port < 0 || from_port >= outs.len { return .Err("invalid output port index") }
+        if to_port < 0 || to_port >= ins.len { return .Err("invalid input port index") }
+
+        // Reject cycles: if `from_node` is reachable from `to_node`, adding `from -> to` closes a cycle!
+        if self.can_reach(to_node, from_node) {
+            return .Err("cycle detected: connection rejected")
+        }
+
+        // Replace any existing wire feeding (to_node, to_port)
+        self.disconnect_input(to_node, to_port)
+
+        wid := self.next_wire_id
+        self.next_wire_id += 1
+        self.wires.push(Wire {
+            id: wid,
+            from_node: from_node,
+            from_port: from_port,
+            to_node: to_node,
+            to_port: to_port,
+        })
+        self.revision += 1
+        .Ok(wid)
+    }
+
+    pub fn disconnect_input(&mut self, to_node: u32, to_port: i32) {
+        mut kept: []Wire = []
+        mut removed := false
+        for i in 0..self.wires.len {
+            w := self.wires[i]
+            if w.to_node == to_node && w.to_port == to_port {
+                removed = true
+            } else {
+                kept.push(w)
+            }
+        }
+        if removed {
+            self.wires = move kept
+            self.revision += 1
+        }
+    }
+
+    pub fn disconnect_wire(&mut self, wire_id: u32) -> bool {
+        mut kept: []Wire = []
+        mut removed := false
+        for i in 0..self.wires.len {
+            if self.wires[i].id == wire_id { removed = true }
+            else { kept.push(self.wires[i]) }
+        }
+        if removed {
+            self.wires = move kept
+            self.revision += 1
+        }
+        removed
+    }
+
+    pub fn cut_wires_crossing(&mut self, a: geom.Vec2, b: geom.Vec2) -> i32 {
+        mut kept: []Wire = []
+        mut cut_count := 0
+        for i in 0..self.wires.len {
+            w := self.wires[i]
+            fi := self.node_index(w.from_node)
+            ti := self.node_index(w.to_node)
+            if fi >= 0 && ti >= 0 {
+                p0 := self.nodes[fi].output_port_pos(w.from_port)
+                p1 := self.nodes[ti].input_port_pos(w.to_port)
+                if segments_intersect(a, b, p0, p1) {
+                    cut_count += 1
+                    continue
+                }
+            }
+            kept.push(w)
+        }
+        if cut_count > 0 {
+            self.wires = move kept
+            self.revision += 1
+        }
+        cut_count
+    }
+
+    pub fn find_wire_for_input(&self, to_node: u32, to_port: i32) -> Option<Wire> {
+        for i in 0..self.wires.len {
+            w := self.wires[i]
+            if w.to_node == to_node && w.to_port == to_port {
+                return .Some(w)
+            }
+        }
+        .None
+    }
+
+    // Kahn's topological sort returning node indices in dependency order
+    pub fn topological_order(&self) -> Result<[]i32, string> {
+        n := self.nodes.len
+        mut indeg: []i32 = []
+        indeg.reserve(n)
+        for _ in 0..n { indeg.push(0) }
+        for wi in 0..self.wires.len {
+            ti := self.node_index(self.wires[wi].to_node)
+            if ti >= 0 { indeg[ti] += 1 }
+        }
+        mut queue: []i32 = []
+        for i in 0..n {
+            if indeg[i] == 0 { queue.push(i) }
+        }
+        mut order: []i32 = []
+        mut qhead := 0
+        while qhead < queue.len {
+            u := queue[qhead]
+            qhead += 1
+            order.push(u)
+            uid := self.nodes[u].id
+            for wi in 0..self.wires.len {
+                if self.wires[wi].from_node == uid {
+                    ti := self.node_index(self.wires[wi].to_node)
+                    if ti >= 0 {
+                        indeg[ti] -= 1
+                        if indeg[ti] == 0 { queue.push(ti) }
+                    }
+                }
+            }
+        }
+        if order.len != n {
+            return .Err("graph contains a cycle")
+        }
+        .Ok(move order)
+    }
+
+    pub fn bounding_box(&self) -> geom.Rect {
+        if self.nodes.len == 0 {
+            return geom.Rect::new(0.0, 0.0, 600.0, 400.0)
+        }
+        mut r := self.nodes[0].rect()
+        for i in 1..self.nodes.len {
+            r = r.union_rect(self.nodes[i].rect())
+        }
+        r
+    }
+
+    pub fn to_json(&self) -> string {
+        mut s := "{\"name\":\"" + self.name.clone() + "\",\"nodes\":["
+        for i in 0..self.nodes.len {
+            nd := &self.nodes[i]
+            if i > 0 { s = s + "," }
+            s = s + f"{{\"id\":{nd.id},\"kind\":{node_kind_code(nd.kind)},\"x\":{nd.pos.x},\"y\":{nd.pos.y},\"p0\":{nd.p0},\"p1\":{nd.p1},\"p2\":{nd.p2}}}"
+        }
+        s = s + "],\"wires\":["
+        for i in 0..self.wires.len {
+            w := self.wires[i]
+            if i > 0 { s = s + "," }
+            s = s + f"{{\"id\":{w.id},\"fn\":{w.from_node},\"fp\":{w.from_port},\"tn\":{w.to_node},\"tp\":{w.to_port}}}"
+        }
+        s + "]}"
+    }
+
+    pub fn from_json(text: string) -> Result<ShaderGraph, string> {
+        doc := json.Doc::parse_text(text)
+        if !doc.ok {
+            return .Err("invalid graph JSON")
+        }
+        name := match doc.get_str(doc.root, "name") {
+            .Some(s) => s,
+            .None => "Imported Graph",
+        }
+        mut g := ShaderGraph::new(name)
+        nodes_arr := doc.field(doc.root, "nodes")
+        ncount := doc.count(nodes_arr)
+        for i in 0..ncount {
+            item := doc.at(nodes_arr, i)
+            nid := match doc.as_i64(doc.field(item, "id")) { .Some(v) => u32(v), .None => u32(i + 1) }
+            kc := match doc.as_i64(doc.field(item, "kind")) { .Some(v) => i32(v), .None => 0 }
+            px := match doc.as_f64(doc.field(item, "x")) { .Some(v) => f32(v), .None => f32(0.0) }
+            py := match doc.as_f64(doc.field(item, "y")) { .Some(v) => f32(v), .None => f32(0.0) }
+            p0 := match doc.as_f64(doc.field(item, "p0")) { .Some(v) => f32(v), .None => f32(0.0) }
+            p1 := match doc.as_f64(doc.field(item, "p1")) { .Some(v) => f32(v), .None => f32(0.0) }
+            p2 := match doc.as_f64(doc.field(item, "p2")) { .Some(v) => f32(v), .None => f32(0.0) }
+            kind := node_kind_from_code(kc)
+            g.nodes.push(ShaderNode {
+                id: nid,
+                kind: kind,
+                title: node_kind_title(kind),
+                pos: geom.Vec2::new(px, py),
+                width: 178.0,
+                p0: p0,
+                p1: p1,
+                p2: p2,
+            })
+            if nid >= g.next_node_id { g.next_node_id = nid + 1 }
+        }
+        wires_arr := doc.field(doc.root, "wires")
+        wcount := doc.count(wires_arr)
+        for i in 0..wcount {
+            item := doc.at(wires_arr, i)
+            fn_id := match doc.as_i64(doc.field(item, "fn")) { .Some(v) => u32(v), .None => u32(0) }
+            fp := match doc.as_i64(doc.field(item, "fp")) { .Some(v) => i32(v), .None => 0 }
+            tn_id := match doc.as_i64(doc.field(item, "tn")) { .Some(v) => u32(v), .None => u32(0) }
+            tp := match doc.as_i64(doc.field(item, "tp")) { .Some(v) => i32(v), .None => 0 }
+            _ := g.connect(fn_id, fp, tn_id, tp)
+        }
+        .Ok(move g)
+    }
+}
+
+// --- 4 Built-in Procedural Shader Presets ---
+
+pub fn preset_aurora_plasma() -> ShaderGraph {
+    mut g := ShaderGraph::new("Aurora Plasma")
+    n_uv := g.add_node(.Uv, geom.Vec2::new(40.0, 80.0))
+    n_time := g.add_node(.Time, geom.Vec2::new(40.0, 270.0))
+    n_warp := g.add_node(.Warp, geom.Vec2::new(260.0, 90.0))
+    n_fbm := g.add_node(.NoiseFbm, geom.Vec2::new(480.0, 60.0))
+    n_sin := g.add_node(.SinCos, geom.Vec2::new(480.0, 260.0))
+    n_ramp1 := g.add_node(.ColorRamp, geom.Vec2::new(700.0, 40.0))
+    n_ramp2 := g.add_node(.ColorRamp, geom.Vec2::new(700.0, 225.0))
+    n_mix := g.add_node(.Mix, geom.Vec2::new(920.0, 120.0))
+    n_out := g.add_node(.Output, geom.Vec2::new(1135.0, 145.0))
+
+    g.set_param(n_uv, 0, 1.45)
+    g.set_param(n_warp, 0, 0.72)
+    g.set_param(n_warp, 1, 2.3)
+    g.set_param(n_warp, 2, 1.5)
+    g.set_param(n_fbm, 0, 2.8)
+    g.set_param(n_fbm, 1, 5.0)
+    g.set_param(n_ramp1, 0, 0.0) // cosmic aurora palette
+    g.set_param(n_ramp1, 1, 0.08)
+    g.set_param(n_ramp2, 0, 1.0) // solar magenta-cyan palette
+    g.set_param(n_ramp2, 1, 0.35)
+    g.set_param(n_mix, 0, 0.45)
+    g.set_param(n_out, 0, 0.25)
+    g.set_param(n_out, 1, 1.15)
+
+    _ := g.connect(n_uv, 0, n_warp, 0)
+    _ := g.connect(n_time, 0, n_warp, 1)
+    _ := g.connect(n_warp, 0, n_fbm, 0)
+    _ := g.connect(n_time, 0, n_fbm, 1)
+    _ := g.connect(n_fbm, 0, n_sin, 0)
+    _ := g.connect(n_fbm, 0, n_ramp1, 0)
+    _ := g.connect(n_sin, 0, n_ramp2, 0)
+    _ := g.connect(n_ramp1, 0, n_mix, 0)
+    _ := g.connect(n_ramp2, 0, n_mix, 1)
+    _ := g.connect(n_sin, 0, n_mix, 2)
+    _ := g.connect(n_mix, 0, n_out, 0)
+    _ := g.connect(n_fbm, 0, n_out, 1)
+    g
+}
+
+pub fn preset_liquid_sdf() -> ShaderGraph {
+    mut g := ShaderGraph::new("Liquid Metal SDF")
+    n_uv := g.add_node(.Uv, geom.Vec2::new(40.0, 140.0))
+    n_time := g.add_node(.Time, geom.Vec2::new(40.0, 320.0))
+    n_warp := g.add_node(.Warp, geom.Vec2::new(255.0, 150.0))
+    n_c := g.add_node(.SdfCircle, geom.Vec2::new(475.0, 50.0))
+    n_b := g.add_node(.SdfBox, geom.Vec2::new(475.0, 240.0))
+    n_u := g.add_node(.SdfUnion, geom.Vec2::new(695.0, 140.0))
+    n_ramp := g.add_node(.ColorRamp, geom.Vec2::new(695.0, 285.0))
+    n_shade := g.add_node(.SdfShade, geom.Vec2::new(910.0, 145.0))
+    n_out := g.add_node(.Output, geom.Vec2::new(1125.0, 160.0))
+
+    g.set_param(n_warp, 0, 0.22)
+    g.set_param(n_warp, 1, 2.0)
+    g.set_param(n_c, 0, 0.34)
+    g.set_param(n_c, 1, -0.24)
+    g.set_param(n_c, 2, -0.05)
+    g.set_param(n_b, 0, 0.30)
+    g.set_param(n_b, 1, 0.24)
+    g.set_param(n_b, 2, 0.10)
+    g.set_param(n_u, 0, 0.28)
+    g.set_param(n_ramp, 0, 1.0)
+    g.set_param(n_shade, 0, 0.16)
+    g.set_param(n_shade, 1, 22.0)
+    g.set_param(n_shade, 2, 1.5)
+
+    _ := g.connect(n_uv, 0, n_warp, 0)
+    _ := g.connect(n_time, 0, n_warp, 1)
+    _ := g.connect(n_warp, 0, n_c, 0)
+    _ := g.connect(n_warp, 0, n_b, 0)
+    _ := g.connect(n_c, 0, n_u, 0)
+    _ := g.connect(n_b, 0, n_u, 1)
+    _ := g.connect(n_u, 0, n_ramp, 0)
+    _ := g.connect(n_u, 0, n_shade, 0)
+    _ := g.connect(n_ramp, 0, n_shade, 1)
+    _ := g.connect(n_shade, 0, n_out, 0)
+    g
+}
+
+pub fn preset_fractal_terrain() -> ShaderGraph {
+    mut g := ShaderGraph::new("Fractal Terrain")
+    n_uv := g.add_node(.Uv, geom.Vec2::new(50.0, 120.0))
+    n_time := g.add_node(.Time, geom.Vec2::new(50.0, 290.0))
+    n_fbm := g.add_node(.NoiseFbm, geom.Vec2::new(280.0, 130.0))
+    n_sin := g.add_node(.SinCos, geom.Vec2::new(510.0, 260.0))
+    n_ramp := g.add_node(.ColorRamp, geom.Vec2::new(510.0, 75.0))
+    n_out := g.add_node(.Output, geom.Vec2::new(760.0, 130.0))
+
+    g.set_param(n_uv, 0, 1.8)
+    g.set_param(n_fbm, 0, 3.8)
+    g.set_param(n_fbm, 1, 6.0)
+    g.set_param(n_fbm, 2, 0.56)
+    g.set_param(n_sin, 0, 9.0)
+    g.set_param(n_ramp, 0, 2.0) // terrain elevation palette
+    g.set_param(n_ramp, 2, 1.25)
+
+    _ := g.connect(n_uv, 0, n_fbm, 0)
+    _ := g.connect(n_time, 0, n_fbm, 1)
+    _ := g.connect(n_fbm, 0, n_ramp, 0)
+    _ := g.connect(n_fbm, 0, n_sin, 0)
+    _ := g.connect(n_ramp, 0, n_out, 0)
+    _ := g.connect(n_sin, 0, n_out, 1)
+    g
+}
+
+pub fn preset_cyber_grid() -> ShaderGraph {
+    mut g := ShaderGraph::new("Cyber Grid")
+    n_uv := g.add_node(.Uv, geom.Vec2::new(40.0, 100.0))
+    n_time := g.add_node(.Time, geom.Vec2::new(40.0, 280.0))
+    n_warp := g.add_node(.Warp, geom.Vec2::new(260.0, 100.0))
+    n_grid := g.add_node(.GridPattern, geom.Vec2::new(480.0, 70.0))
+    n_circ := g.add_node(.SdfCircle, geom.Vec2::new(480.0, 255.0))
+    n_ramp := g.add_node(.ColorRamp, geom.Vec2::new(700.0, 80.0))
+    n_shade := g.add_node(.SdfShade, geom.Vec2::new(700.0, 240.0))
+    n_mix := g.add_node(.Mix, geom.Vec2::new(920.0, 145.0))
+    n_out := g.add_node(.Output, geom.Vec2::new(1135.0, 160.0))
+
+    g.set_param(n_warp, 0, 0.16)
+    g.set_param(n_warp, 1, 1.6)
+    g.set_param(n_grid, 0, 12.0)
+    g.set_param(n_grid, 1, 0.045)
+    g.set_param(n_circ, 0, 0.42)
+    g.set_param(n_circ, 1, 0.0)
+    g.set_param(n_circ, 2, 0.0)
+    g.set_param(n_ramp, 0, 3.0) // synthwave neon palette
+    g.set_param(n_shade, 0, 0.22)
+    g.set_param(n_mix, 0, 0.55)
+
+    _ := g.connect(n_uv, 0, n_warp, 0)
+    _ := g.connect(n_time, 0, n_warp, 1)
+    _ := g.connect(n_warp, 0, n_grid, 0)
+    _ := g.connect(n_time, 0, n_grid, 1)
+    _ := g.connect(n_uv, 0, n_circ, 0)
+    _ := g.connect(n_grid, 0, n_ramp, 0)
+    _ := g.connect(n_circ, 0, n_shade, 0)
+    _ := g.connect(n_ramp, 0, n_shade, 1)
+    _ := g.connect(n_ramp, 0, n_mix, 0)
+    _ := g.connect(n_shade, 0, n_mix, 1)
+    _ := g.connect(n_grid, 0, n_mix, 2)
+    _ := g.connect(n_mix, 0, n_out, 0)
+    _ := g.connect(n_grid, 0, n_out, 1)
+    g
+}
+
+pub fn preset_by_index(idx: i32) -> ShaderGraph {
+    match idx {
+        1 => preset_liquid_sdf(),
+        2 => preset_fractal_terrain(),
+        3 => preset_cyber_grid(),
+        _ => preset_aurora_plasma(),
+    }
+}

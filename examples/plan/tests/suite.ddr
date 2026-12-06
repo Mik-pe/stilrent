@@ -1,0 +1,199 @@
+// Plan — Linear/Jira-Class Kanban, Gantt Roadmap & Sprint Analytics Verification Suite
+// Zero `unsafe`! Tests cross-column Kanban drag-and-drop + Undo/Redo, Gantt bar drag/resize + snap_span,
+// View switching (Overview/Kanban/Gantt/Table) + Table sort, Slide-over inspector + priority/search filter,
+// Cmd+K triage + Sprint Analytics math, layout invariants, and 2880x1800 2x Retina PNG snapshot.
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.png as png
+import stilrent.runtime.headless as hd
+import stilrent.scene.scene as sc
+import sys
+import ..src.gantt_charts as gcharts
+import ..src.model as model
+import ..src.panels as panels
+import ..src.state as st_app
+
+@test
+fn test_kanban_cross_column_drag_and_undo_redo() {
+    mut plan := st_app.PlanState::new()
+    // STL-113 (id=13) starts InProgress
+    idx0 := plan.find_index(u64(13))
+    assert(idx0 >= 0 && plan.issues[idx0].status == .InProgress)
+    in_prog_before := plan.count_in_status(.InProgress)
+    in_rev_before := plan.count_in_status(.InReview)
+
+    // Cross-column Kanban drag from InProgress -> InReview (column 2 of 4)
+    plan.begin_kanban_drag(u64(13))
+    plan.update_kanban_drag(640.0, 0.0, 1000.0) // 0.64 * 4 = col 2 (InReview)
+    assert(plan.drag_hover_col == 2)
+    plan.end_kanban_drag()
+
+    assert(plan.issues[plan.find_index(u64(13))].status == .InReview)
+    assert(plan.count_in_status(.InProgress) == in_prog_before - 1)
+    assert(plan.count_in_status(.InReview) == in_rev_before + 1)
+
+    // Undo restores InProgress; Redo re-moves to InReview
+    assert(plan.undo_action())
+    assert(plan.issues[plan.find_index(u64(13))].status == .InProgress)
+    assert(plan.redo_action())
+    assert(plan.issues[plan.find_index(u64(13))].status == .InReview)
+}
+
+@test
+fn test_gantt_bar_drag_resize_snap_and_dependencies() {
+    mut plan := st_app.PlanState::new()
+    plan.gantt_viewport = geom.Rect::new(10.0, 500.0, 800.0, 300.0)
+    rows := plan.gantt_visible_issue_indices()
+    assert(rows.len >= 6)
+
+    // Pick first visible Gantt row (id=1, critical path, blocks id=4)
+    first_idx := rows[0]
+    first_id := plan.issues[first_idx].id
+    assert(plan.issues[first_idx].blocks_id != 0)
+    orig_start := plan.issues[first_idx].start_day
+    orig_dur := plan.issues[first_idx].duration_days
+
+    // 1. Drag bar center right by ~3 days
+    row_y := plan.gantt_viewport.y + plan.gantt_header_h() + plan.gantt_row_h() * 0.5
+    bar_x0 := plan.gantt_day_to_x(plan.gantt_viewport, orig_start)
+    bar_x1 := plan.gantt_day_to_x(plan.gantt_viewport, orig_start + orig_dur)
+    mid_x := (bar_x0 + bar_x1) * 0.5
+    ppd := plan.gantt_px_per_day(plan.gantt_viewport)
+
+    plan.gantt_pointer_down(geom.Vec2::new(mid_x, row_y))
+    assert(plan.gantt_drag_id == first_id && plan.gantt_drag_mode == 1)
+    plan.gantt_pointer_move(geom.Vec2::new(mid_x + ppd * 3.0, row_y))
+    plan.gantt_pointer_up()
+    assert(plan.issues[plan.find_index(first_id)].start_day > orig_start + 2.0)
+
+    // 2. Resize right edge wider by ~2 days
+    new_x1 := plan.gantt_day_to_x(plan.gantt_viewport, plan.issues[plan.find_index(first_id)].end_day())
+    plan.gantt_pointer_down(geom.Vec2::new(new_x1, row_y))
+    assert(plan.gantt_drag_mode == 3)
+    plan.gantt_pointer_move(geom.Vec2::new(new_x1 + ppd * 2.0, row_y))
+    plan.gantt_pointer_up()
+    assert(plan.issues[plan.find_index(first_id)].duration_days > orig_dur + 1.0)
+
+    // Undo restores schedule cleanly
+    assert(plan.undo_action())
+    assert(plan.undo_action())
+    assert((plan.issues[plan.find_index(first_id)].start_day - orig_start).abs() < 0.01)
+}
+
+@test
+fn test_view_switching_swimlanes_and_table_view() {
+    mut app := hd.HeadlessApp::new(1440.0, 900.0, 2.0).unwrap()
+    defer { app.dispose() }
+    mut plan := st_app.PlanState::new()
+
+    modes: [model.ViewMode; 4] = [.Overview, .Kanban, .Gantt, .Table]
+    for mi in 0..4 {
+        plan.view_mode = modes[mi]
+        root := panels.build_plan_root(&plan)
+        mut hook := fn[&plan](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+            if pid == gcharts.GANTT_PAINT_HOOK_ID {
+                th := plan.active_theme()
+                gcharts.paint_gantt_canvas(&plan, &th, rect, gpu)
+            }
+        }
+        app.render_frame_with_hook(&root, &mut hook).unwrap()
+        app.assert_layout_invariants().unwrap()
+    }
+}
+
+@test
+fn test_inspector_edit_priority_and_search_filtering() {
+    mut plan := st_app.PlanState::new()
+    assert(plan.issues.len == 24)
+
+    // Priority filter: P0 Urgent only
+    plan.priority_filter = 0
+    urgent_list := plan.filtered_indices()
+    assert(urgent_list.len >= 4 && urgent_list.len < 24)
+    for i in 0..urgent_list.len {
+        assert(plan.issues[urgent_list[i]].priority == .Urgent)
+    }
+
+    // Search filter: "Metal"
+    plan.priority_filter = -1
+    plan.search_input.set_value("Metal")
+    metal_list := plan.filtered_indices()
+    assert(metal_list.len >= 3 && metal_list.len < 24)
+
+    // Slide-over inspector edits: points, assignee, priority
+    id := plan.active_issue_id
+    pts0 := plan.issues[plan.find_index(id)].points
+    plan.adjust_issue_points(id, 3)
+    assert(plan.issues[plan.find_index(id)].points == pts0 + 3)
+    owner0 := plan.issues[plan.find_index(id)].assignee.clone()
+    plan.cycle_issue_assignee(id)
+    assert(plan.issues[plan.find_index(id)].assignee != owner0)
+}
+
+@test
+fn test_command_palette_triage_and_sprint_analytics() {
+    mut plan := st_app.PlanState::new()
+    tot0 := plan.total_points()
+    done0 := plan.completed_points()
+    assert(tot0 > 80 && done0 > 20)
+
+    // Cmd+K triage command #9 moves active issue -> Done -> completed points increases!
+    plan.palette.toggle(&plan.palette_items)
+    assert(plan.palette.open)
+    plan.execute_palette_command(u64(9))
+    assert(!plan.palette.open)
+    assert(plan.completed_points() > done0)
+
+    // Verify Burndown & Velocity chart emitters produce rich GPU CanvasOps
+    th := plan.active_theme()
+    b_ops := gcharts.build_burndown_ops(&plan, &th, 320.0, 108.0)
+    v_ops := gcharts.build_velocity_ops(&plan, &th, 320.0, 96.0)
+    assert(b_ops.len >= 16)
+    assert(v_ops.len >= 15)
+}
+
+@test
+fn test_headless_ui_invariants_and_retina_png_snapshot() {
+    win_w: f32 = 1440.0
+    win_h: f32 = 900.0
+    mut plan := st_app.PlanState::new()
+    mut app := hd.HeadlessApp::new(win_w, win_h, 2.0).unwrap()
+    defer { app.dispose() }
+    app.set_clear_color(plan.active_theme().bg_base)
+
+    // Pass 1: resolve exact layout rects
+    root1 := panels.build_plan_root(&plan)
+    mut hook1 := fn[&plan](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == gcharts.GANTT_PAINT_HOOK_ID {
+            th := plan.active_theme()
+            gcharts.paint_gantt_canvas(&plan, &th, rect, gpu)
+        }
+    }
+    app.render_frame_with_hook(&root1, &mut hook1).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    grect := app.rect_of("plan_gantt_viewport").unwrap()
+    assert(grect.w > 650.0 && grect.h > 220.0)
+    plan.gantt_viewport = grect
+
+    // Pass 2: crisp 2880x1800 2x Retina render
+    root2 := panels.build_plan_root(&plan)
+    mut hook2 := fn[&plan](pid: u64, rect: geom.Rect, gpu: &mut sc.GpuScene) {
+        if pid == gcharts.GANTT_PAINT_HOOK_ID {
+            th := plan.active_theme()
+            gcharts.paint_gantt_canvas(&plan, &th, rect, gpu)
+        }
+    }
+    app.render_frame_with_hook(&root2, &mut hook2).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    out_png := "/Users/mikpe/.gemini/antigravity/brain/f0d3e799-d30e-487a-86b7-8f6aed89b95f/scratch/plan_showcase.png"
+    (pw, ph) := app.snapshot_png(out_png.clone()).unwrap()
+    assert(pw == 2880 && ph == 1800)
+
+    raw_bytes := sys.read_bytes(out_png).unwrap()
+    decoded := png.decode_png(&raw_bytes).unwrap()
+    assert(decoded.width == 2880 && decoded.height == 1800)
+}

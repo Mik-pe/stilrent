@@ -1,0 +1,307 @@
+// Skal GPU-Accelerated Terminal Multiplexer — Comprehensive Headless & Live-PTY Test Suite.
+// Verifies:
+//   1. Real live /bin/sh macOS PTY round-trip (bidirectional I/O + dynamic OSC title + exit cleanup)
+//   2. Nested split & tab management (Cmd+D, Cmd+Shift+D, Cmd+T, Cmd+W, sash drag, focus cycling)
+//   3. TrueColor 24-bit ANSI, 256-color, attributes, cursor styles, all 4 theme presets, font zoom
+//   4. 50,000-line scrollback stress test, interactive scrollback search, mouse selection & bracketed paste
+//   5. Command Palette fuzzy search & command execution
+//   6. Full 1440x900 2x Retina Metal headless PNG snapshot (3-pane CellGrid + frosted glass + layout invariants)
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.dock.view as dock_view
+import stilrent.pro.terminal as term
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import std.sys as sys
+import std.text as text
+import ..src.app as app
+import ..src.pane as pane
+import ..src.themes as themes
+
+@test
+fn test_live_pty_roundtrip() {
+    th := themes.nordic_dark()
+    mut p := pane.TerminalPane::new_offline(1, "sh", "sh", "", 80, 24, &th)
+    pty := match term.PtySession::spawn("/bin/sh", [], "", 80, 24) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    p.pty_pid = pty.pid()
+    p.pty = .Some(move pty)
+    assert(p.is_live())
+    assert(p.pid() > 0)
+
+    // Send OSC title + recognizable token + exit through real macOS PTY
+    cmd_str := "printf '\\033]0;SkalLiveShell\\007'; echo SKAL_LIVE_PTY_9942; exit 0\n"
+    match &mut p.pty {
+        .Some(session) => { _ := session.write_str(cmd_str) },
+        .None => { assert(false) },
+    }
+
+    mut found_token := false
+    mut attempts := 0
+    while attempts < 120 {
+        _ := p.poll_pty()
+        for r in 0..p.term.rows {
+            if text.contains(p.term.row_text(r), "SKAL_LIVE_PTY_9942") {
+                found_token = true
+                break
+            }
+        }
+        if found_token && p.term.title() == "SkalLiveShell" {
+            break
+        }
+        sys.sleep_ms(15)
+        attempts += 1
+    }
+
+    assert(found_token)
+    assert(p.term.title() == "SkalLiveShell")
+    assert(p.display_title() == "SkalLiveShell")
+    p.close_pty()
+    assert(!p.is_live())
+}
+
+@test
+fn test_split_tab_and_dock_sash_management() {
+    mut skal := app.SkalApp::new_showcase(.NordicDark)
+    defer { skal.dispose() }
+
+    // Showcase starts with 3 split panes and 4 tabs in workspace 0
+    assert(skal.pane_count() == 3)
+    assert(skal.total_tab_count() == 4)
+
+    // Split active pane horizontally (Cmd+D) -> 4 panes
+    skal.handle_event(&ui.UiEvent.Action("split_horizontal"))
+    assert(skal.pane_count() == 4)
+
+    // Split vertically (Cmd+Shift+D) -> 5 panes
+    skal.handle_event(&ui.UiEvent.Action("split_vertical"))
+    assert(skal.pane_count() == 5)
+
+    // Add a new tab in the focused pane (Cmd+T)
+    before_tabs := skal.total_tab_count()
+    skal.handle_event(&ui.UiEvent.Action("new_tab"))
+    assert(skal.total_tab_count() == before_tabs + 1)
+
+    // Close active tab (Cmd+W) -> stays 5 panes, tab count drops by 1
+    skal.handle_event(&ui.UiEvent.Action("close_tab"))
+    assert(skal.total_tab_count() == before_tabs)
+    assert(skal.pane_count() == 5)
+
+    // Close again -> collapses the single-tab split pane down to 4 panes!
+    skal.handle_event(&ui.UiEvent.Action("close_tab"))
+    assert(skal.pane_count() == 4)
+
+    // Focus cycling across split panes
+    first_tab := skal.active_tab_id()
+    skal.handle_event(&ui.UiEvent.Action("next_pane"))
+    assert(skal.active_tab_id() != first_tab)
+
+    // Build UI once to populate DockDragState layout, then drag the root split sash
+    _ := skal.build_ui()
+    sash_id := dock_view.dock_split_sash_id(0)
+    skal.handle_event(&ui.UiEvent.DragStart(sash_id, geom.Vec2::new(770.0, 400.0)))
+    skal.handle_event(&ui.UiEvent.DragMove(sash_id, geom.Vec2::new(920.0, 400.0), geom.Vec2::new(150.0, 0.0)))
+    skal.handle_event(&ui.UiEvent.DragEnd(sash_id, geom.Vec2::new(920.0, 400.0)))
+    match skal.workspaces[0].tree.split_ratio(0) {
+        .Some(r) => { assert(r > 0.58) },
+        .None => { assert(false) },
+    }
+}
+
+@test
+fn test_truecolor_vt100_themes_and_font_zoom() {
+    mut skal := app.SkalApp::new_showcase(.NordicDark)
+    defer { skal.dispose() }
+
+    // Verify TrueColor + 256-color + bold/italic/underline/strike parsing
+    idx := skal.active_pane_index()
+    assert(idx >= 0)
+    p := &mut skal.workspaces[0].panes[idx]
+    p.term.feed_str("\r\n\x1b[1;3;4;9;38;2;255;85;127;48;2;20;30;45mSKAL_RGB\x1b[0m")
+    r := p.term.cursor_row
+    assert(text.contains(p.term.row_text(r), "SKAL_RGB"))
+    c0 := p.term.grid[r].cells[0]
+    assert(c0.cp == u32(b'S'))
+    assert(c0.fg == term.pack_rgba8(255, 85, 127, 255))
+    assert(c0.bg == term.pack_rgba8(20, 30, 45, 255))
+    assert(c0.attrs.bit_and(term.ATTR_BOLD) != 0)
+    assert(c0.attrs.bit_and(term.ATTR_ITALIC) != 0)
+    assert(c0.attrs.bit_and(term.ATTR_UNDERLINE) != 0)
+    assert(c0.attrs.bit_and(term.ATTR_STRIKE) != 0)
+
+    // Theme presets: NordicDark -> TokyoNight -> SolarizedLight -> FrostedGlass
+    skal.set_theme(.TokyoNight)
+    assert(skal.theme.name == "Tokyo Night")
+    skal.set_theme(.SolarizedLight)
+    assert(skal.theme.name == "Solarized Light")
+    skal.set_theme(.FrostedGlass)
+    assert(skal.theme.name == "Frosted Glass")
+    skal.set_theme(.NordicDark)
+    assert(skal.theme.name == "Nordic Dark")
+
+    // Cursor styles & font zoom
+    skal.set_cursor_style(.Bar)
+    assert(skal.workspaces[0].panes[idx].term.cursor_style == .Bar)
+    skal.set_cursor_style(.Underline)
+    assert(skal.workspaces[0].panes[idx].term.cursor_style == .Underline)
+    skal.set_cursor_style(.Block)
+    assert(skal.workspaces[0].panes[idx].term.cursor_style == .Block)
+
+    skal.handle_event(&ui.UiEvent.Action("font_increase"))
+    assert(skal.font_size == 14.0)
+    skal.handle_event(&ui.UiEvent.Action("font_decrease"))
+    skal.handle_event(&ui.UiEvent.Action("font_decrease"))
+    assert(skal.font_size == 12.0)
+    skal.handle_event(&ui.UiEvent.Action("font_reset"))
+    assert(skal.font_size == 13.0)
+}
+
+@test
+fn test_scrollback_50k_stress_search_selection_and_bracketed_paste() {
+    th := themes.nordic_dark()
+    mut p := pane.TerminalPane::new_offline(99, "stress", "zsh", "", 64, 24, &th)
+
+    // Feed 51,000 lines to exercise the 50,000-line ring-buffer scrollback cap!
+    mut batch := ""
+    mut chunk_count := 0
+    for i in 0..51000 {
+        if i == 12345 || i == 35000 || i == 50990 {
+            p.term.feed_str(f"row {i} SKAL_NEEDLE_MARKER\r\n")
+        } else {
+            batch = batch + "ordinary log line payload\r\n"
+            chunk_count += 1
+            if chunk_count >= 128 {
+                p.term.feed_str(batch)
+                batch = ""
+                chunk_count = 0
+            }
+        }
+    }
+    if batch.len > 0 {
+        p.term.feed_str(batch)
+    }
+
+    assert(p.term.scrollback_len() == term.DEFAULT_SCROLLBACK_LINES)
+
+    // Search across all 50,000 lines (case-insensitive & case-sensitive)
+    p.open_search()
+    p.set_search_query("skal_needle_marker")
+    assert(p.search_matches.len == 3)
+    first_idx := p.search_active_idx
+    p.search_prev()
+    assert(p.search_active_idx != first_idx)
+    p.search_next()
+    assert(p.search_active_idx == first_idx)
+
+    // Case-sensitive search for lowercase should yield 0 matches
+    p.toggle_search_case()
+    assert(p.search_matches.len == 0)
+    p.toggle_search_case()
+    assert(p.search_matches.len == 3)
+
+    // Scroll to bottom + mouse selection + bracketed paste encoding
+    p.term.scroll_to_bottom()
+    assert(p.term.scroll_offset == 0)
+    p.term.feed_str("\x1b[2J\x1b[HSELECT_ME_NOW")
+    p.term.begin_selection(0, 0)
+    p.term.update_selection(0, 12)
+    assert(p.term.selected_text() == "SELECT_ME_NOW")
+
+    p.term.feed_str("\x1b[?2004h")
+    assert(p.term.bracketed_paste())
+    encoded := p.term.encode_paste("echo hi")
+    // "\x1b[200~" (6) + "echo hi" (7) + "\x1b[201~" (6) = 19 bytes
+    assert(encoded.len == 19)
+
+    // Clear scrollback
+    p.clear_scrollback()
+    assert(p.term.scrollback_len() == 0)
+}
+
+@test
+fn test_command_palette_fuzzy_search_and_execute() {
+    mut skal := app.SkalApp::new_showcase(.NordicDark)
+    defer { skal.dispose() }
+
+    assert(!skal.palette.open)
+    skal.handle_event(&ui.UiEvent.Action("command_palette"))
+    assert(skal.palette.open)
+    assert(skal.palette.ranked_indices.len == skal.commands.len)
+
+    // Fuzzy type "tokyo" and press Enter -> switches theme to Tokyo Night!
+    skal.handle_event(&ui.UiEvent.Text("tokyo"))
+    assert(skal.palette.ranked_indices.len >= 1)
+    skal.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(!skal.palette.open)
+    assert(skal.theme.id == .TokyoNight)
+}
+
+@test
+fn test_headless_retina_snapshot_and_layout_invariants() {
+    mut skal := app.SkalApp::new_showcase(.NordicDark)
+    defer { skal.dispose() }
+    skal.set_viewport(1440.0, 900.0, 2.0)
+
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(h) => h,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    defer { hd_app.dispose() }
+
+    hd_app.set_clear_color(skal.clear_color())
+    skal.ensure_glyphs(&mut hd_app.renderer)
+
+    for _ in 0..2 {
+        root := skal.build_ui()
+        mut hook := fn[&mut skal](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+            skal.paint_hook(pid, rect, s)
+        }
+        assert(hd_app.render_frame_with_hook(&root, &mut hook).is_ok())
+    }
+
+    // Verify all layout rects are finite & non-negative
+    assert(hd_app.assert_layout_invariants().is_ok())
+
+    // Verify 3 single-draw-call Metal CellGrids were emitted (one per split pane!)
+    assert(hd_app.scene.cell_grids.len == 3)
+    assert(hd_app.scene.cells.len > 2000)
+
+    // Verify key chrome & pane rects exist and are well-formed
+    assert(hd_app.rect_of("skal_titlebar").is_some())
+    assert(hd_app.rect_of("skal_statusbar").is_some())
+
+    // Write 1440x900 2x Retina PNG (2880x1800 physical pixels)
+    out_path := "skal_snapshot.png"
+    dims := match hd_app.snapshot_png(out_path.clone()) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(dims.0 == 2880)
+    assert(dims.1 == 1800)
+
+    // Verify PNG magic signature on disk
+    png_bytes := match sys.read_bytes(out_path) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(png_bytes.len > 20000)
+    assert(png_bytes[0] == u8(0x89) && png_bytes[1] == u8(0x50) && png_bytes[2] == u8(0x4e) && png_bytes[3] == u8(0x47))
+}

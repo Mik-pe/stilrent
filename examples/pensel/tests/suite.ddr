@@ -1,0 +1,185 @@
+// Headless Functional, GPU Multi-Layer Raster Compositor, Histogram & 2x Retina PNG Tests for Pensel.
+
+capability unsafe, filesystem
+
+import ..src.state as st_app
+import ..src.view as view
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.png as png
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+
+fn pixel_sum(rgba: &[]u8, x: i32, y: i32, w: i32) -> i32 {
+    off := (y * w + x) * 4
+    i32(rgba[off + 0]) + i32(rgba[off + 1]) + i32(rgba[off + 2])
+}
+
+@test
+fn test_pensel_gpu_brush_blend_modes_opacity_and_visibility() {
+    mut app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(a) => a,
+        .Err(e) => { print(f"HeadlessApp failed: {e}"); assert(false); return },
+    }
+    defer { app.dispose() }
+
+    mut state := st_app.PenselState::new()
+    defer { state.dispose() }
+    match state.ensure_gpu(&mut app.renderer) {
+        .Ok(()) => {},
+        .Err(e) => { print(f"ensure_gpu failed: {e}"); assert(false); return },
+    }
+    assert(state.layers.len == 4)
+
+    // 1. GPU Brush stamping changes composited pixels at (120, 100)!
+    before_px := pixel_sum(&state.last_rgba, 120, 100, state.canvas_w)
+    state.color_picker = state.color_picker // bright cyan
+    state.brush_size = 24.0
+    state.brush_hardness = 0.85
+    state.brush_flow = 1.0
+    assert(state.stamp_at(120.0, 100.0))
+    match state.recomposite(&mut app.renderer) {
+        .Ok(()) => {},
+        .Err(_) => { assert(false); return },
+    }
+    after_brush := pixel_sum(&state.last_rgba, 120, 100, state.canvas_w)
+    assert(after_brush != before_px)
+
+    // 2. Switching layer blend mode (Add -> Multiply) & opacity changes composited pixels!
+    state.set_active_blend(.Multiply)
+    _ := state.recomposite(&mut app.renderer)
+    after_mult := pixel_sum(&state.last_rgba, 120, 100, state.canvas_w)
+    assert(after_mult != after_brush)
+
+    // 3. Toggling layer visibility off restores background sky pixel!
+    state.toggle_layer_visible(state.active_layer)
+    _ := state.recomposite(&mut app.renderer)
+    after_hide := pixel_sum(&state.last_rgba, 120, 100, state.canvas_w)
+    assert(after_hide != after_brush)
+    state.toggle_layer_visible(state.active_layer)
+
+    // 4. Add, duplicate, reorder, and delete layer
+    assert(state.add_empty_layer())
+    assert(state.layers.len == 5)
+    assert(state.duplicate_active_layer())
+    assert(state.layers.len == 6)
+    assert(state.move_active_layer(-1))
+    assert(state.delete_active_layer())
+    assert(state.layers.len == 5)
+}
+
+@test
+fn test_pensel_flood_fill_eyedropper_undo_histogram_and_png_export() {
+    mut app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(a) => a,
+        .Err(_) => { assert(false); return },
+    }
+    defer { app.dispose() }
+
+    mut state := st_app.PenselState::new()
+    defer { state.dispose() }
+    match state.ensure_gpu(&mut app.renderer) {
+        .Ok(()) => {},
+        .Err(_) => { assert(false); return },
+    }
+
+    // 1. Live RGB Histogram must have 32 bins with non-zero pixel mass!
+    assert(state.hist_r.len == 32 && state.hist_g.len == 32 && state.hist_b.len == 32)
+    mut r_total: f32 = 0.0
+    for i in 0..32 { r_total += state.hist_r[i] }
+    assert(r_total > 100000.0)
+
+    // 2. Eyedropper samples live composited color
+    match state.pick_color_at(256, 180) {
+        .Some(c) => { assert(c.a > 0.9) },
+        .None => { assert(false) },
+    }
+
+    // 3. Add a fresh layer and test Flood Fill + Undo/Redo!
+    assert(state.add_empty_layer())
+    filled := state.flood_fill_at(64, 64)
+    assert(filled == state.canvas_w * state.canvas_h)
+    _ := state.recomposite(&mut app.renderer)
+    px_filled := pixel_sum(&state.last_rgba, 64, 64, state.canvas_w)
+
+    assert(state.perform_undo())
+    _ := state.recomposite(&mut app.renderer)
+    px_undone := pixel_sum(&state.last_rgba, 64, 64, state.canvas_w)
+    assert(px_undone != px_filled)
+
+    assert(state.perform_redo())
+    _ := state.recomposite(&mut app.renderer)
+    px_redone := pixel_sum(&state.last_rgba, 64, 64, state.canvas_w)
+    assert(px_redone == px_filled)
+
+    // 4. Export artwork to real PNG file and verify header/size!
+    export_path := "/Users/mikpe/.gemini/antigravity/brain/c1dcb628-cb19-4d16-837f-83b7ae8a4f3d/scratch/pensel_artwork_export.png"
+    match state.export_png(export_path) {
+        .Ok(()) => {},
+        .Err(e) => { print(f"export_png failed: {e}"); assert(false) },
+    }
+    encoded := match png.encode_rgba(state.canvas_w, state.canvas_h, &state.last_rgba) {
+        .Ok(b) => b,
+        .Err(_) => { assert(false); [] },
+    }
+    match png.decode_png(&encoded) {
+        .Ok(img) => { assert(img.width == state.canvas_w && img.height == state.canvas_h) },
+        .Err(_) => { assert(false) },
+    }
+}
+
+@test
+fn test_pensel_full_headless_render_invariants_and_retina_png() {
+    win_w: f32 = 1440.0
+    win_h: f32 = 900.0
+    scale: f32 = 2.0
+
+    mut app := match hd.HeadlessApp::new(win_w, win_h, scale) {
+        .Ok(a) => a,
+        .Err(e) => { print(f"HeadlessApp failed: {e}"); assert(false); return },
+    }
+    defer { app.dispose() }
+
+    mut state := st_app.PenselState::new()
+    defer { state.dispose() }
+    match state.ensure_gpu(&mut app.renderer) {
+        .Ok(()) => {},
+        .Err(e) => { print(f"ensure_gpu failed: {e}"); assert(false); return },
+    }
+
+    root := view.build_view(&mut state, win_w, win_h)
+    mut hook := fn[&state](pid: u64, rect: geom.Rect, scene: &mut sc.GpuScene) {
+        view.paint_hooks(&state, pid, rect, scene)
+    }
+    match app.render_frame_with_hook(&root, &mut hook) {
+        .Ok(()) => {},
+        .Err(e) => { print(f"render_frame_with_hook failed: {e}"); assert(false); return },
+    }
+    match app.assert_layout_invariants() {
+        .Ok(()) => {},
+        .Err(e) => { print(f"layout invariant failed: {e}"); assert(false); return },
+    }
+
+    // Verify major studio panels have clean non-overlapping layout rects
+    l_r := app.rect_of("pensel_left_panel").unwrap_or(geom.Rect::zero())
+    c_r := app.rect_of("pensel_canvas_stage").unwrap_or(geom.Rect::zero())
+    r_r := app.rect_of("pensel_right_panel").unwrap_or(geom.Rect::zero())
+    h_r := app.rect_of("pensel_histogram").unwrap_or(geom.Rect::zero())
+    assert(l_r.w > 180.0 && c_r.w > 600.0 && r_r.w > 220.0 && h_r.h > 50.0)
+    assert(!l_r.intersects(c_r) && !c_r.intersects(r_r))
+
+    // Verify Command Palette toggles cleanly via Cmd+K
+    state.handle_event(&ui.UiEvent.Key(.Char(input.KEY_K), input.KEY_K, input.Modifiers::none().with_cmd()))
+    assert(state.palette.open)
+    state.handle_event(&ui.UiEvent.Key(.Escape, input.KEY_ESCAPE, input.Modifiers::none()))
+    assert(!state.palette.open)
+
+    snap_path := "/Users/mikpe/.gemini/antigravity/brain/c1dcb628-cb19-4d16-837f-83b7ae8a4f3d/scratch/pensel_snapshot.png"
+    match app.snapshot_png(snap_path) {
+        .Ok((w, h)) => {
+            assert(w == 2880 && h == 1800)
+        },
+        .Err(e) => { print(f"snapshot_png failed: {e}"); assert(false) },
+    }
+}

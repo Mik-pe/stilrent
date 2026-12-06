@@ -1,0 +1,900 @@
+// Krets — Architectural Prussian Blueprint & Drafting Paper Schematic CAD View.
+// Renders IEEE vector logic gates, glowing Manhattan traces + junctions, 7-segment hex LED,
+// and a 7-channel Logic Analyzer Oscilloscope directly into Stilrent GpuScene!
+// 100% Pure Dunder, zero unsafe.
+
+import .circuit as cir
+import .state as st_app
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as data
+import stilrent.kit.overlays as ov
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+
+// ---------------------------------------------------------------------------
+// Direct GpuScene Schematic CAD & Logic Analyzer Oscilloscope Painters
+// ---------------------------------------------------------------------------
+
+fn draw_seven_seg(
+    scene: &mut sc.GpuScene,
+    r: geom.Rect,
+    hex_val: i32,
+    on_c: color.Color,
+    off_c: color.Color,
+    glow_c: color.Color,
+) {
+    mask := cir.seven_seg_mask(hex_val)
+    // Inner dark bezel
+    bezel := r.inset(geom.Edges::new(18.0, 14.0, 14.0, 14.0))
+    scene.push_rect(bezel, geom.CornerRadii::all(6.0), color.Color::hex(0x050e1c), 1.0, color.Color::hexa(0x7cc0ff33), 1.0)
+
+    x0 := bezel.x + 12.0
+    x1 := bezel.right() - 12.0
+    y0 := bezel.y + 10.0
+    ym := bezel.y + bezel.h * 0.5
+    y1 := bezel.bottom() - 10.0
+    t: f32 = 4.2
+    gap: f32 = 3.5
+
+    // Segments: 0=a(top), 1=b(tr), 2=c(br), 3=d(bot), 4=e(bl), 5=f(tl), 6=g(mid)
+    segs: [(geom.Vec2, geom.Vec2); 7] = [
+        (geom.Vec2::new(x0 + gap, y0), geom.Vec2::new(x1 - gap, y0)),
+        (geom.Vec2::new(x1, y0 + gap), geom.Vec2::new(x1, ym - gap)),
+        (geom.Vec2::new(x1, ym + gap), geom.Vec2::new(x1, y1 - gap)),
+        (geom.Vec2::new(x0 + gap, y1), geom.Vec2::new(x1 - gap, y1)),
+        (geom.Vec2::new(x0, ym + gap), geom.Vec2::new(x0, y1 - gap)),
+        (geom.Vec2::new(x0, y0 + gap), geom.Vec2::new(x0, ym - gap)),
+        (geom.Vec2::new(x0 + gap, ym), geom.Vec2::new(x1 - gap, ym)),
+    ]
+
+    for s in 0..7 {
+        lit := mask.bit_and(u8(1).shl(s)) != 0
+        (p0, p1) := segs[s]
+        if lit {
+            scene.push_line(p0, p1, t + 4.5, glow_c, 1.0)
+            scene.push_line(p0, p1, t, on_c, 1.0)
+        } else {
+            scene.push_line(p0, p1, t - 0.8, off_c, 1.0)
+        }
+    }
+}
+
+fn draw_gate_symbol(
+    scene: &mut sc.GpuScene,
+    c: &cir.Component,
+    r: geom.Rect,
+    pal: &st_app.KretsPalette,
+    is_sel: bool,
+) {
+    stroke := if is_sel { pal.accent } else { pal.gate_stroke }
+    sw: f32 = if is_sel { 2.2 } else { 1.6 }
+
+    if c.kind == .SevenSeg {
+        scene.push_rect(r, geom.CornerRadii::all(8.0), pal.gate_fill, sw, stroke, 1.0)
+        draw_seven_seg(scene, r, c.hex_value(), pal.seg_on, pal.seg_off, pal.trace_high_glow)
+        return
+    }
+
+    if c.kind == .Led {
+        center := r.center()
+        lit := c.in_vals[0]
+        rad := (if r.w < r.h { r.w } else { r.h }) * 0.36
+        if lit {
+            scene.push_circle(center, rad + 9.0, pal.trace_high_glow, 0.0, color.Color::transparent(), 1.0)
+            scene.push_circle(center, rad, pal.trace_high, 1.8, pal.ink_primary, 1.0)
+            scene.push_circle(geom.Vec2::new(center.x - rad * 0.25, center.y - rad * 0.25), rad * 0.28, color.Color::white(), 0.0, color.Color::transparent(), 0.85)
+        } else {
+            scene.push_circle(center, rad, pal.gate_fill, sw, stroke, 1.0)
+            scene.push_circle(center, rad * 0.45, pal.trace_low.with_alpha(0.25), 0.0, color.Color::transparent(), 1.0)
+        }
+        return
+    }
+
+    if c.kind == .And || c.kind == .Nand {
+        body_w := if c.kind == .Nand { r.w - 9.0 } else { r.w }
+        rr := geom.CornerRadii::new(3.0, body_w * 0.48, body_w * 0.48, 3.0)
+        scene.push_rect(geom.Rect::new(r.x, r.y, body_w, r.h), rr, pal.gate_fill, sw, stroke, 1.0)
+        if c.kind == .Nand {
+            scene.push_circle(geom.Vec2::new(r.x + body_w + 4.5, r.y + r.h * 0.5), 4.2, pal.gate_fill, sw, stroke, 1.0)
+        }
+        return
+    }
+
+    if c.kind == .Or || c.kind == .Xor {
+        x0 := if c.kind == .Xor { r.x + 7.0 } else { r.x }
+        y0 := r.y
+        y1 := r.bottom()
+        ym := r.y + r.h * 0.5
+        xr := r.right()
+        // Subtle body fill + IEEE parabolic Bezier outline
+        scene.push_rect(
+            geom.Rect::new(x0 + 4.0, y0 + 2.0, r.w - (if c.kind == .Xor { 18.0 } else { 11.0 }), r.h - 4.0),
+            geom.CornerRadii::new(6.0, r.h * 0.46, r.h * 0.46, 6.0),
+            pal.gate_fill,
+            0.0,
+            color.Color::transparent(),
+            0.92,
+        )
+        // Concave input arc
+        scene.push_bezier(
+            geom.Vec2::new(x0, y0),
+            geom.Vec2::new(x0 + 12.0, y0 + r.h * 0.30),
+            geom.Vec2::new(x0 + 12.0, y0 + r.h * 0.70),
+            geom.Vec2::new(x0, y1),
+            sw,
+            stroke,
+            1.0,
+        )
+        if c.kind == .Xor {
+            scene.push_bezier(
+                geom.Vec2::new(r.x, y0),
+                geom.Vec2::new(r.x + 12.0, y0 + r.h * 0.30),
+                geom.Vec2::new(r.x + 12.0, y0 + r.h * 0.70),
+                geom.Vec2::new(r.x, y1),
+                sw,
+                stroke,
+                1.0,
+            )
+        }
+        // Top & bottom curved edges meeting at tip
+        scene.push_bezier(
+            geom.Vec2::new(x0, y0),
+            geom.Vec2::new(x0 + r.w * 0.55, y0),
+            geom.Vec2::new(xr - 8.0, y0 + r.h * 0.16),
+            geom.Vec2::new(xr, ym),
+            sw,
+            stroke,
+            1.0,
+        )
+        scene.push_bezier(
+            geom.Vec2::new(x0, y1),
+            geom.Vec2::new(x0 + r.w * 0.55, y1),
+            geom.Vec2::new(xr - 8.0, y1 - r.h * 0.16),
+            geom.Vec2::new(xr, ym),
+            sw,
+            stroke,
+            1.0,
+        )
+        return
+    }
+
+    if c.kind == .Not {
+        tip_x := r.right() - 9.0
+        ym := r.y + r.h * 0.5
+        scene.push_line(geom.Vec2::new(r.x, r.y), geom.Vec2::new(r.x, r.bottom()), sw, stroke, 1.0)
+        scene.push_line(geom.Vec2::new(r.x, r.y), geom.Vec2::new(tip_x, ym), sw, stroke, 1.0)
+        scene.push_line(geom.Vec2::new(r.x, r.bottom()), geom.Vec2::new(tip_x, ym), sw, stroke, 1.0)
+        scene.push_circle(geom.Vec2::new(tip_x + 4.5, ym), 4.2, pal.gate_fill, sw, stroke, 1.0)
+        return
+    }
+
+    // Precision IC Package (D-FlipFlop, Clock, ToggleIn, Full Adder, Mux)
+    scene.push_rect(r, geom.CornerRadii::all(6.0), pal.gate_fill, sw, stroke, 1.0)
+    // Header accent stripe inside IC package
+    stripe_c := if c.out_vals[0] { pal.trace_high } else { pal.trace_low.with_alpha(0.65) }
+    scene.push_rect(
+        geom.Rect::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, 4.0),
+        geom.CornerRadii::top(4.0),
+        stripe_c,
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+
+    if c.kind == .DFlipFlop {
+        // Rising-edge clock triangle chevron at pin 1
+        clk_y := r.bottom() - 16.0
+        scene.push_line(geom.Vec2::new(r.x, clk_y - 5.0), geom.Vec2::new(r.x + 9.0, clk_y), 1.4, stroke, 1.0)
+        scene.push_line(geom.Vec2::new(r.x + 9.0, clk_y), geom.Vec2::new(r.x, clk_y + 5.0), 1.4, stroke, 1.0)
+        // Internal state indicator LED dot
+        q_col := if c.state_q { pal.trace_high } else { pal.trace_low.with_alpha(0.45) }
+        scene.push_circle(geom.Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.54), 5.5, q_col, 1.0, stroke, 1.0)
+    } else if c.kind == .Clock {
+        // Crisp square-wave icon inside clock source
+        my := r.y + r.h * 0.58
+        x := r.x + 14.0
+        wc := if c.out_vals[0] { pal.trace_high } else { pal.trace_low }
+        scene.push_line(geom.Vec2::new(x, my + 6.0), geom.Vec2::new(x + 10.0, my + 6.0), 1.8, wc, 1.0)
+        scene.push_line(geom.Vec2::new(x + 10.0, my + 6.0), geom.Vec2::new(x + 10.0, my - 6.0), 1.8, wc, 1.0)
+        scene.push_line(geom.Vec2::new(x + 10.0, my - 6.0), geom.Vec2::new(x + 24.0, my - 6.0), 1.8, wc, 1.0)
+        scene.push_line(geom.Vec2::new(x + 24.0, my - 6.0), geom.Vec2::new(x + 24.0, my + 6.0), 1.8, wc, 1.0)
+        scene.push_line(geom.Vec2::new(x + 24.0, my + 6.0), geom.Vec2::new(x + 36.0, my + 6.0), 1.8, wc, 1.0)
+    } else if c.kind == .ToggleIn {
+        pill_r := geom.Rect::new(r.x + 16.0, r.y + r.h * 0.42, r.w - 32.0, 14.0)
+        pcol := if c.state_q { pal.trace_high } else { pal.trace_low.with_alpha(0.35) }
+        scene.push_rect(pill_r, geom.CornerRadii::all(7.0), pcol, 1.0, stroke, 1.0)
+        kx := if c.state_q { pill_r.right() - 7.0 } else { pill_r.x + 7.0 }
+        scene.push_circle(geom.Vec2::new(kx, pill_r.y + 7.0), 5.0, pal.ink_primary, 0.0, color.Color::transparent(), 1.0)
+    }
+}
+
+pub fn paint_schematic(state: &st_app.KretsState, rect: geom.Rect, scene: &mut sc.GpuScene) {
+    pal := state.palette_tokens()
+    scene.push_clip(rect, 0.0)
+    scene.push_rect(rect, geom.CornerRadii::zero(), pal.canvas_bg, 0.0, color.Color::transparent(), 1.0)
+
+    // 1. Dual-Scale Architectural Blueprint Grid (20px minor, 100px major)
+    z := f32(state.world.zoom)
+    step := cir.GRID_STEP * z
+    if step >= 8.0 {
+        w_tl := state.world.screen_to_world(rect.origin())
+        w_br := state.world.screen_to_world(geom.Vec2::new(rect.right(), rect.bottom()))
+        gx0 := i32((w_tl.x / cir.GRID_STEP).floor())
+        gx1 := i32((w_br.x / cir.GRID_STEP).ceil())
+        gy0 := i32((w_tl.y / cir.GRID_STEP).floor())
+        gy1 := i32((w_br.y / cir.GRID_STEP).ceil())
+
+        mut gx := gx0
+        while gx <= gx1 {
+            sx := state.world.world_to_screen(geom.Vec2::new(f32(gx) * cir.GRID_STEP, 0.0)).x
+            is_maj := (gx % 5) == 0
+            scene.push_line(
+                geom.Vec2::new(sx, rect.y),
+                geom.Vec2::new(sx, rect.bottom()),
+                if is_maj { 1.1 } else { 0.8 },
+                if is_maj { pal.grid_major } else { pal.grid_minor },
+                1.0,
+            )
+            gx += 1
+        }
+        mut gy := gy0
+        while gy <= gy1 {
+            sy := state.world.world_to_screen(geom.Vec2::new(0.0, f32(gy) * cir.GRID_STEP)).y
+            is_maj := (gy % 5) == 0
+            scene.push_line(
+                geom.Vec2::new(rect.x, sy),
+                geom.Vec2::new(rect.right(), sy),
+                if is_maj { 1.1 } else { 0.8 },
+                if is_maj { pal.grid_major } else { pal.grid_minor },
+                1.0,
+            )
+            gy += 1
+        }
+    }
+
+    // Architectural drafting border frame inset 10px inside viewport
+    frame_r := rect.inset(geom.Edges::all(10.0))
+    scene.push_rect(frame_r, geom.CornerRadii::zero(), color.Color::transparent(), 1.0, pal.border, 1.0)
+
+    // 2. Orthogonal Manhattan Traces (with warm amber glow on HIGH nets!)
+    for i in 0..state.circuit.wires.len {
+        w := &state.circuit.wires[i]
+        if w.waypoints.len < 2 { continue }
+        col := if w.high { pal.trace_high } else { pal.trace_low }
+        lw: f32 = if w.high { 2.3 } else { 1.6 }
+        for k in 0..(w.waypoints.len - 1) {
+            p0 := state.world.world_to_screen(w.waypoints[k])
+            p1 := state.world.world_to_screen(w.waypoints[k + 1])
+            if w.high {
+                scene.push_line(p0, p1, 6.0, pal.trace_high_glow, 1.0)
+            }
+            scene.push_line(p0, p1, lw, col, 1.0)
+        }
+    }
+
+    // Interactive wire rubber-band while routing
+    if state.wiring_active {
+        fi := state.circuit.find_comp_index(state.wire_from_comp)
+        if fi >= 0 {
+            p0 := state.circuit.components[fi].output_pin_pos(state.wire_from_pin)
+            pts := cir.route_manhattan(p0, state.wire_cursor_world, 0.0)
+            for k in 0..(pts.len - 1) {
+                a := state.world.world_to_screen(pts[k])
+                b := state.world.world_to_screen(pts[k + 1])
+                scene.push_line(a, b, 2.2, pal.accent, 0.9)
+            }
+        }
+    }
+
+    // 3. Branch Junction Dots
+    for i in 0..state.circuit.junctions.len {
+        j := &state.circuit.junctions[i]
+        sp := state.world.world_to_screen(j.pos)
+        jc := if j.high { pal.trace_high } else { pal.trace_low }
+        if j.high {
+            scene.push_circle(sp, 6.5, pal.trace_high_glow, 0.0, color.Color::transparent(), 1.0)
+        }
+        scene.push_circle(sp, 3.6, jc, 0.0, color.Color::transparent(), 1.0)
+    }
+
+    // 4. IEEE Vector Gate Symbols & Pin Ports
+    for i in 0..state.circuit.components.len {
+        c := &state.circuit.components[i]
+        sr := state.world.world_rect_to_screen(c.bounds())
+        is_sel := c.id == state.circuit.selected_comp
+        draw_gate_symbol(scene, c, sr, &pal, is_sel)
+
+        // Input pin pads
+        nin := c.kind.input_count()
+        for p in 0..nin {
+            pp := state.world.world_to_screen(c.input_pin_pos(p))
+            pcol := if c.in_vals[p] { pal.trace_high } else { pal.trace_low }
+            scene.push_circle(pp, 3.4, pcol, 1.0, pal.pin_color, 1.0)
+        }
+        // Output pin pads
+        nout := c.kind.output_count()
+        for p in 0..nout {
+            pp := state.world.world_to_screen(c.output_pin_pos(p))
+            pcol := if c.out_vals[p] { pal.trace_high } else { pal.trace_low }
+            scene.push_circle(pp, 3.4, pcol, 1.0, pal.pin_color, 1.0)
+        }
+    }
+
+    scene.pop_clip()
+}
+
+pub fn paint_oscilloscope(state: &st_app.KretsState, rect: geom.Rect, scene: &mut sc.GpuScene) {
+    pal := state.palette_tokens()
+    scene.push_clip(rect, 0.0)
+    scene.push_rect(rect, geom.CornerRadii::zero(), pal.scope_bg, 0.0, color.Color::transparent(), 1.0)
+
+    ch_count := state.circuit.channels.len
+    if ch_count == 0 || rect.is_empty() {
+        scene.pop_clip()
+        return
+    }
+
+    label_w: f32 = 76.0
+    pad_y: f32 = 4.0
+    wave_x := rect.x + label_w
+    wave_w := if rect.w > label_w + 20.0 { rect.w - label_w - 14.0 } else { 200.0 }
+    inner_h := if rect.h > pad_y * 2.0 { rect.h - pad_y * 2.0 } else { rect.h }
+    row_h := inner_h / f32(ch_count)
+
+    // Vertical clock time-grid divisions
+    divs: i32 = 16
+    for d in 0..(divs + 1) {
+        gx := wave_x + wave_w * (f32(d) / f32(divs))
+        is_maj := (d % 4) == 0
+        scene.push_line(
+            geom.Vec2::new(gx, rect.y),
+            geom.Vec2::new(gx, rect.bottom()),
+            1.0,
+            if is_maj { color.Color::hexa(0x7cc0ff2c) } else { color.Color::hexa(0x7cc0ff12) },
+            1.0,
+        )
+    }
+
+    // Channel lane divider + digital square-wave traces!
+    for ch_i in 0..ch_count {
+        ch := &state.circuit.channels[ch_i]
+        ry := rect.y + pad_y + f32(ch_i) * row_h
+        if ch_i + 1 < ch_count {
+            scene.push_line(
+                geom.Vec2::new(rect.x, ry + row_h),
+                geom.Vec2::new(rect.right(), ry + row_h),
+                1.0,
+                color.Color::hexa(0x7cc0ff1c),
+                1.0,
+            )
+        }
+
+        // Distinct architectural oscilloscope channel colors
+        w_col := if ch_i == 0 {
+            color.Color::hex(0xffb833) // CLK amber
+        } else if ch_i <= 4 {
+            color.Color::hex(0x47d7ff) // Q0..Q3 cyan
+        } else if ch_i == 5 {
+            color.Color::hex(0x38e59d) // PARITY emerald
+        } else {
+            color.Color::hex(0xff6b6b) // CARRY coral
+        }
+
+        y_hi := ry + 4.5
+        y_lo := ry + row_h - 4.5
+        n := ch.samples.len
+        if n >= 2 {
+            step_x := wave_w / f32(cir.WAVE_MAX_SAMPLES - 1)
+            start_x := wave_x + wave_w - f32(n - 1) * step_x
+            for s in 0..(n - 1) {
+                v0 := ch.samples[s] != 0
+                v1 := ch.samples[s + 1] != 0
+                x0 := start_x + f32(s) * step_x
+                x1 := start_x + f32(s + 1) * step_x
+                y0 := if v0 { y_hi } else { y_lo }
+                y1 := if v1 { y_hi } else { y_lo }
+
+                if v0 {
+                    scene.push_rect(
+                        geom.Rect::new(x0, y_hi, x1 - x0, y_lo - y_hi),
+                        geom.CornerRadii::zero(),
+                        w_col.with_alpha(0.11),
+                        0.0,
+                        color.Color::transparent(),
+                        1.0,
+                    )
+                }
+                scene.push_line(geom.Vec2::new(x0, y0), geom.Vec2::new(x1, y0), 1.8, w_col, 1.0)
+                if v0 != v1 {
+                    scene.push_line(geom.Vec2::new(x1, y0), geom.Vec2::new(x1, y1), 1.8, w_col, 1.0)
+                }
+            }
+        }
+    }
+
+    // Trigger / live edge marker on right
+    cx := wave_x + wave_w - 2.0
+    scene.push_line(geom.Vec2::new(cx, rect.y), geom.Vec2::new(cx, rect.bottom()), 1.5, pal.accent, 0.85)
+    scene.pop_clip()
+}
+
+pub fn paint_hooks(state: &st_app.KretsState, paint_id: u64, rect: geom.Rect, scene: &mut sc.GpuScene) {
+    if paint_id == st_app.ID_SCHEMATIC_HOOK {
+        paint_schematic(state, rect, scene)
+    } else if paint_id == st_app.ID_OSCILLOSCOPE_HOOK {
+        paint_oscilloscope(state, rect, scene)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative UI Layout (Blueprint Drafting Shell + Labels Overlay)
+// ---------------------------------------------------------------------------
+
+fn build_top_toolbar(state: &st_app.KretsState, th: &theme.Theme) -> ui.Node {
+    mut tool_labels: []string = []
+    tool_labels.push("Select V")
+    tool_labels.push("Wire W")
+    tool_labels.push("Place")
+    tool_labels.push("Pan")
+
+    brand := ui.row()
+        .gap(8.0)
+        .items(.Center)
+        .child(
+            ui.div()
+                .size(24.0, 24.0)
+                .rounded(6.0)
+                .bg(th.accent)
+                .items(.Center)
+                .justify(.Center)
+                .child(ui.text("⌘").font_size(13.0).bold().text_color(th.text_on_accent).no_wrap())
+        )
+        .child(ui.text("Krets").font_size(th.font_size_md).bold().text_color(th.text_primary).no_wrap())
+        .child(ctrl.badge(th, "EDA · LOGIC", .Accent))
+
+    hex_v := state.circuit.counter_value()
+    sim_bar := ui.row()
+        .gap(6.0)
+        .items(.Center)
+        .child(ctrl.button_sized(th, if state.sim_running { "Pause" } else { "Run CLK" }, .Primary, .Sm, st_app.ID_SIM_PLAY))
+        .child(ctrl.button_sized(th, "Step +1", .Secondary, .Sm, st_app.ID_SIM_STEP))
+        .child(ctrl.button_sized(th, "Reset", .Ghost, .Sm, st_app.ID_SIM_RESET))
+        .child(ctrl.badge(th, f"HEX 0x{cir.hex_char(hex_v)} ({hex_v})", .Warning))
+
+    zoom_pct := i32((state.world.zoom * 100.0).round())
+    zoom_bar := ui.row()
+        .gap(4.0)
+        .items(.Center)
+        .child(ctrl.button_sized(th, "−", .Secondary, .Sm, st_app.ID_ZOOM_OUT))
+        .child(ctrl.button_sized(th, f"{zoom_pct}%", .Ghost, .Sm, st_app.ID_ZOOM_RESET))
+        .child(ctrl.button_sized(th, "+", .Secondary, .Sm, st_app.ID_ZOOM_IN))
+
+    mut items: []ui.Node = []
+    items.push(move brand)
+    items.push(ctrl.divider_v(th))
+    items.push(ctrl.segmented_control(th, &tool_labels, state.tool.index(), st_app.ID_TOOL_BASE))
+    items.push(ctrl.divider_v(th))
+    items.push(move sim_bar)
+    items.push(ui.spacer())
+    items.push(move zoom_bar)
+    items.push(ctrl.button_sized(th, "⌘K", .Secondary, .Sm, st_app.ID_OPEN_PALETTE))
+    items.push(ctrl.button_sized(th, if state.blueprint_mode { "Paper" } else { "Blueprint" }, .Secondary, .Sm, st_app.ID_TOGGLE_THEME))
+
+    ctrl.toolbar(th, move items).h(44.0).key("krets_toolbar")
+}
+
+fn build_left_library(state: &st_app.KretsState, th: &theme.Theme, pal: &st_app.KretsPalette) -> ui.Node {
+    // 2-column component library grid (12 logic/EDA parts)
+    mut grid := ui.col().w_pct(100.0).gap(5.0)
+    mut idx: i32 = 0
+    while idx < 12 {
+        mut row := ui.row().w_pct(100.0).gap(5.0)
+        for col_i in 0..2 {
+            gi := idx + col_i
+            k := st_app.library_gate_kind(gi)
+            is_sel := state.tool == .Place && state.place_kind == k
+            tile := ui.col()
+                .flex_1()
+                .px_py(7.0, 5.0)
+                .gap(1.0)
+                .rounded(5.0)
+                .bg(if is_sel { th.bg_selected } else { th.bg_elevated })
+                .border(1.0, if is_sel { th.accent } else { th.border_subtle })
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(st_app.ID_PALETTE_GATE_BASE + u64(gi))
+                .child(ui.text(k.name()).font_size(11.0).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.text(k.part_number()).font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+            row.push_child(move tile)
+        }
+        grid.push_child(move row)
+        idx += 2
+    }
+
+    // Selected Component Engineering Inspector Card
+    sel_idx := state.circuit.find_comp_index(state.circuit.selected_comp)
+    mut insp := ui.col()
+        .w_pct(100.0)
+        .p(9.0)
+        .gap(4.0)
+        .rounded(6.0)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_strong)
+
+    if sel_idx >= 0 {
+        c := &state.circuit.components[sel_idx]
+        insp.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text(c.refdes.clone()).font_size(th.font_size_sm).bold().mono().text_color(th.accent).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, c.kind.part_number(), .Info))
+        )
+        insp.push_child(ui.text(c.label.clone() + " (" + c.kind.name() + ")").font_size(th.font_size_xs).text_color(th.text_primary).no_wrap())
+        insp.push_child(ui.text(f"Grid: ({i32(c.x)}, {i32(c.y)})").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        if c.kind == .SevenSeg {
+            v := c.hex_value()
+            insp.push_child(ui.text(f"Decoded Hex: 0x{cir.hex_char(v)} (dec {v})").font_size(10.5).mono().text_color(pal.trace_high).no_wrap())
+        } else {
+            out_s := if c.out_vals[0] { "HIGH (3.3V)" } else { "LOW (0.0V)" }
+            insp.push_child(ui.text("Out: " + out_s).font_size(10.5).mono().text_color(if c.out_vals[0] { pal.trace_high } else { pal.trace_low }).no_wrap())
+        }
+    } else {
+        insp.push_child(ui.text("Click any gate to inspect").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+    }
+
+    // Signal Legend
+    legend := ui.col()
+        .w_pct(100.0)
+        .gap(5.0)
+        .child(
+            ui.row().gap(8.0).items(.Center)
+                .child(ui.div().size(14.0, 3.0).rounded(2.0).bg(pal.trace_high))
+                .child(ui.text("Logic HIGH (1 · 3.3V)").font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().gap(8.0).items(.Center)
+                .child(ui.div().size(14.0, 3.0).rounded(2.0).bg(pal.trace_low))
+                .child(ui.text("Logic LOW  (0 · 0.0V)").font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+        )
+
+    // Live Counter Telemetry Bus Card
+    cnt_v := state.circuit.counter_value()
+    b3 := if (cnt_v / 8) % 2 == 1 { "1" } else { "0" }
+    b2 := if (cnt_v / 4) % 2 == 1 { "1" } else { "0" }
+    b1 := if (cnt_v / 2) % 2 == 1 { "1" } else { "0" }
+    b0 := if cnt_v % 2 == 1 { "1" } else { "0" }
+    bin_str := b3 + b2 + b1 + b0
+    par_hi := ((cnt_v % 2) + ((cnt_v / 2) % 2)) % 2 == 1
+    car_hi := cnt_v == 15
+
+    bus_card := ui.col()
+        .w_pct(100.0)
+        .p(9.0)
+        .gap(5.0)
+        .rounded(6.0)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_subtle)
+        .child(
+            ui.row().w_pct(100.0).items(.Center)
+                .child(ui.text("COUNTER BUS").font_size(10.0).bold().mono().text_color(th.text_muted).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text(f"0x{cir.hex_char(cnt_v)}").font_size(11.5).bold().mono().text_color(pal.trace_high).no_wrap())
+        )
+        .child(
+            ui.row().w_pct(100.0).items(.Center)
+                .child(ui.text("Q3..Q0").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text(bin_str).font_size(11.0).bold().mono().text_color(th.text_primary).no_wrap())
+        )
+        .child(
+            ui.row().w_pct(100.0).items(.Center)
+                .child(ui.text("PARITY").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, if par_hi { "HIGH" } else { "LOW" }, if par_hi { .Success } else { .Neutral }))
+        )
+        .child(
+            ui.row().w_pct(100.0).items(.Center)
+                .child(ui.text("CARRY").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, if car_hi { "OVF" } else { "IDLE" }, if car_hi { .Warning } else { .Neutral }))
+        )
+
+    ui.col()
+        .w(228.0)
+        .h_pct(100.0)
+        .p(10.0)
+        .gap(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .clip_content()
+        .key("krets_left_library")
+        .child(ui.text("COMPONENT LIBRARY").font_size(10.5).bold().mono().text_color(th.text_muted).no_wrap())
+        .child(move grid)
+        .child(ctrl.divider_h(th))
+        .child(ui.text("INSPECTOR").font_size(10.5).bold().mono().text_color(th.text_muted).no_wrap())
+        .child(move insp)
+        .child(ctrl.divider_h(th))
+        .child(ui.text("TRACE LEGEND").font_size(10.5).bold().mono().text_color(th.text_muted).no_wrap())
+        .child(move legend)
+        .child(ctrl.divider_h(th))
+        .child(move bus_card)
+}
+
+fn build_schematic_stage(
+    state: &mut st_app.KretsState,
+    th: &theme.Theme,
+    pal: &st_app.KretsPalette,
+    stage_w: f32,
+    stage_h: f32,
+) -> ui.Node {
+    vp := geom.Rect::new(228.0, 44.0, stage_w, stage_h)
+    state.last_canvas_vp = vp
+    state.world.set_viewport(vp)
+
+    cur := if state.tool == .Pan {
+        input.CursorKind.Grab
+    } else if state.tool == .Wire || state.tool == .Place {
+        input.CursorKind.Crosshair
+    } else {
+        input.CursorKind.Arrow
+    }
+
+    mut stage := ui.div()
+        .size(stage_w, stage_h)
+        .clip_content()
+        .cursor(cur)
+        .on_drag(st_app.ID_CANVAS_DRAG)
+        .on_scroll(st_app.ID_CANVAS_SCROLL)
+        .key("krets_schematic_stage")
+        .child(ui.canvas_hook(st_app.ID_SCHEMATIC_HOOK).absolute().size(stage_w, stage_h))
+
+    // Crisp CoreText Reference Designator & Label Overlays positioned cleanly on each gate!
+    for i in 0..state.circuit.components.len {
+        c := &state.circuit.components[i]
+        sr := state.world.world_rect_to_screen(c.bounds())
+        lx := sr.x - vp.x
+        ly := sr.y - vp.y
+        if lx + sr.w < 0.0 || lx > stage_w || ly + sr.h < 0.0 || ly > stage_h { continue }
+
+        // Reference designator above component (e.g. "FF0", "U1", "DISP1")
+        mut ref_lbl := ui.text(c.refdes.clone())
+            .absolute()
+            .font_size(10.0)
+            .bold()
+            .mono()
+            .text_color(if c.id == state.circuit.selected_comp { pal.accent } else { pal.ink_secondary })
+            .no_wrap()
+        ref_lbl.style.inset_left = .Px(lx + 2.0)
+        ref_lbl.style.inset_top = .Px(ly - 14.0)
+        stage.push_child(move ref_lbl)
+
+        // Component kind/label centered inside package (skip LED/7Seg/NOT where symbol fills interior)
+        if c.kind != .Led && c.kind != .SevenSeg && c.kind != .Not {
+            mut inner_lbl := ui.text(c.label.clone())
+                .absolute()
+                .font_size(9.5)
+                .mono()
+                .text_color(pal.ink_primary)
+                .no_wrap()
+            if c.kind == .Xor || c.kind == .Or {
+                // Shift clear of the curved IEEE OR/XOR back arcs!
+                inner_lbl.style.inset_left = .Px(lx + 19.0)
+                inner_lbl.style.inset_top = .Px(ly + sr.h * 0.5 - 6.0)
+            } else {
+                inner_lbl.style.inset_left = .Px(lx + 10.0)
+                inner_lbl.style.inset_top = .Px(ly + 8.0)
+            }
+            stage.push_child(move inner_lbl)
+        }
+    }
+
+    // Architectural Blueprint Title Block (bottom-right of schematic sheet)
+    mut title_block := ui.col()
+        .absolute()
+        .px_py(10.0, 6.0)
+        .gap(2.0)
+        .bg(pal.chrome_bg.with_alpha(0.92))
+        .border(1.0, pal.border_strong)
+        .rounded(4.0)
+        .child(ui.text("SHEET 01 · 4-BIT SYNC COUNTER").font_size(10.0).bold().mono().text_color(pal.ink_primary).no_wrap())
+        .child(ui.text(f"GRID 20px · {state.circuit.components.len} PARTS · {state.circuit.wires.len} NETS").font_size(9.5).mono().text_color(pal.ink_muted).no_wrap())
+    title_block.style.inset_right = .Px(18.0)
+    title_block.style.inset_bottom = .Px(16.0)
+    stage.push_child(move title_block)
+
+    stage
+}
+
+fn build_bottom_drawer(
+    state: &st_app.KretsState,
+    th: &theme.Theme,
+    pal: &st_app.KretsPalette,
+    drawer_w: f32,
+    drawer_h: f32,
+) -> ui.Node {
+    mut tab_labels: []string = []
+    tab_labels.push("Logic Analyzer (7 Ch)")
+    tab_labels.push("Netlist")
+    tab_labels.push("BOM")
+
+    tab_idx := match state.drawer_tab {
+        .Oscilloscope => 0,
+        .Netlist => 1,
+        .Bom => 2,
+    }
+
+    hdr := ui.row()
+        .w_pct(100.0)
+        .h(34.0)
+        .px_py(10.0, 4.0)
+        .gap(10.0)
+        .items(.Center)
+        .bg(pal.chrome_bg)
+        .border(1.0, th.border_subtle)
+        .child(ctrl.segmented_control(th, &tab_labels, tab_idx, st_app.ID_DRAWER_TAB_BASE))
+        .child(ui.spacer())
+        .child(ctrl.badge(th, f"Edges: {state.circuit.clock_tick}", .Info))
+        .child(ctrl.badge(th, if state.sim_running { "LIVE 2Hz" } else { "PAUSED" }, if state.sim_running { .Success } else { .Neutral }))
+
+    body_h := if drawer_h > 34.0 { drawer_h - 34.0 } else { 140.0 }
+
+    body := match state.drawer_tab {
+        .Oscilloscope => {
+            mut scope := ui.div()
+                .size(drawer_w, body_h)
+                .clip_content()
+                .key("krets_oscilloscope")
+                .child(ui.canvas_hook(st_app.ID_OSCILLOSCOPE_HOOK).absolute().size(drawer_w, body_h))
+
+            // Channel label rail on left of oscilloscope
+            ch_count := state.circuit.channels.len
+            if ch_count > 0 {
+                pad_y: f32 = 4.0
+                inner_h := if body_h > pad_y * 2.0 { body_h - pad_y * 2.0 } else { body_h }
+                row_h := inner_h / f32(ch_count)
+                for i in 0..ch_count {
+                    ch := &state.circuit.channels[i]
+                    cur_hi := ch.samples.len > 0 && ch.samples[ch.samples.len - 1] != 0
+                    mut lbl := ui.row()
+                        .absolute()
+                        .w(72.0)
+                        .h(row_h)
+                        .px_py(8.0, 0.0)
+                        .items(.Center)
+                        .child(
+                            ui.text(ch.name.clone())
+                                .font_size(10.5)
+                                .bold()
+                                .mono()
+                                .text_color(if cur_hi { color.Color::hex(0xffb833) } else { color.Color::hex(0xa8c8e8) })
+                                .no_wrap()
+                        )
+                    lbl.style.inset_left = .Px(0.0)
+                    lbl.style.inset_top = .Px(pad_y + f32(i) * row_h)
+                    scope.push_child(move lbl)
+                }
+            }
+            scope
+        },
+        .Netlist => {
+            nets := state.circuit.generate_netlist()
+            mut cols: []data.TableColumn = []
+            cols.push(data.TableColumn::new("Net Name", 140.0))
+            cols.push(data.TableColumn::new("Driver", 140.0))
+            cols.push(data.TableColumn::new("Loads", 0.0))
+            cols.push(data.TableColumn::new("Logic State", 120.0))
+
+            mut rows: []data.TableRowData = []
+            shown := if nets.len > 8 { 8 } else { nets.len }
+            for i in 0..shown {
+                mut cells: []string = []
+                cells.push(nets[i].net_name.clone())
+                cells.push(nets[i].driver.clone())
+                cells.push(nets[i].loads.clone())
+                cells.push(if nets[i].high { "HIGH (1)" } else { "LOW (0)" })
+                rows.push(data.TableRowData { id: u64(i + 1), cells: move cells, selected: false })
+            }
+            ui.col().size(drawer_w, body_h).p(6.0).child(data.virtual_table(th, &cols, &rows, 0, rows.len, 24.0, 9101, 0, 0))
+        },
+        .Bom => {
+            bom := state.circuit.generate_bom()
+            mut cols: []data.TableColumn = []
+            cols.push(data.TableColumn::new("Part Number", 150.0))
+            cols.push(data.TableColumn::new("Component", 150.0))
+            cols.push(data.TableColumn::numeric("Qty", 80.0))
+            cols.push(data.TableColumn::new("Designators", 0.0))
+
+            mut rows: []data.TableRowData = []
+            for i in 0..bom.len {
+                mut cells: []string = []
+                cells.push(bom[i].part.clone())
+                cells.push(bom[i].kind_name.clone())
+                cells.push(f"{bom[i].count}")
+                cells.push(bom[i].refs.clone())
+                rows.push(data.TableRowData { id: u64(i + 1), cells: move cells, selected: false })
+            }
+            ui.col().size(drawer_w, body_h).p(6.0).child(data.virtual_table(th, &cols, &rows, 0, rows.len, 24.0, 9102, 0, 0))
+        },
+    }
+
+    ui.col()
+        .size(drawer_w, drawer_h)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_strong)
+        .clip_content()
+        .key("krets_bottom_drawer")
+        .child(move hdr)
+        .child(move body)
+}
+
+fn build_status_bar(state: &st_app.KretsState, th: &theme.Theme) -> ui.Node {
+    mut left: []ui.Node = []
+    left.push(ctrl.status_item(th, if state.blueprint_mode { "● Prussian Blueprint" } else { "● Drafting Paper" }, .Accent, 0))
+    left.push(ctrl.status_item(th, state.status_msg.clone(), .Neutral, 0))
+
+    mut right: []ui.Node = []
+    right.push(ctrl.status_item(th, f"Parts: {state.circuit.components.len}", .Info, 0))
+    right.push(ctrl.status_item(th, f"Wires: {state.circuit.wires.len}", .Neutral, 0))
+    right.push(ctrl.status_item(th, f"Junctions: {state.circuit.junctions.len}", .Neutral, 0))
+
+    ctrl.status_bar(th, move left, move right).key("krets_status_bar")
+}
+
+pub fn build_view(state: &mut st_app.KretsState, win_w: f32, win_h: f32) -> ui.Node {
+    pal := state.palette_tokens()
+    th := pal.to_stilrent_theme()
+    toolbar := build_top_toolbar(state, &th)
+    status := build_status_bar(state, &th)
+
+    body_h := if win_h > 68.0 { win_h - 68.0 } else { 400.0 }
+    right_w := if win_w > 228.0 { win_w - 228.0 } else { 400.0 }
+    drawer_h: f32 = 236.0
+    stage_h := if body_h > drawer_h + 120.0 { body_h - drawer_h } else { body_h * 0.6 }
+
+    left := build_left_library(state, &th, &pal)
+    stage := build_schematic_stage(state, &th, &pal, right_w, stage_h)
+    drawer := build_bottom_drawer(state, &th, &pal, right_w, drawer_h)
+
+    right_col := ui.col()
+        .size(right_w, body_h)
+        .clip_content()
+        .child(move stage)
+        .child(move drawer)
+
+    workspace := ui.row()
+        .size(win_w, body_h)
+        .clip_content()
+        .child(move left)
+        .child(move right_col)
+
+    mut root := ui.col()
+        .size(win_w, win_h)
+        .bg(th.bg_base)
+        .clip_content()
+        .key("krets_root")
+        .child(move toolbar)
+        .child(move workspace)
+        .child(move status)
+
+    if state.palette.open {
+        root.push_child(
+            ov.command_palette(
+                &th,
+                &state.palette,
+                &state.commands,
+                st_app.ID_PALETTE_INPUT,
+                st_app.ID_PALETTE_DISMISS,
+                st_app.ID_PALETTE_ITEM_BASE,
+            )
+        )
+    }
+
+    root
+}

@@ -1,0 +1,264 @@
+// Headless verification suite for Smed (Git Commit-Graph, Interactive Diff & Branch Studio).
+// Tests:
+//   1. 5-lane topological DAG layout & Bezier rail CanvasOp emission
+//   2. Live local `git` repo loader (`stilrent.pro.process.run_git`) on /Users/mikpe/dev/stilrent
+//   3. Unified diff parser, side-by-side split alignment, inline word-level LCS diff & syntax+word TextRuns
+//   4. Full interactive HeadlessApp UI flow (commit select, Split/Unified toggle, Stage/Unstage Hunk,
+//      Blame tab, Cmd+K Command Palette, Commit Composer, layout invariants, 2880x1800 2x Retina PNG)
+
+capability filesystem, process
+
+import stilrent.core.color as color
+import stilrent.core.input as input
+import stilrent.edit.syntax as syn
+import stilrent.runtime.headless as headless
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import ..src.app as smed_app
+import ..src.dag as dag
+import ..src.diff as diff
+import ..src.git as git
+
+@test
+fn test_dag_5lane_layout_and_bezier_rails() {
+    snap := git.build_studio_fixture("/Users/mikpe/dev/stilrent")
+    layout := dag.compute_dag_layout(&snap.commits)
+
+    assert(layout.rows.len == snap.commits.len, "every commit must get a DAG row")
+    assert(layout.max_lanes >= 5, f"expected >= 5 active DAG lanes, got {layout.max_lanes}")
+    assert(layout.rows[0].is_head, "row 0 should be HEAD commit")
+    assert(layout.rows[0].is_merge, "row 0 should be a merge commit")
+
+    mut merge_count := 0
+    for i in 0..layout.rows.len {
+        if layout.rows[i].is_merge { merge_count += 1 }
+    }
+    assert(merge_count >= 3, f"expected >= 3 merge commits, got {merge_count}")
+
+    th := theme.Theme::dark()
+    ops := dag.build_dag_canvas_ops(&layout, 0, layout.rows.len, 30.0, 0, &th)
+    mut bezier_ops := 0
+    mut line_ops := 0
+    mut circle_ops := 0
+    for i in 0..ops.len {
+        match &ops[i] {
+            .CubicBezier(_, _, _, _, _, _) => { bezier_ops += 1 },
+            .Line(_, _, _, _) => { line_ops += 1 },
+            .FillCircle(_, _, _) => { circle_ops += 1 },
+            _ => {},
+        }
+    }
+    assert(bezier_ops >= 6, f"expected >= 6 Bezier merge/branch rails, got {bezier_ops}")
+    assert(line_ops >= 10, f"expected >= 10 straight rail segments, got {line_ops}")
+    assert(circle_ops >= snap.commits.len, "expected commit circles for all rows")
+}
+
+@test
+fn test_real_run_git_on_stilrent_repo() {
+    res := git.load_live_repo("/Users/mikpe/dev/stilrent")
+    snap := match res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            assert(false, f"load_live_repo failed: {e}")
+            return
+        },
+    }
+    assert(snap.is_live_repo, "snapshot must be marked live")
+    assert(snap.repo_name == "stilrent", f"expected repo_name 'stilrent', got '{snap.repo_name}'")
+    assert(snap.commits.len >= 1, "live stilrent repo must have >= 1 commit")
+    assert(snap.commits[0].sha.len == 40, "commit SHA must be 40 hex chars")
+    assert(snap.commits[0].subject.len > 0, "commit subject must be non-empty")
+    assert(snap.commits[0].file_diffs.len >= 1, "first commit diff should parse >= 1 file")
+
+    blame := git.load_file_blame(snap.repo_path.clone(), "src/lib.ddr", snap.commits[0].sha.clone())
+    assert(blame.len >= 10, f"expected >= 10 blame lines on src/lib.ddr, got {blame.len}")
+    assert(blame[0].short_sha.len == 7, "blame line must have 7-char short SHA")
+}
+
+@test
+fn test_diff_parser_split_alignment_and_word_diff() {
+    raw := "diff --git a/src/demo.ddr b/src/demo.ddr\n" +
+        "--- a/src/demo.ddr\n" +
+        "+++ b/src/demo.ddr\n" +
+        "@@ -10,4 +10,5 @@ fn draw()\n" +
+        "     x := 1.0\n" +
+        "-    d := sd_bezier_approx(p, c1)\n" +
+        "+    d := sd_bezier_exact(p, c1, 3)\n" +
+        "+    aa := fwidth(d)\n" +
+        "     return d\n"
+
+    files := diff.parse_unified_diff(raw, 1)
+    assert(files.len == 1, "should parse 1 file diff")
+    assert(files[0].path == "src/demo.ddr", "should extract path")
+    assert(files[0].insertions == 2 && files[0].deletions == 1, "stats should be +2 -1")
+    assert(files[0].hunks.len == 1, "should parse 1 hunk")
+
+    split := diff.build_split_rows(&files[0].hunks[0])
+    assert(split.len == 4, f"expected 4 aligned split rows, got {split.len}")
+    assert(split[1].left.present && split[1].right.present, "del/add line should pair horizontally")
+    assert(split[1].left.word_ranges.len >= 1, "left line should have inline word-diff highlight")
+    assert(split[1].right.word_ranges.len >= 1, "right line should have inline word-diff highlight")
+    assert(!split[2].left.present && split[2].right.present, "extra added line should have empty left cell")
+
+    // Verify merged syntax + word-diff TextRuns carry background highlight on changed word
+    th := theme.Theme::dark()
+    hl_bg := color.Color::rgba(0.13, 0.77, 0.37, 0.34)
+    runs := diff.build_highlighted_runs(
+        split[1].right.text.clone(),
+        syn.Language.Dunder,
+        &split[1].right.word_ranges,
+        hl_bg,
+        11.5,
+        &th,
+    )
+    assert(runs.len >= 3, "should produce syntax + word-diff runs")
+    mut has_word_bg := false
+    for i in 0..runs.len {
+        if runs[i].has_bg { has_word_bg = true }
+    }
+    assert(has_word_bg, "merged TextRuns must preserve inline word-diff background highlight")
+}
+
+fn dispatch_all(app: &mut smed_app.SmedApp, events: &[]ui.UiEvent) {
+    for i in 0..events.len {
+        app.handle_event(&events[i])
+    }
+}
+
+@test
+fn test_headless_interactive_smed_and_retina_snapshot() {
+    mut app := smed_app.SmedApp::new_showcase("/Users/mikpe/dev/stilrent")
+    mut driver := match headless.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(d) => move d,
+        .Err(err) => {
+            assert(false, f"HeadlessApp::new failed: {err}")
+            return
+        },
+    }
+    defer driver.dispose()
+
+    driver.set_clear_color(app.theme().bg_base)
+
+    // 1. Render initial 5-lane DAG + Split Diff showcase
+    t0 := app.build_ui()
+    assert(driver.render_frame(&t0).is_ok(), "initial render_frame must succeed")
+    assert(driver.assert_layout_invariants().is_ok(), "initial layout invariants must hold")
+
+    // 2. Click commit row #3 (feat/split-diff-engine) and verify selection updates
+    ev_sel := match driver.click_id("commit-row-3") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_sel)
+    assert(app.selected_commit_idx == 3, f"expected commit 3 selected, got {app.selected_commit_idx}")
+
+    // 3. Toggle Split -> Unified -> Split via toolbar segmented buttons
+    t1 := app.build_ui()
+    assert(driver.render_frame(&t1).is_ok(), "render after commit select")
+    ev_uni := match driver.click_id("btn-diff-unified") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_uni)
+    assert(app.diff_mode == .Unified, "expected Unified diff mode")
+    t_uni := app.build_ui()
+    assert(driver.render_frame(&t_uni).is_ok(), "render Unified diff")
+    assert(driver.assert_layout_invariants().is_ok(), "Unified diff layout invariants")
+
+    ev_spl := match driver.click_id("btn-diff-split") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_spl)
+    assert(app.diff_mode == .Split, "expected Split diff mode")
+
+    // 4. Switch to Working Tree & interactively Stage / Unstage a Hunk!
+    t2 := app.build_ui()
+    assert(driver.render_frame(&t2).is_ok(), "render before working tree click")
+    ev_wt := match driver.click_id("sidebar-working-tree") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_wt)
+    assert(app.inspecting_working_tree, "should be inspecting working tree")
+
+    t_wt := app.build_ui()
+    assert(driver.render_frame(&t_wt).is_ok(), "render working tree diff")
+    assert(driver.assert_layout_invariants().is_ok(), "working tree layout invariants")
+    assert(!app.repo.working_files[0].diff.hunks[1].staged, "hunk 1 initially unstaged")
+
+    ev_stage := match driver.click_id("hunk-stage-0-1") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_stage)
+    assert(app.repo.working_files[0].diff.hunks[1].staged, "hunk 1 should now be staged")
+
+    t_st := app.build_ui()
+    assert(driver.render_frame(&t_st).is_ok(), "render after stage hunk")
+    ev_unstage := match driver.click_id("hunk-stage-0-1") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_unstage)
+    assert(!app.repo.working_files[0].diff.hunks[1].staged, "hunk 1 should be unstaged again")
+
+    // 5. Switch to File Blame tab and verify clean render
+    ev_bl := match driver.click_id("tab-blame") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_bl)
+    assert(app.inspector_tab == .Blame, "expected Blame tab")
+    t_bl := app.build_ui()
+    assert(driver.render_frame(&t_bl).is_ok(), "render Blame view")
+    assert(driver.assert_layout_invariants().is_ok(), "Blame view layout invariants")
+
+    // 6. Open Cmd+K Command Palette, fuzzy-filter, and close with Escape
+    ev_pal := match driver.click_id("btn-palette") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_pal)
+    assert(app.palette_state.open, "Command Palette should be open")
+    ev_txt := driver.type_text("unified")
+    dispatch_all(&mut app, &ev_txt)
+    assert(app.palette_state.ranked_indices.len >= 1, "palette should match 'unified'")
+    t_pal := app.build_ui()
+    assert(driver.render_frame(&t_pal).is_ok(), "render Command Palette overlay")
+    ev_esc := driver.key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())
+    dispatch_all(&mut app, &ev_esc)
+    assert(!app.palette_state.open, "Escape should close Command Palette")
+    t_closed := app.build_ui()
+    assert(driver.render_frame(&t_closed).is_ok(), "render after closing Command Palette")
+
+    // 7. Create a new commit via Commit Composer
+    prev_commits := app.repo.commits.len
+    ev_com := match driver.click_id("btn-commit") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_com)
+    assert(app.repo.commits.len == prev_commits + 1, "commit composer should prepend new commit to DAG")
+    assert(app.dag_layout.rows.len == app.repo.commits.len, "DAG layout must update after commit")
+
+    // 8. Export clean 1440x900 2x Retina PNG snapshot of the flagship 5-lane DAG + Split Diff view
+    mut clean_app := smed_app.SmedApp::new_showcase("/Users/mikpe/dev/stilrent")
+    driver.set_clear_color(clean_app.theme().bg_base)
+    final_tree := clean_app.build_ui()
+    assert(driver.render_frame(&final_tree).is_ok(), "final showcase render_frame")
+    assert(driver.assert_layout_invariants().is_ok(), "final showcase layout invariants")
+
+    snap_path := "/Users/mikpe/.gemini/antigravity/brain/48d519c2-8359-4b73-a4e3-fe1a149c7bae/scratch/smed_showcase.png"
+    (pw, ph) := match driver.snapshot_png(snap_path) {
+        .Ok(dims) => dims,
+        .Err(err) => { assert(false, f"snapshot_png failed: {err}"); (0, 0) },
+    }
+    assert(pw == 2880 && ph == 1800, f"expected 2880x1800 Retina PNG, got {pw}x{ph}")
+
+    // Verify rendered pixels are non-blank and distinct across regions
+    (r1, g1, b1, a1) := driver.pixel_at(540, 180) // DAG commit graph region
+    (r2, g2, b2, a2) := driver.pixel_at(1600, 1150) // Split diff region
+    assert(a1 == u8(255) && a2 == u8(255), "rendered pixels must be opaque")
+    assert(i32(r1) + i32(g1) + i32(b1) > 10 && i32(r2) + i32(g2) + i32(b2) > 10, "rendered regions must not be black")
+}

@@ -1,0 +1,1000 @@
+// Flamma — Live macOS Telemetry & 50,000-Span Interactive Flamegraph Profiler UI.
+
+import .model as m
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.overlays as overlays
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+
+// --- Formatting & Palette Helpers ---
+
+fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn fmt_1dec(v: f32) -> string {
+    t := i32((v * 10.0).round())
+    neg := t < 0
+    at := if neg { -t } else { t }
+    s := if neg { "-" } else { "" }
+    f"{s}{at / 10}.{at % 10}"
+}
+
+fn fmt_2dec(v: f64) -> string {
+    t := i64((v * 100.0).round())
+    neg := t < 0
+    at := if neg { -t } else { t }
+    s := if neg { "-" } else { "" }
+    d := at % 100
+    d_str := if d < 10 { f"0{d}" } else { f"{d}" }
+    f"{s}{at / 100}.{d_str}"
+}
+
+fn bytes_to_gb_str(b: u64) -> string {
+    gb := f32(f64(b) / 1073741824.0)
+    f"{fmt_1dec(gb)} GB"
+}
+
+fn proc_basename(cmd: string) -> string {
+    mut last_slash: i32 = -1
+    for i in 0..cmd.len {
+        if cmd[i] == b'/' { last_slash = i }
+    }
+    base := if last_slash >= 0 && last_slash + 1 < cmd.len {
+        cmd[(last_slash + 1)..cmd.len]
+    } else {
+        cmd.clone()
+    }
+    if base.len > 22 { return base[0..21] + "…" }
+    base
+}
+
+fn truncate_label(s: string, max_chars: i32) -> string {
+    if max_chars <= 2 { return "" }
+    if s.len <= max_chars { return s.clone() }
+    s[0..(max_chars - 1)] + "…"
+}
+
+fn volcanic_obsidian_theme() -> theme.Theme {
+    // Volcanic Obsidian & Magma Heat + Emerald Telemetry palette (docs/concept-art/flamma.jpg)
+    mut th := theme.Theme::dark()
+    th.bg_base = color.Color::hex(0x121114)
+    th.bg_surface = color.Color::hex(0x18171C)
+    th.bg_elevated = color.Color::hex(0x211F27)
+    th.bg_hover = color.Color::hex(0x292731)
+    th.bg_active = color.Color::hex(0x342A30)
+    th.bg_selected = color.Color::hexa(0xFF573332)
+    th.border_subtle = color.Color::hex(0x27252E)
+    th.border_default = color.Color::hex(0x312F3B)
+    th.border_strong = color.Color::hex(0x474455)
+    th.border_focus = color.Color::hex(0xFF5733)
+    th.accent = color.Color::hex(0xFF5733)
+    th.accent_hover = color.Color::hex(0xFF704D)
+    th.text_primary = color.Color::hex(0xF4F3F7)
+    th.text_secondary = color.Color::hex(0xB6B4C2)
+    th.text_muted = color.Color::hex(0x7C7A8A)
+    th.text_on_accent = color.Color::hex(0x121114)
+    th.success = color.Color::hex(0x10B981)
+    th.warning = color.Color::hex(0xF59E0B)
+    th.info = color.Color::hex(0x06B6D4)
+    th.danger = color.Color::hex(0xFF5733)
+    th
+}
+
+fn span_color(sp: &charts.FlameSpan, diff_mode: bool) -> color.Color {
+    if diff_mode {
+        if sp.self_diff > 0.02 {
+            t := clamp01(sp.self_diff)
+            return color.Color::rgb(0.92 + 0.08 * t, 0.30 - 0.16 * t, 0.22 - 0.12 * t)
+        }
+        if sp.self_diff < -0.02 {
+            t := clamp01(-sp.self_diff)
+            return color.Color::rgb(0.06, 0.62 + 0.18 * t, 0.78 + 0.14 * t)
+        }
+        return color.Color::hex(0x444252)
+    }
+    // Signature Magma Heat strata (flamma.jpg): Coral #FF5733 -> Molten Amber #F59E0B -> Solar Gold #FDE047
+    h := f32(sp.color_hash.bit_and(255)) / 255.0
+    dt := clamp01(f32(sp.depth) / 9.0)
+    if m.str_contains_ci(sp.label.clone(), "metal") || m.str_contains_ci(sp.label.clone(), "sdf") || m.str_contains_ci(sp.label.clone(), "blur") {
+        // Intense Volcanic Magma Coral -> Fiery Orange
+        return color.Color::rgb(1.0, 0.34 + 0.26 * dt + 0.08 * h, 0.18 + 0.08 * h)
+    }
+    if m.str_contains_ci(sp.label.clone(), "layout") || m.str_contains_ci(sp.label.clone(), "flex") || m.str_contains_ci(sp.label.clone(), "text") {
+        // Molten Amber -> Solar Gold (#F59E0B -> #FDE047)
+        return color.Color::rgb(0.98, 0.66 + 0.22 * dt + 0.06 * h, 0.10 + 0.16 * dt)
+    }
+    if m.str_contains_ci(sp.label.clone(), "dunder") || m.str_contains_ci(sp.label.clone(), "hir") || m.str_contains_ci(sp.label.clone(), "mir") || m.str_contains_ci(sp.label.clone(), "arm64") {
+        // Glowing Ember Red-Orange -> Marigold
+        return color.Color::rgb(0.98, 0.42 + 0.26 * dt + 0.08 * h, 0.16 + 0.08 * h)
+    }
+    if m.str_contains_ci(sp.label.clone(), "audio") || m.str_contains_ci(sp.label.clone(), "dsp") || m.str_contains_ci(sp.label.clone(), "fft") {
+        // Solar Gold highlight
+        return color.Color::rgb(0.99, 0.78 + 0.12 * h, 0.22 + 0.08 * dt)
+    }
+    // Base strata progression: Coral -> Amber -> Gold
+    color.Color::rgb(0.99, 0.38 + 0.44 * dt + 0.06 * h, 0.18 + 0.10 * dt)
+}
+
+// --- 1. Top Toolbar (48px) ---
+
+fn build_toolbar(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    mode_labels := ["Flame", "Diff ±%"]
+    mode_idx := if state.diff_mode { 1 } else { 0 }
+
+    search_labels := ["All", "metal", "layout", "dunder"]
+    search_idx := if state.search_query == "metal" { 1 }
+        else if state.search_query == "layout" { 2 }
+        else if state.search_query == "dunder" { 3 }
+        else { 0 }
+
+    ui.row()
+        .h(48.0)
+        .w_pct(100.0)
+        .px_py(12.0, 6.0)
+        .gap(10.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .key("flamma_toolbar")
+        // Brand badge
+        .child(
+            ui.row()
+                .gap(8.0)
+                .items(.Center)
+                .child(
+                    ui.div()
+                        .size(28.0, 28.0)
+                        .rounded(7.0)
+                        .squircle(4.0)
+                        .bg(color.Color::hex(0xFF5733))
+                        .items(.Center)
+                        .justify(.Center)
+                        .child(ui.text("F").font_size(14.0).bold().text_color(color.Color::hex(0x121114)).no_wrap())
+                )
+                .child(
+                    ui.col()
+                        .gap(0.0)
+                        .child(ui.text("Flamma").font_size(13.5).bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.text("Volcanic Telemetry & 50k Flamegraph").font_size(9.5).text_color(th.text_muted).no_wrap())
+                )
+        )
+        .child(ctrl.divider_v(th).h(26.0))
+        .child(ctrl.badge(th, f"LIVE · {state.flame.span_count()} SPANS", .Success))
+        .child(ctrl.badge(th, f"{fmt_2dec((state.flame.zoom_end_us - state.flame.zoom_start_us) / 1000.0)} ms", .Warning))
+        // Flame vs Differential toggle
+        .child(ctrl.segmented_control(th, &mode_labels, mode_idx, m.ID_DIFF_SEG_BASE).key("seg_diff_mode"))
+        // Search highlight quick filter
+        .child(
+            ui.row()
+                .gap(5.0)
+                .items(.Center)
+                .child(ui.text("Filter:").font_size(10.5).text_color(th.text_muted).no_wrap())
+                .child(ctrl.segmented_control(th, &search_labels, search_idx, m.ID_SEARCH_PRESET))
+        )
+        .child(ui.spacer())
+        .child(ctrl.button_sized(th, "Reset Zoom", .Secondary, .Sm, m.ID_RESET_ZOOM).key("btn_reset_zoom"))
+        .child(ctrl.button_sized(th, "Sample Now", .Primary, .Sm, m.ID_REFRESH_TELEM).key("btn_refresh"))
+        .child(ctrl.button_sized(th, if state.dark_mode { "Light" } else { "Dark" }, .Ghost, .Sm, m.ID_THEME_TOGGLE).key("btn_theme"))
+        .child(ctrl.button_with_shortcut(th, "Commands", "⌘K", .Secondary, m.ID_CMD_PALETTE).key("btn_cmd_palette"))
+}
+
+// --- 2. Live macOS Telemetry Strip (104px) ---
+
+fn build_cpu_card(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    // Sparkline + Per-Core Bar Chart Canvas
+    cw: f32 = 272.0
+    ch: f32 = 56.0
+    spark_w: f32 = 132.0
+    core_x: f32 = 142.0
+    core_w: f32 = cw - core_x
+
+    mut ops: []ui.CanvasOp = []
+    // Sparkline box
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, spark_w, ch), geom.CornerRadii::all(5.0), th.bg_base))
+    ops.push(.Line(geom.Vec2::new(4.0, ch * 0.5), geom.Vec2::new(spark_w - 4.0, ch * 0.5), 0.75, th.border_subtle))
+    ops.push(.Text(geom.Vec2::new(5.0, 3.0), "CPU HISTORY", 7.5, 4, th.text_muted))
+    if state.cpu_history.len >= 2 {
+        n := state.cpu_history.len
+        for i in 0..(n - 1) {
+            x0 := 4.0 + (f32(i) / f32(n - 1)) * (spark_w - 8.0)
+            x1 := 4.0 + (f32(i + 1) / f32(n - 1)) * (spark_w - 8.0)
+            y0 := ch - 5.0 - clamp01(state.cpu_history[i] / 100.0) * (ch - 18.0)
+            y1 := ch - 5.0 - clamp01(state.cpu_history[i + 1] / 100.0) * (ch - 18.0)
+            // Soft emerald-teal area fill underneath sparkline (flamma.jpg!)
+            ym := (y0 + y1) * 0.5
+            fill_h := (ch - 4.0) - ym
+            if fill_h > 1.0 {
+                ops.push(.FillRect(geom.Rect::new(x0, ym, (x1 - x0) + 0.6, fill_h), color.Color::hex(0x10B981).with_alpha(0.28)))
+            }
+            ops.push(.Line(geom.Vec2::new(x0, y0), geom.Vec2::new(x1, y1), 1.9, color.Color::hex(0x2DD4BF)))
+        }
+    }
+
+    // Per-Core Activity Bars (P-cores Cyan #06B6D4, E-cores Emerald #10B981 over dark track!)
+    ops.push(.FillRoundedRect(geom.Rect::new(core_x, 0.0, core_w, ch), geom.CornerRadii::all(5.0), th.bg_base))
+    ops.push(.Text(geom.Vec2::new(core_x + 5.0, 3.0), f"P/E CORES ({state.per_core_pct.len})", 7.5, 4, th.text_muted))
+    if state.per_core_pct.len > 0 {
+        nc := state.per_core_pct.len
+        gap: f32 = 2.0
+        bw := (core_w - 10.0 - gap * f32(nc - 1)) / f32(nc)
+        p_split := (nc * 6) / 10
+        track_h := ch - 18.0
+        for c in 0..nc {
+            r := clamp01(state.per_core_pct[c] / 100.0)
+            bh := r * track_h
+            bx := core_x + 5.0 + f32(c) * (bw + gap)
+            bar_w := if bw > 2.0 { bw } else { 2.0 }
+            // Recessed track behind each core bar
+            ops.push(.FillRoundedRect(geom.Rect::new(bx, ch - 4.0 - track_h, bar_w, track_h), geom.CornerRadii::all(1.5), color.Color::hex(0x10B981).with_alpha(0.14)))
+            bc := if c < p_split { color.Color::hex(0x06B6D4) } else { color.Color::hex(0x10B981) }
+            ops.push(.FillRoundedRect(geom.Rect::new(bx, ch - 4.0 - bh, bar_w, if bh > 2.0 { bh } else { 2.0 }), geom.CornerRadii::top(1.5), bc))
+        }
+    }
+
+    ui.row()
+        .w(474.0)
+        .h(98.0)
+        .p(10.0)
+        .gap(10.0)
+        .items(.Center)
+        .rounded(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.col()
+                .flex_1()
+                .gap(3.0)
+                .child(ui.text("MACH CPU LOAD").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                .child(
+                    ui.row()
+                        .gap(6.0)
+                        .items(.Center)
+                        .child(ui.text(f"{fmt_1dec(state.cpu.usage_pct)}%").font_size(22.0).mono().bold().text_color(color.Color::hex(0x10B981)).no_wrap())
+                        .child(ctrl.badge(th, f"{state.cpu.logical_cores}c", .Info))
+                )
+                .child(ui.text(f"Usr {fmt_1dec(state.cpu.user_pct)}% · Sys {fmt_1dec(state.cpu.system_pct)}%").font_size(9.5).mono().text_color(th.text_secondary).no_wrap())
+                .child(ui.text(f"Load {fmt_1dec(state.cpu.load_1m)} / {fmt_1dec(state.cpu.load_5m)} / {fmt_1dec(state.cpu.load_15m)}").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+        )
+        .child(ui.canvas(move ops).size(cw, ch))
+}
+
+fn build_memory_card(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    mem := &state.memory
+    tot := if mem.total_bytes > 0 { f64(mem.total_bytes) } else { 1.0 }
+    r_act := clamp01(f32(f64(mem.active_bytes) / tot))
+    r_wir := clamp01(f32(f64(mem.wired_bytes) / tot))
+    r_cmp := clamp01(f32(f64(mem.compressed_bytes) / tot))
+    r_cac := clamp01(f32(f64(mem.cached_bytes) / tot))
+
+    bw: f32 = 452.0
+    bh: f32 = 16.0
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, bw, bh), geom.CornerRadii::all(4.0), th.bg_base))
+    mut x: f32 = 0.0
+    w_wir := bw * r_wir
+    if w_wir > 1.0 {
+        ops.push(.FillRect(geom.Rect::new(x, 0.0, w_wir, bh), color.Color::hex(0x10B981)))
+        x += w_wir
+    }
+    w_act := bw * r_act
+    if w_act > 1.0 && x < bw {
+        wa := if x + w_act > bw { bw - x } else { w_act }
+        ops.push(.FillRect(geom.Rect::new(x, 0.0, wa, bh), color.Color::hex(0x06B6D4)))
+        x += wa
+    }
+    w_cmp := bw * r_cmp
+    if w_cmp > 1.0 && x < bw {
+        wc := if x + w_cmp > bw { bw - x } else { w_cmp }
+        ops.push(.FillRect(geom.Rect::new(x, 0.0, wc, bh), color.Color::hex(0xF59E0B)))
+        x += wc
+    }
+    w_cac := bw * r_cac
+    if w_cac > 1.0 && x < bw {
+        wca := if x + w_cac > bw { bw - x } else { w_cac }
+        ops.push(.FillRect(geom.Rect::new(x, 0.0, wca, bh), color.Color::hex(0x3B394A)))
+    }
+    ops.push(.StrokeRoundedRect(geom.Rect::new(0.0, 0.0, bw, bh), geom.CornerRadii::all(4.0), 1.0, th.border_default))
+
+    ui.col()
+        .w(474.0)
+        .h(98.0)
+        .p(10.0)
+        .gap(6.0)
+        .rounded(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .gap(8.0)
+                .child(ui.text("MEMORY PRESSURE").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text(f"{bytes_to_gb_str(mem.used_bytes)} / {bytes_to_gb_str(mem.total_bytes)}").font_size(12.5).mono().bold().text_color(th.text_primary).no_wrap())
+                .child(ctrl.badge(th, f"{fmt_1dec(mem.usage_pct)}%", if mem.usage_pct > 80.0 { .Warning } else { .Success }))
+        )
+        .child(ui.canvas(move ops).size(bw, bh))
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .justify(.SpaceBetween)
+                .items(.Center)
+                .child(ui.row().gap(4.0).items(.Center).child(ui.div().size(7.0, 7.0).rounded(2.0).bg(color.Color::hex(0x10B981))).child(ui.text(f"Wired {bytes_to_gb_str(mem.wired_bytes)}").font_size(9.5).mono().text_color(th.text_secondary).no_wrap()))
+                .child(ui.row().gap(4.0).items(.Center).child(ui.div().size(7.0, 7.0).rounded(2.0).bg(color.Color::hex(0x06B6D4))).child(ui.text(f"Active {bytes_to_gb_str(mem.active_bytes)}").font_size(9.5).mono().text_color(th.text_secondary).no_wrap()))
+                .child(ui.row().gap(4.0).items(.Center).child(ui.div().size(7.0, 7.0).rounded(2.0).bg(color.Color::hex(0xF59E0B))).child(ui.text(f"Comp {bytes_to_gb_str(mem.compressed_bytes)}").font_size(9.5).mono().text_color(th.text_secondary).no_wrap()))
+                .child(ui.row().gap(4.0).items(.Center).child(ui.div().size(7.0, 7.0).rounded(2.0).bg(color.Color::hex(0x525064))).child(ui.text(f"Free {bytes_to_gb_str(mem.free_bytes)}").font_size(9.5).mono().text_color(th.text_secondary).no_wrap()))
+        )
+}
+
+fn build_profiler_kpi_card(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    win_ms := (state.flame.zoom_end_us - state.flame.zoom_start_us) / 1000.0
+    tot_ms := (state.flame.total_end_us - state.flame.total_start_us) / 1000.0
+    zoom_pct := if tot_ms > 0.0 { f32(win_ms * 100.0 / tot_ms) } else { 100.0 }
+
+    ui.col()
+        .flex_1()
+        .h(98.0)
+        .p(10.0)
+        .gap(5.0)
+        .rounded(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text("PROFILER SESSION").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, if state.diff_mode { "Differential ±%" } else { "Flame Heat" }, if state.diff_mode { .Danger } else { .Warning }))
+        )
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .justify(.SpaceBetween)
+                .items(.Center)
+                .child(
+                    ui.col().gap(1.0)
+                        .child(ui.text("INDEXED SPANS").font_size(8.5).text_color(th.text_muted).no_wrap())
+                        .child(ui.text(f"{state.flame.span_count()}").font_size(15.0).mono().bold().text_color(color.Color::hex(0xFF5733)).no_wrap())
+                )
+                .child(
+                    ui.col().gap(1.0)
+                        .child(ui.text("ZOOM WINDOW").font_size(8.5).text_color(th.text_muted).no_wrap())
+                        .child(ui.text(f"{fmt_2dec(win_ms)}ms ({fmt_1dec(zoom_pct)}%)").font_size(13.0).mono().bold().text_color(th.text_primary).no_wrap())
+                )
+                .child(
+                    ui.col().gap(1.0)
+                        .child(ui.text("CALL DEPTH").font_size(8.5).text_color(th.text_muted).no_wrap())
+                        .child(ui.text(f"{state.flame.depth_count()} levels").font_size(13.0).mono().bold().text_color(color.Color::hex(0xFDE047)).no_wrap())
+                )
+        )
+        .child(
+            ui.text(f"Host: macOS arm64 · {state.cpu.physical_cores}P/{state.cpu.logical_cores}L cores · Page {state.memory.page_size / 1024}KB · {state.processes.len} live procs")
+                .font_size(9.5).mono().text_color(th.text_muted).no_wrap()
+        )
+}
+
+// --- 3. Left Live Process Monitor Sidebar (368px) ---
+
+fn sort_arrow(active: bool, asc: bool) -> string {
+    if !active { return "" }
+    if asc { " ▲" } else { " ▼" }
+}
+
+fn build_process_sidebar(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    hdr := ui.row()
+        .w_pct(100.0)
+        .h(26.0)
+        .px_py(8.0, 2.0)
+        .gap(6.0)
+        .items(.Center)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w(50.0).justify(.End).cursor(.Pointer).on_click(m.ID_PROC_HDR_BASE + 0)
+                .child(ui.text("PID" + sort_arrow(state.proc_sort_col == 0, state.proc_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().flex_1().cursor(.Pointer).on_click(m.ID_PROC_HDR_BASE + 1)
+                .child(ui.text("Process" + sort_arrow(state.proc_sort_col == 1, state.proc_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().w(52.0).justify(.End).cursor(.Pointer).on_click(m.ID_PROC_HDR_BASE + 2)
+                .child(ui.text("CPU%" + sort_arrow(state.proc_sort_col == 2, state.proc_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().w(58.0).justify(.End).cursor(.Pointer).on_click(m.ID_PROC_HDR_BASE + 3)
+                .child(ui.text("RSS" + sort_arrow(state.proc_sort_col == 3, state.proc_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+
+    mut body := ui.scroll_y(m.ID_PROC_SCROLL).flex_1().w_pct(100.0)
+    max_show := if state.processes.len > 25 { 25 } else { state.processes.len }
+    for i in 0..max_show {
+        p := &state.processes[i]
+        rss_mb := i32((f32(p.rss_kb) / 1024.0).round())
+        is_sel := p.pid == state.selected_pid || (state.selected_pid == 0 && i == 0)
+        bg := if is_sel { th.bg_selected } else if i % 2 == 1 { th.bg_surface.with_alpha(0.55) } else { color.Color::transparent() }
+        row_bc := if is_sel { color.Color::hexa(0xFF573388) } else { th.border_subtle.with_alpha(0.45) }
+        cpu_c := if p.cpu_pct >= 20.0 { color.Color::hex(0xFF5733) } else if p.cpu_pct >= 5.0 { color.Color::hex(0xF59E0B) } else { color.Color::hex(0x10B981) }
+
+        body.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .h(25.0)
+                .px_py(8.0, 2.0)
+                .gap(6.0)
+                .items(.Center)
+                .bg(bg)
+                .border(1.0, row_bc)
+                .hover_bg(if is_sel { th.bg_selected } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(m.ID_PROC_ROW_BASE + u64(p.pid))
+                .child(
+                    ui.row().w(50.0).justify(.End)
+                        .child(ui.text(f"{p.pid}").font_size(11.0).mono().text_color(th.text_muted).no_wrap())
+                )
+                .child(
+                    ui.row().flex_1().clip_content()
+                        .child(ui.text(proc_basename(p.command.clone())).font_size(11.5).text_color(th.text_primary).no_wrap())
+                )
+                .child(
+                    ui.row().w(52.0).justify(.End)
+                        .child(ui.text(f"{fmt_1dec(p.cpu_pct)}%").font_size(11.0).mono().bold().text_color(cpu_c).no_wrap())
+                )
+                .child(
+                    ui.row().w(58.0).justify(.End)
+                        .child(ui.text(f"{rss_mb} MB").font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+                )
+        )
+    }
+
+    ui.col()
+        .w(368.0)
+        .h(712.0)
+        .p(6.0)
+        .gap(5.0)
+        .rounded(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .key("flamma_processes")
+        .child(
+            ui.row()
+                .h(26.0)
+                .w_pct(100.0)
+                .px_py(4.0, 0.0)
+                .items(.Center)
+                .gap(6.0)
+                .child(ui.text("Live macOS Processes").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ctrl.badge(th, f"{state.processes.len}", .Neutral))
+                .child(ui.spacer())
+                .child(ui.text("mach / ps").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+        )
+        .child(
+            ui.col()
+                .flex_1()
+                .w_pct(100.0)
+                .bg(th.bg_base)
+                .border(1.0, th.border_default)
+                .rounded(6.0)
+                .clip_rounded(6.0)
+                .child(move hdr)
+                .child(move body)
+        )
+}
+
+// --- 4. Interactive 50,000-Span Zoomable Flamegraph Card (424px) ---
+
+fn build_flamegraph_card(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    fg_w: f32 = 1034.0
+    fg_h: f32 = 318.0
+    ruler_h: f32 = 22.0
+    row_h: f32 = 25.0
+
+    zs := state.flame.zoom_start_us
+    ze := state.flame.zoom_end_us
+    span_us := if ze > zs { ze - zs } else { 1.0 }
+    px_per_us := f64(fg_w) / span_us
+    has_search := state.search_query.len > 0
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, fg_w, fg_h), color.Color::hex(0x0E0D11)))
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, fg_w, ruler_h), color.Color::hex(0x17161C)))
+    ops.push(.Line(geom.Vec2::new(0.0, ruler_h), geom.Vec2::new(fg_w, ruler_h), 1.0, color.Color::hex(0x2E2C38)))
+
+    // Time ruler ticks (8 divisions)
+    for tk in 0..8 {
+        tx := (f32(tk) / 8.0) * fg_w
+        t_ms := (zs + (f64(tk) / 8.0) * span_us) / 1000.0
+        ops.push(.Line(geom.Vec2::new(tx, ruler_h), geom.Vec2::new(tx, fg_h), 0.75, color.Color::hex(0x1E1D26)))
+        ops.push(.Text(geom.Vec2::new(tx + 4.0, 5.0), f"{fmt_2dec(t_ms)}ms", 9.0, 4, color.Color::hex(0x9A98A8)))
+    }
+
+    // Viewport-culled, sub-pixel-merged Flamegraph spans across all 11 depths
+    max_rows := if state.flame.rows.len > 11 { 11 } else { state.flame.rows.len }
+    for d in 0..max_rows {
+        y := ruler_h + 2.0 + f32(d) * row_h
+        h := row_h - 2.0
+        arr := &state.flame.rows[d].span_indices
+        if arr.len == 0 { continue }
+
+        // Binary search first overlapping span in sorted depth row
+        mut lo: i32 = 0
+        mut hi := arr.len
+        while lo < hi {
+            mid := lo + (hi - lo) / 2
+            if state.flame.spans[arr[mid]].start_us < zs { lo = mid + 1 } else { hi = mid }
+        }
+        mut idx := if lo > 0 { lo - 1 } else { 0 }
+        mut last_right: f32 = -10.0
+
+        while idx < arr.len {
+            sp_i := arr[idx]
+            sp := &state.flame.spans[sp_i]
+            if sp.start_us >= ze { break }
+            if sp.end_us <= zs { idx += 1; continue }
+
+            cs := if sp.start_us > zs { sp.start_us } else { zs }
+            ce := if sp.end_us < ze { sp.end_us } else { ze }
+            x0 := f32((cs - zs) * px_per_us)
+            x1 := f32((ce - zs) * px_per_us)
+            raw_w := x1 - x0
+
+            // Sub-pixel merge for dense micro-spans at high zoom-out (50k spans -> O(visible px)!)
+            if raw_w < 1.8 && x1 <= last_right + 1.5 {
+                idx += 1
+                continue
+            }
+            w: f32 = if raw_w < 1.5 { f32(1.5) } else if raw_w > 3.0 { raw_w - 1.0 } else { raw_w }
+            last_right = x0 + w
+
+            matched := if has_search { m.str_contains_ci(sp.label.clone(), state.search_query.clone()) } else { true }
+            base_c := span_color(sp, state.diff_mode)
+            fill_c := if has_search && !matched {
+                base_c.with_alpha(0.22)
+            } else if has_search && matched {
+                color.Color::hex(0xFACC15)
+            } else {
+                base_c
+            }
+
+            ops.push(.FillRoundedRect(geom.Rect::new(x0, y, w, h), geom.CornerRadii::all(2.5), fill_c))
+
+            is_sel := sp_i == state.selected_span_idx || sp_i == state.hovered_span_idx
+            if is_sel {
+                ops.push(.StrokeRoundedRect(geom.Rect::new(x0 - 1.0, y - 1.0, w + 2.0, h + 2.0), geom.CornerRadii::all(3.5), 2.5, color.Color::hex(0xFDE047).with_alpha(0.55)))
+                ops.push(.StrokeRoundedRect(geom.Rect::new(x0, y, w, h), geom.CornerRadii::all(2.5), 1.6, color.Color::hex(0xFEF9C3)))
+            }
+
+            if w >= 34.0 {
+                max_ch := i32((w - 8.0) / 5.7)
+                lbl := truncate_label(sp.label.clone(), max_ch)
+                if lbl.len > 0 {
+                    txt_c := if has_search && matched {
+                        color.Color::hex(0x0B0E14)
+                    } else if has_search && !matched {
+                        color.Color::white().with_alpha(0.35)
+                    } else {
+                        color.Color::hex(0x0A0D12)
+                    }
+                    ops.push(.Text(geom.Vec2::new(x0 + 4.0, y + 5.0), lbl, 9.5, 1, txt_c))
+                }
+            }
+            idx += 1
+        }
+    }
+
+    // Breadcrumb zoom bar
+    mut bc_row := ui.row().gap(4.0).items(.Center)
+    for bi in 0..state.zoom_stack.len {
+        if bi > 0 {
+            bc_row.push_child(ui.text("›").font_size(11.0).text_color(th.text_muted).no_wrap())
+        }
+        is_last := bi == state.zoom_stack.len - 1
+        bc_row.push_child(
+            ui.div()
+                .px_py(6.0, 2.0)
+                .rounded(4.0)
+                .bg(if is_last { th.bg_selected } else { th.bg_elevated })
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(m.ID_BREADCRUMB_BASE + u64(bi))
+                .child(ui.text(state.zoom_stack[bi].label.clone()).font_size(10.0).mono().bold().text_color(if is_last { th.accent } else { th.text_secondary }).no_wrap())
+        )
+    }
+
+    // Hovered / Selected Span Inspector Footer Strip
+    mut sp_name := "Hover or click a span to inspect & zoom"
+    mut sp_total_str := "--"
+    mut sp_pct_str := "--"
+    mut sp_depth_str := "--"
+    mut sp_diff_str := "--"
+    mut sp_diff_tone := ctrl.BadgeTone.Neutral
+    hi_idx := if state.hovered_span_idx >= 0 && state.hovered_span_idx < state.flame.spans.len {
+        state.hovered_span_idx
+    } else {
+        state.selected_span_idx
+    }
+    if hi_idx >= 0 && hi_idx < state.flame.spans.len {
+        sp := &state.flame.spans[hi_idx]
+        dur := sp.end_us - sp.start_us
+        tot := state.flame.total_end_us - state.flame.total_start_us
+        pct := if tot > 0.0 { f32(dur * 100.0 / tot) } else { 0.0 }
+        dpct := sp.self_diff * 100.0
+        sp_name = sp.label.clone()
+        sp_total_str = f"{i32(dur.round())} us ({fmt_2dec(dur / 1000.0)} ms)"
+        sp_pct_str = f"{fmt_1dec(pct)}% of frame"
+        sp_depth_str = f"depth {sp.depth}"
+        sp_diff_str = if dpct >= 0.0 { f"+{fmt_1dec(dpct)}%" } else { f"{fmt_1dec(dpct)}%" }
+        sp_diff_tone = if dpct > 5.0 { .Danger } else if dpct < -5.0 { .Info } else { .Neutral }
+    }
+
+    legend := if state.diff_mode {
+        ui.row().gap(6.0).items(.Center)
+            .child(ctrl.badge(th, "-Faster", .Info))
+            .child(ctrl.badge(th, "+Regression", .Danger))
+    } else {
+        ui.row().gap(6.0).items(.Center)
+            .child(ctrl.badge(th, "GPU", .Danger))
+            .child(ctrl.badge(th, "Layout", .Warning))
+            .child(ctrl.badge(th, "Compiler", .Accent))
+    }
+
+    ui.col()
+        .w_pct(100.0)
+        .h(420.0)
+        .p(6.0)
+        .gap(5.0)
+        .rounded(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .key("flamma_flamegraph")
+        // Breadcrumbs + Legend header
+        .child(
+            ui.row()
+                .h(26.0)
+                .w_pct(100.0)
+                .px_py(4.0, 0.0)
+                .gap(8.0)
+                .items(.Center)
+                .child(move bc_row)
+                .child(ui.spacer())
+                .child(move legend)
+                .child(ctrl.button_sized(th, "Zoom Span", .Secondary, .Sm, m.ID_ZOOM_SELECTED).key("btn_zoom_span"))
+        )
+        // Flamegraph Canvas
+        .child(
+            ui.div()
+                .w(fg_w)
+                .h(fg_h)
+                .rounded(5.0)
+                .clip_content()
+                .border(1.0, th.border_default)
+                .child(ui.canvas(move ops).size(fg_w, fg_h).cursor(.Pointer).on_click(m.ID_FLAME_CANVAS))
+        )
+        // Hovered Span Inspector Strip
+        .child(
+            ui.row()
+                .h(34.0)
+                .w_pct(100.0)
+                .px_py(10.0, 4.0)
+                .gap(12.0)
+                .items(.Center)
+                .rounded(5.0)
+                .bg(th.bg_base)
+                .border(1.0, th.border_subtle)
+                .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(color.Color::hex(0xFB923C)))
+                .child(ui.text(sp_name).font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, sp_total_str, .Accent))
+                .child(ctrl.badge(th, sp_pct_str, .Neutral))
+                .child(ctrl.badge(th, sp_depth_str, .Neutral))
+                .child(ctrl.badge(th, f"Δ {sp_diff_str}", sp_diff_tone))
+        )
+}
+
+// --- 5. Bottom Heavy Functions Call-Tree Table (286px) ---
+
+fn build_heavy_functions_card(th: &theme.Theme, state: &m.FlammaState) -> ui.Node {
+    hdr := ui.row()
+        .w_pct(100.0)
+        .h(26.0)
+        .px_py(10.0, 2.0)
+        .gap(10.0)
+        .items(.Center)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().flex_1().cursor(.Pointer).on_click(m.ID_FUNC_HDR_BASE + 0)
+                .child(ui.text("Function" + sort_arrow(state.func_sort_col == 0, state.func_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(ui.row().w(108.0).child(ui.text("Category").font_size(10.0).bold().text_color(th.text_secondary).no_wrap()))
+        .child(
+            ui.row().w(84.0).justify(.End).cursor(.Pointer).on_click(m.ID_FUNC_HDR_BASE + 2)
+                .child(ui.text("Self us" + sort_arrow(state.func_sort_col == 2, state.func_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().w(84.0).justify(.End).cursor(.Pointer).on_click(m.ID_FUNC_HDR_BASE + 3)
+                .child(ui.text("Total us" + sort_arrow(state.func_sort_col == 3, state.func_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().w(122.0).justify(.End).cursor(.Pointer).on_click(m.ID_FUNC_HDR_BASE + 4)
+                .child(ui.text("Share" + sort_arrow(state.func_sort_col == 4, state.func_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().w(56.0).justify(.End).cursor(.Pointer).on_click(m.ID_FUNC_HDR_BASE + 5)
+                .child(ui.text("Calls" + sort_arrow(state.func_sort_col == 5, state.func_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.row().w(76.0).justify(.End).cursor(.Pointer).on_click(m.ID_FUNC_HDR_BASE + 6)
+                .child(ui.text("Δ Diff" + sort_arrow(state.func_sort_col == 6, state.func_sort_asc)).font_size(10.0).bold().text_color(th.text_secondary).no_wrap())
+        )
+
+    mut body := ui.scroll_y(m.ID_FUNC_SCROLL).flex_1().w_pct(100.0)
+    max_r := if state.heavy_funcs.len > 14 { 14 } else { state.heavy_funcs.len }
+    for i in 0..max_r {
+        f := &state.heavy_funcs[i]
+        is_sel := i == state.selected_func_idx
+        bg := if is_sel { th.bg_selected } else if i % 2 == 1 { th.bg_surface.with_alpha(0.55) } else { color.Color::transparent() }
+        dstr := if f.diff_pct >= 0.0 { f"+{fmt_1dec(f.diff_pct)}%" } else { f"{fmt_1dec(f.diff_pct)}%" }
+        diff_c := if f.diff_pct > 5.0 { color.Color::hex(0xF87171) } else if f.diff_pct < -5.0 { color.Color::hex(0x38BDF8) } else { th.text_muted }
+        cat_c := if f.category == "GPU / Metal" { color.Color::hex(0xFF5733) }
+            else if f.category == "Layout / Text" { color.Color::hex(0xFDE047) }
+            else if f.category == "Compiler" { color.Color::hex(0xF59E0B) }
+            else if f.category == "Audio DSP" { color.Color::hex(0x10B981) }
+            else { th.text_secondary }
+        // Magma horizontal heat bar inside Share column normalized to top hotspot (flamma.jpg!)
+        max_pct := if state.heavy_funcs.len > 0 && state.heavy_funcs[0].pct_frame > 0.5 { state.heavy_funcs[0].pct_frame } else { 4.0 }
+        ratio := clamp01(f.pct_frame / max_pct)
+        share_w := ratio * 56.0
+        bar_c := if ratio >= 0.80 { color.Color::hex(0xFF5733) }
+            else if ratio >= 0.55 { color.Color::hex(0xF59E0B) }
+            else { color.Color::hex(0xFDE047) }
+
+        body.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .h(25.0)
+                .px_py(10.0, 2.0)
+                .gap(10.0)
+                .items(.Center)
+                .bg(bg)
+                .border(1.0, th.border_subtle.with_alpha(0.45))
+                .hover_bg(if is_sel { th.bg_selected } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(m.ID_FUNC_ROW_BASE + u64(i))
+                .child(
+                    ui.row().flex_1().clip_content()
+                        .child(ui.text(f.name.clone()).font_size(11.5).mono().text_color(th.text_primary).no_wrap())
+                )
+                .child(
+                    ui.row().w(108.0)
+                        .child(ui.text(f.category.clone()).font_size(10.5).bold().text_color(cat_c).no_wrap())
+                )
+                .child(
+                    ui.row().w(84.0).justify(.End)
+                        .child(ui.text(f"{i32(f.self_us.round())} us").font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+                )
+                .child(
+                    ui.row().w(84.0).justify(.End)
+                        .child(ui.text(f"{i32(f.total_us.round())} us").font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+                )
+                .child(
+                    ui.row().w(122.0).gap(6.0).items(.Center).justify(.End)
+                        .child(
+                            ui.div().w(58.0).h(6.0).rounded(3.0).bg(th.bg_elevated).clip_rounded(3.0)
+                                .child(ui.div().w(if share_w > 3.0 { share_w } else { 3.0 }).h(6.0).rounded(3.0).bg(bar_c))
+                        )
+                        .child(ui.text(f"{fmt_1dec(f.pct_frame)}%").font_size(11.0).mono().text_color(color.Color::hex(0xFDE047)).no_wrap())
+                )
+                .child(
+                    ui.row().w(56.0).justify(.End)
+                        .child(ui.text(f"{f.calls}").font_size(11.0).mono().text_color(th.text_muted).no_wrap())
+                )
+                .child(
+                    ui.row().w(76.0).justify(.End)
+                        .child(ui.text(dstr).font_size(11.0).mono().bold().text_color(diff_c).no_wrap())
+                )
+        )
+    }
+
+    ct_labels := ["Bottom-Up", "Top-Down"]
+    ct_idx := if state.bottom_up { 0 } else { 1 }
+
+    ui.col()
+        .w_pct(100.0)
+        .h(286.0)
+        .p(6.0)
+        .gap(5.0)
+        .rounded(8.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .key("flamma_calltree")
+        .child(
+            ui.row()
+                .h(26.0)
+                .w_pct(100.0)
+                .px_py(4.0, 0.0)
+                .gap(8.0)
+                .items(.Center)
+                .child(ui.text("Heavy Functions Call-Tree").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ctrl.segmented_control(th, &ct_labels, ct_idx, m.ID_CALLTREE_MODE))
+                .child(ctrl.badge(th, f"{state.heavy_funcs.len} symbols", .Neutral))
+                .child(ui.spacer())
+                .child(ui.text("Click column headers to sort · Synchronized with Flamegraph zoom").font_size(9.5).text_color(th.text_muted).no_wrap())
+        )
+        .child(
+            ui.col()
+                .flex_1()
+                .w_pct(100.0)
+                .bg(th.bg_base)
+                .border(1.0, th.border_default)
+                .rounded(6.0)
+                .clip_rounded(6.0)
+                .child(move hdr)
+                .child(move body)
+        )
+}
+
+// --- 6. Root Flamma Application Tree (1440x900) ---
+
+pub fn build_app_tree(state: &m.FlammaState) -> ui.Node {
+    th := if state.dark_mode { volcanic_obsidian_theme() } else { theme.Theme::light() }
+
+    mut root := ui.col()
+        .size_full()
+        .gap(6.0)
+        .bg(th.bg_base)
+        .key("flamma_root")
+        .child(build_toolbar(&th, state))
+        // Telemetry strip
+        .child(
+            ui.row()
+                .h(98.0)
+                .w_pct(100.0)
+                .px_py(8.0, 0.0)
+                .gap(8.0)
+                .child(build_cpu_card(&th, state))
+                .child(build_memory_card(&th, state))
+                .child(build_profiler_kpi_card(&th, state))
+        )
+        // Main split workspace
+        .child(
+            ui.row()
+                .h(712.0)
+                .w_pct(100.0)
+                .px_py(8.0, 0.0)
+                .gap(8.0)
+                .child(build_process_sidebar(&th, state))
+                .child(
+                    ui.col()
+                        .flex_1()
+                        .h(712.0)
+                        .gap(6.0)
+                        .child(build_flamegraph_card(&th, state))
+                        .child(build_heavy_functions_card(&th, state))
+                )
+        )
+        // Bottom Status Bar
+        .child(
+            ctrl.status_bar(
+                &th,
+                [ctrl.status_item(&th, state.status_text.clone(), .Success, 0)],
+                [
+                    ctrl.status_item(&th, if state.search_query.len > 0 { f"Matches: {state.search_match_count}" } else { "50,000 spans indexed" }, .Warning, 0),
+                    ctrl.status_item(&th, "Stilrent Metal 120Hz · Live Mach Telemetry", .Neutral, 0),
+                ],
+            )
+        )
+
+    if state.palette.open {
+        root.push_child(
+            overlays.command_palette(
+                &th,
+                &state.palette,
+                &state.commands,
+                m.ID_PALETTE_INPUT,
+                m.ID_PALETTE_DISMISS,
+                m.ID_PALETTE_ITEM,
+            )
+        )
+    }
+    root
+}
+
+// --- Interactive Event Handler ---
+
+pub fn execute_command(state: &mut m.FlammaState, cmd_id: u64) {
+    if cmd_id == m.ID_REFRESH_TELEM {
+        state.refresh_telemetry()
+    } else if cmd_id == m.ID_TOGGLE_DIFF {
+        state.diff_mode = !state.diff_mode
+        state.status_text = if state.diff_mode { "Differential Flamegraph mode (Red = regression, Blue = speedup)" } else { "Standard Flame Heat mode" }
+    } else if cmd_id == m.ID_DIFF_SEG_BASE || cmd_id == m.ID_DIFF_SEG_BASE + 1 {
+        state.diff_mode = (cmd_id == m.ID_DIFF_SEG_BASE + 1)
+        state.status_text = if state.diff_mode { "Differential Flamegraph mode (Red = regression, Blue = speedup)" } else { "Standard Flame Heat mode" }
+    } else if cmd_id == m.ID_RESET_ZOOM {
+        state.reset_zoom()
+    } else if cmd_id == m.ID_ZOOM_SELECTED {
+        state.zoom_to_span(state.selected_span_idx)
+    } else if cmd_id == m.ID_THEME_TOGGLE {
+        state.dark_mode = !state.dark_mode
+    } else if cmd_id == m.ID_CMD_PALETTE {
+        state.palette.toggle(&state.commands)
+    } else if cmd_id == m.ID_PALETTE_DISMISS {
+        state.palette.open = false
+    } else if cmd_id >= m.ID_SEARCH_PRESET && cmd_id < m.ID_SEARCH_PRESET + 4 {
+        idx := i32(cmd_id - m.ID_SEARCH_PRESET)
+        q := if idx == 1 { "metal" } else if idx == 2 { "layout" } else if idx == 3 { "dunder" } else { "" }
+        state.set_search(q)
+    } else if cmd_id >= m.ID_CALLTREE_MODE && cmd_id < m.ID_CALLTREE_MODE + 2 {
+        state.bottom_up = (cmd_id == m.ID_CALLTREE_MODE)
+        state.func_sort_col = if state.bottom_up { 2 } else { 3 }
+        state.recompute_heavy_functions()
+    } else if cmd_id >= m.ID_BREADCRUMB_BASE && cmd_id < m.ID_BREADCRUMB_BASE + 32 {
+        state.zoom_to_breadcrumb(i32(cmd_id - m.ID_BREADCRUMB_BASE))
+    } else if cmd_id >= m.ID_PROC_HDR_BASE && cmd_id < m.ID_PROC_HDR_BASE + 8 {
+        col := i32(cmd_id - m.ID_PROC_HDR_BASE)
+        if state.proc_sort_col == col { state.proc_sort_asc = !state.proc_sort_asc }
+        else { state.proc_sort_col = col; state.proc_sort_asc = col == 1 }
+        state.sort_processes()
+    } else if cmd_id >= m.ID_PROC_ROW_BASE && cmd_id < m.ID_PROC_ROW_BASE + 100000 {
+        state.selected_pid = i32(cmd_id - m.ID_PROC_ROW_BASE)
+    } else if cmd_id >= m.ID_FUNC_HDR_BASE && cmd_id < m.ID_FUNC_HDR_BASE + 8 {
+        col := i32(cmd_id - m.ID_FUNC_HDR_BASE)
+        if state.func_sort_col == col { state.func_sort_asc = !state.func_sort_asc }
+        else { state.func_sort_col = col; state.func_sort_asc = col == 0 }
+        state.sort_heavy_functions()
+    } else if cmd_id >= m.ID_FUNC_ROW_BASE && cmd_id < m.ID_FUNC_ROW_BASE + 1000 {
+        idx := i32(cmd_id - m.ID_FUNC_ROW_BASE)
+        if idx >= 0 && idx < state.heavy_funcs.len {
+            state.selected_func_idx = idx
+            state.set_search(state.heavy_funcs[idx].name.clone())
+        }
+    } else if cmd_id >= m.ID_PALETTE_ITEM {
+        target := cmd_id - m.ID_PALETTE_ITEM
+        state.palette.open = false
+        execute_command(state, target)
+    }
+}
+
+pub fn handle_event(state: &mut m.FlammaState, ev: &ui.UiEvent) {
+    match ev {
+        .Click(id, _, _) => {
+            execute_command(state, id)
+        },
+        .Key(code, vk, mods) => {
+            if mods.cmd() && vk == input.KEY_K {
+                state.palette.toggle(&state.commands)
+                return
+            }
+            if state.palette.open {
+                match code {
+                    .Escape => { state.palette.open = false },
+                    .Up => { state.palette.move_up() },
+                    .Down => { state.palette.move_down() },
+                    .Return => {
+                        match state.palette.selected_command_id(&state.commands) {
+                            .Some(target) => {
+                                state.palette.open = false
+                                execute_command(state, target)
+                            },
+                            .None => { state.palette.open = false },
+                        }
+                    },
+                    _ => {},
+                }
+                return
+            }
+            match code {
+                .Escape => { state.set_search("") },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}

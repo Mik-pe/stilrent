@@ -1,0 +1,413 @@
+// Forma GPU Vector Canvas Renderer:
+// - paint_world_canvas(): called via Stilrent `canvas_hook` with direct `GpuScene` access
+//   for Liquid Glass, Gradients, Squircles, Drop/Inner Shadows, Cubic Beziers, 8-Handle Gizmo,
+//   Bezier Tangent Handles, Magenta Snap Guides, and Marquee Selection.
+// - build_canvas_text_ops(): builds layered `CanvasOp::Text` batches (standard text, over-glass text,
+//   and HUD/artboard/gizmo/distance-pill labels) for crisp CoreText rendering.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.pro.world_canvas as wcanvas
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .engine as engine
+import .model as model
+
+pub const CANVAS_PAINT_HOOK_ID: u64 = 70001
+
+fn draw_arrowhead(gpu: &mut sc.GpuScene, p0: geom.Vec2, p1: geom.Vec2, sw: f32, col: color.Color, opacity: f32) {
+    dx := p1.x - p0.x
+    dy := p1.y - p0.y
+    len := (dx * dx + dy * dy).sqrt()
+    if len < 2.0 { return }
+    ux := dx / len
+    uy := dy / len
+    px := -uy
+    py := ux
+    head_len := if sw * 4.5 > 9.0 { sw * 4.5 } else { 9.0 }
+    head_w := head_len * 0.52
+    back := geom.Vec2::new(p1.x - ux * head_len, p1.y - uy * head_len)
+    left := geom.Vec2::new(back.x + px * head_w, back.y + py * head_w)
+    right := geom.Vec2::new(back.x - px * head_w, back.y - py * head_w)
+    gpu.push_line(p1, left, sw, col, opacity)
+    gpu.push_line(p1, right, sw, col, opacity)
+}
+
+fn draw_grid_dots(eng: &engine.FormaEngine, th: &theme.Theme, viewport: geom.Rect, gpu: &mut sc.GpuScene) {
+    if !eng.show_grid { return }
+    z := eng.camera.zoom
+    mut step_w: f64 = 24.0
+    while step_w * z < 16.0 { step_w *= 2.0 }
+    while step_w * z > 64.0 { step_w *= 0.5 }
+
+    vis := eng.camera.visible_world_rect()
+    x0 := (f64(vis.x) / step_w).floor() * step_w
+    y0 := (f64(vis.y) / step_w).floor() * step_w
+    x1 := f64(vis.right()) + step_w
+    y1 := f64(vis.bottom()) + step_w
+
+    dot_col := if eng.theme_dark {
+        color.Color::rgba(0.68, 0.76, 0.90, 0.14)
+    } else {
+        color.Color::rgba(0.10, 0.15, 0.25, 0.16)
+    }
+    major_col := if eng.theme_dark {
+        color.Color::rgba(0.68, 0.76, 0.90, 0.28)
+    } else {
+        color.Color::rgba(0.10, 0.15, 0.25, 0.28)
+    }
+
+    mut drawn := 0
+    mut wy := y0
+    while wy <= y1 && drawn < 2200 {
+        mut wx := x0
+        while wx <= x1 && drawn < 2200 {
+            sp := eng.camera.world_to_screen(geom.Vec2::new(f32(wx), f32(wy)))
+            if viewport.contains(sp) {
+                ix := i64((wx / step_w).round())
+                iy := i64((wy / step_w).round())
+                is_major := (ix % 4 == 0) && (iy % 4 == 0)
+                r: f32 = if is_major { 1.4 } else { 0.95 }
+                gpu.push_circle(sp, r, if is_major { major_col } else { dot_col }, 0.0, color.Color::transparent(), 1.0)
+                drawn += 1
+            }
+            wx += step_w
+        }
+        wy += step_w
+    }
+    _ := th
+}
+
+fn draw_shape_gpu(
+    eng: &engine.FormaEngine,
+    n: &model.DesignNode,
+    idx: i32,
+    zoom: f32,
+    gpu: &mut sc.GpuScene,
+) {
+    sr := eng.camera.world_rect_to_screen(n.bounds)
+    fill_c := if n.fill_enabled { n.fill_color } else { color.Color::transparent() }
+    bw := if n.stroke_enabled { n.stroke_width * zoom } else { 0.0 }
+    bc := if n.stroke_enabled { n.stroke_color } else { color.Color::transparent() }
+
+    // Apply parent artboard clip if child of a clipping Frame
+    mut did_clip := false
+    match eng.doc.parent_clip_frame(idx) {
+        .Some(frame_w) => {
+            pidx := eng.doc.find_index(n.parent_id)
+            fr := eng.camera.world_rect_to_screen(frame_w)
+            cr := if pidx >= 0 { eng.doc.nodes[pidx].corner_radius * zoom } else { 0.0 }
+            gpu.push_clip(fr, cr)
+            did_clip = true
+        },
+        .None => {},
+    }
+
+    match n.kind {
+        .Frame | .Rect => {
+            rad := geom.CornerRadii::all(n.corner_radius * zoom)
+            if n.has_styled_extras() {
+                ex := n.build_style_extras(zoom)
+                gpu.push_rect_styled(sr, rad, n.squircle_exp, fill_c, bw, bc, n.opacity, &ex)
+            } else if n.squircle_exp > 2.01 && n.corner_radius > 0.5 {
+                gpu.push_squircle(sr, rad, n.squircle_exp, fill_c, bw, bc, n.opacity)
+            } else {
+                gpu.push_rect(sr, rad, fill_c, bw, bc, n.opacity)
+            }
+        },
+        .Ellipse => {
+            // Use rounded rect with radius = min(w,h)*0.5 so ellipses & radial gradients both render cleanly
+            r_x := sr.w * 0.5
+            r_y := sr.h * 0.5
+            min_r := if r_x < r_y { r_x } else { r_y }
+            rad := geom.CornerRadii::all(min_r)
+            if n.has_styled_extras() {
+                ex := n.build_style_extras(zoom)
+                gpu.push_rect_styled(sr, rad, 2.0, fill_c, bw, bc, n.opacity, &ex)
+            } else if (sr.w - sr.h).abs() < 1.0 {
+                gpu.push_circle(sr.center(), min_r, fill_c, bw, bc, n.opacity)
+            } else {
+                gpu.push_rect(sr, rad, fill_c, bw, bc, n.opacity)
+            }
+        },
+        .Line => {
+            p0 := eng.camera.world_to_screen(n.line_start)
+            p1 := eng.camera.world_to_screen(n.line_end)
+            sw := if bw > 1.0 { bw } else { 1.5 }
+            gpu.push_line(p0, p1, sw, bc, n.opacity)
+        },
+        .Arrow => {
+            if !eng.show_proto_links {
+                if did_clip { gpu.pop_clip() }
+                return
+            }
+            p0 := eng.camera.world_to_screen(n.line_start)
+            p1 := eng.camera.world_to_screen(n.line_end)
+            sw := if bw > 1.2 { bw } else { 2.0 }
+            // Smooth prototyping Bezier noodle connecting artboards
+            span_x := (p1.x - p0.x).abs() * 0.45
+            c1 := geom.Vec2::new(p0.x + span_x, p0.y)
+            c2 := geom.Vec2::new(p1.x - span_x, p1.y)
+            gpu.push_bezier(p0, c1, c2, p1, sw, bc, n.opacity)
+            gpu.push_circle(p0, 4.5, bc, 1.5, color.Color::white(), n.opacity)
+            draw_arrowhead(gpu, c2, p1, sw, bc, n.opacity)
+        },
+        .Bezier => {
+            sw := if bw > 1.2 { bw } else { 2.5 }
+            col := if n.stroke_enabled { n.stroke_color } else { color.Color::hex(0x38bdf8) }
+            if n.bezier_nodes.len >= 2 {
+                for bi in 1..n.bezier_nodes.len {
+                    prev := &n.bezier_nodes[bi - 1]
+                    cur := &n.bezier_nodes[bi]
+                    p0 := eng.camera.world_to_screen(prev.anchor)
+                    p1 := eng.camera.world_to_screen(prev.out_handle)
+                    p2 := eng.camera.world_to_screen(cur.in_handle)
+                    p3 := eng.camera.world_to_screen(cur.anchor)
+                    gpu.push_bezier(p0, p1, p2, p3, sw, col, n.opacity)
+                }
+                if n.bezier_closed {
+                    last := &n.bezier_nodes[n.bezier_nodes.len - 1]
+                    first := &n.bezier_nodes[0]
+                    gpu.push_bezier(
+                        eng.camera.world_to_screen(last.anchor),
+                        eng.camera.world_to_screen(last.out_handle),
+                        eng.camera.world_to_screen(first.in_handle),
+                        eng.camera.world_to_screen(first.anchor),
+                        sw,
+                        col,
+                        n.opacity,
+                    )
+                }
+            }
+        },
+        .Text | .Group => {},
+    }
+
+    if did_clip {
+        gpu.pop_clip()
+    }
+}
+
+pub fn paint_world_canvas(
+    eng: &engine.FormaEngine,
+    th: &theme.Theme,
+    viewport: geom.Rect,
+    gpu: &mut sc.GpuScene,
+) {
+    zoom := f32(eng.camera.zoom)
+    canvas_bg := if eng.theme_dark { color.Color::hex(0x0d1016) } else { color.Color::hex(0xeceef2) }
+
+    // Layer 1: Canvas background & crisp infinite world dot grid
+    gpu.set_layer(1)
+    gpu.push_rect(viewport, geom.CornerRadii::zero(), canvas_bg, 0.0, color.Color::transparent(), 1.0)
+    draw_grid_dots(eng, th, viewport, gpu)
+
+    // Layer 2: Non-glass vector shapes (Artboards, Squircles, Gradients, Shadows, Ellipses, Beziers)
+    // Drawn in document order so Artboards appear beneath their children.
+    gpu.set_layer(2)
+    for i in 0..eng.doc.nodes.len {
+        n := &eng.doc.nodes[i]
+        if !eng.doc.is_effectively_visible(i) { continue }
+        if n.glass.enabled || n.kind == .Arrow || n.kind == .Text { continue }
+        draw_shape_gpu(eng, n, i, zoom, gpu)
+    }
+
+    // Layer 4: Liquid Glass shapes (blurs & refracts layers 1..3 including underlying text & orbs!)
+    gpu.set_layer(4)
+    for i in 0..eng.doc.nodes.len {
+        n := &eng.doc.nodes[i]
+        if !eng.doc.is_effectively_visible(i) { continue }
+        if !n.glass.enabled { continue }
+        draw_shape_gpu(eng, n, i, zoom, gpu)
+    }
+
+    // Layer 8: Vector Studio Overlays (Proto Arrows, Bezier Control Handles, Selection Box,
+    // 8-Handle TransformGizmo, Magenta Snap Guides, Distance Pills, Marquee Box)
+    gpu.set_layer(8)
+
+    // Prototype arrows
+    for i in 0..eng.doc.nodes.len {
+        n := &eng.doc.nodes[i]
+        if !eng.doc.is_effectively_visible(i) { continue }
+        if n.kind == .Arrow {
+            draw_shape_gpu(eng, n, i, zoom, gpu)
+        }
+    }
+
+    // Editable Cubic Bezier control handles & tangent lines (shown for selected Bezier or when show_bezier_handles is on)
+    if eng.show_bezier_handles || eng.tool == .Pen {
+        handle_line_c := color.Color::rgba(0.56, 0.78, 1.0, 0.65)
+        anc_fill := color.Color::white()
+        anc_stroke := color.Color::hex(0x38bdf8)
+        tan_fill := color.Color::hex(0x0f172a)
+        tan_stroke := color.Color::hex(0xc084fc)
+        for i in 0..eng.doc.nodes.len {
+            n := &eng.doc.nodes[i]
+            if n.kind != .Bezier || !eng.doc.is_effectively_visible(i) { continue }
+            for bi in 0..n.bezier_nodes.len {
+                bn := &n.bezier_nodes[bi]
+                sa := eng.camera.world_to_screen(bn.anchor)
+                si := eng.camera.world_to_screen(bn.in_handle)
+                so := eng.camera.world_to_screen(bn.out_handle)
+                if sa.dist(si) > 2.0 {
+                    gpu.push_line(sa, si, 1.1, handle_line_c, 0.9)
+                    gpu.push_circle(si, 3.2, tan_fill, 1.4, tan_stroke, 1.0)
+                }
+                if sa.dist(so) > 2.0 {
+                    gpu.push_line(sa, so, 1.1, handle_line_c, 0.9)
+                    gpu.push_circle(so, 3.2, tan_fill, 1.4, tan_stroke, 1.0)
+                }
+                gpu.push_rect(
+                    geom.Rect::new(sa.x - 3.5, sa.y - 3.5, 7.0, 7.0),
+                    geom.CornerRadii::all(1.5),
+                    anc_fill,
+                    1.5,
+                    anc_stroke,
+                    1.0,
+                )
+            }
+        }
+    }
+
+    // Smart Magenta Alignment Guides (`snap_span` / `snap_rect`)
+    magenta := color.Color::hex(0xe11d8c)
+    for i in 0..eng.active_guides.len {
+        g := eng.active_guides[i]
+        if g.axis == .Vertical {
+            p0 := eng.camera.world_to_screen(geom.Vec2::new(g.coord, g.span_min))
+            p1 := eng.camera.world_to_screen(geom.Vec2::new(g.coord, g.span_max))
+            gpu.push_line(p0, p1, 1.25, magenta, 0.92)
+        } else {
+            p0 := eng.camera.world_to_screen(geom.Vec2::new(g.span_min, g.coord))
+            p1 := eng.camera.world_to_screen(geom.Vec2::new(g.span_max, g.coord))
+            gpu.push_line(p0, p1, 1.25, magenta, 0.92)
+        }
+    }
+
+    // Magenta Spacing Guides + Distance Pill Backdrops
+    for i in 0..eng.distance_pills.len {
+        dp := &eng.distance_pills[i]
+        p0 := eng.camera.world_to_screen(dp.p0_world)
+        p1 := eng.camera.world_to_screen(dp.p1_world)
+        mid := eng.camera.world_to_screen(dp.pos_world)
+        gpu.push_line(p0, p1, 1.2, magenta, 0.95)
+        // End ticks
+        gpu.push_line(geom.Vec2::new(p0.x, p0.y - 4.0), geom.Vec2::new(p0.x, p0.y + 4.0), 1.2, magenta, 0.95)
+        gpu.push_line(geom.Vec2::new(p1.x, p1.y - 4.0), geom.Vec2::new(p1.x, p1.y + 4.0), 1.2, magenta, 0.95)
+        pill_r := geom.Rect::new(mid.x - 13.0, mid.y - 9.0, 26.0, 17.0)
+        gpu.push_rect(pill_r, geom.CornerRadii::all(4.5), magenta, 0.0, color.Color::transparent(), 0.96)
+    }
+
+    // Selection Outlines & 8-Handle TransformGizmo
+    sel_blue := color.Color::hex(0x0d99ff)
+    for i in 0..eng.doc.selected_ids.len {
+        idx := eng.doc.find_index(eng.doc.selected_ids[i])
+        if idx >= 0 {
+            sr := eng.camera.world_rect_to_screen(eng.doc.nodes[idx].bounds)
+            gpu.push_rect(sr, geom.CornerRadii::zero(), color.Color::transparent(), 1.25, sel_blue.with_alpha(0.75), 1.0)
+        }
+    }
+    match eng.doc.selection_bounds() {
+        .Some(sb) => {
+            sr := eng.camera.world_rect_to_screen(sb)
+            gpu.push_rect(sr, geom.CornerRadii::zero(), color.Color::transparent(), 1.6, sel_blue, 1.0)
+            pts := wcanvas.TransformGizmo::handle_positions(sb)
+            for hi in 0..8 {
+                sp := eng.camera.world_to_screen(pts[hi])
+                hr := geom.Rect::new(sp.x - 4.0, sp.y - 4.0, 8.0, 8.0)
+                gpu.push_rect(hr, geom.CornerRadii::all(1.8), color.Color::white(), 1.6, sel_blue, 1.0)
+            }
+            // Selection dimension badge pill below bottom center (`312 x 174`)
+            dim_pill := geom.Rect::new(sr.x + sr.w * 0.5 - 38.0, sr.bottom() + 8.0, 76.0, 19.0)
+            gpu.push_rect(dim_pill, geom.CornerRadii::all(5.0), sel_blue, 0.0, color.Color::transparent(), 0.96)
+        },
+        .None => {},
+    }
+
+    // Marquee Multi-Selection Box
+    if eng.marquee.active {
+        mr := eng.marquee.screen_rect(&eng.camera)
+        gpu.push_rect(mr, geom.CornerRadii::all(2.0), sel_blue.with_alpha(0.14), 1.25, sel_blue, 1.0)
+    }
+}
+
+// Build CoreText `CanvasOp::Text` batches in canvas-local coordinates (relative to `viewport.origin()`)
+pub fn build_canvas_text_ops(
+    eng: &engine.FormaEngine,
+    viewport: geom.Rect,
+    over_glass_only: bool,
+) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    zoom := f32(eng.camera.zoom)
+    ox := viewport.x
+    oy := viewport.y
+
+    for i in 0..eng.doc.nodes.len {
+        n := &eng.doc.nodes[i]
+        if n.kind != .Text || !eng.doc.is_effectively_visible(i) { continue }
+        if n.over_glass != over_glass_only { continue }
+        sp := eng.camera.world_to_screen(geom.Vec2::new(n.bounds.x, n.bounds.y))
+        local_pt := geom.Vec2::new(sp.x - ox, sp.y - oy)
+        sz := n.font_size * zoom
+        if sz < 6.5 { continue }
+        fam: u32 = if n.font_mono { u32(4) } else if n.font_bold { u32(1) } else { u32(0) }
+        c := n.fill_color.with_alpha(n.fill_color.a * n.opacity)
+        ops.push(.Text(local_pt, n.text.clone(), sz, fam, c))
+    }
+    ops
+}
+
+// Build top-layer overlay labels: Artboard frame headers, Gizmo dimension pill text, and Magenta distance pills
+pub fn build_canvas_overlay_label_ops(
+    eng: &engine.FormaEngine,
+    th: &theme.Theme,
+    viewport: geom.Rect,
+) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    ox := viewport.x
+    oy := viewport.y
+
+    // Artboard Frame Titles above each Frame
+    for i in 0..eng.doc.nodes.len {
+        n := &eng.doc.nodes[i]
+        if n.kind != .Frame || !eng.doc.is_effectively_visible(i) { continue }
+        sr := eng.camera.world_rect_to_screen(n.bounds)
+        is_sel := eng.doc.is_selected(n.id)
+        col := if is_sel { color.Color::hex(0x0d99ff) } else if eng.theme_dark { th.text_muted } else { color.Color::hex(0x374151) }
+        title_str := f"{n.name}   {i32(n.bounds.w.round())} x {i32(n.bounds.h.round())}"
+        ops.push(.Text(geom.Vec2::new(sr.x - ox + 2.0, sr.y - oy - 19.0), title_str, 11.5, u32(1), col))
+    }
+
+    // Distance pill labels
+    for i in 0..eng.distance_pills.len {
+        dp := &eng.distance_pills[i]
+        mid := eng.camera.world_to_screen(dp.pos_world)
+        ops.push(.Text(
+            geom.Vec2::new(mid.x - ox - 7.5, mid.y - oy - 6.5),
+            dp.label.clone(),
+            10.5,
+            u32(4),
+            color.Color::white(),
+        ))
+    }
+
+    // Selection dimension pill label
+    match eng.doc.selection_bounds() {
+        .Some(sb) => {
+            sr := eng.camera.world_rect_to_screen(sb)
+            dim_txt := f"{i32(sb.w.round())} x {i32(sb.h.round())}"
+            ops.push(.Text(
+                geom.Vec2::new(sr.x + sr.w * 0.5 - ox - 28.0, sr.bottom() - oy + 11.0),
+                dim_txt,
+                10.5,
+                u32(4),
+                color.Color::white(),
+            ))
+        },
+        .None => {},
+    }
+
+    ops
+}

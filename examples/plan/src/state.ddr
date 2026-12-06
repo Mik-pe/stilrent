@@ -1,0 +1,561 @@
+// Plan — Application State, Swiss Editorial Bauhaus Theme, Kanban Drag-Drop,
+// Gantt Bar Drag/Resize (`snap_span`), Filters, Analytics, UndoStack & Command Palette.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.undo as undo
+import stilrent.kit.inputs as kit_inputs
+import stilrent.kit.overlays as overlays
+import stilrent.pro.world_canvas as wcanvas
+import stilrent.style.theme as theme
+import .model as model
+
+pub struct PlanState {
+    issues: []model.Issue,
+    undo: undo.UndoStack<model.PlanSnapshot>,
+
+    view_mode: model.ViewMode,
+    swimlane: model.SwimlaneMode,
+    theme_dark: bool,
+    inspector_open: bool,
+    active_issue_id: u64,
+
+    // Filters & sorting
+    priority_filter: i32, // -1 = All, 0..3 = Urgent..Low
+    search_input: kit_inputs.TextInputState,
+    table_sort_col: i32,  // 0=Key, 1=Title, 2=Status, 3=Priority, 4=Assignee, 5=Points
+    table_sort_asc: bool,
+
+    // Kanban drag-and-drop state
+    dragging_card_id: u64,
+    drag_hover_col: i32, // -1 if none, 0..3
+
+    // Gantt interactive drag/resize state
+    gantt_viewport: geom.Rect,
+    gantt_drag_id: u64,
+    gantt_drag_mode: i32, // 0=none, 1=move, 2=resize_left, 3=resize_right
+    gantt_drag_start_x: f32,
+    gantt_orig_start: f32,
+    gantt_orig_dur: f32,
+    gantt_snap_day: f32,
+    gantt_has_snap: bool,
+    gantt_undo_pushed: bool,
+    today_day: f32,
+
+    // Command palette
+    palette: overlays.CommandPaletteState,
+    palette_items: []overlays.CommandItem,
+    status_toast: string,
+}
+
+fn contains_ci(hay: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    limit := hay.len - needle.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..needle.len {
+            mut a := hay[i + j]
+            mut b := needle[j]
+            if a >= b'A' && a <= b'Z' { a = a + u8(32) }
+            if b >= b'A' && b <= b'Z' { b = b + u8(32) }
+            if a != b { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+impl PlanState {
+    pub fn new() -> Self {
+        issues := model.seed_sprint_issues()
+
+        mut pal_items: []overlays.CommandItem = []
+        pal_items.push(overlays.CommandItem::new(u64(1), "View: Overview (Kanban + Gantt + Analytics)", "Workspace", "1"))
+        pal_items.push(overlays.CommandItem::new(u64(2), "View: Full Kanban Board", "Workspace", "2"))
+        pal_items.push(overlays.CommandItem::new(u64(3), "View: Full Gantt Roadmap", "Workspace", "3"))
+        pal_items.push(overlays.CommandItem::new(u64(4), "View: Virtualized Issue Table", "Workspace", "4"))
+        pal_items.push(overlays.CommandItem::new(u64(5), "Filter: Urgent Issues Only (P0)", "Triage", "U"))
+        pal_items.push(overlays.CommandItem::new(u64(6), "Filter: Show All Priorities", "Triage", "A"))
+        pal_items.push(overlays.CommandItem::new(u64(7), "Move Selected Issue -> In Progress", "Status", "P"))
+        pal_items.push(overlays.CommandItem::new(u64(8), "Move Selected Issue -> In Review", "Status", "R"))
+        pal_items.push(overlays.CommandItem::new(u64(9), "Move Selected Issue -> Done", "Status", "D"))
+        pal_items.push(overlays.CommandItem::new(u64(10), "Toggle Slide-Over Issue Inspector", "Panel", "I"))
+        pal_items.push(overlays.CommandItem::new(u64(11), "Toggle Swimlanes (Flat / Priority / Assignee)", "Kanban", "S"))
+        pal_items.push(overlays.CommandItem::new(u64(12), "Toggle Swiss Daylight / Midnight Theme", "Theme", "Cmd+T"))
+
+        mut pal := overlays.CommandPaletteState::new()
+        pal.filter(&pal_items)
+
+        Self {
+            issues: move issues,
+            undo: undo.UndoStack<model.PlanSnapshot>::new(128),
+            view_mode: .Overview,
+            swimlane: .None,
+            theme_dark: false, // Swiss Editorial Daylight & Bauhaus High-Craft default!
+            inspector_open: true,
+            active_issue_id: u64(13), // STL-113: GPU compute 100k-particle HDR splat (Urgent, Critical Path!)
+            priority_filter: -1,
+            search_input: kit_inputs.TextInputState::new("", "Filter issues..."),
+            table_sort_col: 0,
+            table_sort_asc: true,
+            dragging_card_id: 0,
+            drag_hover_col: -1,
+            gantt_viewport: geom.Rect::new(14.0, 520.0, 740.0, 310.0),
+            gantt_drag_id: 0,
+            gantt_drag_mode: 0,
+            gantt_drag_start_x: 0.0,
+            gantt_orig_start: 0.0,
+            gantt_orig_dur: 0.0,
+            gantt_snap_day: 0.0,
+            gantt_has_snap: false,
+            gantt_undo_pushed: false,
+            today_day: 12.0,
+            palette: move pal,
+            palette_items: move pal_items,
+            status_toast: "Sprint 24 · Stilrent v2.0 Launch · 24 Issues",
+        }
+    }
+
+    // Bespoke Swiss Editorial Daylight & Bauhaus High-Craft Theme (+ Midnight Slate Dark option)
+    pub fn active_theme(&self) -> theme.Theme {
+        if self.theme_dark {
+            mut d := theme.Theme::dark()
+            d.accent = color.Color::hex(0x3b82f6)
+            d.danger = color.Color::hex(0xe03e2d)
+            d.warning = color.Color::hex(0xd97706)
+            d.success = color.Color::hex(0x10b981)
+            return d
+        }
+        mut th := theme.Theme::light()
+        th.bg_base = color.Color::hex(0xfafafa)       // Crisp porcelain white
+        th.bg_surface = color.Color::hex(0xffffff)    // Pure white cards & chrome
+        th.bg_elevated = color.Color::hex(0xf3f4f6)   // Architectural light cool-gray columns
+        th.bg_overlay = color.Color::hexa(0xfffffff5)
+        th.bg_hover = color.Color::hex(0xededf0)
+        th.bg_active = color.Color::hex(0xe5e7eb)
+        th.bg_selected = color.Color::hexa(0x2563eb16)
+
+        th.border_subtle = color.Color::hex(0xe5e7eb)
+        th.border_default = color.Color::hex(0xdbe0e8)
+        th.border_strong = color.Color::hex(0x111318).with_alpha(0.22)
+        th.border_focus = color.Color::hex(0x2563eb)
+
+        th.text_primary = color.Color::hex(0x111318)  // Bold jet-black grotesk
+        th.text_secondary = color.Color::hex(0x4b5563)
+        th.text_muted = color.Color::hex(0x6b7280)
+        th.text_disabled = color.Color::hex(0x9ca3af)
+        th.text_on_accent = color.Color::hex(0xffffff)
+
+        // Bauhaus Primary Accents
+        th.accent = color.Color::hex(0x2563eb)        // Cobalt In-Progress
+        th.accent_hover = color.Color::hex(0x1d4ed8)
+        th.danger = color.Color::hex(0xe03e2d)        // Vermilion Urgent
+        th.warning = color.Color::hex(0xd97706)       // Ochre Review
+        th.success = color.Color::hex(0x059669)       // Emerald Done
+        th.info = color.Color::hex(0x2563eb)
+        th.shadow_color = color.Color::rgba(0.06, 0.08, 0.14, 0.09)
+        th
+    }
+
+    pub fn status_color(&self, s: model.IssueStatus) -> color.Color {
+        match s {
+            .Backlog => color.Color::hex(0x6b7280),
+            .InProgress => color.Color::hex(0x2563eb), // Bauhaus Cobalt
+            .InReview => color.Color::hex(0xd97706),   // Bauhaus Ochre
+            .Done => color.Color::hex(0x059669),       // Bauhaus Emerald
+        }
+    }
+
+    pub fn priority_color(&self, p: model.Priority) -> color.Color {
+        match p {
+            .Urgent => color.Color::hex(0xe03e2d),     // Bauhaus Vermilion
+            .High => color.Color::hex(0xd97706),       // Ochre
+            .Medium => color.Color::hex(0x2563eb),     // Cobalt
+            .Low => color.Color::hex(0x6b7280),        // Slate
+        }
+    }
+
+    pub fn find_index(&self, id: u64) -> i32 {
+        for i in 0..self.issues.len {
+            if self.issues[i].id == id { return i }
+        }
+        -1
+    }
+
+    pub fn matches_filters(&self, iss: &model.Issue) -> bool {
+        if self.priority_filter >= 0 && iss.priority.index() != self.priority_filter {
+            return false
+        }
+        q := &self.search_input.value
+        if q.len > 0 {
+            if !contains_ci(&iss.title, q) && !contains_ci(&iss.key, q) && !contains_ci(&iss.assignee, q) && !contains_ci(&iss.label, q) {
+                return false
+            }
+        }
+        true
+    }
+
+    pub fn filtered_indices(&self) -> []i32 {
+        mut out: []i32 = []
+        for i in 0..self.issues.len {
+            if self.matches_filters(&self.issues[i]) {
+                out.push(i)
+            }
+        }
+        out
+    }
+
+    // --- Undo / Redo ---
+
+    pub fn snapshot(&self) -> model.PlanSnapshot {
+        mut copy: []model.Issue = []
+        copy.reserve(self.issues.len)
+        for i in 0..self.issues.len {
+            copy.push(self.issues[i].clone_item())
+        }
+        model.PlanSnapshot { issues: move copy, active_issue_id: self.active_issue_id }
+    }
+
+    pub fn push_undo(&mut self) {
+        snap := self.snapshot()
+        self.undo.push(move snap)
+    }
+
+    pub fn undo_action(&mut self) -> bool {
+        cur := self.snapshot()
+        match self.undo.undo(move cur) {
+            .Some(prev) => {
+                self.issues = move prev.issues
+                self.active_issue_id = prev.active_issue_id
+                self.status_toast = "Undo applied"
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn redo_action(&mut self) -> bool {
+        cur := self.snapshot()
+        match self.undo.redo(move cur) {
+            .Some(next) => {
+                self.issues = move next.issues
+                self.active_issue_id = next.active_issue_id
+                self.status_toast = "Redo applied"
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // --- Issue Mutators & Kanban Cross-Column Drag-and-Drop ---
+
+    pub fn move_issue_status(&mut self, id: u64, new_status: model.IssueStatus) {
+        idx := self.find_index(id)
+        if idx < 0 { return }
+        if self.issues[idx].status == new_status { return }
+        self.push_undo()
+        self.issues[idx].status = new_status
+        self.active_issue_id = id
+        self.status_toast = f"Moved {self.issues[idx].key} -> {new_status.label()}"
+    }
+
+    pub fn set_issue_priority(&mut self, id: u64, prio: model.Priority) {
+        idx := self.find_index(id)
+        if idx < 0 { return }
+        self.push_undo()
+        self.issues[idx].priority = prio
+        self.status_toast = f"{self.issues[idx].key} priority -> {prio.label()}"
+    }
+
+    pub fn adjust_issue_points(&mut self, id: u64, delta: i32) {
+        idx := self.find_index(id)
+        if idx < 0 { return }
+        mut pts := self.issues[idx].points + delta
+        if pts < 1 { pts = 1 }
+        if pts > 21 { pts = 21 }
+        self.push_undo()
+        self.issues[idx].points = pts
+    }
+
+    pub fn cycle_issue_assignee(&mut self, id: u64) {
+        idx := self.find_index(id)
+        if idx < 0 { return }
+        names: [string; 5] = ["Mikael", "Astrid", "Soren", "Freja", "Linnea"]
+        inits: [string; 5] = ["MK", "AS", "SR", "FR", "LN"]
+        cols: [u32; 5] = [0x2563eb, 0x059669, 0xd97706, 0x7c3aed, 0xe03e2d]
+        mut cur := 0
+        for i in 0..5 {
+            if self.issues[idx].assignee == names[i] { cur = i; break }
+        }
+        nxt := (cur + 1) % 5
+        self.push_undo()
+        self.issues[idx].assignee = names[nxt].clone()
+        self.issues[idx].initials = inits[nxt].clone()
+        self.issues[idx].avatar_hex = cols[nxt]
+    }
+
+    pub fn adjust_issue_schedule(&mut self, id: u64, delta_start: f32, delta_dur: f32) {
+        idx := self.find_index(id)
+        if idx < 0 { return }
+        self.push_undo()
+        mut ns := self.issues[idx].start_day + delta_start
+        if ns < 0.0 { ns = 0.0 }
+        if ns > 26.0 { ns = 26.0 }
+        mut nd := self.issues[idx].duration_days + delta_dur
+        if nd < 1.0 { nd = 1.0 }
+        if ns + nd > 28.0 { nd = 28.0 - ns }
+        self.issues[idx].start_day = ns
+        self.issues[idx].duration_days = nd
+    }
+
+    pub fn begin_kanban_drag(&mut self, id: u64) {
+        self.dragging_card_id = id
+        self.active_issue_id = id
+        idx := self.find_index(id)
+        self.drag_hover_col = if idx >= 0 { self.issues[idx].status.index() } else { -1 }
+    }
+
+    pub fn update_kanban_drag(&mut self, screen_x: f32, board_x: f32, board_w: f32) {
+        if self.dragging_card_id == 0 || board_w <= 40.0 { return }
+        rel := (screen_x - board_x) / board_w
+        mut col := i32((rel * 4.0).floor())
+        if col < 0 { col = 0 }
+        if col > 3 { col = 3 }
+        self.drag_hover_col = col
+    }
+
+    pub fn end_kanban_drag(&mut self) {
+        if self.dragging_card_id != 0 && self.drag_hover_col >= 0 && self.drag_hover_col <= 3 {
+            target := model.IssueStatus::from_index(self.drag_hover_col)
+            self.move_issue_status(self.dragging_card_id, target)
+        }
+        self.dragging_card_id = 0
+        self.drag_hover_col = -1
+    }
+
+    // --- Gantt Interactive Drag / Edge-Resize using `pro.world_canvas.snap_span` ---
+
+    pub fn gantt_label_w(&self) -> f32 { 156.0 }
+    pub fn gantt_header_h(&self) -> f32 { 28.0 }
+    pub fn gantt_row_h(&self) -> f32 { 24.0 }
+    pub fn gantt_total_days(&self) -> f32 { 28.0 }
+
+    pub fn gantt_visible_issue_indices(&self) -> []i32 {
+        all := self.filtered_indices()
+        max_rows := if self.view_mode == .Gantt { all.len } else { 10 }
+        mut out: []i32 = []
+        // Prioritize critical-path & active sprint items when in compact Overview dock
+        if self.view_mode == .Overview {
+            for i in 0..all.len {
+                if self.issues[all[i]].critical && out.len < max_rows {
+                    out.push(all[i])
+                }
+            }
+            for i in 0..all.len {
+                if !self.issues[all[i]].critical && out.len < max_rows {
+                    out.push(all[i])
+                }
+            }
+        } else {
+            for i in 0..all.len {
+                if out.len < max_rows { out.push(all[i]) }
+            }
+        }
+        out
+    }
+
+    pub fn gantt_day_to_x(&self, vp: geom.Rect, day: f32) -> f32 {
+        track_x := vp.x + self.gantt_label_w()
+        track_w := if vp.w - self.gantt_label_w() - 12.0 > 40.0 { vp.w - self.gantt_label_w() - 12.0 } else { 40.0 }
+        track_x + (day / self.gantt_total_days()) * track_w
+    }
+
+    pub fn gantt_px_per_day(&self, vp: geom.Rect) -> f32 {
+        track_w := if vp.w - self.gantt_label_w() - 12.0 > 40.0 { vp.w - self.gantt_label_w() - 12.0 } else { 40.0 }
+        track_w / self.gantt_total_days()
+    }
+
+    pub fn gantt_pointer_down(&mut self, screen_pt: geom.Vec2) {
+        vp := self.gantt_viewport
+        rows := self.gantt_visible_issue_indices()
+        rh := self.gantt_row_h()
+        hdr_h := self.gantt_header_h()
+        row_i := i32(((screen_pt.y - (vp.y + hdr_h)) / rh).floor())
+        if row_i < 0 || row_i >= rows.len {
+            self.gantt_drag_id = 0
+            self.gantt_drag_mode = 0
+            return
+        }
+        idx := rows[row_i]
+        iss := &self.issues[idx]
+        self.active_issue_id = iss.id
+        x0 := self.gantt_day_to_x(vp, iss.start_day)
+        x1 := self.gantt_day_to_x(vp, iss.end_day())
+
+        self.gantt_drag_id = iss.id
+        self.gantt_drag_start_x = screen_pt.x
+        self.gantt_orig_start = iss.start_day
+        self.gantt_orig_dur = iss.duration_days
+        self.gantt_undo_pushed = false
+        self.gantt_has_snap = false
+
+        if (screen_pt.x - x1).abs() <= 9.0 {
+            self.gantt_drag_mode = 3 // resize right edge
+        } else if (screen_pt.x - x0).abs() <= 9.0 {
+            self.gantt_drag_mode = 2 // resize left edge
+        } else if screen_pt.x >= x0 - 6.0 && screen_pt.x <= x1 + 6.0 {
+            self.gantt_drag_mode = 1 // move bar
+        } else {
+            self.gantt_drag_mode = 0
+        }
+    }
+
+    pub fn gantt_pointer_move(&mut self, screen_pt: geom.Vec2) {
+        if self.gantt_drag_id == 0 || self.gantt_drag_mode == 0 { return }
+        idx := self.find_index(self.gantt_drag_id)
+        if idx < 0 { return }
+        if !self.gantt_undo_pushed {
+            self.push_undo()
+            self.gantt_undo_pushed = true
+        }
+        ppd := self.gantt_px_per_day(self.gantt_viewport)
+        delta_days := (screen_pt.x - self.gantt_drag_start_x) / ppd
+
+        // Collect target spans from other issues + Today marker for smart `snap_span`!
+        mut t_mins: []f32 = [self.today_day]
+        mut t_maxs: []f32 = [self.today_day]
+        for i in 0..self.issues.len {
+            if self.issues[i].id != self.gantt_drag_id {
+                t_mins.push(self.issues[i].start_day)
+                t_maxs.push(self.issues[i].end_day())
+            }
+        }
+
+        if self.gantt_drag_mode == 1 {
+            mut ns := self.gantt_orig_start + delta_days
+            if ns < 0.0 { ns = 0.0 }
+            if ns + self.gantt_orig_dur > 28.0 { ns = 28.0 - self.gantt_orig_dur }
+            snap := wcanvas.snap_span(ns, ns + self.gantt_orig_dur, &t_mins, &t_maxs, 1.0, 0.45)
+            if snap.snapped {
+                ns += snap.delta
+                self.gantt_has_snap = true
+                self.gantt_snap_day = snap.guide_coord
+            } else {
+                self.gantt_has_snap = false
+            }
+            if ns < 0.0 { ns = 0.0 }
+            self.issues[idx].start_day = ns
+            self.status_toast = f"Gantt moved {self.issues[idx].key} -> Day {i32(ns.round()) + 1}"
+        } else if self.gantt_drag_mode == 3 {
+            mut ne := self.gantt_orig_start + self.gantt_orig_dur + delta_days
+            if ne < self.gantt_orig_start + 1.0 { ne = self.gantt_orig_start + 1.0 }
+            if ne > 28.0 { ne = 28.0 }
+            snap := wcanvas.snap_span(ne, ne, &t_mins, &t_maxs, 1.0, 0.45)
+            if snap.snapped {
+                ne += snap.delta
+                self.gantt_has_snap = true
+                self.gantt_snap_day = snap.guide_coord
+            } else {
+                self.gantt_has_snap = false
+            }
+            dur: f32 = if ne - self.gantt_orig_start < 1.0 { 1.0 } else { ne - self.gantt_orig_start }
+            self.issues[idx].duration_days = dur
+            self.status_toast = f"Gantt resized {self.issues[idx].key} -> {i32(dur.round())}d"
+        } else if self.gantt_drag_mode == 2 {
+            orig_end := self.gantt_orig_start + self.gantt_orig_dur
+            mut ns := self.gantt_orig_start + delta_days
+            if ns < 0.0 { ns = 0.0 }
+            if ns > orig_end - 1.0 { ns = orig_end - 1.0 }
+            self.issues[idx].start_day = ns
+            self.issues[idx].duration_days = orig_end - ns
+        }
+    }
+
+    pub fn gantt_pointer_up(&mut self) {
+        self.gantt_drag_id = 0
+        self.gantt_drag_mode = 0
+        self.gantt_has_snap = false
+    }
+
+    // --- Sprint Analytics ---
+
+    pub fn count_in_status(&self, status: model.IssueStatus) -> i32 {
+        mut n := 0
+        for i in 0..self.issues.len {
+            if self.matches_filters(&self.issues[i]) && self.issues[i].status == status {
+                n += 1
+            }
+        }
+        n
+    }
+
+    pub fn wip_limit(&self, status: model.IssueStatus) -> i32 {
+        match status {
+            .Backlog => 12,
+            .InProgress => 6,
+            .InReview => 5,
+            .Done => 24,
+        }
+    }
+
+    pub fn total_points(&self) -> i32 {
+        mut s := 0
+        for i in 0..self.issues.len { s += self.issues[i].points }
+        s
+    }
+
+    pub fn completed_points(&self) -> i32 {
+        mut s := 0
+        for i in 0..self.issues.len {
+            if self.issues[i].status == .Done { s += self.issues[i].points }
+        }
+        s
+    }
+
+    pub fn execute_palette_command(&mut self, cmd_id: u64) {
+        if cmd_id == u64(1) { self.view_mode = .Overview }
+        else if cmd_id == u64(2) { self.view_mode = .Kanban }
+        else if cmd_id == u64(3) { self.view_mode = .Gantt }
+        else if cmd_id == u64(4) { self.view_mode = .Table }
+        else if cmd_id == u64(5) { self.priority_filter = 0 }
+        else if cmd_id == u64(6) { self.priority_filter = -1 }
+        else if cmd_id == u64(7) { self.move_issue_status(self.active_issue_id, .InProgress) }
+        else if cmd_id == u64(8) { self.move_issue_status(self.active_issue_id, .InReview) }
+        else if cmd_id == u64(9) { self.move_issue_status(self.active_issue_id, .Done) }
+        else if cmd_id == u64(10) { self.inspector_open = !self.inspector_open }
+        else if cmd_id == u64(11) {
+            self.swimlane = match self.swimlane {
+                .None => .Priority,
+                .Priority => .Assignee,
+                .Assignee => .None,
+            }
+        }
+        else if cmd_id == u64(12) { self.theme_dark = !self.theme_dark }
+        self.palette.open = false
+    }
+
+    pub fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        cmd := mods.cmd()
+        shift := mods.shift()
+        if cmd && raw_vk == input.KEY_K {
+            self.palette.toggle(&self.palette_items)
+            return
+        }
+        if self.palette.open || self.search_input.focused { return }
+        if cmd && raw_vk == input.KEY_Z {
+            if shift { _ := self.redo_action() } else { _ := self.undo_action() }
+            return
+        }
+        if cmd && raw_vk == input.KEY_T { self.theme_dark = !self.theme_dark; return }
+        if !cmd {
+            if raw_vk == input.KEY_1 { self.view_mode = .Overview; return }
+            if raw_vk == input.KEY_2 { self.view_mode = .Kanban; return }
+            if raw_vk == input.KEY_3 { self.view_mode = .Gantt; return }
+            if raw_vk == input.KEY_4 { self.view_mode = .Table; return }
+            if raw_vk == input.KEY_I { self.inspector_open = !self.inspector_open; return }
+        }
+        _ := code
+    }
+}

@@ -1,0 +1,302 @@
+// Smedja IDE — Pro Code Editor Canvas Renderer.
+// Renders `stilrent.edit.editor.CodeEditorState` with strict code-area clipping (zero minimap bleed),
+// fold chevrons, Find/Replace match highlights, wavy diagnostic squiggles, git diff gutter marks,
+// multi-cursor carets & selections, and a crisp opaque minimap.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.edit.editor as ed
+import stilrent.edit.syntax as syn
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+
+fn fold_indicator_for_line(editor: &ed.CodeEditorState, line: i32) -> i32 {
+    // Returns: 0 = none, 1 = expanded fold start, 2 = collapsed fold start
+    for i in 0..editor.folds.len {
+        if editor.folds[i].start_line == line {
+            return if editor.folds[i].collapsed { 2 } else { 1 }
+        }
+    }
+    0
+}
+
+fn fold_hidden_count(editor: &ed.CodeEditorState, start_line: i32) -> i32 {
+    for i in 0..editor.folds.len {
+        if editor.folds[i].start_line == start_line && editor.folds[i].collapsed {
+            return editor.folds[i].end_line - editor.folds[i].start_line
+        }
+    }
+    0
+}
+
+pub fn render_code_editor(
+    th: &theme.Theme,
+    editor: &mut ed.CodeEditorState,
+    width: f32,
+    height: f32,
+    focus_id: u64,
+    scroll_id: u64,
+    show_minimap: bool,
+) -> ui.Node {
+    w := if width > 120.0 { width } else { 640.0 }
+    h := if height > 80.0 { height } else { 400.0 }
+    editor.set_viewport(w, h)
+    editor.sync_syntax()
+
+    minimap_w: f32 = if show_minimap && w > 280.0 { 72.0 } else { 0.0 }
+    code_w := w - minimap_w
+    gutter_w := editor.gutter_width
+    lh := editor.line_height
+    cw := editor.char_width
+    (start_l, end_l) := editor.visible_line_range()
+    primary := editor.cursors.primary_cursor()
+    (primary_line, _) := editor.buffer.byte_to_line_col(primary.head)
+
+    mut ops: []ui.CanvasOp = []
+    // Background & gutter
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, w, h), th.bg_base))
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, gutter_w, h), th.bg_surface))
+    ops.push(.Line(geom.Vec2::new(gutter_w, 0.0), geom.Vec2::new(gutter_w, h), 1.0, th.border_subtle))
+
+    // Pass 1: Gutter (line numbers, git diff marks, fold chevrons)
+    mut visual_row: i32 = 0
+    for line in start_l..(end_l + 1) {
+        if editor.is_line_hidden(line) { continue }
+        y := f32(visual_row) * lh - (editor.scroll_y - f32(start_l) * lh)
+        if y > h { break }
+        if y + lh < 0.0 {
+            visual_row += 1
+            continue
+        }
+
+        // Active line gutter highlight
+        if line == primary_line {
+            ops.push(.FillRect(geom.Rect::new(0.0, y, gutter_w, lh), th.bg_elevated.with_alpha(0.55)))
+        }
+
+        // Git diff gutter bar
+        gc := editor.git_change_for_line(line)
+        match gc {
+            .Added => ops.push(.FillRect(geom.Rect::new(2.0, y + 1.0, 3.0, lh - 2.0), th.success)),
+            .Modified => ops.push(.FillRect(geom.Rect::new(2.0, y + 1.0, 3.0, lh - 2.0), th.info)),
+            .Deleted => ops.push(.FillRect(geom.Rect::new(2.0, y + lh - 3.5, 5.0, 3.0), th.danger)),
+            .None => {},
+        }
+
+        // Right-aligned line number in gutter
+        num_str := f"{line + 1}"
+        num_w := f32(num_str.len) * (cw * 0.92)
+        num_x := gutter_w - 18.0 - num_w
+        num_c := if line == primary_line { th.text_primary } else { th.text_muted }
+        ops.push(.Text(geom.Vec2::new(if num_x > 8.0 { num_x } else { 8.0 }, y + 2.5), num_str, th.font_size_mono - 1.5, 4, num_c))
+
+        // Code-folding chevron indicator
+        fold_st := fold_indicator_for_line(editor, line)
+        if fold_st == 1 {
+            ops.push(.Text(geom.Vec2::new(gutter_w - 13.0, y + 3.0), "▾", 10.0, 0, th.text_muted.with_alpha(0.75)))
+        } else if fold_st == 2 {
+            ops.push(.Text(geom.Vec2::new(gutter_w - 13.0, y + 3.0), "▸", 10.0, 0, th.accent))
+        }
+
+        visual_row += 1
+    }
+
+    // Pass 2: Strictly clipped code region (`gutter_w .. code_w`) — ZERO minimap text bleed!
+    ops.push(.PushClip(geom.Rect::new(gutter_w + 1.0, 0.0, code_w - gutter_w - 2.0, h), 0.0))
+
+    visual_row = 0
+    for line in start_l..(end_l + 1) {
+        if editor.is_line_hidden(line) { continue }
+        y := f32(visual_row) * lh - (editor.scroll_y - f32(start_l) * lh)
+        if y > h { break }
+        if y + lh < 0.0 {
+            visual_row += 1
+            continue
+        }
+
+        // Active line highlight band
+        if line == primary_line {
+            ops.push(.FillRect(geom.Rect::new(gutter_w, y, code_w - gutter_w, lh), th.bg_elevated.with_alpha(0.62)))
+        }
+
+        line_start_b := editor.buffer.line_start_byte(line)
+        line_txt := editor.buffer.line_text(line)
+        line_end_b := line_start_b + line_txt.len
+        text_origin_x := gutter_w + 10.0 - editor.scroll_x
+
+        // Find & Replace search match highlights
+        for mi in 0..editor.search.matches.len {
+            m := editor.search.matches[mi]
+            if m.line == line {
+                col0 := m.start - line_start_b
+                col1 := m.end - line_start_b
+                if col1 > col0 && col0 >= 0 {
+                    mx := text_origin_x + f32(col0) * cw
+                    mw := f32(col1 - col0) * cw
+                    is_cur := mi == editor.search.current_index
+                    mc := if is_cur { th.warning.with_alpha(0.45) } else { th.warning.with_alpha(0.22) }
+                    ops.push(.FillRoundedRect(geom.Rect::new(mx, y + 1.5, mw, lh - 3.0), geom.CornerRadii::all(2.5), mc))
+                    if is_cur {
+                        ops.push(.StrokeRoundedRect(geom.Rect::new(mx, y + 1.5, mw, lh - 3.0), geom.CornerRadii::all(2.5), 1.0, th.warning))
+                    }
+                }
+            } else if m.line > line {
+                break
+            }
+        }
+
+        // Multi-cursor selection ranges
+        for ci in 0..editor.cursors.cursors.len {
+            c := editor.cursors.cursors[ci]
+            if !c.is_empty() {
+                s0 := c.start()
+                s1 := c.end()
+                if s1 > line_start_b && s0 <= line_end_b {
+                    col0 := if s0 > line_start_b { s0 - line_start_b } else { 0 }
+                    col1 := if s1 < line_end_b { s1 - line_start_b } else { line_txt.len + 1 }
+                    sx := text_origin_x + f32(col0) * cw
+                    sw := f32(if col1 > col0 { col1 - col0 } else { 1 }) * cw
+                    ops.push(.FillRoundedRect(geom.Rect::new(sx, y + 1.0, sw, lh - 2.0), geom.CornerRadii::all(2.0), th.bg_selected))
+                }
+            }
+        }
+
+        // Syntax-highlighted code spans
+        spans := editor.highlighter.spans_for_line(line)
+        if spans.len == 0 {
+            if line_txt.len > 0 {
+                ops.push(.Text(geom.Vec2::new(text_origin_x, y + 2.0), line_txt.clone(), th.font_size_mono, 4, th.text_primary))
+            }
+        } else {
+            for si in 0..spans.len {
+                sp := spans[si]
+                s0 := if sp.start < 0 { 0 } else if sp.start > line_txt.len { line_txt.len } else { sp.start }
+                s1 := if sp.end < s0 { s0 } else if sp.end > line_txt.len { line_txt.len } else { sp.end }
+                if s1 > s0 {
+                    seg := line_txt[s0..s1]
+                    tc := syn.token_color(sp.kind, th)
+                    ops.push(.Text(geom.Vec2::new(text_origin_x + f32(s0) * cw, y + 2.0), seg, th.font_size_mono, 4, tc))
+                }
+            }
+        }
+
+        // Collapsed fold pill (`... N lines`)
+        hidden_n := fold_hidden_count(editor, line)
+        if hidden_n > 0 {
+            px := text_origin_x + f32(line_txt.len + 1) * cw
+            pill_lbl := f"... {hidden_n} lines"
+            pw := f32(pill_lbl.len) * 6.5 + 10.0
+            ops.push(.FillRoundedRect(geom.Rect::new(px, y + 2.5, pw, lh - 5.0), geom.CornerRadii::all(4.0), th.bg_elevated))
+            ops.push(.StrokeRoundedRect(geom.Rect::new(px, y + 2.5, pw, lh - 5.0), geom.CornerRadii::all(4.0), 1.0, th.border_default))
+            ops.push(.Text(geom.Vec2::new(px + 5.0, y + 3.5), pill_lbl, 10.5, 4, th.text_muted))
+        }
+
+        // Wavy diagnostic squiggles
+        for di in 0..editor.diagnostics.len {
+            d := &editor.diagnostics[di]
+            if d.line == line {
+                dc := match d.severity {
+                    .Error => th.danger,
+                    .Warning => th.warning,
+                    .Info => th.info,
+                    .Hint => th.text_muted,
+                }
+                x0 := text_origin_x + f32(d.col_start) * cw
+                len_cols := if d.col_end > d.col_start { d.col_end - d.col_start } else { 4 }
+                x1 := x0 + f32(len_cols) * cw
+                step: f32 = 3.5
+                base_y := y + lh - 2.5
+                mut wx := x0
+                mut up := true
+                while wx + step <= x1 {
+                    y0 := if up { base_y + 1.2 } else { base_y - 1.2 }
+                    y1 := if up { base_y - 1.2 } else { base_y + 1.2 }
+                    ops.push(.Line(geom.Vec2::new(wx, y0), geom.Vec2::new(wx + step, y1), 1.4, dc))
+                    wx += step
+                    up = !up
+                }
+            }
+        }
+
+        // Multi-cursor carets
+        for ci in 0..editor.cursors.cursors.len {
+            c := editor.cursors.cursors[ci]
+            (cl, cc) := editor.buffer.byte_to_line_col(c.head)
+            if cl == line {
+                cx := text_origin_x + f32(cc) * cw
+                ops.push(.FillRect(geom.Rect::new(cx, y + 1.5, 2.0, lh - 3.0), th.accent))
+            }
+        }
+
+        visual_row += 1
+    }
+
+    ops.push(.PopClip)
+
+    // Pass 3: Crisp opaque Minimap on right
+    if minimap_w > 0.0 {
+        mx := code_w
+        ops.push(.FillRect(geom.Rect::new(mx, 0.0, minimap_w, h), th.bg_surface))
+        ops.push(.Line(geom.Vec2::new(mx, 0.0), geom.Vec2::new(mx, h), 1.0, th.border_subtle))
+
+        total_lines := editor.buffer.line_count()
+        max_mm := i32((h - 8.0) / 3.0)
+        // Anchor minimap window around scroll region when file is longer than minimap
+        mm_start := if total_lines > max_mm && start_l > max_mm / 3 {
+            cand := start_l - max_mm / 3
+            if cand + max_mm > total_lines { total_lines - max_mm } else { cand }
+        } else {
+            0
+        }
+        mm_lines := editor.minimap_summary(mm_start, max_mm)
+
+        // Visible viewport slider thumb behind code bars
+        if total_lines > 0 {
+            vy0 := f32(start_l - mm_start) * 3.0 + 3.0
+            vh := f32(end_l - start_l + 1) * 3.0
+            ops.push(.FillRoundedRect(
+                geom.Rect::new(mx + 2.0, vy0, minimap_w - 4.0, vh),
+                geom.CornerRadii::all(3.0),
+                th.accent.with_alpha(0.16),
+            ))
+        }
+
+        for mi in 0..mm_lines.len {
+            ml := mm_lines[mi]
+            my := f32(mi) * 3.0 + 4.0
+            // Git change dot on left edge of minimap
+            match ml.git_change {
+                .Added => ops.push(.FillRect(geom.Rect::new(mx + 1.5, my, 2.0, 2.0), th.success)),
+                .Modified => ops.push(.FillRect(geom.Rect::new(mx + 1.5, my, 2.0, 2.0), th.info)),
+                .Deleted => ops.push(.FillRect(geom.Rect::new(mx + 1.5, my, 2.0, 2.0), th.danger)),
+                .None => {},
+            }
+            if ml.length_cols > 0 {
+                ix := mx + 6.0 + f32(if ml.indent_cols > 18 { 18 } else { ml.indent_cols }) * 0.75
+                raw_bw := f32(if ml.length_cols > 64 { 64 } else { ml.length_cols }) * 0.72
+                max_bw := mx + minimap_w - 4.0 - ix
+                bw := if raw_bw > max_bw { max_bw } else { raw_bw }
+                if bw > 1.0 {
+                    bc := if ml.has_error {
+                        th.danger
+                    } else if ml.has_warning {
+                        th.warning
+                    } else if ml.has_match {
+                        th.warning.with_alpha(0.85)
+                    } else {
+                        th.text_muted.with_alpha(0.42)
+                    }
+                    ops.push(.FillRect(geom.Rect::new(ix, my, bw, 1.8), bc))
+                }
+            }
+        }
+    }
+
+    ui.canvas(move ops)
+        .size(w, h)
+        .cursor(.IBeam)
+        .on_click(focus_id)
+        .on_scroll(scroll_id)
+        .focusable(focus_id, 0)
+        .clip_content()
+}

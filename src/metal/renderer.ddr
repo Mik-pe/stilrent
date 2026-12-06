@@ -440,6 +440,58 @@ impl MetalRenderer {
         mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.nearest_sampler, 1)
     }
 
+    unsafe fn emit_cell_grid_range(
+        &self,
+        enc: objc.Id,
+        sc: &scene.GpuScene,
+        cell_buf: objc.Id,
+        grid_order: &[]i32,
+        grid_cursor: &mut i32,
+        max_z: i32,
+        check_max: bool,
+    ) -> bool {
+        if grid_cursor >= grid_order.len { return false }
+        if check_max && sc.cell_grids[grid_order[grid_cursor]].z_layer > max_z {
+            return false
+        }
+        objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.cell_pso)
+        mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.atlas.texture, 0)
+        mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.linear_sampler, 0)
+        while grid_cursor < grid_order.len {
+            gd := sc.cell_grids[grid_order[grid_cursor]]
+            if check_max && gd.z_layer > max_z { break }
+            grid_cursor += 1
+            if gd.cell_count <= 0 { continue }
+            cu := stypes.CellGridUniforms {
+                origin_x: gd.origin_x,
+                origin_y: gd.origin_y,
+                cell_w: gd.cell_w,
+                cell_h: gd.cell_h,
+                clip_x: gd.clip_rect[0],
+                clip_y: gd.clip_rect[1],
+                clip_w: gd.clip_rect[2],
+                clip_h: gd.clip_rect[3],
+                cols: gd.cols,
+                rows: gd.rows,
+                viewport_w: sc.viewport_w,
+                viewport_h: sc.viewport_h,
+            }
+            cell_byte_off := usize(gd.first_cell) * size_of(stypes.CellGridEntry)
+            mffi.msg_bind_buffer(enc, objc.sel(c"setFragmentBuffer:offset:atIndex:"), cell_buf, cell_byte_off, 0)
+            mffi.msg_bind_bytes(enc, objc.sel(c"setVertexBytes:length:atIndex:"), addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
+            mffi.msg_bind_bytes(enc, objc.sel(c"setFragmentBytes:length:atIndex:"), addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
+            mffi.msg_draw_primitives_instanced(
+                enc,
+                objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+                mffi.MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP,
+                0,
+                4,
+                usize(gd.cell_count),
+            )
+        }
+        true
+    }
+
     unsafe fn encode_scene(
         &mut self,
         cmd: objc.Id,
@@ -483,6 +535,21 @@ impl MetalRenderer {
             _ := mffi.memcpy(dst, addr_of(&sc.cells[0]).cast<ffi.c_void>(), cell_bytes)
         }
 
+        // Stable z_layer ordering of GPU CellGrids so z_layer=0 terminals never paint over z_layer>0 modals/palettes!
+        mut grid_order: []i32 = []
+        for gi in 0..sc.cell_grids.len { grid_order.push(gi) }
+        for gi in 1..grid_order.len {
+            cur_idx := grid_order[gi]
+            cur_z := sc.cell_grids[cur_idx].z_layer
+            mut j := gi - 1
+            while j >= 0 && sc.cell_grids[grid_order[j]].z_layer > cur_z {
+                grid_order[j + 1] = grid_order[j]
+                j -= 1
+            }
+            grid_order[j + 1] = cur_idx
+        }
+        mut grid_cursor: i32 = 0
+
         inst_buf := self.inst_ring[slot]
         extra_buf := self.extra_ring[slot]
         cell_buf := self.cell_ring[slot]
@@ -503,23 +570,33 @@ impl MetalRenderer {
         }
 
         mut bound_tex_id: u32 = 0
-        self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, ffi.null_mut<ffi.c_void>())
+        mut cur_backdrop := ffi.null_mut<ffi.c_void>()
+        self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
 
-        // 2. Batch contiguous SDF instances (splitting only on glass blur barriers or texture_id changes)
+        // 2. Interleave SDF instance batches with z-ordered CellGrids & Glass backdrop blur passes
         mut idx: i32 = 0
         while idx < inst_count {
+            inst_z := sc.instances[idx].z_layer
+            // Emit any CellGrids whose z_layer is strictly below this SDF batch (so modals/overlays paint ON TOP!)
+            if self.emit_cell_grid_range(enc, sc, cell_buf, &grid_order, &mut grid_cursor, inst_z - 1, true) {
+                self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
+                bound_tex_id = 0
+            }
+
             if has_glass && is_glass_inst(&sc.instances[idx]) {
-                // Close render pass, run compute reduce + Gaussian blur on canvas, resume pass!
+                // Also flush any CellGrids at this same z_layer before blurring so glass blurs terminals cleanly!
+                _ := self.emit_cell_grid_range(enc, sc, cell_buf, &grid_order, &mut grid_cursor, inst_z, true)
                 objc.msg_void(enc, objc.sel(c"endEncoding"))
                 self.encode_backdrop_blur(cmd, target_tex)
+                cur_backdrop = self.blur_a
                 enc = self.begin_pass(cmd, target_tex, w_px, h_px, false, clear)
                 if enc.is_null() { return .Err("failed to resume render pass after glass blur") }
-                self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, self.blur_a)
+                self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
                 bound_tex_id = 0
 
-                // Draw consecutive glass rects sharing this blurred backdrop
+                // Draw consecutive glass rects at this z_layer sharing this blurred backdrop
                 mut g_end := idx + 1
-                while g_end < inst_count && is_glass_inst(&sc.instances[g_end]) {
+                while g_end < inst_count && is_glass_inst(&sc.instances[g_end]) && sc.instances[g_end].z_layer == inst_z {
                     g_end += 1
                 }
                 mffi.msg_draw_primitives_instanced_base(
@@ -540,10 +617,12 @@ impl MetalRenderer {
                 mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.images.lookup(tid), 1)
                 bound_tex_id = tid
             }
+            next_grid_z := if grid_cursor < grid_order.len { sc.cell_grids[grid_order[grid_cursor]].z_layer } else { 0x7fff_ffff }
             mut batch_end := idx + 1
             while batch_end < inst_count {
                 if has_glass && is_glass_inst(&sc.instances[batch_end]) { break }
                 if inst_tex_id(&sc.instances[batch_end]) != tid { break }
+                if grid_cursor < grid_order.len && sc.instances[batch_end].z_layer > next_grid_z { break }
                 batch_end += 1
             }
             mffi.msg_draw_primitives_instanced_base(
@@ -558,42 +637,8 @@ impl MetalRenderer {
             idx = batch_end
         }
 
-        // 3. Draw any GPU terminal CellGrids (single instanced draw call per grid)
-        if sc.cell_grids.len > 0 {
-            objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.cell_pso)
-            mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.atlas.texture, 0)
-            mffi.msg_bind_res(enc, objc.sel(c"setFragmentSamplerState:atIndex:"), self.linear_sampler, 0)
-            for gi in 0..sc.cell_grids.len {
-                gd := sc.cell_grids[gi]
-                if gd.cell_count <= 0 { continue }
-                cu := stypes.CellGridUniforms {
-                    origin_x: gd.origin_x,
-                    origin_y: gd.origin_y,
-                    cell_w: gd.cell_w,
-                    cell_h: gd.cell_h,
-                    clip_x: gd.clip_rect[0],
-                    clip_y: gd.clip_rect[1],
-                    clip_w: gd.clip_rect[2],
-                    clip_h: gd.clip_rect[3],
-                    cols: gd.cols,
-                    rows: gd.rows,
-                    viewport_w: sc.viewport_w,
-                    viewport_h: sc.viewport_h,
-                }
-                cell_byte_off := usize(gd.first_cell) * size_of(stypes.CellGridEntry)
-                mffi.msg_bind_buffer(enc, objc.sel(c"setFragmentBuffer:offset:atIndex:"), cell_buf, cell_byte_off, 0)
-                mffi.msg_bind_bytes(enc, objc.sel(c"setVertexBytes:length:atIndex:"), addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
-                mffi.msg_bind_bytes(enc, objc.sel(c"setFragmentBytes:length:atIndex:"), addr_of(&cu).cast<ffi.c_void>(), size_of(stypes.CellGridUniforms), 1)
-                mffi.msg_draw_primitives_instanced(
-                    enc,
-                    objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"),
-                    mffi.MTL_PRIMITIVE_TYPE_TRIANGLE_STRIP,
-                    0,
-                    4,
-                    usize(gd.cell_count),
-                )
-            }
-        }
+        // 3. Emit any remaining CellGrids (z_layer >= last SDF instance)
+        _ := self.emit_cell_grid_range(enc, sc, cell_buf, &grid_order, &mut grid_cursor, 0, false)
 
         objc.msg_void(enc, objc.sel(c"endEncoding"))
         .Ok(())

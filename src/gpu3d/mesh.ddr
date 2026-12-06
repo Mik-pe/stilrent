@@ -1,0 +1,520 @@
+// 3D Vertex format, procedural meshes (cube, uv_sphere, torus, grid_floor, axis_gizmo),
+// and a Wavefront .obj parser (positions, normals, UVs, negative indices, polygon fan triangulation).
+// Zero unsafe.
+
+import .math3d as m3
+import std.math as math
+
+// 48 bytes (3 x float4), 16-byte aligned — matches MSL Vertex3D 1:1.
+@repr(C, align(16))
+pub struct Vertex3D {
+    pos: [f32; 4],      // x, y, z, 1.0
+    normal: [f32; 4],   // nx, ny, nz, 0.0 (or line RGB color in UnlitLines mode)
+    uv_aux: [f32; 4],   // u, v, aux0, aux1
+}
+
+impl Vertex3D {
+    pub fn new(pos: m3.Vec3, normal: m3.Vec3, u: f32, v: f32) -> Self {
+        Self {
+            pos: [pos.x, pos.y, pos.z, 1.0],
+            normal: [normal.x, normal.y, normal.z, 0.0],
+            uv_aux: [u, v, 0.0, 0.0],
+        }
+    }
+
+    pub fn line_vertex(pos: m3.Vec3, r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self {
+            pos: [pos.x, pos.y, pos.z, 1.0],
+            normal: [r, g, b, a],
+            uv_aux: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+pub struct Mesh3D {
+    vertices: []Vertex3D,
+    indices: []u32,
+    is_lines: bool,
+    bounds_min: m3.Vec3,
+    bounds_max: m3.Vec3,
+}
+
+impl Mesh3D {
+    pub fn empty(is_lines: bool) -> Self {
+        Self {
+            vertices: [],
+            indices: [],
+            is_lines: is_lines,
+            bounds_min: m3.Vec3::zero(),
+            bounds_max: m3.Vec3::zero(),
+        }
+    }
+
+    pub fn recompute_bounds(&mut self) {
+        if self.vertices.len == 0 {
+            self.bounds_min = m3.Vec3::zero()
+            self.bounds_max = m3.Vec3::zero()
+            return
+        }
+        v0 := self.vertices[0].pos
+        mut mn := m3.Vec3::new(v0[0], v0[1], v0[2])
+        mut mx := mn
+        for i in 1..self.vertices.len {
+            p := self.vertices[i].pos
+            v := m3.Vec3::new(p[0], p[1], p[2])
+            mn = mn.min(v)
+            mx = mx.max(v)
+        }
+        self.bounds_min = mn
+        self.bounds_max = mx
+    }
+
+    pub fn triangle_count(&self) -> i32 {
+        if self.is_lines { return 0 }
+        self.indices.len / 3
+    }
+
+    pub fn line_count(&self) -> i32 {
+        if !self.is_lines { return 0 }
+        self.indices.len / 2
+    }
+}
+
+fn push_quad(
+    verts: &mut []Vertex3D,
+    idxs: &mut []u32,
+    p0: m3.Vec3,
+    p1: m3.Vec3,
+    p2: m3.Vec3,
+    p3: m3.Vec3,
+    n: m3.Vec3,
+) {
+    base := u32(verts.len)
+    verts.push(Vertex3D::new(p0, n, 0.0, 0.0))
+    verts.push(Vertex3D::new(p1, n, 1.0, 0.0))
+    verts.push(Vertex3D::new(p2, n, 1.0, 1.0))
+    verts.push(Vertex3D::new(p3, n, 0.0, 1.0))
+    idxs.push(base)
+    idxs.push(base + 1)
+    idxs.push(base + 2)
+    idxs.push(base)
+    idxs.push(base + 2)
+    idxs.push(base + 3)
+}
+
+pub fn mesh_cube(size: f32) -> Mesh3D {
+    h := size * 0.5
+    mut verts: []Vertex3D = []
+    mut idxs: []u32 = []
+    verts.reserve(24)
+    idxs.reserve(36)
+
+    // +Z front
+    push_quad(&mut verts, &mut idxs, m3.Vec3::new(-h, -h, h), m3.Vec3::new(h, -h, h), m3.Vec3::new(h, h, h), m3.Vec3::new(-h, h, h), m3.Vec3::new(0.0, 0.0, 1.0))
+    // -Z back
+    push_quad(&mut verts, &mut idxs, m3.Vec3::new(h, -h, -h), m3.Vec3::new(-h, -h, -h), m3.Vec3::new(-h, h, -h), m3.Vec3::new(h, h, -h), m3.Vec3::new(0.0, 0.0, -1.0))
+    // +X right
+    push_quad(&mut verts, &mut idxs, m3.Vec3::new(h, -h, h), m3.Vec3::new(h, -h, -h), m3.Vec3::new(h, h, -h), m3.Vec3::new(h, h, h), m3.Vec3::new(1.0, 0.0, 0.0))
+    // -X left
+    push_quad(&mut verts, &mut idxs, m3.Vec3::new(-h, -h, -h), m3.Vec3::new(-h, -h, h), m3.Vec3::new(-h, h, h), m3.Vec3::new(-h, h, -h), m3.Vec3::new(-1.0, 0.0, 0.0))
+    // +Y top
+    push_quad(&mut verts, &mut idxs, m3.Vec3::new(-h, h, h), m3.Vec3::new(h, h, h), m3.Vec3::new(h, h, -h), m3.Vec3::new(-h, h, -h), m3.Vec3::new(0.0, 1.0, 0.0))
+    // -Y bottom
+    push_quad(&mut verts, &mut idxs, m3.Vec3::new(-h, -h, -h), m3.Vec3::new(h, -h, -h), m3.Vec3::new(h, -h, h), m3.Vec3::new(-h, -h, h), m3.Vec3::new(0.0, -1.0, 0.0))
+
+    mut m := Mesh3D {
+        vertices: move verts,
+        indices: move idxs,
+        is_lines: false,
+        bounds_min: m3.Vec3::zero(),
+        bounds_max: m3.Vec3::zero(),
+    }
+    m.recompute_bounds()
+    m
+}
+
+pub fn mesh_uv_sphere(radius: f32, rings_in: i32, sectors_in: i32) -> Mesh3D {
+    rings := if rings_in >= 4 { rings_in } else { 4 }
+    sectors := if sectors_in >= 6 { sectors_in } else { 6 }
+    mut verts: []Vertex3D = []
+    mut idxs: []u32 = []
+    verts.reserve((rings + 1) * (sectors + 1))
+    idxs.reserve(rings * sectors * 6)
+
+    for r in 0..(rings + 1) {
+        v := f32(r) / f32(rings)
+        phi := f64(v) * math.PI
+        sp := f32(math.sin(phi))
+        cp := f32(math.cos(phi))
+        for s in 0..(sectors + 1) {
+            u := f32(s) / f32(sectors)
+            theta := f64(u) * math.PI * 2.0
+            st := f32(math.sin(theta))
+            ct := f32(math.cos(theta))
+            n := m3.Vec3::new(sp * ct, cp, sp * st)
+            verts.push(Vertex3D::new(n.scale(radius), n, u, v))
+        }
+    }
+
+    stride := sectors + 1
+    for r in 0..rings {
+        for s in 0..sectors {
+            i0 := u32(r * stride + s)
+            i1 := u32((r + 1) * stride + s)
+            i2 := u32((r + 1) * stride + s + 1)
+            i3 := u32(r * stride + s + 1)
+            idxs.push(i0)
+            idxs.push(i1)
+            idxs.push(i2)
+            idxs.push(i0)
+            idxs.push(i2)
+            idxs.push(i3)
+        }
+    }
+
+    mut m := Mesh3D {
+        vertices: move verts,
+        indices: move idxs,
+        is_lines: false,
+        bounds_min: m3.Vec3::zero(),
+        bounds_max: m3.Vec3::zero(),
+    }
+    m.recompute_bounds()
+    m
+}
+
+pub fn mesh_torus(major_r: f32, minor_r: f32, major_seg_in: i32, minor_seg_in: i32) -> Mesh3D {
+    major_seg := if major_seg_in >= 8 { major_seg_in } else { 8 }
+    minor_seg := if minor_seg_in >= 6 { minor_seg_in } else { 6 }
+    mut verts: []Vertex3D = []
+    mut idxs: []u32 = []
+    verts.reserve((major_seg + 1) * (minor_seg + 1))
+    idxs.reserve(major_seg * minor_seg * 6)
+
+    for i in 0..(major_seg + 1) {
+        u := f32(i) / f32(major_seg)
+        theta := f64(u) * math.PI * 2.0
+        ct := f32(math.cos(theta))
+        st := f32(math.sin(theta))
+        for j in 0..(minor_seg + 1) {
+            v := f32(j) / f32(minor_seg)
+            phi := f64(v) * math.PI * 2.0
+            cp := f32(math.cos(phi))
+            sp := f32(math.sin(phi))
+
+            rr := major_r + minor_r * cp
+            pos := m3.Vec3::new(rr * ct, minor_r * sp, rr * st)
+            norm := m3.Vec3::new(cp * ct, sp, cp * st).normalize()
+            verts.push(Vertex3D::new(pos, norm, u, v))
+        }
+    }
+
+    stride := minor_seg + 1
+    for i in 0..major_seg {
+        for j in 0..minor_seg {
+            i0 := u32(i * stride + j)
+            i1 := u32((i + 1) * stride + j)
+            i2 := u32((i + 1) * stride + j + 1)
+            i3 := u32(i * stride + j + 1)
+            idxs.push(i0)
+            idxs.push(i2)
+            idxs.push(i1)
+            idxs.push(i0)
+            idxs.push(i3)
+            idxs.push(i2)
+        }
+    }
+
+    mut m := Mesh3D {
+        vertices: move verts,
+        indices: move idxs,
+        is_lines: false,
+        bounds_min: m3.Vec3::zero(),
+        bounds_max: m3.Vec3::zero(),
+    }
+    m.recompute_bounds()
+    m
+}
+
+pub fn mesh_grid_floor(half_extent: i32, step: f32) -> Mesh3D {
+    n := if half_extent > 0 { half_extent } else { 8 }
+    mut verts: []Vertex3D = []
+    mut idxs: []u32 = []
+    ext := f32(n) * step
+
+    mut k := -n
+    while k <= n {
+        coord := f32(k) * step
+        c := if k == 0 { f32(0.45) } else { f32(0.24) }
+        a := if k == 0 { f32(0.85) } else { f32(0.55) }
+
+        b0 := u32(verts.len)
+        verts.push(Vertex3D::line_vertex(m3.Vec3::new(coord, 0.0, -ext), c, c + 0.02, c + 0.06, a))
+        verts.push(Vertex3D::line_vertex(m3.Vec3::new(coord, 0.0, ext), c, c + 0.02, c + 0.06, a))
+        idxs.push(b0)
+        idxs.push(b0 + 1)
+
+        b1 := u32(verts.len)
+        verts.push(Vertex3D::line_vertex(m3.Vec3::new(-ext, 0.0, coord), c, c + 0.02, c + 0.06, a))
+        verts.push(Vertex3D::line_vertex(m3.Vec3::new(ext, 0.0, coord), c, c + 0.02, c + 0.06, a))
+        idxs.push(b1)
+        idxs.push(b1 + 1)
+
+        k += 1
+    }
+
+    mut m := Mesh3D {
+        vertices: move verts,
+        indices: move idxs,
+        is_lines: true,
+        bounds_min: m3.Vec3::zero(),
+        bounds_max: m3.Vec3::zero(),
+    }
+    m.recompute_bounds()
+    m
+}
+
+pub fn mesh_axis_gizmo(length: f32) -> Mesh3D {
+    l := if length > 0.0 { length } else { 1.5 }
+    mut verts: []Vertex3D = []
+    mut idxs: []u32 = []
+    // X axis (red)
+    verts.push(Vertex3D::line_vertex(m3.Vec3::zero(), 0.95, 0.25, 0.28, 1.0))
+    verts.push(Vertex3D::line_vertex(m3.Vec3::new(l, 0.0, 0.0), 0.95, 0.25, 0.28, 1.0))
+    idxs.push(0); idxs.push(1)
+    // Y axis (green)
+    verts.push(Vertex3D::line_vertex(m3.Vec3::zero(), 0.22, 0.85, 0.42, 1.0))
+    verts.push(Vertex3D::line_vertex(m3.Vec3::new(0.0, l, 0.0), 0.22, 0.85, 0.42, 1.0))
+    idxs.push(2); idxs.push(3)
+    // Z axis (blue)
+    verts.push(Vertex3D::line_vertex(m3.Vec3::zero(), 0.25, 0.56, 0.98, 1.0))
+    verts.push(Vertex3D::line_vertex(m3.Vec3::new(0.0, 0.0, l), 0.25, 0.56, 0.98, 1.0))
+    idxs.push(4); idxs.push(5)
+
+    mut m := Mesh3D {
+        vertices: move verts,
+        indices: move idxs,
+        is_lines: true,
+        bounds_min: m3.Vec3::zero(),
+        bounds_max: m3.Vec3::zero(),
+    }
+    m.recompute_bounds()
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Wavefront .obj Parser
+// ---------------------------------------------------------------------------
+
+fn parse_f32_token(bs: &[]u8, start: i32, end: i32) -> Option<f32> {
+    if start >= end { return .None }
+    mut i := start
+    mut sign: f64 = 1.0
+    if bs[i] == b'-' { sign = -1.0; i += 1 }
+    else if bs[i] == b'+' { i += 1 }
+    if i >= end { return .None }
+
+    mut val: f64 = 0.0
+    mut digits := 0
+    while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+        val = val * 10.0 + f64(bs[i] - b'0')
+        digits += 1
+        i += 1
+    }
+    if i < end && bs[i] == b'.' {
+        i += 1
+        mut scale: f64 = 0.1
+        while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+            val += f64(bs[i] - b'0') * scale
+            scale *= 0.1
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return .None }
+    if i < end && (bs[i] == b'e' || bs[i] == b'E') {
+        i += 1
+        mut esign := 1
+        if i < end && bs[i] == b'-' { esign = -1; i += 1 }
+        else if i < end && bs[i] == b'+' { i += 1 }
+        mut exp: i32 = 0
+        while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+            exp = exp * 10 + i32(bs[i] - b'0')
+            i += 1
+        }
+        val *= math.pow(10.0, f64(esign * exp))
+    }
+    .Some(f32(sign * val))
+}
+
+fn parse_i32_token(bs: &[]u8, start: i32, end: i32) -> Option<i32> {
+    if start >= end { return .None }
+    mut i := start
+    mut sign: i32 = 1
+    if bs[i] == b'-' { sign = -1; i += 1 }
+    else if bs[i] == b'+' { i += 1 }
+    if i >= end { return .None }
+    mut val: i32 = 0
+    mut digits := 0
+    while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+        val = val * 10 + i32(bs[i] - b'0')
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    .Some(sign * val)
+}
+
+fn resolve_obj_index(raw: i32, count: i32) -> i32 {
+    if raw > 0 { return raw - 1 }
+    if raw < 0 { return count + raw }
+    -1
+}
+
+struct ObjCorner {
+    vi: i32,
+    ti: i32,
+    ni: i32,
+}
+
+fn parse_obj_corner(bs: &[]u8, start: i32, end: i32, v_count: i32, vt_count: i32, vn_count: i32) -> Option<ObjCorner> {
+    mut s1 := -1
+    mut s2 := -1
+    for i in start..end {
+        if bs[i] == b'/' {
+            if s1 < 0 { s1 = i }
+            else if s2 < 0 { s2 = i }
+        }
+    }
+    v_end := if s1 >= 0 { s1 } else { end }
+    v_raw := match parse_i32_token(bs, start, v_end) {
+        .Some(v) => v,
+        .None => { return .None },
+    }
+    vi := resolve_obj_index(v_raw, v_count)
+    if vi < 0 || vi >= v_count { return .None }
+
+    mut ti := -1
+    mut ni := -1
+    if s1 >= 0 {
+        t_end := if s2 >= 0 { s2 } else { end }
+        match parse_i32_token(bs, s1 + 1, t_end) {
+            .Some(t_raw) => {
+                idx := resolve_obj_index(t_raw, vt_count)
+                if idx >= 0 && idx < vt_count { ti = idx }
+            },
+            .None => {},
+        }
+        if s2 >= 0 {
+            match parse_i32_token(bs, s2 + 1, end) {
+                .Some(n_raw) => {
+                    idx := resolve_obj_index(n_raw, vn_count)
+                    if idx >= 0 && idx < vn_count { ni = idx }
+                },
+                .None => {},
+            }
+        }
+    }
+    .Some(ObjCorner { vi: vi, ti: ti, ni: ni })
+}
+
+// Parses Wavefront .obj geometry (supports v/vt/vn, quads/N-gons, negative indices, auto flat normals).
+pub fn parse_obj(source: string) -> Result<Mesh3D, string> {
+    bs := source.as_str().as_bytes()
+    mut positions: []m3.Vec3 = []
+    mut normals: []m3.Vec3 = []
+    mut uvs: [](f32, f32) = []
+    mut verts: []Vertex3D = []
+    mut idxs: []u32 = []
+
+    mut pos := 0
+    while pos < bs.len {
+        mut line_end := pos
+        while line_end < bs.len && bs[line_end] != b'\n' {
+            line_end += 1
+        }
+        // Trim trailing CR
+        mut trim_end := line_end
+        if trim_end > pos && bs[trim_end - 1] == b'\r' { trim_end -= 1 }
+
+        // Tokenize line into (start, end) spans
+        mut toks: [](i32, i32) = []
+        mut p := pos
+        while p < trim_end {
+            while p < trim_end && (bs[p] == b' ' || bs[p] == b'\t') { p += 1 }
+            if p >= trim_end || bs[p] == b'#' { break }
+            t_start := p
+            while p < trim_end && bs[p] != b' ' && bs[p] != b'\t' && bs[p] != b'#' { p += 1 }
+            toks.push((t_start, p))
+        }
+
+        if toks.len >= 2 {
+            (k0, k1) := toks[0]
+            klen := k1 - k0
+            if klen == 1 && bs[k0] == b'v' && toks.len >= 4 {
+                x := parse_f32_token(&bs, toks[1].0, toks[1].1).unwrap_or(0.0)
+                y := parse_f32_token(&bs, toks[2].0, toks[2].1).unwrap_or(0.0)
+                z := parse_f32_token(&bs, toks[3].0, toks[3].1).unwrap_or(0.0)
+                positions.push(m3.Vec3::new(x, y, z))
+            } else if klen == 2 && bs[k0] == b'v' && bs[k0 + 1] == b'n' && toks.len >= 4 {
+                x := parse_f32_token(&bs, toks[1].0, toks[1].1).unwrap_or(0.0)
+                y := parse_f32_token(&bs, toks[2].0, toks[2].1).unwrap_or(1.0)
+                z := parse_f32_token(&bs, toks[3].0, toks[3].1).unwrap_or(0.0)
+                normals.push(m3.Vec3::new(x, y, z).normalize())
+            } else if klen == 2 && bs[k0] == b'v' && bs[k0 + 1] == b't' && toks.len >= 3 {
+                u := parse_f32_token(&bs, toks[1].0, toks[1].1).unwrap_or(0.0)
+                v := parse_f32_token(&bs, toks[2].0, toks[2].1).unwrap_or(0.0)
+                uvs.push((u, v))
+            } else if klen == 1 && bs[k0] == b'f' && toks.len >= 4 {
+                mut face: []ObjCorner = []
+                for ti in 1..toks.len {
+                    match parse_obj_corner(&bs, toks[ti].0, toks[ti].1, positions.len, uvs.len, normals.len) {
+                        .Some(c) => { face.push(c) },
+                        .None => {},
+                    }
+                }
+                if face.len >= 3 {
+                    // Fan triangulation: (0, k, k+1)
+                    for k in 1..(face.len - 1) {
+                        c0 := face[0]
+                        c1 := face[k]
+                        c2 := face[k + 1]
+                        p0 := positions[c0.vi]
+                        p1 := positions[c1.vi]
+                        p2 := positions[c2.vi]
+                        flat_n := p1.sub(p0).cross(p2.sub(p0)).normalize()
+
+                        n0 := if c0.ni >= 0 { normals[c0.ni] } else { flat_n }
+                        n1 := if c1.ni >= 0 { normals[c1.ni] } else { flat_n }
+                        n2 := if c2.ni >= 0 { normals[c2.ni] } else { flat_n }
+                        uv0 := if c0.ti >= 0 { uvs[c0.ti] } else { (f32(0.0), f32(0.0)) }
+                        uv1 := if c1.ti >= 0 { uvs[c1.ti] } else { (f32(0.0), f32(0.0)) }
+                        uv2 := if c2.ti >= 0 { uvs[c2.ti] } else { (f32(0.0), f32(0.0)) }
+
+                        base := u32(verts.len)
+                        verts.push(Vertex3D::new(p0, n0, uv0.0, uv0.1))
+                        verts.push(Vertex3D::new(p1, n1, uv1.0, uv1.1))
+                        verts.push(Vertex3D::new(p2, n2, uv2.0, uv2.1))
+                        idxs.push(base)
+                        idxs.push(base + 1)
+                        idxs.push(base + 2)
+                    }
+                }
+            }
+        }
+        pos = line_end + 1
+    }
+
+    if verts.len == 0 {
+        return .Err("OBJ contained no valid faces")
+    }
+    mut m := Mesh3D {
+        vertices: move verts,
+        indices: move idxs,
+        is_lines: false,
+        bounds_min: m3.Vec3::zero(),
+        bounds_max: m3.Vec3::zero(),
+    }
+    m.recompute_bounds()
+    .Ok(move m)
+}

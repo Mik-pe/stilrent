@@ -1,0 +1,821 @@
+// Stilrent Pure-Dunder Audio DSP Engine (`AudioEngine`), 32-Voice Polyphonic Synthesizer,
+// Biquad Filter, Multi-Track Mixer + VU Meters, Radix-2 Cooley-Tukey FFT & WAV Exporter.
+// Zero `unsafe`, zero OS dependencies — 100% deterministic in headless mode.
+
+import std.math as math
+
+pub const MAX_VOICES: i32 = 32
+const TWO_PI: f64 = 6.28318530717958647692
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+// MIDI note number (69 = A4 = 440Hz) -> frequency in Hz
+pub fn midi_to_hz(note: i32) -> f32 {
+    f32(440.0 * math.pow(2.0, f64(note - 69) / 12.0))
+}
+
+// Fast smooth tanh-like soft saturation for brickwall master limiter
+fn soft_limit(x: f32) -> f32 {
+    ax := x.abs()
+    if ax <= 0.75 { return x }
+    // Smooth knee from 0.75 asymptotically approaching 0.99
+    excess := ax - 0.75
+    shaped := 0.75 + 0.24 * (excess / (excess + 0.24))
+    if x < 0.0 { -shaped } else { shaped }
+}
+
+// --- Waveforms & Envelopes ---
+
+@derive(Eq, Hash, Display)
+pub enum Waveform {
+    Sine,
+    Saw,
+    Square,
+    Triangle,
+    Noise,
+}
+
+@derive(Eq, Hash, Display)
+pub enum FilterKind {
+    Bypass,
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+pub struct AdsrEnvelope {
+    attack_s: f32,
+    decay_s: f32,
+    sustain: f32,
+    release_s: f32,
+}
+
+impl AdsrEnvelope {
+    pub fn new(attack_s: f32, decay_s: f32, sustain: f32, release_s: f32) -> Self {
+        Self {
+            attack_s: if attack_s > 0.0005 { attack_s } else { 0.0005 },
+            decay_s: if decay_s > 0.0005 { decay_s } else { 0.0005 },
+            sustain: clamp_f32(sustain, 0.0, 1.0),
+            release_s: if release_s > 0.0005 { release_s } else { 0.0005 },
+        }
+    }
+
+    pub fn default_synth() -> Self { Self::new(0.01, 0.12, 0.7, 0.2) }
+    pub fn pluck() -> Self { Self::new(0.002, 0.18, 0.0, 0.08) }
+    pub fn pad() -> Self { Self::new(0.35, 0.4, 0.8, 0.6) }
+    pub fn bass() -> Self { Self::new(0.005, 0.15, 0.6, 0.12) }
+}
+
+// --- Biquad Filter (Direct Form II Transposed, RBJ Audio EQ Cookbook) ---
+
+pub struct Filter {
+    kind: FilterKind,
+    cutoff_hz: f32,
+    q: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Filter {
+    pub fn bypass() -> Self {
+        Self {
+            kind: .Bypass,
+            cutoff_hz: 20000.0,
+            q: 0.7071,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn new(kind: FilterKind, sample_rate: f32, cutoff_hz: f32, q: f32) -> Self {
+        mut f := Filter::bypass()
+        f.set_params(kind, sample_rate, cutoff_hz, q)
+        f
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0
+        self.z2 = 0.0
+    }
+
+    pub fn set_params(&mut self, kind: FilterKind, sample_rate: f32, cutoff_hz: f32, q: f32) {
+        self.kind = kind
+        sr := if sample_rate > 1000.0 { f64(sample_rate) } else { 44100.0 }
+        max_fc := sr * 0.45
+        fc_raw := f64(cutoff_hz)
+        fc := if fc_raw < 20.0 { 20.0 } else if fc_raw > max_fc { max_fc } else { fc_raw }
+        qv := if q > 0.1 { f64(q) } else { 0.1 }
+        self.cutoff_hz = f32(fc)
+        self.q = f32(qv)
+
+        if kind == .Bypass {
+            self.b0 = 1.0; self.b1 = 0.0; self.b2 = 0.0; self.a1 = 0.0; self.a2 = 0.0
+            return
+        }
+
+        w0 := TWO_PI * fc / sr
+        cw := math.cos(w0)
+        sw := math.sin(w0)
+        alpha := sw / (2.0 * qv)
+        a0 := 1.0 + alpha
+        inv_a0 := 1.0 / a0
+
+        mut nb0: f64 = 1.0
+        mut nb1: f64 = 0.0
+        mut nb2: f64 = 0.0
+        match kind {
+            .LowPass => {
+                nb0 = (1.0 - cw) * 0.5
+                nb1 = 1.0 - cw
+                nb2 = (1.0 - cw) * 0.5
+            },
+            .HighPass => {
+                nb0 = (1.0 + cw) * 0.5
+                nb1 = -(1.0 + cw)
+                nb2 = (1.0 + cw) * 0.5
+            },
+            .BandPass => {
+                nb0 = alpha
+                nb1 = 0.0
+                nb2 = -alpha
+            },
+            .Bypass => {},
+        }
+
+        self.b0 = f32(nb0 * inv_a0)
+        self.b1 = f32(nb1 * inv_a0)
+        self.b2 = f32(nb2 * inv_a0)
+        self.a1 = f32((-2.0 * cw) * inv_a0)
+        self.a2 = f32((1.0 - alpha) * inv_a0)
+    }
+
+    pub fn process(&mut self, x: f32) -> f32 {
+        if self.kind == .Bypass { return x }
+        y := self.b0 * x + self.z1
+        self.z1 = self.b1 * x - self.a1 * y + self.z2
+        self.z2 = self.b2 * x - self.a2 * y
+        y
+    }
+}
+
+// --- Polyphonic Synth Voice ---
+
+@derive(Eq, Display)
+enum EnvStage {
+    Off,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+pub struct Voice {
+    active: bool,
+    channel: i32,
+    midi_note: i32,
+    freq_hz: f32,
+    velocity: f32,
+    phase: f64,
+    stage: EnvStage,
+    env_level: f32,
+    age: u64,
+    waveform: Waveform,
+    adsr: AdsrEnvelope,
+    filter: Filter,
+    noise_rng: u32,
+}
+
+impl Voice {
+    fn idle(seed: u32) -> Self {
+        Self {
+            active: false,
+            channel: 0,
+            midi_note: 60,
+            freq_hz: 261.6256,
+            velocity: 0.0,
+            phase: 0.0,
+            stage: .Off,
+            env_level: 0.0,
+            age: 0,
+            waveform: .Sine,
+            adsr: AdsrEnvelope::default_synth(),
+            filter: Filter::bypass(),
+            noise_rng: if seed == 0 { 0x9e3779b9 } else { seed },
+        }
+    }
+
+    fn next_noise(&mut self) -> f32 {
+        mut x := self.noise_rng
+        x = x.bit_xor(x.shl(13))
+        x = x.bit_xor(x.shr(17))
+        x = x.bit_xor(x.shl(5))
+        self.noise_rng = x
+        // Map u32 -> [-1.0, 1.0]
+        (f32(x.shr(8)) / 8388608.0) - 1.0
+    }
+
+    fn sample_osc(&mut self, sr: f64) -> f32 {
+        p := self.phase
+        self.phase += f64(self.freq_hz) / sr
+        if self.phase >= 1.0 {
+            self.phase -= self.phase.floor()
+        }
+        match self.waveform {
+            .Sine => return f32(math.sin(p * TWO_PI)),
+            .Saw => return f32(2.0 * p - 1.0),
+            .Square => return if p < 0.5 { 1.0 } else { -1.0 },
+            .Triangle => {
+                t := if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p }
+                return f32(t)
+            },
+            .Noise => return self.next_noise(),
+        }
+    }
+
+    fn step_envelope(&mut self, dt: f32) -> f32 {
+        match self.stage {
+            .Off => {
+                self.active = false
+                return 0.0
+            },
+            .Attack => {
+                self.env_level += dt / self.adsr.attack_s
+                if self.env_level >= 1.0 {
+                    self.env_level = 1.0
+                    self.stage = .Decay
+                }
+            },
+            .Decay => {
+                step := (1.0 - self.adsr.sustain) * (dt / self.adsr.decay_s)
+                self.env_level -= step
+                if self.env_level <= self.adsr.sustain {
+                    self.env_level = self.adsr.sustain
+                    self.stage = if self.adsr.sustain <= 0.0001 { .Release } else { .Sustain }
+                }
+            },
+            .Sustain => {
+                self.env_level = self.adsr.sustain
+            },
+            .Release => {
+                step := (if self.adsr.sustain > 0.05 { self.adsr.sustain } else { 1.0 }) * (dt / self.adsr.release_s)
+                self.env_level -= step
+                if self.env_level <= 0.0001 {
+                    self.env_level = 0.0
+                    self.stage = .Off
+                    self.active = false
+                }
+            },
+        }
+        self.env_level
+    }
+
+    fn render_sample(&mut self, sr: f64, dt: f32) -> f32 {
+        if !self.active { return 0.0 }
+        env := self.step_envelope(dt)
+        if !self.active { return 0.0 }
+        raw := self.sample_osc(sr)
+        filtered := self.filter.process(raw)
+        filtered * env * self.velocity * 0.28
+    }
+}
+
+// --- Multi-Track Mixer Channel with VU Meters ---
+
+pub struct MixerChannel {
+    id: i32,
+    name: string,
+    waveform: Waveform,
+    adsr: AdsrEnvelope,
+    filter_kind: FilterKind,
+    filter_cutoff_hz: f32,
+    filter_q: f32,
+    gain: f32, // 0.0 .. 2.0 (1.0 = 0dB)
+    pan: f32,  // -1.0 (L) .. 0.0 (C) .. +1.0 (R)
+    mute: bool,
+    solo: bool,
+    // Live VU meter readouts (linear 0.0 .. 1.0+)
+    peak_l: f32,
+    peak_r: f32,
+    rms_l: f32,
+    rms_r: f32,
+}
+
+impl MixerChannel {
+    pub fn new(id: i32, name: string, waveform: Waveform) -> Self {
+        Self {
+            id: id,
+            name: name.clone(),
+            waveform: waveform,
+            adsr: AdsrEnvelope::default_synth(),
+            filter_kind: .Bypass,
+            filter_cutoff_hz: 12000.0,
+            filter_q: 0.7071,
+            gain: 0.85,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            peak_l: 0.0,
+            peak_r: 0.0,
+            rms_l: 0.0,
+            rms_r: 0.0,
+        }
+    }
+
+    pub fn pan_gains(&self) -> (f32, f32) {
+        // Constant-power pan law: angle in [0, pi/2]
+        t := (clamp_f32(self.pan, -1.0, 1.0) + 1.0) * 0.5
+        ang := f64(t) * (math.PI * 0.5)
+        (f32(math.cos(ang)), f32(math.sin(ang)))
+    }
+}
+
+// --- AudioEngine: 32-Voice Polyphonic DAW Synth & Mixer ---
+
+pub struct AudioEngine {
+    sample_rate: f32,
+    channels: []MixerChannel,
+    voices: []Voice,
+    voice_clock: u64,
+    master_gain: f32,
+    limiter_enabled: bool,
+    master_peak_l: f32,
+    master_peak_r: f32,
+    master_rms_l: f32,
+    master_rms_r: f32,
+    total_frames: u64,
+}
+
+impl AudioEngine {
+    pub fn new(sample_rate: f32) -> Self {
+        sr := if sample_rate >= 8000.0 && sample_rate <= 192000.0 { sample_rate } else { 48000.0 }
+        mut voices: []Voice = []
+        voices.reserve(MAX_VOICES)
+        for i in 0..MAX_VOICES {
+            voices.push(Voice::idle(u32(i + 1).wrapping_mul(2654435761)))
+        }
+        mut eng := Self {
+            sample_rate: sr,
+            channels: [],
+            voices: move voices,
+            voice_clock: 1,
+            master_gain: 0.95,
+            limiter_enabled: true,
+            master_peak_l: 0.0,
+            master_peak_r: 0.0,
+            master_rms_l: 0.0,
+            master_rms_r: 0.0,
+            total_frames: 0,
+        }
+        _ := eng.add_channel("Lead Synth", .Saw)
+        eng
+    }
+
+    pub fn sample_rate(&self) -> f32 { self.sample_rate }
+    pub fn channel_count(&self) -> i32 { self.channels.len }
+
+    pub fn add_channel(&mut self, name: string, waveform: Waveform) -> i32 {
+        id := self.channels.len
+        self.channels.push(MixerChannel::new(id, name.clone(), waveform))
+        id
+    }
+
+    pub fn set_channel_filter(&mut self, ch: i32, kind: FilterKind, cutoff_hz: f32, q: f32) {
+        if ch < 0 || ch >= self.channels.len { return }
+        self.channels[ch].filter_kind = kind
+        self.channels[ch].filter_cutoff_hz = cutoff_hz
+        self.channels[ch].filter_q = q
+        // Update active voices on this channel live
+        for i in 0..self.voices.len {
+            if self.voices[i].active && self.voices[i].channel == ch {
+                self.voices[i].filter.set_params(kind, self.sample_rate, cutoff_hz, q)
+            }
+        }
+    }
+
+    pub fn set_channel_adsr(&mut self, ch: i32, adsr: AdsrEnvelope) {
+        if ch < 0 || ch >= self.channels.len { return }
+        self.channels[ch].adsr = adsr
+    }
+
+    pub fn set_channel_gain_pan(&mut self, ch: i32, gain: f32, pan: f32) {
+        if ch < 0 || ch >= self.channels.len { return }
+        self.channels[ch].gain = clamp_f32(gain, 0.0, 2.0)
+        self.channels[ch].pan = clamp_f32(pan, -1.0, 1.0)
+    }
+
+    pub fn set_channel_mute_solo(&mut self, ch: i32, mute: bool, solo: bool) {
+        if ch < 0 || ch >= self.channels.len { return }
+        self.channels[ch].mute = mute
+        self.channels[ch].solo = solo
+    }
+
+    pub fn active_voice_count(&self) -> i32 {
+        mut n: i32 = 0
+        for i in 0..self.voices.len {
+            if self.voices[i].active { n += 1 }
+        }
+        n
+    }
+
+    fn alloc_voice_slot(&self) -> i32 {
+        // 1. Prefer inactive voice
+        for i in 0..self.voices.len {
+            if !self.voices[i].active { return i }
+        }
+        // 2. Steal oldest voice in Release stage, else oldest active voice
+        mut best_rel: i32 = -1
+        mut best_rel_age: u64 = 18446744073709551615
+        mut oldest: i32 = 0
+        mut oldest_age: u64 = self.voices[0].age
+        for i in 0..self.voices.len {
+            v := &self.voices[i]
+            if v.stage == .Release && v.age < best_rel_age {
+                best_rel = i
+                best_rel_age = v.age
+            }
+            if v.age < oldest_age {
+                oldest = i
+                oldest_age = v.age
+            }
+        }
+        if best_rel >= 0 { best_rel } else { oldest }
+    }
+
+    pub fn note_on(&mut self, channel: i32, midi_note: i32, velocity: f32) {
+        if channel < 0 || channel >= self.channels.len { return }
+        vel := clamp_f32(velocity, 0.0, 1.0)
+        if vel <= 0.0 {
+            self.note_off(channel, midi_note)
+            return
+        }
+        slot := self.alloc_voice_slot()
+        ch := &self.channels[channel]
+        self.voice_clock += 1
+        seed := self.voices[slot].noise_rng
+        self.voices[slot] = Voice {
+            active: true,
+            channel: channel,
+            midi_note: midi_note,
+            freq_hz: midi_to_hz(midi_note),
+            velocity: vel,
+            phase: 0.0,
+            stage: .Attack,
+            env_level: 0.0,
+            age: self.voice_clock,
+            waveform: ch.waveform,
+            adsr: ch.adsr,
+            filter: Filter::new(ch.filter_kind, self.sample_rate, ch.filter_cutoff_hz, ch.filter_q),
+            noise_rng: seed,
+        }
+    }
+
+    pub fn note_off(&mut self, channel: i32, midi_note: i32) {
+        for i in 0..self.voices.len {
+            if self.voices[i].active &&
+                self.voices[i].channel == channel &&
+                self.voices[i].midi_note == midi_note &&
+                self.voices[i].stage != .Release {
+                self.voices[i].stage = .Release
+            }
+        }
+    }
+
+    pub fn all_notes_off(&mut self) {
+        for i in 0..self.voices.len {
+            if self.voices[i].active {
+                self.voices[i].stage = .Release
+            }
+        }
+    }
+
+    pub fn panic_silence(&mut self) {
+        for i in 0..self.voices.len {
+            self.voices[i].active = false
+            self.voices[i].stage = .Off
+            self.voices[i].env_level = 0.0
+        }
+    }
+
+    // Deterministic stereo interleaved f32 block renderer (L0, R0, L1, R1, ...)
+    pub fn render_block(&mut self, out_interleaved: &mut []f32, frames: i32) {
+        out_interleaved.clear()
+        if frames <= 0 { return }
+        total_samples := frames * 2
+        out_interleaved.reserve(total_samples)
+        for _ in 0..total_samples {
+            out_interleaved.push(0.0)
+        }
+
+        nch := self.channels.len
+        mut any_solo := false
+        for c in 0..nch {
+            if self.channels[c].solo { any_solo = true; break }
+        }
+
+        // Per-channel accumulators for VU meters over this block
+        mut ch_pk_l: []f32 = []
+        mut ch_pk_r: []f32 = []
+        mut ch_sq_l: []f64 = []
+        mut ch_sq_r: []f64 = []
+        mut ch_gl: []f32 = []
+        mut ch_gr: []f32 = []
+        mut ch_audible: []bool = []
+        for c in 0..nch {
+            ch_pk_l.push(0.0)
+            ch_pk_r.push(0.0)
+            ch_sq_l.push(0.0)
+            ch_sq_r.push(0.0)
+            (pl, pr) := self.channels[c].pan_gains()
+            ch_gl.push(self.channels[c].gain * pl)
+            ch_gr.push(self.channels[c].gain * pr)
+            aud := if any_solo { self.channels[c].solo } else { !self.channels[c].mute }
+            ch_audible.push(aud)
+        }
+
+        sr := f64(self.sample_rate)
+        dt := 1.0 / self.sample_rate
+        mut m_pk_l: f32 = 0.0
+        mut m_pk_r: f32 = 0.0
+        mut m_sq_l: f64 = 0.0
+        mut m_sq_r: f64 = 0.0
+
+        // Per-channel scratch mix per frame
+        mut frame_ch: []f32 = []
+        for _ in 0..nch { frame_ch.push(0.0) }
+
+        for f in 0..frames {
+            for c in 0..nch { frame_ch[c] = 0.0 }
+            for v in 0..self.voices.len {
+                if self.voices[v].active {
+                    s := self.voices[v].render_sample(sr, dt)
+                    ch_idx := self.voices[v].channel
+                    if ch_idx >= 0 && ch_idx < nch {
+                        frame_ch[ch_idx] = frame_ch[ch_idx] + s
+                    }
+                }
+            }
+
+            mut sum_l: f32 = 0.0
+            mut sum_r: f32 = 0.0
+            for c in 0..nch {
+                if !ch_audible[c] { continue }
+                sl := frame_ch[c] * ch_gl[c]
+                sr_val := frame_ch[c] * ch_gr[c]
+                al := sl.abs()
+                ar := sr_val.abs()
+                if al > ch_pk_l[c] { ch_pk_l[c] = al }
+                if ar > ch_pk_r[c] { ch_pk_r[c] = ar }
+                ch_sq_l[c] = ch_sq_l[c] + f64(sl) * f64(sl)
+                ch_sq_r[c] = ch_sq_r[c] + f64(sr_val) * f64(sr_val)
+                sum_l += sl
+                sum_r += sr_val
+            }
+
+            mut out_l := sum_l * self.master_gain
+            mut out_r := sum_r * self.master_gain
+            if self.limiter_enabled {
+                out_l = soft_limit(out_l)
+                out_r = soft_limit(out_r)
+            }
+            out_interleaved[f * 2] = out_l
+            out_interleaved[f * 2 + 1] = out_r
+
+            mal := out_l.abs()
+            mar := out_r.abs()
+            if mal > m_pk_l { m_pk_l = mal }
+            if mar > m_pk_r { m_pk_r = mar }
+            m_sq_l += f64(out_l) * f64(out_l)
+            m_sq_r += f64(out_r) * f64(out_r)
+        }
+
+        // Exponential VU meter decay coefficient based on block duration (~180ms fall time)
+        block_s := f64(frames) / sr
+        decay := f32(math.exp(-block_s / 0.18))
+        inv_frames := 1.0 / f64(frames)
+
+        for c in 0..nch {
+            dec_l := self.channels[c].peak_l * decay
+            dec_r := self.channels[c].peak_r * decay
+            self.channels[c].peak_l = if ch_pk_l[c] > dec_l { ch_pk_l[c] } else { dec_l }
+            self.channels[c].peak_r = if ch_pk_r[c] > dec_r { ch_pk_r[c] } else { dec_r }
+            rms_l := f32((ch_sq_l[c] * inv_frames).sqrt())
+            rms_r := f32((ch_sq_r[c] * inv_frames).sqrt())
+            self.channels[c].rms_l = self.channels[c].rms_l * decay + rms_l * (1.0 - decay)
+            self.channels[c].rms_r = self.channels[c].rms_r * decay + rms_r * (1.0 - decay)
+        }
+
+        md_l := self.master_peak_l * decay
+        md_r := self.master_peak_r * decay
+        self.master_peak_l = if m_pk_l > md_l { m_pk_l } else { md_l }
+        self.master_peak_r = if m_pk_r > md_r { m_pk_r } else { md_r }
+        mr_l := f32((m_sq_l * inv_frames).sqrt())
+        mr_r := f32((m_sq_r * inv_frames).sqrt())
+        self.master_rms_l = self.master_rms_l * decay + mr_l * (1.0 - decay)
+        self.master_rms_r = self.master_rms_r * decay + mr_r * (1.0 - decay)
+        self.total_frames += u64(frames)
+    }
+}
+
+// --- Radix-2 Cooley-Tukey FFT Spectrum Analyzer ---
+
+pub fn next_pow2(n: i32) -> i32 {
+    if n <= 2 { return 2 }
+    mut p: i32 = 2
+    while p < n && p < 65536 {
+        p *= 2
+    }
+    p
+}
+
+// Computes Hann-windowed real FFT magnitudes (returns `n / 2 + 1` bins where `n = next_pow2(fft_size)`).
+// Normalized so a unit-amplitude sine wave yields ~1.0 at its frequency bin.
+pub fn compute_fft_magnitudes(samples: &[]f32, fft_size: i32) -> []f32 {
+    n := next_pow2(fft_size)
+    mut re: []f64 = []
+    mut im: []f64 = []
+    re.reserve(n)
+    im.reserve(n)
+
+    // Hann window with coherent gain compensation (mean of Hann = 0.5)
+    copy_n := if samples.len < n { samples.len } else { n }
+    denom := f64(n - 1)
+    for i in 0..n {
+        x := if i < copy_n { f64(samples[i]) } else { 0.0 }
+        w := 0.5 * (1.0 - math.cos(TWO_PI * f64(i) / denom))
+        re.push(x * w)
+        im.push(0.0)
+    }
+
+    // Bit-reversal permutation
+    mut j: i32 = 0
+    for i in 1..n {
+        mut bit := n / 2
+        while j >= bit {
+            j -= bit
+            bit /= 2
+        }
+        j += bit
+        if i < j {
+            tr := re[i]; re[i] = re[j]; re[j] = tr
+            ti := im[i]; im[i] = im[j]; im[j] = ti
+        }
+    }
+
+    // Iterative Cooley-Tukey Radix-2 stages
+    mut len: i32 = 2
+    while len <= n {
+        half := len / 2
+        ang := -TWO_PI / f64(len)
+        wlen_re := math.cos(ang)
+        wlen_im := math.sin(ang)
+
+        mut i: i32 = 0
+        while i < n {
+            mut w_re: f64 = 1.0
+            mut w_im: f64 = 0.0
+            for k in 0..half {
+                u_re := re[i + k]
+                u_im := im[i + k]
+                v_re := re[i + k + half] * w_re - im[i + k + half] * w_im
+                v_im := re[i + k + half] * w_im + im[i + k + half] * w_re
+                re[i + k] = u_re + v_re
+                im[i + k] = u_im + v_im
+                re[i + k + half] = u_re - v_re
+                im[i + k + half] = u_im - v_im
+                nw_re := w_re * wlen_re - w_im * wlen_im
+                nw_im := w_re * wlen_im + w_im * wlen_re
+                w_re = nw_re
+                w_im = nw_im
+            }
+            i += len
+        }
+        len *= 2
+    }
+
+    bins := n / 2 + 1
+    mut mags: []f32 = []
+    mags.reserve(bins)
+    // Scale by 4.0 / N (factor 2 for one-sided spectrum, factor 2 for Hann window coherent gain)
+    scale := 4.0 / f64(n)
+    for k in 0..bins {
+        m := (re[k] * re[k] + im[k] * im[k]).sqrt()
+        s := if k == 0 || k == n / 2 { scale * 0.5 } else { scale }
+        mags.push(f32(m * s))
+    }
+    mags
+}
+
+pub fn compute_fft_db(samples: &[]f32, fft_size: i32, floor_db: f32) -> []f32 {
+    mags := compute_fft_magnitudes(&samples, fft_size)
+    mut out: []f32 = []
+    out.reserve(mags.len)
+    for i in 0..mags.len {
+        m := mags[i]
+        if m <= 1e-7 {
+            out.push(floor_db)
+        } else {
+            // 20 * log10(m) = 20 * ln(m) / ln(10)
+            db := f32(20.0 * math.log(f64(m)) / 2.302585092994046)
+            out.push(if db < floor_db { floor_db } else if db > 0.0 { 0.0 } else { db })
+        }
+    }
+    out
+}
+
+pub fn fft_bin_to_hz(bin: i32, fft_size: i32, sample_rate: f32) -> f32 {
+    n := next_pow2(fft_size)
+    f32(f64(bin) * f64(sample_rate) / f64(n))
+}
+
+// Finds peak bin and parabolic-interpolated peak frequency in Hz (skipping DC bin 0)
+pub fn fft_peak_frequency(magnitudes: &[]f32, fft_size: i32, sample_rate: f32) -> (i32, f32, f32) {
+    if magnitudes.len <= 1 { return (0, 0.0, 0.0) }
+    mut best_bin: i32 = 1
+    mut best_mag: f32 = magnitudes[1]
+    for i in 2..magnitudes.len {
+        if magnitudes[i] > best_mag {
+            best_mag = magnitudes[i]
+            best_bin = i
+        }
+    }
+    mut interp_bin := f64(best_bin)
+    if best_bin > 1 && best_bin + 1 < magnitudes.len {
+        y0 := f64(magnitudes[best_bin - 1])
+        y1 := f64(magnitudes[best_bin])
+        y2 := f64(magnitudes[best_bin + 1])
+        denom := y0 - 2.0 * y1 + y2
+        if denom.abs() > 1e-9 {
+            delta := 0.5 * (y0 - y2) / denom
+            if delta >= -0.5 && delta <= 0.5 {
+                interp_bin += delta
+            }
+        }
+    }
+    n := next_pow2(fft_size)
+    hz := f32(interp_bin * f64(sample_rate) / f64(n))
+    (best_bin, hz, best_mag)
+}
+
+// --- Pure-Dunder WAV Export Helper (RIFF/WAVE 16-bit Stereo PCM) ---
+
+fn push_u16_le(out: &mut []u8, v: u16) {
+    out.push(u8(v.bit_and(0xff)))
+    out.push(u8(v.shr(8).bit_and(0xff)))
+}
+
+fn push_u32_le(out: &mut []u8, v: u32) {
+    out.push(u8(v.bit_and(0xff)))
+    out.push(u8(v.shr(8).bit_and(0xff)))
+    out.push(u8(v.shr(16).bit_and(0xff)))
+    out.push(u8(v.shr(24).bit_and(0xff)))
+}
+
+pub fn encode_wav_pcm16(interleaved_stereo: &[]f32, sample_rate: u32) -> []u8 {
+    sr := if sample_rate > 0 { sample_rate } else { 48000 }
+    num_samples := interleaved_stereo.len
+    data_bytes := u32(num_samples * 2)
+    riff_size := u32(36) + data_bytes
+
+    mut out: []u8 = []
+    out.reserve(44 + num_samples * 2)
+
+    // "RIFF"
+    out.push(b'R'); out.push(b'I'); out.push(b'F'); out.push(b'F')
+    push_u32_le(&mut out, riff_size)
+    // "WAVE"
+    out.push(b'W'); out.push(b'A'); out.push(b'V'); out.push(b'E')
+    // "fmt "
+    out.push(b'f'); out.push(b'm'); out.push(b't'); out.push(b' ')
+    push_u32_le(&mut out, 16)          // PCM fmt chunk size
+    push_u16_le(&mut out, 1)           // PCM format tag = 1
+    push_u16_le(&mut out, 2)           // Stereo (2 channels)
+    push_u32_le(&mut out, sr)          // Sample rate
+    push_u32_le(&mut out, sr * 4)      // Byte rate (sr * 2ch * 2bytes)
+    push_u16_le(&mut out, 4)           // Block align (2ch * 2bytes)
+    push_u16_le(&mut out, 16)          // Bits per sample
+    // "data"
+    out.push(b'd'); out.push(b'a'); out.push(b't'); out.push(b'a')
+    push_u32_le(&mut out, data_bytes)
+
+    for i in 0..num_samples {
+        c := clamp_f32(interleaved_stereo[i], -1.0, 1.0)
+        scaled := i32((c * 32767.0).round())
+        s16 := if scaled < -32768 { -32768 } else if scaled > 32767 { 32767 } else { scaled }
+        push_u16_le(&mut out, u16(s16.bit_and(0xffff)))
+    }
+    out
+}

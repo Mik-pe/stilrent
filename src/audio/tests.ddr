@@ -1,0 +1,181 @@
+// Comprehensive headless unit tests for Stilrent's pure-Dunder audio DSP & lazy output layer.
+
+import .dsp as dsp
+import .output as aout
+import std.math as math
+
+@test
+fn test_polyphonic_synth_and_voice_stealing() {
+    mut eng := dsp.AudioEngine::new(48000.0)
+    assert((dsp.midi_to_hz(69) - 440.0).abs() < 0.01)
+    assert((dsp.midi_to_hz(60) - 261.6256).abs() < 0.05)
+
+    // Trigger 40 notes -> capped at MAX_VOICES (32) via voice stealing
+    for i in 0..40 {
+        eng.note_on(0, 36 + i, 0.8)
+    }
+    assert(eng.active_voice_count() == dsp.MAX_VOICES)
+
+    mut buf: []f32 = []
+    eng.render_block(&mut buf, 512)
+    assert(buf.len == 1024)
+
+    // Master brickwall limiter must keep all samples strictly within [-1.0, 1.0]
+    mut max_abs: f32 = 0.0
+    for i in 0..buf.len {
+        a := buf[i].abs()
+        if a > max_abs { max_abs = a }
+    }
+    assert(max_abs > 0.1)
+    assert(max_abs <= 1.0)
+}
+
+@test
+fn test_adsr_envelope_stages() {
+    mut eng := dsp.AudioEngine::new(48000.0)
+    ch := eng.add_channel("Sine", .Sine)
+    eng.set_channel_adsr(ch, dsp.AdsrEnvelope::new(0.02, 0.02, 0.4, 0.03))
+    eng.set_channel_gain_pan(ch, 1.0, 0.0)
+    eng.note_on(ch, 69, 1.0)
+
+    mut buf: []f32 = []
+    // Attack phase peak (~20ms = 960 frames)
+    eng.render_block(&mut buf, 1024)
+    attack_pk := eng.channels[ch].peak_l
+    assert(attack_pk > 0.1)
+
+    // Decay into sustain (~60ms later)
+    eng.render_block(&mut buf, 2048)
+    eng.render_block(&mut buf, 2048)
+    assert(eng.active_voice_count() == 1)
+
+    // Note off -> release decays to silence and deactivates voice
+    eng.note_off(ch, 69)
+    for _ in 0..6 {
+        eng.render_block(&mut buf, 1024)
+    }
+    assert(eng.active_voice_count() == 0)
+}
+
+@test
+fn test_biquad_filter_frequency_response() {
+    sr: f32 = 48000.0
+    mut lp_lo := dsp.Filter::new(.LowPass, sr, 500.0, 0.7071)
+    mut lp_hi := dsp.Filter::new(.LowPass, sr, 500.0, 0.7071)
+    mut hp_lo := dsp.Filter::new(.HighPass, sr, 2000.0, 0.7071)
+    mut hp_hi := dsp.Filter::new(.HighPass, sr, 2000.0, 0.7071)
+
+    mut sum_lp_lo: f64 = 0.0
+    mut sum_lp_hi: f64 = 0.0
+    mut sum_hp_lo: f64 = 0.0
+    mut sum_hp_hi: f64 = 0.0
+
+    for i in 0..2048 {
+        t := f64(i) / f64(sr)
+        s_lo := f32(math.sin(2.0 * math.PI * 120.0 * t))
+        s_hi := f32(math.sin(2.0 * math.PI * 6000.0 * t))
+        y_l_lo := lp_lo.process(s_lo)
+        y_l_hi := lp_hi.process(s_hi)
+        y_h_lo := hp_lo.process(s_lo)
+        y_h_hi := hp_hi.process(s_hi)
+        if i >= 512 {
+            sum_lp_lo += f64(y_l_lo) * f64(y_l_lo)
+            sum_lp_hi += f64(y_l_hi) * f64(y_l_hi)
+            sum_hp_lo += f64(y_h_lo) * f64(y_h_lo)
+            sum_hp_hi += f64(y_h_hi) * f64(y_h_hi)
+        }
+    }
+    // LowPass passes 120Hz much louder than 6kHz (>20dB separation)
+    assert(sum_lp_lo > sum_lp_hi * 100.0)
+    // HighPass passes 6kHz much louder than 120Hz (>20dB separation)
+    assert(sum_hp_hi > sum_hp_lo * 100.0)
+}
+
+@test
+fn test_mixer_pan_mute_solo_and_vu_meters() {
+    mut eng := dsp.AudioEngine::new(48000.0)
+    ch_l := eng.add_channel("LeftPad", .Sine)
+    ch_r := eng.add_channel("RightBass", .Triangle)
+    eng.set_channel_gain_pan(ch_l, 1.0, -1.0) // hard left
+    eng.set_channel_gain_pan(ch_r, 1.0, 1.0)  // hard right
+
+    eng.note_on(ch_l, 60, 0.9)
+    eng.note_on(ch_r, 48, 0.9)
+
+    mut buf: []f32 = []
+    eng.render_block(&mut buf, 1024)
+    assert(eng.channels[ch_l].peak_l > 0.05)
+    assert(eng.channels[ch_l].peak_r < 0.001)
+    assert(eng.channels[ch_r].peak_r > 0.05)
+    assert(eng.channels[ch_r].peak_l < 0.001)
+    assert(eng.master_rms_l > 0.01 && eng.master_rms_r > 0.01)
+
+    // Solo ch_l -> ch_r becomes silent in master output
+    eng.set_channel_mute_solo(ch_l, false, true)
+    eng.render_block(&mut buf, 512)
+    mut r_energy: f32 = 0.0
+    for f in 0..512 {
+        r_energy += buf[f * 2 + 1].abs()
+    }
+    assert(r_energy < 0.001)
+
+    // Mute ch_l while un-soloing both -> silence on ch_l
+    eng.set_channel_mute_solo(ch_l, true, false)
+    eng.set_channel_mute_solo(ch_r, true, false)
+    eng.render_block(&mut buf, 512)
+    mut total_e: f32 = 0.0
+    for i in 0..buf.len { total_e += buf[i].abs() }
+    assert(total_e < 0.0001)
+}
+
+@test
+fn test_fft_440hz_sine_detection_and_wav_export() {
+    sr: f32 = 48000.0
+    fft_n: i32 = 4096
+
+    // 1. Render A4 (MIDI 69 = 440Hz) pure sine wave from AudioEngine
+    mut eng := dsp.AudioEngine::new(sr)
+    ch := eng.add_channel("Pure440", .Sine)
+    eng.set_channel_adsr(ch, dsp.AdsrEnvelope::new(0.001, 0.001, 1.0, 0.1))
+    eng.set_channel_gain_pan(ch, 1.0, 0.0)
+    eng.note_on(ch, 69, 1.0)
+
+    mut stereo: []f32 = []
+    eng.render_block(&mut stereo, fft_n + 256)
+
+    // Extract steady-state left channel after initial attack ramp
+    mut mono: []f32 = []
+    mono.reserve(fft_n)
+    for f in 256..(256 + fft_n) {
+        mono.push(stereo[f * 2])
+    }
+
+    mags := dsp.compute_fft_magnitudes(&mono, fft_n)
+    assert(mags.len == fft_n / 2 + 1)
+
+    (peak_bin, peak_hz, peak_mag) := dsp.fft_peak_frequency(&mags, fft_n, sr)
+    // Expected bin: 440 * 4096 / 48000 = 37.546 -> bin 37 or 38, parabolic peak ~ 440.0Hz
+    assert(peak_bin == 37 || peak_bin == 38)
+    assert((peak_hz - 440.0).abs() < 1.5)
+    assert(peak_mag > 0.1)
+
+    db := dsp.compute_fft_db(&mono, fft_n, -96.0)
+    assert(db.len == mags.len)
+    assert(db[peak_bin] > -30.0)
+    assert(db[peak_bin] > db[10] + 25.0)
+
+    // 2. WAV PCM16 export header check
+    wav := dsp.encode_wav_pcm16(&stereo, 48000)
+    assert(wav.len == 44 + stereo.len * 2)
+    assert(wav[0] == b'R' && wav[1] == b'I' && wav[2] == b'F' && wav[3] == b'F')
+    assert(wav[8] == b'W' && wav[9] == b'A' && wav[10] == b'V' && wav[11] == b'E')
+    assert(wav[36] == b'd' && wav[37] == b'a' && wav[38] == b't' && wav[39] == b'a')
+
+    // 3. Headless AudioOutput pump (zero AudioToolbox dlopen)
+    mut ho := aout.AudioOutput::headless(sr, 512)
+    assert(ho.is_headless())
+    assert(ho.start() == .Ok)
+    rendered := ho.pump_engine(&mut eng, 1024)
+    assert(rendered == 512)
+    ho.close()
+}

@@ -1,0 +1,872 @@
+// Smedja IDE — Declarative Stilrent UI View Builder.
+// Composes Top Command Bar, DockTree Workspace (Explorer, Multi-Split Editors,
+// Outline, Bottom Terminal/Problems/Build Drawer), Status Bar, and Glass Overlays.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.dock.dock as dock
+import stilrent.dock.view as dock_view
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as data
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as overlays
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .editor_view as ed_view
+import .fs_tree as fst
+import .ids as ids
+import .state as st_app
+import .symbols as sym
+
+const HEADER_HEIGHT: f32 = 38.0
+const STATUS_HEIGHT: f32 = 24.0
+const BREADCRUMB_HEIGHT: f32 = 26.0
+const FIND_BAR_HEIGHT: f32 = 38.0
+
+fn path_segments(root_name: &string, rel_path: &string, sym_name: &string) -> []string {
+    mut segs: []string = []
+    if root_name.len > 0 { segs.push(root_name.clone()) }
+    mut start: i32 = 0
+    for i in 0..rel_path.len {
+        if rel_path[i] == u8(47) {
+            if i > start { segs.push(rel_path[start..i]) }
+            start = i + 1
+        }
+    }
+    if start < rel_path.len { segs.push(rel_path[start..rel_path.len]) }
+    if sym_name.len > 0 { segs.push(f"› {sym_name}") }
+    segs
+}
+
+fn dir_of_rel(rel: &string) -> string {
+    mut last: i32 = -1
+    for i in 0..rel.len {
+        if rel[i] == u8(47) { last = i }
+    }
+    if last <= 0 { return "" }
+    rel[0..last]
+}
+
+// --- Crisp Vector UI Icons (zero missing system font glyphs!) ---
+
+fn icon_diamond(c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.Line(geom.Vec2::new(6.0, 1.0), geom.Vec2::new(11.0, 6.0), 1.6, c))
+    ops.push(.Line(geom.Vec2::new(11.0, 6.0), geom.Vec2::new(6.0, 11.0), 1.6, c))
+    ops.push(.Line(geom.Vec2::new(6.0, 11.0), geom.Vec2::new(1.0, 6.0), 1.6, c))
+    ops.push(.Line(geom.Vec2::new(1.0, 6.0), geom.Vec2::new(6.0, 1.0), 1.6, c))
+    ops.push(.FillCircle(geom.Vec2::new(6.0, 6.0), 2.0, c))
+    ui.canvas(move ops).size(12.0, 12.0)
+}
+
+fn icon_search(c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.StrokeCircle(geom.Vec2::new(5.2, 5.2), 3.6, 1.4, c))
+    ops.push(.Line(geom.Vec2::new(8.0, 8.0), geom.Vec2::new(11.0, 11.0), 1.5, c))
+    ui.canvas(move ops).size(12.0, 12.0)
+}
+
+fn icon_branch(c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.Line(geom.Vec2::new(3.5, 2.5), geom.Vec2::new(3.5, 9.5), 1.3, c))
+    ops.push(.Line(geom.Vec2::new(3.5, 6.5), geom.Vec2::new(8.5, 3.5), 1.3, c))
+    ops.push(.FillCircle(geom.Vec2::new(3.5, 2.5), 1.6, c))
+    ops.push(.FillCircle(geom.Vec2::new(3.5, 9.5), 1.6, c))
+    ops.push(.FillCircle(geom.Vec2::new(8.5, 3.5), 1.6, c))
+    ui.canvas(move ops).size(11.0, 12.0)
+}
+
+// Layout vector icon button: kind 0=SplitH, 1=SplitV, 2=LeftPanel, 3=BottomPanel, 4=RightPanel
+fn layout_icon_button(th: &theme.Theme, kind: i32, active: bool, click_id: u64, key_name: string) -> ui.Node {
+    bg := if active { th.bg_selected } else { color.Color::transparent() }
+    bc := if active { th.accent.with_alpha(0.6) } else { color.Color::transparent() }
+    fg := if active { th.accent } else { th.text_secondary }
+    fill_c := if active { th.accent.with_alpha(0.35) } else { th.text_muted.with_alpha(0.28) }
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.StrokeRoundedRect(geom.Rect::new(1.0, 1.5, 14.0, 11.0), geom.CornerRadii::all(2.0), 1.25, fg))
+    if kind == 0 {
+        // Split horizontal (left/right panes)
+        ops.push(.Line(geom.Vec2::new(8.0, 2.0), geom.Vec2::new(8.0, 12.0), 1.25, fg))
+    } else if kind == 1 {
+        // Split vertical (top/bottom panes)
+        ops.push(.Line(geom.Vec2::new(1.5, 7.0), geom.Vec2::new(14.5, 7.0), 1.25, fg))
+    } else if kind == 2 {
+        // Left sidebar
+        ops.push(.FillRect(geom.Rect::new(2.0, 2.5, 4.0, 9.0), fill_c))
+        ops.push(.Line(geom.Vec2::new(6.0, 2.0), geom.Vec2::new(6.0, 12.0), 1.25, fg))
+    } else if kind == 3 {
+        // Bottom drawer
+        ops.push(.FillRect(geom.Rect::new(2.0, 8.2, 12.0, 3.3), fill_c))
+        ops.push(.Line(geom.Vec2::new(1.5, 8.2), geom.Vec2::new(14.5, 8.2), 1.25, fg))
+    } else {
+        // Right sidebar
+        ops.push(.FillRect(geom.Rect::new(10.0, 2.5, 4.0, 9.0), fill_c))
+        ops.push(.Line(geom.Vec2::new(10.0, 2.0), geom.Vec2::new(10.0, 12.0), 1.25, fg))
+    }
+
+    ui.row()
+        .key(key_name)
+        .size(28.0, 26.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(th.radius_sm + 2.0)
+        .squircle(4.0)
+        .bg(bg)
+        .border(1.0, bc)
+        .hover_bg(th.bg_hover)
+        .active_bg(th.bg_active)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.canvas(move ops).size(16.0, 14.0))
+}
+
+fn build_top_header(app: &st_app.SmedjaApp) -> ui.Node {
+    th := &app.theme
+    left_open := app.dock_tree.sidebar(.Left).open
+    bottom_open := app.dock_tree.sidebar(.Bottom).open
+    right_open := app.dock_tree.sidebar(.Right).open
+
+    // Brand & Workspace context (left)
+    left_group := ui.row()
+        .gap(8.0)
+        .items(.Center)
+        .child(
+            ui.row()
+                .px_py(8.0, 3.5)
+                .gap(6.0)
+                .items(.Center)
+                .rounded(th.radius_sm + 2.0)
+                .squircle(4.0)
+                .bg(th.accent_muted)
+                .border(1.0, th.accent.with_alpha(0.35))
+                .child(icon_diamond(th.accent))
+                .child(ui.text("SMEDJA").font_size(th.font_size_xs).bold().text_color(th.text_primary).no_wrap())
+        )
+        .child(ui.text(app.tree.root_name.clone()).font_size(th.font_size_sm).bold().text_color(th.text_secondary).no_wrap())
+        .child(
+            ui.row()
+                .px_py(7.0, 2.5)
+                .gap(4.0)
+                .items(.Center)
+                .rounded(999.0)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_default)
+                .child(icon_branch(th.text_muted))
+                .child(ui.text(app.tree.git_branch.clone()).font_size(th.font_size_xs).bold().text_color(th.text_secondary).no_wrap())
+        )
+
+    // Zed/VS Code-style centered Quick Open / Command search pill
+    center_pill := ui.row()
+        .w(340.0)
+        .h(26.0)
+        .px_py(10.0, 3.0)
+        .gap(8.0)
+        .items(.Center)
+        .rounded(th.radius_md)
+        .squircle(4.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_default)
+        .hover_bg(th.bg_hover)
+        .hover_border(th.border_strong)
+        .cursor(.Pointer)
+        .on_click(ids.ID_TOOLBAR_QUICK_OPEN)
+        .key("header_quick_open")
+        .child(icon_search(th.text_muted))
+        .child(ui.text(f"Search {app.tree.root_name} files...").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap().flex_1())
+        .child(
+            ui.div()
+                .px_py(5.0, 1.0)
+                .rounded(4.0)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_subtle)
+                .child(ui.text("⌘P").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+        )
+
+    // Right controls: Build/Test, Splits, Panels, Command Palette
+    right_group := ui.row()
+        .gap(5.0)
+        .items(.Center)
+        .child(ctrl.button_sized(th, "▶ Check", .Primary, .Sm, ids.ID_TOOLBAR_RUN_CHECK))
+        .child(ctrl.button_sized(th, "Test", .Secondary, .Sm, ids.ID_TOOLBAR_RUN_TEST))
+        .child(ui.div().w(1.0).h(18.0).bg(th.border_subtle))
+        .child(layout_icon_button(th, 0, false, ids.ID_TOOLBAR_SPLIT_H, "btn_split_h"))
+        .child(layout_icon_button(th, 1, false, ids.ID_TOOLBAR_SPLIT_V, "btn_split_v"))
+        .child(ui.div().w(1.0).h(18.0).bg(th.border_subtle))
+        .child(layout_icon_button(th, 2, left_open, ids.ID_TOOLBAR_TOGGLE_LEFT, "btn_toggle_left"))
+        .child(layout_icon_button(th, 3, bottom_open, ids.ID_TOOLBAR_TOGGLE_BOTTOM, "btn_toggle_bottom"))
+        .child(layout_icon_button(th, 4, right_open, ids.ID_TOOLBAR_TOGGLE_RIGHT, "btn_toggle_right"))
+        .child(ctrl.icon_button(th, "⌘", app.palette.open, ids.ID_TOOLBAR_CMD_PALETTE).key("btn_cmd_palette"))
+
+    ui.row()
+        .key("smedja_header")
+        .w_pct(100.0)
+        .h(HEADER_HEIGHT)
+        .px_py(12.0, 5.0)
+        .gap(10.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .child(move left_group)
+        .child(ui.spacer())
+        .child(move center_pill)
+        .child(ui.spacer())
+        .child(move right_group)
+}
+
+fn build_explorer_sidebar(app: &st_app.SmedjaApp) -> ui.Node {
+    th := &app.theme
+    active_tid := app.active_tab_id()
+
+    // Open Editors mini-section
+    mut open_list := ui.col().w_pct(100.0).px_py(4.0, 4.0).gap(1.0)
+    open_list.push_child(
+        ui.row()
+            .w_pct(100.0)
+            .px_py(6.0, 3.0)
+            .items(.Center)
+            .child(ui.text("OPEN EDITORS").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+            .child(ui.spacer())
+            .child(ctrl.badge(th, f"{app.docs.len}", .Neutral))
+    )
+    for i in 0..app.docs.len {
+        d := &app.docs[i]
+        is_act := d.tab_id == active_tid
+        row_bg := if is_act { th.bg_selected } else { color.Color::transparent() }
+        fg := if is_act { th.text_primary } else { th.text_secondary }
+        mut r := ui.row()
+            .w_pct(100.0)
+            .h(23.0)
+            .px_py(8.0, 2.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(th.radius_sm)
+            .bg(row_bg)
+            .hover_bg(if is_act { th.bg_selected } else { th.bg_hover })
+            .cursor(.Pointer)
+            .on_click(ids.ID_OPEN_BUF_BASE + d.tab_id)
+            .child(ui.text(fst.icon_for_file(&d.title, false, false)).font_size(th.font_size_xs).text_color(if is_act { th.accent } else { th.text_muted }).no_wrap())
+            .child(ui.text(d.title.clone()).font_size(th.font_size_xs + 0.5).text_color(fg).ellipsis().flex_1())
+        if d.dirty {
+            r.push_child(ui.div().size(6.0, 6.0).rounded(3.0).bg(th.warning))
+        }
+        open_list.push_child(move r)
+    }
+
+    // Workspace File Tree section
+    tree_rows := app.tree.build_tree_rows()
+    tree_hdr := ui.row()
+        .w_pct(100.0)
+        .px_py(10.0, 5.0)
+        .items(.Center)
+        .border(1.0, th.border_subtle)
+        .child(ui.text("WORKSPACE").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+        .child(ui.spacer())
+        .child(ui.text(f"{app.tree.all_files.len} files").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+
+    ui.col()
+        .key("smedja_explorer")
+        .size_full()
+        .bg(th.bg_surface)
+        .child(move open_list)
+        .child(move tree_hdr)
+        .child(data.tree_view(
+            th,
+            &tree_rows,
+            ids.ID_EXPLORER_SCROLL,
+            ids.ID_EXPLORER_ROW_BASE,
+            ids.ID_EXPLORER_TOGGLE_BASE,
+        ))
+}
+
+fn build_outline_sidebar(app: &st_app.SmedjaApp) -> ui.Node {
+    th := &app.theme
+    di := app.active_doc_index()
+
+    mut list := ui.scroll_y(ids.ID_OUTLINE_SCROLL).flex_1().w_pct(100.0).p(6.0).gap(2.0)
+
+    if di < 0 {
+        list.push_child(ui.text("No active editor").font_size(th.font_size_xs).text_color(th.text_muted).p(8.0))
+        return ui.col().key("smedja_outline").size_full().bg(th.bg_surface).child(move list)
+    }
+
+    doc := &app.docs[di]
+    primary := doc.editor.cursors.primary_cursor()
+    (cur_line, _) := doc.editor.buffer.byte_to_line_col(primary.head)
+
+    // Find active symbol closest to cursor
+    mut active_sym_idx: i32 = -1
+    for i in 0..doc.symbols.len {
+        if doc.symbols[i].line <= cur_line {
+            active_sym_idx = i
+        }
+    }
+
+    hdr := ui.row()
+        .w_pct(100.0)
+        .px_py(10.0, 6.0)
+        .gap(6.0)
+        .items(.Center)
+        .border(1.0, th.border_subtle)
+        .child(ui.text(doc.title.clone()).font_size(th.font_size_xs).bold().text_color(th.text_primary).ellipsis().flex_1())
+        .child(ctrl.badge(th, f"{doc.symbols.len}", .Neutral))
+
+    if doc.symbols.len == 0 {
+        list.push_child(
+            ui.div()
+                .p(12.0)
+                .child(ui.text("No symbols indexed").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+        )
+    } else {
+        for i in 0..doc.symbols.len {
+            s := &doc.symbols[i]
+            is_act := i == active_sym_idx
+            pad_left: f32 = if s.depth > 0 { 16.0 } else { 6.0 }
+            row := ui.row()
+                .w_pct(100.0)
+                .h(24.0)
+                .pad(geom.Edges::new(2.0, 6.0, 2.0, pad_left))
+                .gap(6.0)
+                .items(.Center)
+                .rounded(th.radius_sm)
+                .bg(if is_act { th.bg_selected } else { color.Color::transparent() })
+                .hover_bg(if is_act { th.bg_selected } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(ids.ID_OUTLINE_ITEM_BASE + u64(i))
+                .child(ctrl.badge(th, s.kind.clone(), s.tone))
+                .child(
+                    ui.text(s.name.clone())
+                        .font_size(th.font_size_xs + 0.5)
+                        .mono()
+                        .text_color(if is_act { th.text_primary } else { th.text_secondary })
+                        .ellipsis()
+                        .flex_1()
+                )
+                .child(
+                    ui.text(f":{s.line + 1}")
+                        .font_size(10.0)
+                        .mono()
+                        .text_color(th.text_muted)
+                        .no_wrap()
+                )
+            list.push_child(move row)
+        }
+    }
+
+    ui.col()
+        .key("smedja_outline")
+        .size_full()
+        .bg(th.bg_surface)
+        .child(move hdr)
+        .child(move list)
+}
+
+fn build_find_replace_bar(app: &st_app.SmedjaApp, match_summary: string) -> ui.Node {
+    th := &app.theme
+    ui.row()
+        .key("smedja_find_bar")
+        .w_pct(100.0)
+        .h(FIND_BAR_HEIGHT)
+        .px_py(8.0, 4.0)
+        .gap(6.0)
+        .items(.Center)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_default)
+        .child(inputs.search_bar(th, &app.find_input, ids.ID_FIND_INPUT, ids.ID_FIND_CLEAR, match_summary, 210.0))
+        .child(ctrl.icon_button(th, "Aa", app.find_case_sensitive, ids.ID_FIND_CASE))
+        .child(ctrl.icon_button(th, "W", app.find_whole_word, ids.ID_FIND_WORD))
+        .child(ctrl.icon_button(th, "↑", false, ids.ID_FIND_PREV))
+        .child(ctrl.icon_button(th, "↓", false, ids.ID_FIND_NEXT))
+        .child(inputs.text_input(th, &app.replace_input, ids.ID_REPLACE_INPUT, 150.0))
+        .child(ctrl.button_sized(th, "Replace", .Secondary, .Sm, ids.ID_REPLACE_ONE))
+        .child(ctrl.button_sized(th, "All", .Secondary, .Sm, ids.ID_REPLACE_ALL))
+        .child(ui.spacer())
+        .child(ctrl.icon_button(th, "×", false, ids.ID_FIND_CLOSE))
+}
+
+fn build_editor_pane(
+    app: &mut st_app.SmedjaApp,
+    doc_idx: i32,
+    pane_w: f32,
+    pane_h: f32,
+    is_focused_pane: bool,
+) -> ui.Node {
+    th := app.theme
+    root_name := app.tree.root_name.clone()
+    show_mm := app.show_minimap
+    show_find := is_focused_pane && app.find_open
+
+    doc := &mut app.docs[doc_idx]
+    tid := doc.tab_id
+    primary := doc.editor.cursors.primary_cursor()
+    (cur_line, _) := doc.editor.buffer.byte_to_line_col(primary.head)
+    sym_name := sym.active_symbol_for_line(&doc.symbols, cur_line)
+    segs := path_segments(&root_name, &doc.rel_path, &sym_name)
+    lang_lbl := fst.language_label(doc.language)
+    diag_cnt := doc.editor.diagnostics.len
+
+    mut crumb_bar := ui.row()
+        .w_pct(100.0)
+        .h(BREADCRUMB_HEIGHT)
+        .px_py(10.0, 2.0)
+        .gap(8.0)
+        .items(.Center)
+        .bg(th.bg_surface.with_alpha(0.75))
+        .border(1.0, th.border_subtle)
+        .child(ctrl.breadcrumbs(&th, &segs, ids.ID_BREADCRUMB_BASE))
+        .child(ui.spacer())
+
+    if diag_cnt > 0 {
+        crumb_bar.push_child(ctrl.badge(&th, f"⚠ {diag_cnt}", .Warning))
+    }
+    crumb_bar.push_child(
+        ui.text(lang_lbl)
+            .font_size(10.0)
+            .mono()
+            .text_color(th.text_muted)
+            .no_wrap()
+    )
+
+    mut match_summary := ""
+    if show_find {
+        mc := doc.editor.search.match_count()
+        ci := doc.editor.search.current_index()
+        match_summary = if mc > 0 { f"{ci + 1}/{mc}" } else { "0/0" }
+    }
+
+    extra_h: f32 = BREADCRUMB_HEIGHT + (if show_find { FIND_BAR_HEIGHT } else { 0.0 })
+    code_h := if pane_h > extra_h + 60.0 { pane_h - extra_h } else { 120.0 }
+    code_w := if pane_w > 120.0 { pane_w } else { 320.0 }
+
+    editor_node := ed_view.render_code_editor(
+        &th,
+        &mut doc.editor,
+        code_w,
+        code_h,
+        ids.ID_EDITOR_FOCUS_BASE + tid,
+        ids.ID_EDITOR_SCROLL_BASE + tid,
+        show_mm,
+    )
+
+    mut col := ui.col()
+        .size(pane_w, pane_h)
+        .bg(th.bg_base)
+        .clip_content()
+        .child(move crumb_bar)
+
+    if show_find {
+        col.push_child(build_find_replace_bar(app, match_summary))
+    }
+    col.push_child(move editor_node)
+    col
+}
+
+fn build_bottom_drawer(app: &mut st_app.SmedjaApp, drawer_w: f32, drawer_h: f32) -> ui.Node {
+    th := app.theme
+    (errs, warns) := app.problem_counts()
+    prob_total := app.problems.len
+
+    tab_bar_h: f32 = 30.0
+    body_h := if drawer_h > tab_bar_h + 24.0 { drawer_h - tab_bar_h } else { 80.0 }
+
+    // Drawer sub-tabs: Terminal | Problems | Build Output
+    mut tab_strip := ui.row()
+        .w_pct(100.0)
+        .h(tab_bar_h)
+        .px_py(8.0, 3.0)
+        .gap(4.0)
+        .items(.Center)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_subtle)
+
+    tab_titles: [string; 3] = ["Terminal", "Problems", "Build Output"]
+    for i in 0..3 {
+        is_act := app.active_bottom_tab == i
+        mut btn := ui.row()
+            .px_py(10.0, 3.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(th.radius_sm)
+            .bg(if is_act { th.bg_base } else { color.Color::transparent() })
+            .border(1.0, if is_act { th.border_default } else { color.Color::transparent() })
+            .hover_bg(if is_act { th.bg_base } else { th.bg_hover })
+            .cursor(.Pointer)
+            .on_click(ids.ID_BOTTOM_TAB_BASE + u64(i))
+            .key(f"bottom_tab_{i}")
+
+        if i == 0 {
+            btn.push_child(ui.div().size(6.0, 6.0).rounded(3.0).bg(th.success))
+        }
+        btn.push_child(
+            ui.text(tab_titles[i].clone())
+                .font_size(th.font_size_xs)
+                .bold()
+                .text_color(if is_act { th.text_primary } else { th.text_secondary })
+                .no_wrap()
+        )
+        if i == 1 && prob_total > 0 {
+            btn.push_child(ctrl.badge(&th, f"{prob_total}", if errs > 0 { .Danger } else { .Warning }))
+        }
+        if i == 2 {
+            status_lbl := if app.build.running { "running" } else if app.build.exit_code == 0 { "OK" } else { "ERR" }
+            status_tone := if app.build.running { ctrl.BadgeTone.Info } else if app.build.exit_code == 0 { ctrl.BadgeTone.Success } else { ctrl.BadgeTone.Danger }
+            btn.push_child(ctrl.badge(&th, status_lbl, status_tone))
+        }
+        tab_strip.push_child(move btn)
+    }
+
+    tab_strip.push_child(ui.spacer())
+    if app.active_bottom_tab == 0 {
+        tab_strip.push_child(
+            ui.text("zsh · GPU CellGrid")
+                .font_size(10.0)
+                .mono()
+                .text_color(th.text_muted)
+                .no_wrap()
+        )
+        tab_strip.push_child(ctrl.button_sized(&th, "Clear", .Ghost, .Sm, ids.ID_TERMINAL_CLEAR))
+    } else if app.active_bottom_tab == 1 {
+        tab_strip.push_child(
+            ui.text(f"{errs} errors, {warns} warnings")
+                .font_size(th.font_size_xs)
+                .mono()
+                .text_color(th.text_muted)
+                .no_wrap()
+        )
+    } else {
+        tab_strip.push_child(ctrl.button_sized(&th, "dunder check", .Secondary, .Sm, ids.ID_BUILD_RUN_CHECK))
+        tab_strip.push_child(ctrl.button_sized(&th, "dunder test", .Secondary, .Sm, ids.ID_BUILD_RUN_TEST))
+        tab_strip.push_child(ctrl.button_sized(&th, "Clear", .Ghost, .Sm, ids.ID_BUILD_CLEAR))
+    }
+
+    // Drawer Body
+    body := if app.active_bottom_tab == 0 {
+        if app.terminal.glyph_table.len < 128 {
+            app.terminal.build_canvas_fallback(&th, drawer_w, body_h)
+        } else {
+            app.terminal.build_cell_grid_node(drawer_w, body_h, ids.ID_TERMINAL_FOCUS)
+        }
+    } else if app.active_bottom_tab == 1 {
+        mut plist := ui.scroll_y(ids.ID_PROBLEMS_SCROLL).flex_1().w_pct(100.0).p(6.0).gap(3.0).bg(th.bg_base)
+        if app.problems.len == 0 {
+            plist.push_child(
+                ui.row()
+                    .p(12.0)
+                    .gap(8.0)
+                    .items(.Center)
+                    .child(ctrl.badge(&th, "CLEAN", .Success))
+                    .child(ui.text("No problems detected in workspace.").font_size(th.font_size_sm).text_color(th.text_secondary).no_wrap())
+            )
+        } else {
+            for i in 0..app.problems.len {
+                p := &app.problems[i]
+                (sev_lbl, sev_tone) := match p.severity {
+                    .Error => ("ERR", ctrl.BadgeTone.Danger),
+                    .Warning => ("WARN", ctrl.BadgeTone.Warning),
+                    .Info => ("INFO", ctrl.BadgeTone.Info),
+                    .Hint => ("HINT", ctrl.BadgeTone.Neutral),
+                }
+                plist.push_child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .px_py(8.0, 5.0)
+                        .gap(8.0)
+                        .items(.Center)
+                        .rounded(th.radius_sm)
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(ids.ID_PROBLEM_ITEM_BASE + u64(i))
+                        .child(ctrl.badge(&th, sev_lbl, sev_tone))
+                        .child(ui.text(p.code.clone()).font_size(th.font_size_xs).mono().text_color(th.text_muted).no_wrap())
+                        .child(ui.text(p.message.clone()).font_size(th.font_size_xs + 0.5).text_color(th.text_primary).ellipsis().flex_1())
+                        .child(
+                            ui.text(f"{p.rel_path}:{p.line + 1}:{p.col_start + 1}")
+                                .font_size(th.font_size_xs)
+                                .mono()
+                                .text_color(th.text_muted)
+                                .no_wrap()
+                        )
+                )
+            }
+        }
+        move plist
+    } else {
+        mut blist := ui.scroll_y(ids.ID_BUILD_SCROLL).flex_1().w_pct(100.0).p(8.0).gap(2.0).bg(th.bg_base)
+        for i in 0..app.build.lines.len {
+            ln := &app.build.lines[i]
+            tc := if ln.len > 0 && ln[0] == u8(36) {
+                th.info
+            } else if ln.len >= 3 && (ln[0] == u8(226) || (ln[0] == u8(32) && ln.len > 4 && ln[2] == u8(226))) {
+                th.success
+            } else if ln.len >= 5 && ln[0] == u8(101) && ln[1] == u8(114) {
+                th.danger
+            } else {
+                th.text_secondary
+            }
+            blist.push_child(
+                ui.text(ln.clone())
+                    .font_size(th.font_size_xs)
+                    .mono()
+                    .text_color(tc)
+                    .no_wrap()
+            )
+        }
+        move blist
+    }
+
+    ui.col()
+        .key("smedja_bottom_drawer")
+        .size_full()
+        .bg(th.bg_base)
+        .child(move tab_strip)
+        .child(move body)
+}
+
+fn build_status_bar(app: &st_app.SmedjaApp) -> ui.Node {
+    th := &app.theme
+    (errs, warns) := app.problem_counts()
+
+    mut cur_line: i32 = 1
+    mut cur_col: i32 = 1
+    mut cursor_cnt: i32 = 1
+    mut lang_str := "Dunder"
+    di := app.active_doc_index()
+    if di >= 0 {
+        d := &app.docs[di]
+        p := d.editor.cursors.primary_cursor()
+        (l, c) := d.editor.buffer.byte_to_line_col(p.head)
+        cur_line = l + 1
+        cur_col = c + 1
+        cursor_cnt = d.editor.cursors.len()
+        lang_str = fst.language_label(d.language)
+    }
+
+    mut left: []ui.Node = []
+    left.push(
+        ui.row()
+            .px_py(5.0, 1.0)
+            .gap(4.0)
+            .rounded(4.0)
+            .items(.Center)
+            .hover_bg(th.bg_hover)
+            .cursor(.Pointer)
+            .on_click(ids.ID_STATUS_BRANCH)
+            .child(icon_branch(th.accent))
+            .child(ui.text(app.tree.git_branch.clone()).font_size(th.font_size_xs).mono().text_color(th.accent).no_wrap())
+    )
+    left.push(ctrl.status_item(
+        th,
+        f"✗ {errs}  ⚠ {warns}",
+        if errs > 0 { .Danger } else if warns > 0 { .Warning } else { .Success },
+        ids.ID_STATUS_PROBLEMS,
+    ))
+    left.push(ctrl.status_item(th, f"{app.dock_tree.leaf_count()} panes · {app.docs.len} buffers", .Neutral, 0))
+
+    mut right: []ui.Node = []
+    if cursor_cnt > 1 {
+        right.push(ctrl.badge(th, f"{cursor_cnt} cursors", .Accent))
+    }
+    right.push(ctrl.status_item(th, f"Ln {cur_line}, Col {cur_col}", .Neutral, ids.ID_STATUS_CURSOR))
+    right.push(ctrl.status_item(th, "Spaces: 4", .Neutral, 0))
+    right.push(ctrl.status_item(th, "UTF-8", .Neutral, 0))
+    right.push(ctrl.status_item(th, lang_str, .Info, ids.ID_STATUS_LANG))
+    right.push(ctrl.status_item(th, if app.show_minimap { "Minimap" } else { "No Map" }, .Neutral, ids.ID_STATUS_MINIMAP))
+    right.push(ctrl.status_item(th, app.theme_label(), .Accent, ids.ID_STATUS_THEME))
+
+    ctrl.status_bar(th, move left, move right).key("smedja_status_bar")
+}
+
+fn build_fuzzy_finder_modal(app: &st_app.SmedjaApp) -> ui.Node {
+    th := &app.theme
+    mut list := ui.col().w_pct(100.0).p(6.0).gap(2.0).max_h(340.0)
+    shown := if app.finder_results.len > 10 { 10 } else { app.finder_results.len }
+    if shown == 0 {
+        list.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .p(16.0)
+                .justify(.Center)
+                .child(ui.text("No matching files in workspace").font_size(th.font_size_sm).text_color(th.text_muted).no_wrap())
+        )
+    } else {
+        for i in 0..shown {
+            res := &app.finder_results[i]
+            is_sel := i == app.finder_selected
+            fname := fst.basename_of(&res.rel_path)
+            dir := dir_of_rel(&res.rel_path)
+            icon := fst.icon_for_file(&fname, false, false)
+
+            mut row := ui.row()
+                .w_pct(100.0)
+                .px_py(10.0, 7.0)
+                .gap(8.0)
+                .items(.Center)
+                .rounded(th.radius_sm + 2.0)
+                .bg(if is_sel { th.bg_selected } else { color.Color::transparent() })
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(ids.ID_FINDER_ITEM_BASE + u64(i))
+                .child(ui.text(icon).font_size(th.font_size_xs).text_color(if is_sel { th.accent } else { th.text_muted }).no_wrap())
+                .child(ui.text(fname).font_size(th.font_size_sm).bold().text_color(if is_sel { th.text_primary } else { th.text_secondary }).no_wrap())
+            if dir.len > 0 {
+                row.push_child(ui.text(dir).font_size(th.font_size_xs).mono().text_color(th.text_muted).ellipsis().flex_1())
+            } else {
+                row.push_child(ui.spacer())
+            }
+            if res.score > 0 {
+                row.push_child(ctrl.badge(th, f"{res.score}", .Neutral))
+            }
+            list.push_child(move row)
+        }
+    }
+
+    g := st.Glass {
+        enabled: true,
+        blur_sigma: 22.0,
+        saturation: 1.5,
+        refraction: 0.2,
+        dispersion: 0.15,
+        tint: th.glass_tint,
+        rim: th.glass_rim,
+    }
+    q_empty := app.finder_query.len == 0
+    card := ui.col()
+        .key("smedja_fuzzy_finder")
+        .w(560.0)
+        .rounded(th.radius_lg)
+        .squircle(4.5)
+        .with_glass(g)
+        .border(1.0, th.border_strong)
+        .shadow(st.DropShadow::new(0.0, 24.0, 48.0, 0.0, th.shadow_color))
+        .clip_rounded(th.radius_lg)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .h(44.0)
+                .px_py(14.0, 8.0)
+                .gap(10.0)
+                .items(.Center)
+                .bg(th.bg_elevated.with_alpha(0.78))
+                .border(1.0, th.border_subtle)
+                .focusable(ids.ID_FINDER_INPUT, 0)
+                .on_click(ids.ID_FINDER_INPUT)
+                .child(icon_search(th.accent))
+                .child(
+                    ui.text(if q_empty { "Go to file by name (fuzzy)..." } else { app.finder_query.clone() })
+                        .font_size(th.font_size_md)
+                        .text_color(if q_empty { th.text_muted } else { th.text_primary })
+                        .no_wrap()
+                        .flex_1()
+                )
+                .child(ctrl.badge(th, f"{app.finder_results.len} files", .Neutral))
+        )
+        .child(move list)
+
+    ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.45), 8.0, ids.ID_FINDER_DISMISS)
+        .child(move card)
+}
+
+fn build_goto_line_modal(app: &st_app.SmedjaApp) -> ui.Node {
+    th := &app.theme
+    body := ui.col()
+        .gap(8.0)
+        .child(ui.text("Enter line number to jump to in active buffer:").font_size(th.font_size_sm).text_color(th.text_secondary))
+        .child(inputs.text_input(th, &app.goto_input, ids.ID_GOTO_INPUT, 0.0))
+
+    mut footer: []ui.Node = []
+    footer.push(ctrl.button(th, "Cancel", .Ghost, ids.ID_GOTO_DISMISS))
+    footer.push(ctrl.button(th, "Go to Line", .Primary, ids.ID_GOTO_SUBMIT))
+
+    overlays.modal(th, "Go to Line", 380.0, ids.ID_GOTO_DISMISS, move body, move footer)
+}
+
+pub fn render_smedja(app: &mut st_app.SmedjaApp, width: f32, height: f32) -> ui.Node {
+    app.viewport_w = width
+    app.viewport_h = height
+
+    dock_h := if height > HEADER_HEIGHT + STATUS_HEIGHT + 80.0 {
+        height - HEADER_HEIGHT - STATUS_HEIGHT
+    } else {
+        400.0
+    }
+    dock_vp := geom.Rect::new(0.0, 0.0, width, dock_h)
+
+    // Pre-solve dock layout rects (accounting for collapsed sidebar rails) so each editor
+    // & drawer receives exact logical pixel dimensions.
+    mut inner_x := dock_vp.x
+    mut inner_y := dock_vp.y
+    mut inner_w := dock_vp.w
+    mut inner_h := dock_vp.h
+    rail := app.dock_cfg.rail_size
+    if app.dock_cfg.show_sidebar_rails {
+        ls := app.dock_tree.sidebar(.Left)
+        rs := app.dock_tree.sidebar(.Right)
+        bs := app.dock_tree.sidebar(.Bottom)
+        if ls.enabled && !ls.open && inner_w > rail { inner_x += rail; inner_w -= rail }
+        if rs.enabled && !rs.open && inner_w > rail { inner_w -= rail }
+        if bs.enabled && !bs.open && inner_h > rail { inner_h -= rail }
+    }
+    solved := app.dock_tree.solve_rects(geom.Rect::new(inner_x, inner_y, inner_w, inner_h))
+
+    mut slots := dock_view.DockSlots::new()
+    if solved.has_left {
+        slots.set_sidebar(.Left, build_explorer_sidebar(app))
+    }
+    if solved.has_right {
+        slots.set_sidebar(.Right, build_outline_sidebar(app))
+    }
+    if solved.has_bottom {
+        // Account for sidebar header inside DockTree (28px)
+        bh := if solved.bottom_rect.h > 28.0 { solved.bottom_rect.h - 28.0 } else { solved.bottom_rect.h }
+        slots.set_sidebar(.Bottom, build_bottom_drawer(app, solved.bottom_rect.w, bh))
+    }
+
+    for pi in 0..solved.panes.len {
+        pr := solved.panes[pi]
+        mut active_tid: u64 = 0
+        match app.dock_tree.tab_group(pr.pane_id) {
+            .Some(g) => { active_tid = g.active_tab_id() },
+            .None => {},
+        }
+        di := app.find_doc_index(active_tid)
+        if di >= 0 {
+            pane_node := build_editor_pane(app, di, pr.content_rect.w, pr.content_rect.h, pr.focused)
+            slots.set_tab(active_tid, move pane_node)
+        }
+    }
+
+    th_copy := app.theme
+    dock_node := dock.render_dock(&app.dock_tree, &mut app.dock_drag, dock_vp, &th_copy, &app.dock_cfg, move slots)
+
+    mut root := ui.col()
+        .key("smedja_root")
+        .size(width, height)
+        .bg(app.theme.bg_base)
+        .clip_content()
+        .child(build_top_header(app))
+        .child(move dock_node)
+        .child(build_status_bar(app))
+
+    // Active Overlays
+    if app.palette.open {
+        root.push_child(overlays.command_palette(
+            &app.theme,
+            &app.palette,
+            &app.commands,
+            ids.ID_PALETTE_INPUT,
+            ids.ID_PALETTE_DISMISS,
+            ids.ID_PALETTE_ITEM_BASE,
+        ))
+    } else if app.finder_open {
+        root.push_child(build_fuzzy_finder_modal(app))
+    } else if app.goto_open {
+        root.push_child(build_goto_line_modal(app))
+    }
+
+    if app.toasts.len > 0 {
+        root.push_child(overlays.toast_stack(&app.theme, &app.toasts, ids.ID_TOAST_DISMISS_BASE))
+    }
+
+    root
+}

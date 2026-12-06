@@ -1,0 +1,659 @@
+// Rymd Application State, Metal 3D Viewport Synchronization & Event Handling.
+
+capability unsafe
+
+import .presets as presets
+import stilrent.core.clock as clock
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.dock.dock as dock
+import stilrent.dock.model as dmodel
+import stilrent.dock.view as dview
+import stilrent.edit.editor as ed
+import stilrent.edit.syntax as syn
+import stilrent.gpu3d.math3d as m3
+import stilrent.gpu3d.mesh as mesh
+import stilrent.gpu3d.viewport3d as vp3d
+import stilrent.kit.controls as ctrl
+import stilrent.kit.overlays as ov
+import stilrent.metal.renderer as mren
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import std.math as math
+
+// --- Interaction IDs ---
+pub const ID_MESH_BASE: u64         = 100 // 100..103 (Torus, Sphere, Cube, Crystal.obj)
+pub const ID_SHADE_BASE: u64        = 110 // 110..114 (PBR, Normals, Albedo, Wire, Custom MSL)
+pub const ID_PRESET_BASE: u64       = 120 // 120..123 (Iridescent, PBR, Hologram, Toon)
+pub const ID_SWATCH_BASE: u64       = 130 // 130..135 (6 studio base colors)
+pub const ID_CAM_PRESET_BASE: u64   = 140 // 140..143 (Iso, Front, Top, Reset)
+pub const ID_COMPILE_BTN: u64       = 200
+pub const ID_TOGGLE_GRID: u64       = 201
+pub const ID_TOGGLE_AXES: u64       = 202
+pub const ID_TOGGLE_SPIN: u64       = 203
+pub const ID_TOGGLE_THEME: u64      = 204
+pub const ID_OPEN_PALETTE: u64      = 205
+pub const ID_VP_ORBIT: u64          = 300
+pub const ID_VP_SCROLL: u64         = 301
+pub const ID_SLIDER_METALLIC: u64   = 310
+pub const ID_SLIDER_ROUGHNESS: u64  = 311
+pub const ID_SLIDER_LIGHT_AZ: u64   = 312
+pub const ID_SLIDER_LIGHT_EL: u64   = 313
+pub const ID_EDITOR_FOCUS: u64      = 400
+pub const ID_EDITOR_SCROLL: u64     = 401
+pub const ID_OUTLINER_SCROLL: u64   = 410
+pub const ID_OUTLINER_ROW_BASE: u64 = 420
+pub const ID_OUTLINER_TOGGLE: u64   = 440
+pub const ID_PALETTE_INPUT: u64     = 500
+pub const ID_PALETTE_DISMISS: u64   = 501
+pub const ID_PALETTE_ITEM_BASE: u64 = 510
+
+@derive(Eq, Hash, Display)
+pub enum MeshKind {
+    Torus,
+    UvSphere,
+    Cube,
+    ObjCrystal,
+}
+
+impl MeshKind {
+    pub fn index(&self) -> i32 {
+        match self {
+            .Torus => 0,
+            .UvSphere => 1,
+            .Cube => 2,
+            .ObjCrystal => 3,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        if idx == 1 { return .UvSphere }
+        if idx == 2 { return .Cube }
+        if idx == 3 { return .ObjCrystal }
+        .Torus
+    }
+
+    pub fn label(&self) -> string {
+        match self {
+            .Torus => "Torus",
+            .UvSphere => "UV Sphere",
+            .Cube => "Cube",
+            .ObjCrystal => "Crystal.obj",
+        }
+    }
+}
+
+@derive(Eq, Hash, Display)
+pub enum ShaderPreset {
+    Iridescent,
+    PbrGgx,
+    Hologram,
+    ToonCel,
+}
+
+impl ShaderPreset {
+    pub fn index(&self) -> i32 {
+        match self {
+            .Iridescent => 0,
+            .PbrGgx => 1,
+            .Hologram => 2,
+            .ToonCel => 3,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        if idx == 1 { return .PbrGgx }
+        if idx == 2 { return .Hologram }
+        if idx == 3 { return .ToonCel }
+        .Iridescent
+    }
+
+    pub fn label(&self) -> string {
+        match self {
+            .Iridescent => "Iridescent",
+            .PbrGgx => "PBR GGX",
+            .Hologram => "Hologram",
+            .ToonCel => "Toon Cel",
+        }
+    }
+
+    pub fn source(&self) -> string {
+        match self {
+            .Iridescent => presets.MSL_PRESET_IRIDESCENT,
+            .PbrGgx => presets.MSL_PRESET_PBR,
+            .Hologram => presets.MSL_PRESET_HOLOGRAM,
+            .ToonCel => presets.MSL_PRESET_TOON,
+        }
+    }
+}
+
+pub fn shade_mode_index(m: vp3d.ShadeMode) -> i32 {
+    match m {
+        .PbrGgx => 0,
+        .Normals => 1,
+        .Albedo => 2,
+        .Wireframe => 3,
+        .Custom => 4,
+    }
+}
+
+pub fn shade_mode_from_index(idx: i32) -> vp3d.ShadeMode {
+    if idx == 1 { return .Normals }
+    if idx == 2 { return .Albedo }
+    if idx == 3 { return .Wireframe }
+    if idx == 4 { return .Custom }
+    .PbrGgx
+}
+
+pub fn shade_mode_label(m: vp3d.ShadeMode) -> string {
+    match m {
+        .PbrGgx => "PBR GGX",
+        .Normals => "Normals",
+        .Albedo => "Albedo",
+        .Wireframe => "Wireframe",
+        .Custom => "Custom MSL",
+    }
+}
+
+pub fn swatch_color(idx: i32) -> color.Color {
+    if idx == 0 { return color.Color::hex(0x3b82f6) } // Cobalt Steel
+    if idx == 1 { return color.Color::hex(0xf472b6) } // Rose Anodized
+    if idx == 2 { return color.Color::hex(0x10b981) } // Emerald Titanium
+    if idx == 3 { return color.Color::hex(0xf59e0b) } // Amber Copper
+    if idx == 4 { return color.Color::hex(0xa855f7) } // Violet Plasma
+    color.Color::hex(0xdbe4f0)                        // Brushed Silver
+}
+
+pub struct RymdState {
+    // Theme & workspace layout
+    dark_mode: bool,
+    dock_tree: dmodel.DockTree,
+    dock_drag: dview.DockDragState,
+    scene_expanded: bool,
+
+    // 3D Scene & Meshes
+    active_mesh: MeshKind,
+    mesh_torus: mesh.Mesh3D,
+    mesh_sphere: mesh.Mesh3D,
+    mesh_cube: mesh.Mesh3D,
+    mesh_crystal: mesh.Mesh3D,
+    camera: m3.OrbitCamera,
+    spin_angle: f32,
+    auto_spin: bool,
+    time_secs: f32,
+
+    // Material & Lighting
+    shade_mode: vp3d.ShadeMode,
+    swatch_idx: i32,
+    base_color: color.Color,
+    metallic: f32,
+    roughness: f32,
+    light_azimuth: f32,   // [0..1] -> [0..2*PI]
+    light_elevation: f32, // [0..1] -> [0.1..1.45]
+    show_grid: bool,
+    show_axes: bool,
+
+    // Live Metal 3D Viewport target
+    viewport: Option<vp3d.Viewport3D>,
+    vp_tex_id: u32,
+    vp_pixel_w: i32,
+    vp_pixel_h: i32,
+    vp_dirty: bool,
+    draw_count: u64,
+
+    // Slider & Orbit drag tracking
+    active_drag_id: u64,
+    drag_start_val: f32,
+    drag_start_x: f32,
+    last_orbit_pos: geom.Vec2,
+
+    // Live MSL Shader Editor + Diagnostics
+    active_preset: ShaderPreset,
+    shader_editor: ed.CodeEditorState,
+    shader_compiled_ok: bool,
+    compile_status_msg: string,
+    compile_ms: f64,
+    compile_count: i32,
+
+    // Command Palette
+    palette: ov.CommandPaletteState,
+    commands: []ov.CommandItem,
+}
+
+impl RymdState {
+    pub fn new() -> Self {
+        // Parse embedded Wavefront .obj Crystal polyhedron live!
+        crystal := match mesh.parse_obj(presets.CRYSTAL_OBJ_SOURCE) {
+            .Ok(m) => m,
+            .Err(_) => mesh.mesh_cube(1.6),
+        }
+
+        // Dockable Pro 3D Studio Layout:
+        // Left Sidebar (Scene & Material Inspector, 256px)
+        // Center-Left Pane (Live 3D Metal Viewport, ratio 0.56)
+        // Right Pane (Live MSL Shader IDE, ratio 0.44)
+        mut dtree := dmodel.DockTree::with_initial_tab(
+            dmodel.DockTab::new(1, "3D Viewport").with_icon("◈").with_closable(false)
+        )
+        _ := dtree.split_horizontal(
+            0,
+            0.56,
+            dmodel.DockTab::new(2, "shader.metal").with_icon("ƒ").with_closable(false),
+        )
+        dtree.configure_sidebar(.Left, "Scene & Material", 256.0, 210.0, 380.0, true)
+        _ := dtree.focus_pane(1)
+
+        mut cam := m3.OrbitCamera::default()
+        cam.distance = 3.7
+        cam.yaw = 0.62
+        cam.pitch = 0.42
+
+        mut editor := ed.CodeEditorState::new(presets.MSL_PRESET_IRIDESCENT, .Msl)
+        editor.sync_syntax()
+
+        mut cmds: []ov.CommandItem = []
+        cmds.push(ov.CommandItem::new(1, "Compile & Hot-Reload MSL Shader", "Shader", "⌘R"))
+        cmds.push(ov.CommandItem::new(2, "Preset: Iridescent Thin-Film", "Shader", "1"))
+        cmds.push(ov.CommandItem::new(3, "Preset: Cook-Torrance PBR GGX", "Shader", "2"))
+        cmds.push(ov.CommandItem::new(4, "Preset: Hologram Scanlines", "Shader", "3"))
+        cmds.push(ov.CommandItem::new(5, "Preset: Toon Cel Silhouette", "Shader", "4"))
+        cmds.push(ov.CommandItem::new(6, "Mesh: Torus", "Mesh", ""))
+        cmds.push(ov.CommandItem::new(7, "Mesh: UV Sphere", "Mesh", ""))
+        cmds.push(ov.CommandItem::new(8, "Mesh: Cube", "Mesh", ""))
+        cmds.push(ov.CommandItem::new(9, "Mesh: Crystal.obj (Wavefront OBJ)", "Mesh", ""))
+        cmds.push(ov.CommandItem::new(10, "Shade Mode: Wireframe Toggle", "View", "W"))
+        cmds.push(ov.CommandItem::new(11, "Camera: Reset Orbit View", "Camera", "R"))
+        cmds.push(ov.CommandItem::new(12, "Toggle Dark / Light Theme", "Theme", "T"))
+
+        Self {
+            dark_mode: true,
+            dock_tree: move dtree,
+            dock_drag: dview.DockDragState::new(),
+            scene_expanded: true,
+
+            active_mesh: .Torus,
+            mesh_torus: mesh.mesh_torus(1.0, 0.38, 56, 28),
+            mesh_sphere: mesh.mesh_uv_sphere(1.15, 28, 48),
+            mesh_cube: mesh.mesh_cube(1.65),
+            mesh_crystal: move crystal,
+            camera: cam,
+            spin_angle: 0.35,
+            auto_spin: false,
+            time_secs: 0.0,
+
+            shade_mode: .PbrGgx,
+            swatch_idx: 0,
+            base_color: swatch_color(0),
+            metallic: 0.78,
+            roughness: 0.22,
+            light_azimuth: 0.14,
+            light_elevation: 0.56,
+            show_grid: true,
+            show_axes: true,
+
+            viewport: .None,
+            vp_tex_id: 0,
+            vp_pixel_w: 0,
+            vp_pixel_h: 0,
+            vp_dirty: true,
+            draw_count: 0,
+
+            active_drag_id: 0,
+            drag_start_val: 0.0,
+            drag_start_x: 0.0,
+            last_orbit_pos: geom.Vec2::zero(),
+
+            active_preset: .Iridescent,
+            shader_editor: move editor,
+            shader_compiled_ok: true,
+            compile_status_msg: "Ready · Depth32Float + Cook-Torrance GGX PBR",
+            compile_ms: 0.0,
+            compile_count: 0,
+
+            palette: ov.CommandPaletteState::new(),
+            commands: move cmds,
+        }
+    }
+
+    pub fn current_theme(&self) -> theme.Theme {
+        if self.dark_mode { theme.Theme::dark() } else { theme.Theme::light() }
+    }
+
+    pub fn active_mesh_ref(&self) -> &mesh.Mesh3D {
+        match self.active_mesh {
+            .Torus => &self.mesh_torus,
+            .UvSphere => &self.mesh_sphere,
+            .Cube => &self.mesh_cube,
+            .ObjCrystal => &self.mesh_crystal,
+        }
+    }
+
+    pub fn light_direction(&self) -> m3.Vec3 {
+        az := f64(self.light_azimuth) * math.PI * 2.0
+        el := 0.12 + f64(self.light_elevation) * 1.32
+        ce := f32(math.cos(el))
+        se := f32(math.sin(el))
+        m3.Vec3::new(ce * f32(math.cos(az)), se, ce * f32(math.sin(az))).normalize()
+    }
+
+    // Lazily creates Viewport3D on the active MetalRenderer device & registers its TextureTarget.
+    pub fn ensure_viewport(&mut self, renderer: &mut mren.MetalRenderer, pix_w: i32, pix_h: i32) -> Result<(), string> {
+        w := if pix_w >= 64 { pix_w } else { 800 }
+        h := if pix_h >= 64 { pix_h } else { 600 }
+        match &mut self.viewport {
+            .Some(vp) => {
+                if vp.width() != w || vp.height() != h {
+                    vp.resize(w, h)?
+                    _ := renderer.images.update_external(self.vp_tex_id, vp.texture(), w, h)
+                    self.vp_pixel_w = w
+                    self.vp_pixel_h = h
+                    self.vp_dirty = true
+                }
+            },
+            .None => {
+                mut vp := vp3d.Viewport3D::new(renderer.device(), renderer.command_queue(), w, h)?
+                // Pre-compile initial preset shader so Custom MSL mode works immediately!
+                _ := vp.hot_reload_shader(self.shader_editor.buffer.to_string(), "v3d_main", "f3d_main")
+                tex_id := renderer.images.register_external(vp.texture(), w, h)
+                self.vp_tex_id = tex_id
+                self.vp_pixel_w = w
+                self.vp_pixel_h = h
+                self.viewport = .Some(move vp)
+                self.vp_dirty = true
+            },
+        }
+        .Ok(())
+    }
+
+    // Compiles the current MSL editor buffer live via Viewport3D.hot_reload_shader.
+    // On error, keeps previous working PSO and populates red diagnostic squiggles!
+    pub fn compile_active_shader(&mut self) -> Result<(), string> {
+        src := self.shader_editor.buffer.to_string()
+        t0 := clock.monotonic_ns()
+        res := match &mut self.viewport {
+            .Some(vp) => vp.hot_reload_shader(src, "v3d_main", "f3d_main"),
+            .None => .Err("Viewport3D not yet initialized"),
+        }
+        t1 := clock.monotonic_ns()
+        self.compile_ms = f64(t1 - t0) / 1_000_000.0
+        self.compile_count += 1
+
+        match res {
+            .Ok(()) => {
+                self.shader_compiled_ok = true
+                self.shade_mode = .Custom
+                self.shader_editor.set_diagnostics([])
+                self.compile_status_msg = f"Compiled OK in {i32(self.compile_ms.round())}ms · Custom MSL active"
+                self.vp_dirty = true
+                .Ok(())
+            },
+            .Err(diag_msg) => {
+                self.shader_compiled_ok = false
+                self.compile_status_msg = diag_msg.clone()
+                mut diags: []ed.Diagnostic = []
+                diags.push(ed.Diagnostic {
+                    line: 0,
+                    col_start: 0,
+                    col_end: 24,
+                    severity: .Error,
+                    message: diag_msg.clone(),
+                })
+                self.shader_editor.set_diagnostics(move diags)
+                .Err(diag_msg)
+            },
+        }
+    }
+
+    pub fn load_preset(&mut self, preset: ShaderPreset, compile_now: bool) {
+        self.active_preset = preset
+        self.shader_editor = ed.CodeEditorState::new(preset.source(), .Msl)
+        self.shader_editor.sync_syntax()
+        if compile_now {
+            _ := self.compile_active_shader()
+        } else {
+            self.shader_compiled_ok = true
+            self.compile_status_msg = f"Loaded preset: {preset.label()}"
+        }
+    }
+
+    pub fn set_mesh(&mut self, kind: MeshKind) {
+        self.active_mesh = kind
+        self.vp_dirty = true
+    }
+
+    pub fn set_shade_mode(&mut self, mode: vp3d.ShadeMode) {
+        self.shade_mode = mode
+        self.vp_dirty = true
+    }
+
+    pub fn apply_camera_preset(&mut self, preset_idx: i32) {
+        if preset_idx == 0 {
+            // Isometric
+            self.camera.target = m3.Vec3::zero()
+            self.camera.distance = 3.7
+            self.camera.yaw = 0.62
+            self.camera.pitch = 0.42
+        } else if preset_idx == 1 {
+            // Front
+            self.camera.target = m3.Vec3::zero()
+            self.camera.distance = 3.6
+            self.camera.yaw = 0.0
+            self.camera.pitch = 0.05
+        } else if preset_idx == 2 {
+            // Top
+            self.camera.target = m3.Vec3::zero()
+            self.camera.distance = 4.0
+            self.camera.yaw = 0.0
+            self.camera.pitch = 1.42
+        } else {
+            // Reset
+            self.camera = m3.OrbitCamera::default()
+            self.camera.distance = 3.7
+            self.spin_angle = 0.35
+        }
+        self.vp_dirty = true
+    }
+
+    // Renders the 3D scene into Viewport3D's BGRA8Unorm texture before UI compositing.
+    pub fn render_3d(&mut self, renderer: &mut mren.MetalRenderer, vp_w_px: i32, vp_h_px: i32) -> Result<(), string> {
+        self.ensure_viewport(renderer, vp_w_px, vp_h_px)?;
+        if !self.vp_dirty && !self.auto_spin {
+            return .Ok(())
+        }
+
+        let_clear := if self.dark_mode { color.Color::hex(0x0d111a) } else { color.Color::hex(0xe8eef6) }
+        params := vp3d.Render3DParams {
+            shade_mode: self.shade_mode,
+            base_color: self.base_color,
+            clear_color: let_clear,
+            light_dir: self.light_direction(),
+            metallic: self.metallic,
+            roughness: self.roughness,
+            time_secs: self.time_secs,
+            show_grid: self.show_grid,
+            show_axes: self.show_axes,
+            backface_cull: false,
+        }
+
+        model_mat := m3.Mat4::rotation_x(0.42).mul(m3.Mat4::rotation_y(self.spin_angle))
+        res := match &self.viewport {
+            .Some(vp) => {
+                match self.active_mesh {
+                    .Torus => vp.render_mesh(&self.mesh_torus, model_mat, &self.camera, &params),
+                    .UvSphere => vp.render_mesh(&self.mesh_sphere, model_mat, &self.camera, &params),
+                    .Cube => vp.render_mesh(&self.mesh_cube, model_mat, &self.camera, &params),
+                    .ObjCrystal => vp.render_mesh(&self.mesh_crystal, model_mat, &self.camera, &params),
+                }
+            },
+            .None => .Ok(()),
+        }
+        res?;
+        self.vp_dirty = false
+        self.draw_count += 1
+        .Ok(())
+    }
+
+    fn execute_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        if cmd_id == 1 { _ := self.compile_active_shader() }
+        else if cmd_id == 2 { self.load_preset(.Iridescent, true) }
+        else if cmd_id == 3 { self.load_preset(.PbrGgx, true) }
+        else if cmd_id == 4 { self.load_preset(.Hologram, true) }
+        else if cmd_id == 5 { self.load_preset(.ToonCel, true) }
+        else if cmd_id == 6 { self.set_mesh(.Torus) }
+        else if cmd_id == 7 { self.set_mesh(.UvSphere) }
+        else if cmd_id == 8 { self.set_mesh(.Cube) }
+        else if cmd_id == 9 { self.set_mesh(.ObjCrystal) }
+        else if cmd_id == 10 {
+            if self.shade_mode == .Wireframe { self.set_shade_mode(.PbrGgx) }
+            else { self.set_shade_mode(.Wireframe) }
+        }
+        else if cmd_id == 11 { self.apply_camera_preset(3) }
+        else if cmd_id == 12 { self.dark_mode = !self.dark_mode; self.vp_dirty = true }
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        // 1. Dock sash/tab/sidebar events first
+        if dock.dock_handle_event(&mut self.dock_tree, &mut self.dock_drag, ev) != .None {
+            self.vp_dirty = true
+            return
+        }
+
+        match ev {
+            .Tick(now_ms) => {
+                self.time_secs = f32(now_ms * 0.001)
+                if self.auto_spin {
+                    self.spin_angle += 0.014
+                    self.vp_dirty = true
+                }
+            },
+            .Click(click_id, _btn, _clicks) => {
+                if click_id >= ID_MESH_BASE && click_id < ID_MESH_BASE + 4 {
+                    self.set_mesh(MeshKind::from_index(i32(click_id - ID_MESH_BASE)))
+                } else if click_id >= ID_SHADE_BASE && click_id < ID_SHADE_BASE + 5 {
+                    self.set_shade_mode(shade_mode_from_index(i32(click_id - ID_SHADE_BASE)))
+                } else if click_id >= ID_PRESET_BASE && click_id < ID_PRESET_BASE + 4 {
+                    self.load_preset(ShaderPreset::from_index(i32(click_id - ID_PRESET_BASE)), true)
+                } else if click_id >= ID_SWATCH_BASE && click_id < ID_SWATCH_BASE + 6 {
+                    self.swatch_idx = i32(click_id - ID_SWATCH_BASE)
+                    self.base_color = swatch_color(self.swatch_idx)
+                    self.vp_dirty = true
+                } else if click_id >= ID_CAM_PRESET_BASE && click_id < ID_CAM_PRESET_BASE + 4 {
+                    self.apply_camera_preset(i32(click_id - ID_CAM_PRESET_BASE))
+                } else if click_id == ID_COMPILE_BTN {
+                    _ := self.compile_active_shader()
+                } else if click_id == ID_TOGGLE_GRID {
+                    self.show_grid = !self.show_grid
+                    self.vp_dirty = true
+                } else if click_id == ID_TOGGLE_AXES {
+                    self.show_axes = !self.show_axes
+                    self.vp_dirty = true
+                } else if click_id == ID_TOGGLE_SPIN {
+                    self.auto_spin = !self.auto_spin
+                    self.vp_dirty = true
+                } else if click_id == ID_TOGGLE_THEME {
+                    self.dark_mode = !self.dark_mode
+                    self.vp_dirty = true
+                } else if click_id == ID_OPEN_PALETTE {
+                    self.palette.toggle(&self.commands)
+                } else if click_id == ID_PALETTE_DISMISS {
+                    self.palette.open = false
+                } else if click_id >= ID_PALETTE_ITEM_BASE && click_id < ID_PALETTE_ITEM_BASE + 100 {
+                    self.execute_command(click_id - ID_PALETTE_ITEM_BASE)
+                } else if click_id == ID_OUTLINER_TOGGLE + 1 {
+                    self.scene_expanded = !self.scene_expanded
+                } else if click_id >= ID_OUTLINER_ROW_BASE + 2 && click_id <= ID_OUTLINER_ROW_BASE + 5 {
+                    self.set_mesh(MeshKind::from_index(i32(click_id - ID_OUTLINER_ROW_BASE - 2)))
+                }
+            },
+            .DragStart(drag_id, pos) => {
+                self.active_drag_id = drag_id
+                self.drag_start_x = pos.x
+                self.last_orbit_pos = pos
+                if drag_id == ID_SLIDER_METALLIC { self.drag_start_val = self.metallic }
+                else if drag_id == ID_SLIDER_ROUGHNESS { self.drag_start_val = self.roughness }
+                else if drag_id == ID_SLIDER_LIGHT_AZ { self.drag_start_val = self.light_azimuth }
+                else if drag_id == ID_SLIDER_LIGHT_EL { self.drag_start_val = self.light_elevation }
+            },
+            .DragMove(drag_id, pos, delta) => {
+                if drag_id == ID_VP_ORBIT {
+                    dx := pos.x - self.last_orbit_pos.x
+                    dy := pos.y - self.last_orbit_pos.y
+                    self.last_orbit_pos = pos
+                    self.camera.orbit(-dx * 0.0085, dy * 0.0075)
+                    self.vp_dirty = true
+                } else if drag_id == ID_SLIDER_METALLIC {
+                    self.metallic = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 212.0)
+                    self.vp_dirty = true
+                } else if drag_id == ID_SLIDER_ROUGHNESS {
+                    self.roughness = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 212.0)
+                    self.vp_dirty = true
+                } else if drag_id == ID_SLIDER_LIGHT_AZ {
+                    self.light_azimuth = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 212.0)
+                    self.vp_dirty = true
+                } else if drag_id == ID_SLIDER_LIGHT_EL {
+                    self.light_elevation = ctrl.slider_value_from_drag(self.drag_start_val, pos.x - self.drag_start_x, 212.0)
+                    self.vp_dirty = true
+                } else {
+                    _ := delta
+                }
+            },
+            .DragEnd(_drag_id, _pos) => {
+                self.active_drag_id = 0
+            },
+            .Scroll(scroll_id, offset) => {
+                if scroll_id == ID_VP_SCROLL {
+                    factor := if offset.y > 0.0 { f32(0.92) } else { f32(1.08) }
+                    self.camera.dolly(factor)
+                    self.vp_dirty = true
+                }
+            },
+            .Key(code, raw_vk, mods) => {
+                if mods.cmd() && raw_vk == input.KEY_K {
+                    self.palette.toggle(&self.commands)
+                    return
+                }
+                if mods.cmd() && raw_vk == input.KEY_R {
+                    _ := self.compile_active_shader()
+                    return
+                }
+                if self.palette.open {
+                    if code == .Escape {
+                        self.palette.open = false
+                    } else if code == .Down {
+                        self.palette.move_down()
+                    } else if code == .Up {
+                        self.palette.move_up()
+                    } else if code == .Return {
+                        match self.palette.selected_command_id(&self.commands) {
+                            .Some(cid) => { self.execute_command(cid) },
+                            .None => {},
+                        }
+                    } else if code == .Backspace && self.palette.query.len > 0 {
+                        q := self.palette.query[0..(self.palette.query.len - 1)]
+                        self.palette.set_query(q, &self.commands)
+                    }
+                    return
+                }
+                ev_in := input.InputEvent.KeyDown(code, raw_vk, false, mods, "")
+                _ := self.shader_editor.handle_event(&ev_in, i64(self.time_secs * 1000.0))
+            },
+            .Text(s) => {
+                if self.palette.open {
+                    next_q := self.palette.query + s.clone()
+                    self.palette.set_query(next_q, &self.commands)
+                } else {
+                    ev_in := input.InputEvent.TextInput(s.clone())
+                    _ := self.shader_editor.handle_event(&ev_in, i64(self.time_secs * 1000.0))
+                }
+            },
+            .Action(name) => {
+                if name == "command_palette" {
+                    self.palette.toggle(&self.commands)
+                }
+            },
+            _ => {},
+        }
+    }
+}

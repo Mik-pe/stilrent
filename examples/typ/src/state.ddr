@@ -1,0 +1,518 @@
+// Typ — Font Foundry Application State, Bezier Point Manipulation, Undo/Redo,
+// Kerning Workbench, CoreText Font Switcher, Waterfall Controls & Command Palette.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.undo as undo
+import stilrent.kit.overlays as overlays
+import stilrent.metal.coretext as ct
+import stilrent.pro.world_canvas as wcanvas
+import stilrent.style.theme as theme
+import .glyphs as glyphs
+
+@derive(Eq, Hash, Display)
+pub enum WorkspaceTab {
+    OutlineLab,
+    Waterfall,
+    KerningStudio,
+}
+
+pub struct TypSnapshot {
+    glyph_idx: i32,
+    glyph: glyphs.GlyphDef,
+}
+
+pub struct FontFamilyInfo {
+    name: string,
+    postscript: string,
+    family_id: u32,
+}
+
+pub struct TypState {
+    metrics: glyphs.FontMetricsDef,
+    masters: []glyphs.GlyphDef,
+    active_master_idx: i32,
+    selected_contour: i32,
+    selected_point: i32,
+
+    // Undo/Redo stack on glyph edits & sidebearing changes
+    undo: undo.UndoStack<TypSnapshot>,
+
+    // Infinite zoomable font-unit outline camera (Y-down world = -font_y)
+    camera: wcanvas.WorldCanvas,
+    dragging_point: bool,
+    panning_canvas: bool,
+    drag_undo_pushed: bool,
+    cursor_font: geom.Vec2,
+
+    // Display toggles
+    tab: WorkspaceTab,
+    show_fill: bool,
+    show_wireframe: bool,
+    show_nodes: bool,
+    show_metrics: bool,
+    show_coords: bool,
+    theme_dark: bool,
+
+    // Unicode Grid & System Font Specimen
+    unicode_block_idx: i32,
+    selected_unicode_char: string,
+    selected_unicode_hex: string,
+    families: []FontFamilyInfo,
+    active_family_idx: i32,
+
+    // Specimen Typography Controls
+    weight_val: f32,      // 100..900
+    specimen_size: f32,   // 14..96
+    tracking_em: f32,     // -80..+120 units
+    line_height_mult: f32,// 0.9..2.0
+
+    // Kerning & OpenType
+    kerning_pairs: []glyphs.KerningPair,
+    active_kern_idx: i32,
+    ot_features: []glyphs.OtFeature,
+    specimen_sample: string,
+
+    // Command Palette
+    palette: overlays.CommandPaletteState,
+    palette_items: []overlays.CommandItem,
+    last_canvas_scroll: geom.Vec2,
+    status_msg: string,
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+impl TypState {
+    pub fn new(canvas_vp: geom.Rect) -> Self {
+        masters := glyphs.build_master_glyphs()
+        mut cam := wcanvas.WorldCanvas::new(canvas_vp)
+        cam.set_zoom_limits(0.15, 6.0)
+
+        mut fams: []FontFamilyInfo = []
+        fams.push(FontFamilyInfo { name: "SF Pro", postscript: "SFPro-Regular", family_id: ct.FONT_UI_REGULAR })
+        fams.push(FontFamilyInfo { name: "Menlo", postscript: "Menlo-Regular", family_id: ct.FONT_MONO_REGULAR })
+        fams.push(FontFamilyInfo { name: "Georgia", postscript: "Georgia", family_id: ct.FONT_SERIF_REGULAR })
+        fams.push(FontFamilyInfo { name: "Helvetica Neue", postscript: "HelveticaNeue", family_id: ct.FONT_UI_REGULAR })
+        fams.push(FontFamilyInfo { name: "Avenir Next", postscript: "AvenirNext-Regular", family_id: ct.FONT_UI_BOLD })
+
+        mut pal_items: []overlays.CommandItem = []
+        pal_items.push(overlays.CommandItem::new(u64(1), "Switch to Outline Lab", "Workspace", "1"))
+        pal_items.push(overlays.CommandItem::new(u64(2), "Switch to Waterfall Specimen (10-72pt)", "Workspace", "2"))
+        pal_items.push(overlays.CommandItem::new(u64(3), "Switch to Kerning Studio", "Workspace", "3"))
+        pal_items.push(overlays.CommandItem::new(u64(4), "Zoom Outline to Fit", "Canvas", "Shift+1"))
+        pal_items.push(overlays.CommandItem::new(u64(5), "Toggle Glyph Contour Fill", "View", "F"))
+        pal_items.push(overlays.CommandItem::new(u64(6), "Toggle On/Off-Curve Bezier Handles", "View", "N"))
+        pal_items.push(overlays.CommandItem::new(u64(7), "Toggle Ascender/Baseline Metric Guides", "View", "M"))
+        pal_items.push(overlays.CommandItem::new(u64(8), "Toggle Dark / Light Foundry Theme", "Appearance", "Cmd+T"))
+        pal_items.push(overlays.CommandItem::new(u64(9), "Undo Outline / Metric Edit", "Edit", "Cmd+Z"))
+        pal_items.push(overlays.CommandItem::new(u64(10), "Redo Outline / Metric Edit", "Edit", "Cmd+Shift+Z"))
+        mut pal := overlays.CommandPaletteState::new()
+        pal.filter(&pal_items)
+
+        mut st_app := Self {
+            metrics: glyphs.FontMetricsDef::nordik_sans(),
+            masters: move masters,
+            active_master_idx: 3, // Hero master: 'R' (sweeping Bezier bowl + curved leg + inner counter!)
+            selected_contour: 0,
+            selected_point: 4, // Smooth rightmost bowl anchor with visible handles
+            undo: undo.UndoStack<TypSnapshot>::new(200),
+            camera: move cam,
+            dragging_point: false,
+            panning_canvas: false,
+            drag_undo_pushed: false,
+            cursor_font: geom.Vec2::new(594.0, 502.0),
+            tab: .OutlineLab,
+            show_fill: true,
+            show_wireframe: true,
+            show_nodes: true,
+            show_metrics: true,
+            show_coords: true,
+            theme_dark: false, // Warm Cream Atelier & Swiss Vermilion Ink default!
+            unicode_block_idx: 1, // Showcase Swedish/Nordic Latin-1 Å Ä Ö by default!
+            selected_unicode_char: "Å",
+            selected_unicode_hex: "00C5",
+            families: move fams,
+            active_family_idx: 0,
+            weight_val: 500.0,
+            specimen_size: 42.0,
+            tracking_em: 0.0,
+            line_height_mult: 1.25,
+            kerning_pairs: glyphs.default_kerning_pairs(),
+            active_kern_idx: 0,
+            ot_features: glyphs.default_ot_features(),
+            specimen_sample: "AV To Wa LT Ve Åv — Nordik 0123",
+            palette: move pal,
+            palette_items: move pal_items,
+            last_canvas_scroll: geom.Vec2::zero(),
+            status_msg: "Nordik Sans · 1000 UPM · CoreText Live Engine",
+        }
+        st_app.zoom_outline_to_fit()
+        st_app
+    }
+
+    pub fn register_coretext_families(&mut self, fonts: &mut ct.FontSystem) {
+        helv_id := fonts.register_font_name("HelveticaNeue")
+        aven_id := fonts.register_font_name("AvenirNext-Regular")
+        if self.families.len >= 5 {
+            self.families[3].family_id = helv_id
+            self.families[4].family_id = aven_id
+        }
+    }
+
+    pub fn active_theme(&self) -> theme.Theme {
+        if self.theme_dark {
+            return theme.Theme::dark()
+        }
+        // Bespoke Warm Cream Atelier & Swiss Vermilion Ink Theme
+        mut th := theme.Theme::light()
+        th.bg_base = color.Color::hex(0xf6f2e8)
+        th.bg_surface = color.Color::hex(0xfbf8f1)
+        th.bg_elevated = color.Color::hex(0xeee8da)
+        th.bg_overlay = color.Color::hexa(0xfbf8f1f2)
+        th.bg_hover = color.Color::hex(0xe9e2d2)
+        th.bg_active = color.Color::hex(0xdfd6c3)
+        th.bg_selected = color.Color::hexa(0xd9381e1f)
+
+        th.border_subtle = color.Color::hexa(0x1c191716)
+        th.border_default = color.Color::hexa(0x1c191728)
+        th.border_strong = color.Color::hexa(0x1c191744)
+        th.border_focus = color.Color::hex(0xd9381e)
+
+        th.text_primary = color.Color::hex(0x161412)
+        th.text_secondary = color.Color::hex(0x4a453e)
+        th.text_muted = color.Color::hex(0x7c7469)
+        th.text_disabled = color.Color::hex(0xa89f92)
+        th.text_on_accent = color.Color::hex(0xffffff)
+
+        th.accent = color.Color::hex(0xd9381e)        // Swiss Vermilion Ink
+        th.accent_hover = color.Color::hex(0xb82b14)
+        th.accent_muted = color.Color::hexa(0xd9381e1c)
+        th.info = color.Color::hex(0x1e4e79)          // Prussian Drafting Ink
+        th.warning = color.Color::hex(0xb45309)
+        th.success = color.Color::hex(0x1f6f50)
+        th
+    }
+
+    pub fn active_glyph(&self) -> &glyphs.GlyphDef {
+        &self.masters[self.active_master_idx]
+    }
+
+    pub fn active_family(&self) -> &FontFamilyInfo {
+        &self.families[self.active_family_idx]
+    }
+
+    pub fn active_family_id(&self) -> u32 {
+        if self.active_family_idx == 0 && self.weight_val >= 650.0 {
+            return ct.FONT_UI_BOLD
+        }
+        if self.active_family_idx == 1 && self.weight_val >= 650.0 {
+            return ct.FONT_MONO_BOLD
+        }
+        self.families[self.active_family_idx].family_id
+    }
+
+    pub fn set_viewport(&mut self, vp: geom.Rect) {
+        if vp.w > 20.0 && vp.h > 20.0 {
+            self.camera.set_viewport(vp)
+        }
+    }
+
+    // Font space (x, y_up) <-> World space (x, -y_up)
+    pub fn font_to_screen(&self, fx: f32, fy: f32) -> geom.Vec2 {
+        self.camera.world_to_screen(geom.Vec2::new(fx, -fy))
+    }
+
+    pub fn screen_to_font(&self, sp: geom.Vec2) -> geom.Vec2 {
+        w := self.camera.screen_to_world(sp)
+        geom.Vec2::new(w.x, -w.y)
+    }
+
+    pub fn zoom_outline_to_fit(&mut self) {
+        adv := self.masters[self.active_master_idx].advance_width
+        // Fit font box from [-80..adv+110] and Y [-260..880] -> world Y [-880..260]
+        box_w := geom.Rect::from_min_max(-80.0, -880.0, adv + 120.0, 260.0)
+        self.camera.zoom_to_fit(box_w, 34.0)
+    }
+
+    pub fn select_master(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.masters.len { return }
+        self.active_master_idx = idx
+        self.selected_contour = 0
+        self.selected_point = if self.masters[idx].contours.len > 0 && self.masters[idx].contours[0].points.len > 0 { 0 } else { -1 }
+        self.zoom_outline_to_fit()
+        g := &self.masters[idx]
+        self.status_msg = f"Master '{g.ch}' ({glyphs.format_u_hex(g.unicode)}) · {g.contours.len} contours, {g.total_points()} pts"
+    }
+
+    // --- Undo / Redo ---
+
+    pub fn push_undo(&mut self) {
+        snap := TypSnapshot {
+            glyph_idx: self.active_master_idx,
+            glyph: self.masters[self.active_master_idx].clone_deep(),
+        }
+        self.undo.push(move snap)
+    }
+
+    pub fn undo_action(&mut self) -> bool {
+        cur := TypSnapshot {
+            glyph_idx: self.active_master_idx,
+            glyph: self.masters[self.active_master_idx].clone_deep(),
+        }
+        match self.undo.undo(move cur) {
+            .Some(prev) => {
+                if prev.glyph_idx >= 0 && prev.glyph_idx < self.masters.len {
+                    self.active_master_idx = prev.glyph_idx
+                    self.masters[prev.glyph_idx] = move prev.glyph
+                    self.status_msg = "Undo applied"
+                    return true
+                }
+                false
+            },
+            .None => false,
+        }
+    }
+
+    pub fn redo_action(&mut self) -> bool {
+        cur := TypSnapshot {
+            glyph_idx: self.active_master_idx,
+            glyph: self.masters[self.active_master_idx].clone_deep(),
+        }
+        match self.undo.redo(move cur) {
+            .Some(next) => {
+                if next.glyph_idx >= 0 && next.glyph_idx < self.masters.len {
+                    self.active_master_idx = next.glyph_idx
+                    self.masters[next.glyph_idx] = move next.glyph
+                    self.status_msg = "Redo applied"
+                    return true
+                }
+                false
+            },
+            .None => false,
+        }
+    }
+
+    // --- Direct Bezier Control Point Picking & Dragging ---
+
+    pub fn hit_test_control_point(&self, screen_pt: geom.Vec2) -> (i32, i32) {
+        g := &self.masters[self.active_master_idx]
+        mut best_c: i32 = -1
+        mut best_p: i32 = -1
+        mut best_d: f32 = 12.0
+        for ci in 0..g.contours.len {
+            pts := &g.contours[ci].points
+            for pi in 0..pts.len {
+                sp := self.font_to_screen(pts[pi].x, pts[pi].y)
+                d := screen_pt.dist(sp)
+                if d <= best_d {
+                    best_d = d
+                    best_c = ci
+                    best_p = pi
+                }
+            }
+        }
+        (best_c, best_p)
+    }
+
+    pub fn pointer_down(&mut self, screen_pt: geom.Vec2, middle_btn: bool) {
+        self.cursor_font = self.screen_to_font(screen_pt)
+        self.drag_undo_pushed = false
+        if middle_btn {
+            self.panning_canvas = true
+            self.camera.begin_pan(screen_pt)
+            return
+        }
+        (ci, pi) := self.hit_test_control_point(screen_pt)
+        if ci >= 0 && pi >= 0 {
+            self.selected_contour = ci
+            self.selected_point = pi
+            self.dragging_point = true
+            pt := self.masters[self.active_master_idx].contours[ci].points[pi]
+            kind := if pt.on_curve { "On-curve" } else { "Off-curve" }
+            self.status_msg = f"{kind} node C{ci}:P{pi} ({i32(pt.x.round())}, {i32(pt.y.round())})"
+            return
+        }
+        self.panning_canvas = true
+        self.camera.begin_pan(screen_pt)
+    }
+
+    pub fn pointer_move(&mut self, screen_pt: geom.Vec2) {
+        fp := self.screen_to_font(screen_pt)
+        self.cursor_font = fp
+        if self.panning_canvas {
+            self.camera.update_pan(screen_pt)
+            return
+        }
+        if self.dragging_point {
+            ci := self.selected_contour
+            pi := self.selected_point
+            if ci >= 0 && ci < self.masters[self.active_master_idx].contours.len {
+                if pi >= 0 && pi < self.masters[self.active_master_idx].contours[ci].points.len {
+                    if !self.drag_undo_pushed {
+                        self.push_undo()
+                        self.drag_undo_pushed = true
+                    }
+                    // Snap to integer font units
+                    nx := fp.x.round()
+                    ny := fp.y.round()
+                    old_pt := self.masters[self.active_master_idx].contours[ci].points[pi]
+                    dx := nx - old_pt.x
+                    dy := ny - old_pt.y
+                    self.masters[self.active_master_idx].contours[ci].points[pi].x = nx
+                    self.masters[self.active_master_idx].contours[ci].points[pi].y = ny
+                    // If moving an on-curve anchor, translate its immediately adjacent off-curve handles too!
+                    if old_pt.on_curve {
+                        npts := self.masters[self.active_master_idx].contours[ci].points.len
+                        prev_i := (pi - 1 + npts) % npts
+                        next_i := (pi + 1) % npts
+                        if !self.masters[self.active_master_idx].contours[ci].points[prev_i].on_curve {
+                            self.masters[self.active_master_idx].contours[ci].points[prev_i].x += dx
+                            self.masters[self.active_master_idx].contours[ci].points[prev_i].y += dy
+                        }
+                        if !self.masters[self.active_master_idx].contours[ci].points[next_i].on_curve {
+                            self.masters[self.active_master_idx].contours[ci].points[next_i].x += dx
+                            self.masters[self.active_master_idx].contours[ci].points[next_i].y += dy
+                        }
+                    }
+                    self.masters[self.active_master_idx].recalc_sidebearings()
+                    self.status_msg = f"Moved C{ci}:P{pi} -> ({i32(nx)}, {i32(ny)})"
+                }
+            }
+        }
+    }
+
+    pub fn pointer_up(&mut self, screen_pt: geom.Vec2) {
+        self.cursor_font = self.screen_to_font(screen_pt)
+        if self.panning_canvas {
+            self.camera.end_pan()
+            self.panning_canvas = false
+        }
+        self.dragging_point = false
+    }
+
+    pub fn nudge_selected_point(&mut self, dx: f32, dy: f32) {
+        ci := self.selected_contour
+        pi := self.selected_point
+        if ci < 0 || ci >= self.masters[self.active_master_idx].contours.len { return }
+        if pi < 0 || pi >= self.masters[self.active_master_idx].contours[ci].points.len { return }
+        self.push_undo()
+        self.masters[self.active_master_idx].contours[ci].points[pi].x += dx
+        self.masters[self.active_master_idx].contours[ci].points[pi].y += dy
+        self.masters[self.active_master_idx].recalc_sidebearings()
+    }
+
+    pub fn adjust_lsb(&mut self, delta: f32) {
+        self.push_undo()
+        self.masters[self.active_master_idx].adjust_lsb(delta)
+        self.status_msg = f"LSB -> {i32(self.masters[self.active_master_idx].lsb.round())}"
+    }
+
+    pub fn adjust_rsb(&mut self, delta: f32) {
+        self.push_undo()
+        self.masters[self.active_master_idx].adjust_rsb(delta)
+        self.status_msg = f"RSB -> {i32(self.masters[self.active_master_idx].rsb.round())}"
+    }
+
+    // --- Kerning & OpenType ---
+
+    pub fn is_ot_enabled(&self, tag: string) -> bool {
+        for i in 0..self.ot_features.len {
+            if self.ot_features[i].tag == tag {
+                return self.ot_features[i].enabled
+            }
+        }
+        false
+    }
+
+    pub fn toggle_ot_feature(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.ot_features.len { return }
+        self.ot_features[idx].enabled = !self.ot_features[idx].enabled
+        f := &self.ot_features[idx]
+        state_s := if f.enabled { "ON" } else { "OFF" }
+        self.status_msg = f"OpenType '{f.tag}' ({f.label}): {state_s}"
+    }
+
+    pub fn adjust_kerning_pair(&mut self, idx: i32, delta: i32) {
+        if idx < 0 || idx >= self.kerning_pairs.len { return }
+        mut v := self.kerning_pairs[idx].value + delta
+        if v < -120 { v = -120 }
+        if v > 120 { v = 120 }
+        self.kerning_pairs[idx].value = v
+        self.active_kern_idx = idx
+        kp := &self.kerning_pairs[idx]
+        self.status_msg = f"Kerning {kp.left}{kp.right} -> {kp.value} units"
+    }
+
+    // Total optical kerning sum across active pairs (in font units, 0 when `kern` feature disabled)
+    pub fn total_kerning_adjustment(&self) -> i32 {
+        if !self.is_ot_enabled("kern") { return 0 }
+        mut sum: i32 = 0
+        for i in 0..self.kerning_pairs.len {
+            sum += self.kerning_pairs[i].value
+        }
+        sum
+    }
+
+    // Compute live kerning headline width in points at given font size
+    pub fn kerning_headline_width_pt(&self, size_pt: f32) -> f32 {
+        base_pair_adv := size_pt * 1.18
+        mut total: f32 = 0.0
+        kern_on := self.is_ot_enabled("kern")
+        for i in 0..6 {
+            if i < self.kerning_pairs.len {
+                k_u := if kern_on { f32(self.kerning_pairs[i].value) } else { 0.0 }
+                total += base_pair_adv + (k_u + self.tracking_em) * (size_pt / 1000.0) + size_pt * 0.42
+            }
+        }
+        total
+    }
+
+    pub fn execute_palette_command(&mut self, cmd_id: u64) {
+        if cmd_id == u64(1) { self.tab = .OutlineLab }
+        else if cmd_id == u64(2) { self.tab = .Waterfall }
+        else if cmd_id == u64(3) { self.tab = .KerningStudio }
+        else if cmd_id == u64(4) { self.zoom_outline_to_fit() }
+        else if cmd_id == u64(5) { self.show_fill = !self.show_fill }
+        else if cmd_id == u64(6) { self.show_nodes = !self.show_nodes }
+        else if cmd_id == u64(7) { self.show_metrics = !self.show_metrics }
+        else if cmd_id == u64(8) { self.theme_dark = !self.theme_dark }
+        else if cmd_id == u64(9) { _ := self.undo_action() }
+        else if cmd_id == u64(10) { _ := self.redo_action() }
+        self.palette.open = false
+    }
+
+    pub fn handle_key(&mut self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) {
+        cmd := mods.cmd()
+        shift := mods.shift()
+        if cmd && raw_vk == input.KEY_K {
+            self.palette.toggle(&self.palette_items)
+            return
+        }
+        if self.palette.open { return }
+        if cmd && raw_vk == input.KEY_Z {
+            if shift { _ := self.redo_action() } else { _ := self.undo_action() }
+            return
+        }
+        if shift && raw_vk == input.KEY_1 { self.zoom_outline_to_fit(); return }
+        if cmd && raw_vk == input.KEY_T { self.theme_dark = !self.theme_dark; return }
+        if !cmd {
+            if raw_vk == input.KEY_1 { self.tab = .OutlineLab; return }
+            if raw_vk == input.KEY_2 { self.tab = .Waterfall; return }
+            if raw_vk == input.KEY_3 { self.tab = .KerningStudio; return }
+            if raw_vk == input.KEY_F { self.show_fill = !self.show_fill; return }
+            if raw_vk == input.KEY_N { self.show_nodes = !self.show_nodes; return }
+            if raw_vk == input.KEY_M { self.show_metrics = !self.show_metrics; return }
+        }
+        step: f32 = if shift { 10.0 } else { 2.0 }
+        match code {
+            .Left => self.nudge_selected_point(-step, 0.0),
+            .Right => self.nudge_selected_point(step, 0.0),
+            .Up => self.nudge_selected_point(0.0, step),
+            .Down => self.nudge_selected_point(0.0, -step),
+            _ => {},
+        }
+    }
+}

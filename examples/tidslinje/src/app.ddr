@@ -1,0 +1,1981 @@
+// Tidslinje: Non-Linear Motion & Keyframe Compositing Studio UI (100% pure Dunder, zero unsafe).
+// Live 120Hz Metal Compositing Preview Monitor + Multi-Track Timeline Editor w/ snap_span +
+// Interactive GPU Bezier Keyframe Curve Editor (draggable nodes & tangent handles) +
+// Properties Inspector + Cmd+K Command Palette + Dark/Light Theme + UndoStack.
+
+capability filesystem
+
+import .model as m
+import std.math as math
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.core.undo as undo
+import stilrent.kit.controls as ctrl
+import stilrent.kit.overlays as ov
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+
+// --- Event / Control IDs ---
+const ID_PLAY_PAUSE: u64 = 1001
+const ID_JUMP_START: u64 = 1002
+const ID_STEP_BACK: u64 = 1003
+const ID_STEP_FWD: u64 = 1004
+const ID_TOGGLE_LOOP: u64 = 1005
+const ID_SPLIT_CLIP: u64 = 1006
+const ID_ADD_KEY: u64 = 1007
+const ID_TOGGLE_CURVE: u64 = 1008
+const ID_TOGGLE_SNAP: u64 = 1009
+const ID_UNDO: u64 = 1010
+const ID_REDO: u64 = 1011
+const ID_EXPORT_PNG: u64 = 1012
+const ID_TOGGLE_THEME: u64 = 1013
+const ID_OPEN_PALETTE: u64 = 1014
+const ID_TOGGLE_GUIDES: u64 = 1015
+const ID_ZOOM_OUT: u64 = 1016
+const ID_ZOOM_IN: u64 = 1017
+const ID_TRIM_IN: u64 = 1018
+const ID_TRIM_OUT: u64 = 1019
+
+const ID_RULER_SCRUB: u64 = 2001
+const ID_CURVE_CANVAS: u64 = 2002
+
+const ID_TRACK_SELECT_BASE: u64 = 3000 // + track_idx
+const ID_TRACK_MUTE_BASE: u64 = 3100   // + track_idx
+const ID_TRACK_SOLO_BASE: u64 = 3200   // + track_idx
+const ID_TRACK_VIS_BASE: u64 = 3300    // + track_idx
+const ID_TRACK_LANE_BASE: u64 = 3400   // + track_idx (drag clips/trim/scrub)
+
+const ID_CHAN_SELECT_BASE: u64 = 4000  // + 0..5
+const ID_CHAN_KEY_BASE: u64 = 4100     // + 0..5
+const ID_CHAN_SLIDER_BASE: u64 = 4200  // + 0..5
+
+const ID_PRESET_BASE: u64 = 4500       // + 0..3 (Linear, EaseInOut, EaseOut, Spring)
+
+const ID_PALETTE_INPUT: u64 = 5001
+const ID_PALETTE_DISMISS: u64 = 5002
+const ID_PALETTE_ITEM_BASE: u64 = 5100
+
+// Drag mode enums
+const DRAG_NONE: i32 = 0
+const DRAG_RULER: i32 = 1
+const DRAG_CLIP_MOVE: i32 = 2
+const DRAG_CLIP_TRIM_L: i32 = 3
+const DRAG_CLIP_TRIM_R: i32 = 4
+const DRAG_CURVE_KEY: i32 = 5
+const DRAG_CURVE_CP1: i32 = 6
+const DRAG_CURVE_CP2: i32 = 7
+const DRAG_CURVE_SCRUB: i32 = 8
+const DRAG_SLIDER: i32 = 9
+
+// Layout constants (logical px)
+const TOOLBAR_H: f32 = 46.0
+const STATUS_H: f32 = 26.0
+const INSPECTOR_W: f32 = 320.0
+const BOTTOM_H: f32 = 356.0
+const TRACK_HDR_W: f32 = 188.0
+const TRACK_ROW_H: f32 = 54.0
+const RULER_H: f32 = 30.0
+const CURVE_PANEL_W: f32 = 496.0
+const STAGE_W: f32 = 720.0
+const STAGE_H: f32 = 405.0
+
+// Curve graph inner padding
+const CURVE_PAD_L: f32 = 46.0
+const CURVE_PAD_R: f32 = 16.0
+const CURVE_PAD_T: f32 = 20.0
+const CURVE_PAD_B: f32 = 26.0
+
+pub struct TidslinjeApp {
+    comp: m.Composition,
+    undo_stack: undo.UndoStack<m.Composition>,
+    view_w: f32,
+    view_h: f32,
+    dark_mode: bool,
+    playing: bool,
+    show_curve_editor: bool,
+    show_guides: bool,
+    snap_enabled: bool,
+    timeline_zoom: f32,      // 1.0 .. 4.0
+    timeline_scroll_f: f32,  // left-most visible frame
+
+    // Drag state
+    drag_mode: i32,
+    drag_track_idx: i32,
+    drag_clip_idx: i32,
+    drag_orig_start: i32,
+    drag_orig_end: i32,
+    drag_key_idx: i32,
+    drag_chan_idx: i32,
+    drag_slider_start: f32,
+    drag_start_x: f32,
+    drag_start_y: f32,
+
+    // Snap feedback
+    snap_guide_active: bool,
+    snap_guide_frame: f32,
+
+    // Status & export feedback
+    status_text: string,
+    export_path: string,
+    last_export_ok: bool,
+    play_accum_ms: f64,
+    last_tick_ms: f64,
+
+    // Command palette
+    palette: ov.CommandPaletteState,
+    commands: []ov.CommandItem,
+}
+
+fn build_commands() -> []ov.CommandItem {
+    [
+        ov.CommandItem::new(1, "Play / Pause Composition", "Transport", "Space"),
+        ov.CommandItem::new(2, "Jump to Start Frame (00:00:00)", "Transport", "Home"),
+        ov.CommandItem::new(3, "Step Forward +15 Frames", "Transport", "Shift+Right"),
+        ov.CommandItem::new(4, "Toggle Loop Playback", "Transport", "L"),
+        ov.CommandItem::new(5, "Split Selected Clip at Playhead", "Edit", "S"),
+        ov.CommandItem::new(6, "Toggle Keyframe at Playhead", "Keyframe", "K"),
+        ov.CommandItem::new(7, "Apply Spring Overshoot Ease", "Curve", "4"),
+        ov.CommandItem::new(8, "Apply Ease-In-Out Curve", "Curve", "2"),
+        ov.CommandItem::new(9, "Apply Linear Interpolation", "Curve", "1"),
+        ov.CommandItem::new(10, "Toggle Bezier Curve Editor", "View", "C"),
+        ov.CommandItem::new(11, "Toggle Magnetic Clip Snapping", "Edit", "N"),
+        ov.CommandItem::new(12, "Export Current Frame to PNG", "Render", "Cmd+E"),
+        ov.CommandItem::new(13, "Undo Last Edit", "Edit", "Cmd+Z"),
+        ov.CommandItem::new(14, "Toggle Dark / Light Appearance", "View", "T"),
+    ]
+}
+
+fn fmt_f32_2(v: f32) -> string {
+    cent := i32((v * 100.0).round())
+    sign := if cent < 0 { "-" } else { "" }
+    a := cent.abs()
+    w := a / 100
+    f := a % 100
+    fs := if f < 10 { f"0{f}" } else { f"{f}" }
+    f"{sign}{w}.{fs}"
+}
+
+fn push_diamond(ops: &mut []ui.CanvasOp, cx: f32, cy: f32, r: f32, fill: color.Color, stroke: color.Color) {
+    // Crisp 4-quadrant filled diamond using angled line strokes + center fill
+    top := geom.Vec2::new(cx, cy - r)
+    right := geom.Vec2::new(cx + r, cy)
+    bot := geom.Vec2::new(cx, cy + r)
+    left := geom.Vec2::new(cx - r, cy)
+    // Inner filled core
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), r * 0.62, fill))
+    // Crisp diamond perimeter
+    ops.push(.Line(top, right, 1.8, stroke))
+    ops.push(.Line(right, bot, 1.8, stroke))
+    ops.push(.Line(bot, left, 1.8, stroke))
+    ops.push(.Line(left, top, 1.8, stroke))
+}
+
+impl TidslinjeApp {
+    pub fn new(view_w: f32, view_h: f32) -> Self {
+        cmds := build_commands()
+        mut pal := ov.CommandPaletteState::new()
+        pal.set_query("", &cmds)
+        Self {
+            comp: m.Composition::demo(),
+            undo_stack: undo.UndoStack<m.Composition>::new(64),
+            view_w: view_w,
+            view_h: view_h,
+            dark_mode: true,
+            playing: false,
+            show_curve_editor: true,
+            show_guides: true,
+            snap_enabled: true,
+            timeline_zoom: 1.0,
+            timeline_scroll_f: 0.0,
+            drag_mode: DRAG_NONE,
+            drag_track_idx: -1,
+            drag_clip_idx: -1,
+            drag_orig_start: 0,
+            drag_orig_end: 0,
+            drag_key_idx: -1,
+            drag_chan_idx: 0,
+            drag_slider_start: 0.0,
+            drag_start_x: 0.0,
+            drag_start_y: 0.0,
+            snap_guide_active: false,
+            snap_guide_frame: 0.0,
+            status_text: "Ready · 6 Tracks · Drag clips (snap_span), keyframes, or Bezier tangent handles",
+            export_path: "/tmp/tidslinje_frame.png",
+            last_export_ok: false,
+            play_accum_ms: 0.0,
+            last_tick_ms: 0.0,
+            palette: move pal,
+            commands: move cmds,
+        }
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        self.view_w = if w > 640.0 { w } else { 640.0 }
+        self.view_h = if h > 480.0 { h } else { 480.0 }
+    }
+
+    pub fn theme(&self) -> theme.Theme {
+        if self.dark_mode { theme.Theme::dark() } else { theme.Theme::light() }
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.comp.clone())
+    }
+
+    pub fn do_undo(&mut self) -> bool {
+        match self.undo_stack.undo(self.comp.clone()) {
+            .Some(prev) => {
+                self.comp = move prev
+                self.status_text = f"Undid action ({self.undo_stack.undo_len()} remaining)"
+                true
+            },
+            .None => {
+                self.status_text = "Nothing to undo"
+                false
+            },
+        }
+    }
+
+    pub fn do_redo(&mut self) -> bool {
+        match self.undo_stack.redo(self.comp.clone()) {
+            .Some(next) => {
+                self.comp = move next
+                self.status_text = f"Redid action ({self.undo_stack.redo_len()} remaining)"
+                true
+            },
+            .None => {
+                self.status_text = "Nothing to redo"
+                false
+            },
+        }
+    }
+
+    // --- Coordinate Helpers ---
+
+    fn timeline_panel_w(&self) -> f32 {
+        if self.show_curve_editor {
+            w := self.view_w - CURVE_PANEL_W
+            if w > 360.0 { w } else { 360.0 }
+        } else {
+            self.view_w
+        }
+    }
+
+    fn lane_width(&self) -> f32 {
+        w := self.timeline_panel_w() - TRACK_HDR_W
+        if w > 120.0 { w } else { 120.0 }
+    }
+
+    fn visible_frames(&self) -> f32 {
+        f32(self.comp.duration_frames) / self.timeline_zoom
+    }
+
+    fn frame_to_lane_x(&self, frame: f32) -> f32 {
+        vf := self.visible_frames()
+        if vf <= 1.0 { return 0.0 }
+        ((frame - self.timeline_scroll_f) / vf) * self.lane_width()
+    }
+
+    fn lane_x_to_frame(&self, local_x: f32) -> f32 {
+        vf := self.visible_frames()
+        raw := self.timeline_scroll_f + (local_x / self.lane_width()) * vf
+        m.clamp_f32(raw, 0.0, f32(self.comp.duration_frames))
+    }
+
+    fn curve_canvas_size(&self) -> (f32, f32) {
+        (CURVE_PANEL_W - 2.0, BOTTOM_H - RULER_H - 2.0)
+    }
+
+    fn curve_value_bounds(&self) -> (f32, f32) {
+        (lo, hi) := m.channel_range(self.comp.selected_channel)
+        // Add 18% vertical padding so Spring overshoot curves remain fully visible
+        pad := (hi - lo) * 0.18
+        (lo - pad, hi + pad)
+    }
+
+    fn curve_frame_to_x(&self, frame: f32) -> f32 {
+        (cw, _) := self.curve_canvas_size()
+        plot_w := cw - CURVE_PAD_L - CURVE_PAD_R
+        CURVE_PAD_L + (frame / f32(self.comp.duration_frames)) * plot_w
+    }
+
+    fn curve_x_to_frame(&self, lx: f32) -> f32 {
+        (cw, _) := self.curve_canvas_size()
+        plot_w := cw - CURVE_PAD_L - CURVE_PAD_R
+        m.clamp_f32(((lx - CURVE_PAD_L) / plot_w) * f32(self.comp.duration_frames), 0.0, f32(self.comp.duration_frames))
+    }
+
+    fn curve_val_to_y(&self, val: f32) -> f32 {
+        (_, ch) := self.curve_canvas_size()
+        (vmin, vmax) := self.curve_value_bounds()
+        plot_h := ch - CURVE_PAD_T - CURVE_PAD_B
+        t := (val - vmin) / (vmax - vmin)
+        CURVE_PAD_T + (1.0 - t) * plot_h
+    }
+
+    fn curve_y_to_val(&self, ly: f32) -> f32 {
+        (_, ch) := self.curve_canvas_size()
+        (vmin, vmax) := self.curve_value_bounds()
+        plot_h := ch - CURVE_PAD_T - CURVE_PAD_B
+        t := 1.0 - (ly - CURVE_PAD_T) / plot_h
+        vmin + t * (vmax - vmin)
+    }
+
+    fn selected_key_segment(&self) -> i32 {
+        ti := self.comp.selected_track
+        if ti < 0 || ti >= self.comp.tracks.len { return 0 }
+        kt := self.comp.tracks[ti].channel_ref(self.comp.selected_channel)
+        if kt.keys.len < 2 { return 0 }
+        m.clamp_i32(self.comp.selected_key_idx, 0, kt.keys.len - 2)
+    }
+
+    // Export current evaluated frame to PNG on disk
+    @requires(filesystem)
+    pub fn export_current_frame(&mut self, out_path: string) -> bool {
+        match m.export_frame_png(&self.comp, out_path.clone(), 640, 360) {
+            .Ok((w, h)) => {
+                self.export_path = out_path.clone()
+                self.last_export_ok = true
+                tc := m.format_timecode(self.comp.playhead_frame, self.comp.fps)
+                self.status_text = f"Exported {w}x{h} PNG @ {tc} -> {out_path}"
+                true
+            },
+            .Err(e) => {
+                self.last_export_ok = false
+                self.status_text = f"Export failed: {e}"
+                false
+            },
+        }
+    }
+
+    // Execute a command by CommandItem.id
+    @requires(filesystem)
+    pub fn run_command(&mut self, cmd_id: u64) {
+        if cmd_id == 1 {
+            self.playing = !self.playing
+            self.status_text = if self.playing { "Playing @ 60fps" } else { "Paused" }
+        } else if cmd_id == 2 {
+            self.comp.set_playhead(0.0)
+            self.status_text = "Jumped to 00:00:00"
+        } else if cmd_id == 3 {
+            self.comp.step_frames(15.0)
+            self.status_text = f"Stepped to {m.format_timecode_full(self.comp.playhead_frame, self.comp.fps)}"
+        } else if cmd_id == 4 {
+            self.comp.loop_playback = !self.comp.loop_playback
+            self.status_text = if self.comp.loop_playback { "Loop enabled" } else { "Loop disabled" }
+        } else if cmd_id == 5 {
+            self.push_undo()
+            if self.comp.split_at_playhead() {
+                self.status_text = f"Split clip at f{i32(self.comp.playhead_frame.round())}"
+            } else {
+                self.status_text = "Move playhead inside a clip (12f margin) to split"
+            }
+        } else if cmd_id == 6 {
+            self.push_undo()
+            ti := self.comp.selected_track
+            fr := i32(self.comp.playhead_frame.round())
+            added := self.comp.tracks[ti].channel_mut(self.comp.selected_channel).toggle_key(fr)
+            self.status_text = if added { f"Added keyframe at f{fr}" } else { f"Removed keyframe at f{fr}" }
+        } else if cmd_id == 7 {
+            self.apply_curve_preset(.Spring)
+        } else if cmd_id == 8 {
+            self.apply_curve_preset(.EaseInOut)
+        } else if cmd_id == 9 {
+            self.apply_curve_preset(.Linear)
+        } else if cmd_id == 10 {
+            self.show_curve_editor = !self.show_curve_editor
+            self.status_text = if self.show_curve_editor { "Bezier Curve Editor shown" } else { "Timeline expanded full-width" }
+        } else if cmd_id == 11 {
+            self.snap_enabled = !self.snap_enabled
+            self.status_text = if self.snap_enabled { "Magnetic snap_span enabled" } else { "Magnetic snap disabled" }
+        } else if cmd_id == 12 {
+            _ := self.export_current_frame(self.export_path.clone())
+        } else if cmd_id == 13 {
+            _ := self.do_undo()
+        } else if cmd_id == 14 {
+            self.dark_mode = !self.dark_mode
+            self.status_text = if self.dark_mode { "Dark studio theme" } else { "Light studio theme" }
+        }
+    }
+
+    pub fn apply_curve_preset(&mut self, preset: m.EasePreset) {
+        self.push_undo()
+        ti := self.comp.selected_track
+        seg := self.selected_key_segment()
+        self.comp.tracks[ti].channel_mut(self.comp.selected_channel).apply_preset(seg, preset)
+        self.status_text = f"Applied {m.preset_label(preset)} easing to segment #{seg}"
+    }
+
+    // Programmatic helper for curve tangent drag (also used directly by mouse drag & tests)
+    pub fn drag_selected_tangent(&mut self, is_cp2: bool, new_cp_x: f32, new_cp_y: f32) {
+        ti := self.comp.selected_track
+        seg := self.selected_key_segment()
+        kt := self.comp.tracks[ti].channel_mut(self.comp.selected_channel)
+        if seg < 0 || seg >= kt.keys.len - 1 { return }
+        k := kt.keys[seg]
+        if is_cp2 {
+            kt.set_tangents(seg, k.cp1_x, k.cp1_y, new_cp_x, new_cp_y)
+        } else {
+            kt.set_tangents(seg, new_cp_x, new_cp_y, k.cp2_x, k.cp2_y)
+        }
+        self.status_text = f"Custom Bezier CP1({fmt_f32_2(kt.keys[seg].cp1_x)},{fmt_f32_2(kt.keys[seg].cp1_y)}) CP2({fmt_f32_2(kt.keys[seg].cp2_x)},{fmt_f32_2(kt.keys[seg].cp2_y)})"
+    }
+
+    // Advance playback clock (60fps) — returns true if playhead moved
+    pub fn tick(&mut self, now_ms: f64) -> bool {
+        if self.last_tick_ms <= 0.0 {
+            self.last_tick_ms = now_ms
+            return false
+        }
+        dt := now_ms - self.last_tick_ms
+        self.last_tick_ms = now_ms
+        if !self.playing || dt <= 0.0 || dt > 250.0 {
+            return false
+        }
+        self.play_accum_ms += dt
+        frame_ms := 1000.0 / f64(self.comp.fps)
+        mut advanced := false
+        while self.play_accum_ms >= frame_ms {
+            self.play_accum_ms -= frame_ms
+            self.comp.step_frames(1.0)
+            advanced = true
+        }
+        advanced
+    }
+
+    // --- Event Handling ---
+
+    @requires(filesystem)
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Resize(sz, _) => {
+                self.set_viewport(sz.w, sz.h)
+                return true
+            },
+            .Tick(now_ms) => {
+                return self.tick(now_ms)
+            },
+            .Click(id, _, _) => {
+                return self.handle_click(id)
+            },
+            .DragStart(id, pos) => {
+                return self.handle_drag_start(id, pos)
+            },
+            .DragMove(id, pos, delta) => {
+                return self.handle_drag_move(id, pos, delta)
+            },
+            .DragEnd(_, _) => {
+                was_dragging := self.drag_mode != DRAG_NONE
+                self.drag_mode = DRAG_NONE
+                self.snap_guide_active = false
+                return was_dragging
+            },
+            .Key(code, vk, mods) => {
+                return self.handle_key(code, vk, mods)
+            },
+            .Text(text) => {
+                if self.palette.open {
+                    q := f"{self.palette.query}{text}"
+                    self.palette.set_query(q, &self.commands)
+                    return true
+                }
+                return false
+            },
+            _ => false,
+        }
+    }
+
+    fn close_palette(&mut self) {
+        self.palette.open = false
+    }
+
+    fn open_palette(&mut self) {
+        self.palette.open = true
+        self.palette.set_query("", &self.commands)
+    }
+
+    @requires(filesystem)
+    fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers) -> bool {
+        cmd := mods.cmd()
+        // Cmd+K toggles Command Palette
+        if cmd && vk == input.KEY_K {
+            if self.palette.open {
+                self.close_palette()
+            } else {
+                self.open_palette()
+            }
+            return true
+        }
+        if cmd && vk == input.KEY_Z {
+            if mods.shift() { _ := self.do_redo() } else { _ := self.do_undo() }
+            return true
+        }
+        if cmd && vk == input.KEY_E {
+            _ := self.export_current_frame(self.export_path.clone())
+            return true
+        }
+
+        if self.palette.open {
+            match code {
+                .Escape => { self.close_palette(); return true },
+                .Up => { self.palette.move_up(); return true },
+                .Down => { self.palette.move_down(); return true },
+                .Return => {
+                    match self.palette.selected_command_id(&self.commands) {
+                        .Some(cid) => {
+                            self.close_palette()
+                            self.run_command(cid)
+                        },
+                        .None => { self.close_palette() },
+                    }
+                    return true
+                },
+                .Backspace => {
+                    if self.palette.query.len > 0 {
+                        nq := self.palette.query[0..(self.palette.query.len - 1)]
+                        self.palette.set_query(nq, &self.commands)
+                    }
+                    return true
+                },
+                _ => return false,
+            }
+        }
+
+        match code {
+            .Space => { self.run_command(1); true },
+            .Left => {
+                step: f32 = if mods.shift() { -10.0 } else { -1.0 }
+                self.comp.step_frames(step)
+                true
+            },
+            .Right => {
+                step: f32 = if mods.shift() { 10.0 } else { 1.0 }
+                self.comp.step_frames(step)
+                true
+            },
+            .Home => { self.comp.set_playhead(0.0); true },
+            .Char(ch) => {
+                if ch == u16(115) || ch == u16(83) { self.run_command(5); true } // S = split
+                else if ch == u16(107) || ch == u16(75) { self.run_command(6); true } // K = keyframe
+                else if ch == u16(99) || ch == u16(67) { self.run_command(10); true } // C = curve
+                else if ch == u16(110) || ch == u16(78) { self.run_command(11); true } // N = snap
+                else if ch == u16(116) || ch == u16(84) { self.run_command(14); true } // T = theme
+                else { false }
+            },
+            _ => false,
+        }
+    }
+
+    @requires(filesystem)
+    fn handle_click(&mut self, id: u64) -> bool {
+        if id == ID_PLAY_PAUSE { self.run_command(1); return true }
+        if id == ID_JUMP_START { self.run_command(2); return true }
+        if id == ID_STEP_BACK { self.comp.step_frames(-1.0); return true }
+        if id == ID_STEP_FWD { self.comp.step_frames(1.0); return true }
+        if id == ID_TOGGLE_LOOP { self.run_command(4); return true }
+        if id == ID_SPLIT_CLIP { self.run_command(5); return true }
+        if id == ID_ADD_KEY { self.run_command(6); return true }
+        if id == ID_TOGGLE_CURVE { self.run_command(10); return true }
+        if id == ID_TOGGLE_SNAP { self.run_command(11); return true }
+        if id == ID_UNDO { _ := self.do_undo(); return true }
+        if id == ID_REDO { _ := self.do_redo(); return true }
+        if id == ID_EXPORT_PNG { _ := self.export_current_frame(self.export_path.clone()); return true }
+        if id == ID_TOGGLE_THEME { self.run_command(14); return true }
+        if id == ID_OPEN_PALETTE {
+            self.open_palette()
+            return true
+        }
+        if id == ID_TOGGLE_GUIDES {
+            self.show_guides = !self.show_guides
+            return true
+        }
+        if id == ID_ZOOM_IN {
+            self.timeline_zoom = m.clamp_f32(self.timeline_zoom * 1.25, 1.0, 4.0)
+            self.clamp_scroll()
+            return true
+        }
+        if id == ID_ZOOM_OUT {
+            self.timeline_zoom = m.clamp_f32(self.timeline_zoom / 1.25, 1.0, 4.0)
+            self.clamp_scroll()
+            return true
+        }
+        if id == ID_TRIM_IN {
+            (ti, ci) := self.comp.selected_clip_indices()
+            if ti >= 0 && ci >= 0 {
+                self.push_undo()
+                self.comp.trim_clip_left(ti, ci, i32(self.comp.playhead_frame.round()))
+                self.status_text = f"Trimmed clip In to f{self.comp.tracks[ti].clips[ci].start_frame}"
+            }
+            return true
+        }
+        if id == ID_TRIM_OUT {
+            (ti, ci) := self.comp.selected_clip_indices()
+            if ti >= 0 && ci >= 0 {
+                self.push_undo()
+                self.comp.trim_clip_right(ti, ci, i32(self.comp.playhead_frame.round()))
+                self.status_text = f"Trimmed clip Out to f{self.comp.tracks[ti].clips[ci].end_frame}"
+            }
+            return true
+        }
+        if id == ID_PALETTE_DISMISS {
+            self.close_palette()
+            return true
+        }
+        if id >= ID_PALETTE_ITEM_BASE && id < ID_PALETTE_ITEM_BASE + 100 {
+            cid := id - ID_PALETTE_ITEM_BASE
+            self.close_palette()
+            self.run_command(cid)
+            return true
+        }
+
+        // Track header select / mute / solo / visible
+        if id >= ID_TRACK_SELECT_BASE && id < ID_TRACK_SELECT_BASE + 32 {
+            ti := i32(id - ID_TRACK_SELECT_BASE)
+            if ti >= 0 && ti < self.comp.tracks.len {
+                self.comp.selected_track = ti
+                self.comp.selected_key_idx = 0
+                if self.comp.tracks[ti].clips.len > 0 {
+                    self.comp.selected_clip_id = self.comp.tracks[ti].clips[0].id
+                }
+                self.status_text = f"Selected track: {self.comp.tracks[ti].name}"
+                return true
+            }
+        }
+        if id >= ID_TRACK_MUTE_BASE && id < ID_TRACK_MUTE_BASE + 32 {
+            ti := i32(id - ID_TRACK_MUTE_BASE)
+            if ti >= 0 && ti < self.comp.tracks.len {
+                self.push_undo()
+                self.comp.tracks[ti].muted = !self.comp.tracks[ti].muted
+                return true
+            }
+        }
+        if id >= ID_TRACK_SOLO_BASE && id < ID_TRACK_SOLO_BASE + 32 {
+            ti := i32(id - ID_TRACK_SOLO_BASE)
+            if ti >= 0 && ti < self.comp.tracks.len {
+                self.push_undo()
+                self.comp.tracks[ti].solo = !self.comp.tracks[ti].solo
+                return true
+            }
+        }
+        if id >= ID_TRACK_VIS_BASE && id < ID_TRACK_VIS_BASE + 32 {
+            ti := i32(id - ID_TRACK_VIS_BASE)
+            if ti >= 0 && ti < self.comp.tracks.len {
+                self.push_undo()
+                self.comp.tracks[ti].visible = !self.comp.tracks[ti].visible
+                return true
+            }
+        }
+
+        // Channel selection & keyframe toggle
+        if id >= ID_CHAN_SELECT_BASE && id < ID_CHAN_SELECT_BASE + 6 {
+            c := i32(id - ID_CHAN_SELECT_BASE)
+            self.comp.selected_channel = m.channel_from_index(c)
+            self.comp.selected_key_idx = 0
+            return true
+        }
+        if id >= ID_CHAN_KEY_BASE && id < ID_CHAN_KEY_BASE + 6 {
+            c := i32(id - ID_CHAN_KEY_BASE)
+            ch := m.channel_from_index(c)
+            self.push_undo()
+            ti := self.comp.selected_track
+            fr := i32(self.comp.playhead_frame.round())
+            added := self.comp.tracks[ti].channel_mut(ch).toggle_key(fr)
+            self.comp.selected_channel = ch
+            self.status_text = if added { f"Keyframe set on {m.channel_label(ch)} @ f{fr}" } else { f"Keyframe removed @ f{fr}" }
+            return true
+        }
+
+        // Easing presets
+        if id >= ID_PRESET_BASE && id < ID_PRESET_BASE + 4 {
+            idx := i32(id - ID_PRESET_BASE)
+            p: m.EasePreset = if idx == 0 { .Linear } else if idx == 1 { .EaseInOut } else if idx == 2 { .EaseOut } else { .Spring }
+            self.apply_curve_preset(p)
+            return true
+        }
+
+        false
+    }
+
+    fn clamp_scroll(&mut self) {
+        max_scroll := f32(self.comp.duration_frames) - self.visible_frames()
+        self.timeline_scroll_f = m.clamp_f32(self.timeline_scroll_f, 0.0, if max_scroll > 0.0 { max_scroll } else { 0.0 })
+    }
+
+    fn handle_drag_start(&mut self, id: u64, pos: geom.Vec2) -> bool {
+        self.drag_start_x = pos.x
+        self.drag_start_y = pos.y
+
+        if id == ID_RULER_SCRUB {
+            self.drag_mode = DRAG_RULER
+            self.comp.set_playhead(self.lane_x_to_frame(pos.x - TRACK_HDR_W))
+            return true
+        }
+
+        if id >= ID_CHAN_SLIDER_BASE && id < ID_CHAN_SLIDER_BASE + 6 {
+            c := i32(id - ID_CHAN_SLIDER_BASE)
+            ch := m.channel_from_index(c)
+            self.comp.selected_channel = ch
+            self.push_undo()
+            ti := self.comp.selected_track
+            cur_v := self.comp.tracks[ti].channel_ref(ch).eval(self.comp.playhead_frame)
+            (lo, hi) := m.channel_range(ch)
+            self.drag_mode = DRAG_SLIDER
+            self.drag_chan_idx = c
+            self.drag_slider_start = m.clamp_f32((cur_v - lo) / (hi - lo), 0.0, 1.0)
+            return true
+        }
+
+        if id >= ID_TRACK_LANE_BASE && id < ID_TRACK_LANE_BASE + 32 {
+            ti := i32(id - ID_TRACK_LANE_BASE)
+            if ti < 0 || ti >= self.comp.tracks.len { return false }
+            self.comp.selected_track = ti
+            lx := pos.x - TRACK_HDR_W
+            fr := self.lane_x_to_frame(lx)
+            // Check clip hit (trim left, trim right, or move body)
+            mut hit_ci := -1
+            mut hit_mode := DRAG_NONE
+            mut hit_id: u64 = 0
+            mut hit_s := 0
+            mut hit_e := 0
+            for ci in 0..self.comp.tracks[ti].clips.len {
+                c_start := self.comp.tracks[ti].clips[ci].start_frame
+                c_end := self.comp.tracks[ti].clips[ci].end_frame
+                x0 := self.frame_to_lane_x(f32(c_start))
+                x1 := self.frame_to_lane_x(f32(c_end))
+                if lx >= x0 - 4.0 && lx <= x1 + 4.0 {
+                    hit_ci = ci
+                    hit_id = self.comp.tracks[ti].clips[ci].id
+                    hit_s = c_start
+                    hit_e = c_end
+                    hit_mode = if lx <= x0 + 9.0 { DRAG_CLIP_TRIM_L } else if lx >= x1 - 9.0 { DRAG_CLIP_TRIM_R } else { DRAG_CLIP_MOVE }
+                    break
+                }
+            }
+            if hit_ci >= 0 {
+                self.push_undo()
+                self.comp.selected_clip_id = hit_id
+                self.drag_track_idx = ti
+                self.drag_clip_idx = hit_ci
+                self.drag_orig_start = hit_s
+                self.drag_orig_end = hit_e
+                self.drag_mode = hit_mode
+                return true
+            }
+            // Empty lane drag scrubs playhead
+            self.drag_mode = DRAG_RULER
+            self.comp.set_playhead(fr)
+            return true
+        }
+
+        if id == ID_CURVE_CANVAS {
+            curve_left := self.timeline_panel_w()
+            curve_top := self.view_h - STATUS_H - BOTTOM_H + RULER_H
+            lx := pos.x - curve_left
+            ly := pos.y - curve_top
+
+            ti := self.comp.selected_track
+            seg := self.selected_key_segment()
+            keys_copy := self.comp.tracks[ti].channel_ref(self.comp.selected_channel).keys.clone()
+
+            // 1. Check active segment CP1 / CP2 tangent handles first!
+            if keys_copy.len >= 2 && seg < keys_copy.len - 1 {
+                k0 := keys_copy[seg]
+                k1 := keys_copy[seg + 1]
+                x0 := self.curve_frame_to_x(f32(k0.frame))
+                y0 := self.curve_val_to_y(k0.value)
+                x1 := self.curve_frame_to_x(f32(k1.frame))
+                y1 := self.curve_val_to_y(k1.value)
+                c1x := x0 + k0.cp1_x * (x1 - x0)
+                c1y := y0 + k0.cp1_y * (y1 - y0)
+                c2x := x0 + k0.cp2_x * (x1 - x0)
+                c2y := y0 + k0.cp2_y * (y1 - y0)
+                d1 := ((lx - c1x) * (lx - c1x) + (ly - c1y) * (ly - c1y)).sqrt()
+                d2 := ((lx - c2x) * (lx - c2x) + (ly - c2y) * (ly - c2y)).sqrt()
+                if d1 <= 14.0 {
+                    self.push_undo()
+                    self.drag_mode = DRAG_CURVE_CP1
+                    self.drag_key_idx = seg
+                    return true
+                }
+                if d2 <= 14.0 {
+                    self.push_undo()
+                    self.drag_mode = DRAG_CURVE_CP2
+                    self.drag_key_idx = seg
+                    return true
+                }
+            }
+
+            // 2. Check keyframe diamond nodes
+            for i in 0..keys_copy.len {
+                kx := self.curve_frame_to_x(f32(keys_copy[i].frame))
+                ky := self.curve_val_to_y(keys_copy[i].value)
+                dk := ((lx - kx) * (lx - kx) + (ly - ky) * (ly - ky)).sqrt()
+                if dk <= 14.0 {
+                    self.push_undo()
+                    self.drag_mode = DRAG_CURVE_KEY
+                    self.drag_key_idx = i
+                    self.comp.selected_key_idx = if i < keys_copy.len - 1 { i } else { if i > 0 { i - 1 } else { 0 } }
+                    return true
+                }
+            }
+
+            // 3. Otherwise scrub playhead inside curve editor
+            self.drag_mode = DRAG_CURVE_SCRUB
+            self.comp.set_playhead(self.curve_x_to_frame(lx))
+            return true
+        }
+
+        false
+    }
+
+    fn handle_drag_move(&mut self, _id: u64, pos: geom.Vec2, _delta: geom.Vec2) -> bool {
+        if self.drag_mode == DRAG_NONE { return false }
+        total_dx := pos.x - self.drag_start_x
+
+        if self.drag_mode == DRAG_RULER {
+            self.comp.set_playhead(self.lane_x_to_frame(pos.x - TRACK_HDR_W))
+            return true
+        }
+
+        if self.drag_mode == DRAG_SLIDER {
+            ch := m.channel_from_index(self.drag_chan_idx)
+            v01 := ctrl.slider_value_from_drag(self.drag_slider_start, total_dx, 260.0)
+            (lo, hi) := m.channel_range(ch)
+            val := lo + v01 * (hi - lo)
+            ti := self.comp.selected_track
+            fr := i32(self.comp.playhead_frame.round())
+            self.comp.tracks[ti].channel_mut(ch).set_or_insert(fr, val)
+            self.status_text = f"{m.channel_label(ch)} @ f{fr} = {m.format_channel_value(ch, val)}"
+            return true
+        }
+
+        if self.drag_mode == DRAG_CLIP_MOVE {
+            df := (total_dx / self.lane_width()) * self.visible_frames()
+            desired := f32(self.drag_orig_start) + df
+            snap_thresh := 10.0 / self.timeline_zoom
+            fb := self.comp.move_clip_snapped(self.drag_track_idx, self.drag_clip_idx, desired, self.snap_enabled, snap_thresh)
+            self.snap_guide_active = fb.snapped
+            self.snap_guide_frame = fb.guide_frame
+            if fb.snapped {
+                self.status_text = f"Snapped clip [{fb.new_start}..{fb.new_end}] to f{i32(fb.guide_frame.round())} via snap_span"
+            } else {
+                self.status_text = f"Moved clip to [{fb.new_start}..{fb.new_end}]"
+            }
+            return true
+        }
+
+        if self.drag_mode == DRAG_CLIP_TRIM_L {
+            df := (total_dx / self.lane_width()) * self.visible_frames()
+            self.comp.trim_clip_left(self.drag_track_idx, self.drag_clip_idx, self.drag_orig_start + i32(df.round()))
+            return true
+        }
+
+        if self.drag_mode == DRAG_CLIP_TRIM_R {
+            df := (total_dx / self.lane_width()) * self.visible_frames()
+            self.comp.trim_clip_right(self.drag_track_idx, self.drag_clip_idx, self.drag_orig_end + i32(df.round()))
+            return true
+        }
+
+        if self.drag_mode == DRAG_CURVE_SCRUB {
+            curve_left := self.timeline_panel_w()
+            self.comp.set_playhead(self.curve_x_to_frame(pos.x - curve_left))
+            return true
+        }
+
+        if self.drag_mode == DRAG_CURVE_KEY {
+            curve_left := self.timeline_panel_w()
+            curve_top := self.view_h - STATUS_H - BOTTOM_H + RULER_H
+            nf := i32(self.curve_x_to_frame(pos.x - curve_left).round())
+            (lo, hi) := m.channel_range(self.comp.selected_channel)
+            nv := m.clamp_f32(self.curve_y_to_val(pos.y - curve_top), lo, hi)
+            ti := self.comp.selected_track
+            new_idx := self.comp.tracks[ti].channel_mut(self.comp.selected_channel).move_key(self.drag_key_idx, nf, nv)
+            self.drag_key_idx = new_idx
+            self.status_text = f"Keyframe #{new_idx} -> f{nf}, {m.format_channel_value(self.comp.selected_channel, nv)}"
+            return true
+        }
+
+        if self.drag_mode == DRAG_CURVE_CP1 || self.drag_mode == DRAG_CURVE_CP2 {
+            curve_left := self.timeline_panel_w()
+            curve_top := self.view_h - STATUS_H - BOTTOM_H + RULER_H
+            lx := pos.x - curve_left
+            ly := pos.y - curve_top
+            ti := self.comp.selected_track
+            seg := self.drag_key_idx
+            kt := self.comp.tracks[ti].channel_ref(self.comp.selected_channel)
+            if seg >= 0 && seg < kt.keys.len - 1 {
+                k0 := kt.keys[seg]
+                k1 := kt.keys[seg + 1]
+                x0 := self.curve_frame_to_x(f32(k0.frame))
+                y0 := self.curve_val_to_y(k0.value)
+                x1 := self.curve_frame_to_x(f32(k1.frame))
+                y1 := self.curve_val_to_y(k1.value)
+                dx := if (x1 - x0).abs() > 2.0 { x1 - x0 } else { 2.0 }
+                dy := if (y1 - y0).abs() > 2.0 { y1 - y0 } else { -2.0 }
+                nx := (lx - x0) / dx
+                ny := (ly - y0) / dy
+                self.drag_selected_tangent(self.drag_mode == DRAG_CURVE_CP2, nx, ny)
+            }
+            return true
+        }
+
+        false
+    }
+
+    // --- UI Tree Construction ---
+
+    pub fn view(&self) -> ui.Node {
+        th := self.theme()
+        top_h := self.view_h - TOOLBAR_H - STATUS_H - BOTTOM_H
+        safe_top_h := if top_h > 260.0 { top_h } else { 260.0 }
+
+        mut root := ui.col()
+            .size(self.view_w, self.view_h)
+            .bg(th.bg_base)
+            .child(self.view_toolbar(&th))
+            .child(
+                ui.row()
+                    .w(self.view_w)
+                    .h(safe_top_h)
+                    .child(self.view_preview_monitor(&th, self.view_w - INSPECTOR_W, safe_top_h))
+                    .child(self.view_inspector(&th, INSPECTOR_W, safe_top_h))
+            )
+            .child(self.view_bottom_dock(&th))
+            .child(self.view_status_bar(&th))
+
+        if self.palette.open {
+            root.push_child(
+                ov.command_palette(
+                    &th,
+                    &self.palette,
+                    &self.commands,
+                    ID_PALETTE_INPUT,
+                    ID_PALETTE_DISMISS,
+                    ID_PALETTE_ITEM_BASE,
+                )
+            )
+        }
+        root
+    }
+
+    // 1. Top Pro Transport & Editing Toolbar
+    fn view_toolbar(&self, th: &theme.Theme) -> ui.Node {
+        tc := m.format_timecode_full(self.comp.playhead_frame, self.comp.fps)
+        fr_i := i32(self.comp.playhead_frame.round())
+
+        play_label := if self.playing { "Pause" } else { "Play" }
+        play_var: ctrl.ButtonVariant = if self.playing { .Danger } else { .Primary }
+
+        ui.row()
+            .w(self.view_w)
+            .h(TOOLBAR_H)
+            .px_py(12.0, 6.0)
+            .gap(8.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            // Brand mark
+            .child(
+                ui.row()
+                    .gap(7.0)
+                    .items(.Center)
+                    .child(
+                        ui.div()
+                            .size(24.0, 24.0)
+                            .rounded(6.0)
+                            .squircle(4.5)
+                            .gradient(.Linear(st.LinearGradient::two(135.0, color.Color::hex(0x06b6d4), color.Color::hex(0x7c3aed))))
+                            .items(.Center)
+                            .justify(.Center)
+                            .child(ui.text("T").font_size(12.5).bold().text_color(color.Color::white()).no_wrap())
+                    )
+                    .child(ui.text("Tidslinje").font_size(14.5).bold().text_color(th.text_primary).no_wrap())
+                    .child(ctrl.badge(th, "1080p", .Neutral))
+            )
+            .child(ui.div().w(1.0).h(20.0).bg(th.border_default))
+            // Transport Controls
+            .child(
+                ui.row()
+                    .gap(4.0)
+                    .items(.Center)
+                    .child(ctrl.button_sized(th, "|<", .Secondary, .Sm, ID_JUMP_START).key("btn_start"))
+                    .child(ctrl.button_sized(th, "<", .Secondary, .Sm, ID_STEP_BACK).key("btn_prev"))
+                    .child(ctrl.button_sized(th, play_label, play_var, .Sm, ID_PLAY_PAUSE).key("btn_play"))
+                    .child(ctrl.button_sized(th, ">", .Secondary, .Sm, ID_STEP_FWD).key("btn_next"))
+                    .child(ctrl.button_sized(th, if self.comp.loop_playback { "Loop ON" } else { "Loop" }, if self.comp.loop_playback { .Primary } else { .Secondary }, .Sm, ID_TOGGLE_LOOP))
+            )
+            // Glowing Monospace Timecode LCD
+            .child(
+                ui.row()
+                    .px_py(11.0, 5.0)
+                    .gap(8.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(color.Color::hex(0x090d14))
+                    .border(1.0, if self.playing { color.Color::hex(0x06b6d4).with_alpha(0.75) } else { th.border_strong })
+                    .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(if self.playing { color.Color::hex(0x10b981) } else { color.Color::hex(0xf43f5e) }))
+                    .child(ui.text(tc).font_size(12.5).mono().bold().text_color(color.Color::hex(0x38bdf8)).no_wrap())
+                    .child(ui.text(f"f{fr_i}/{self.comp.duration_frames}").font_size(10.5).mono().text_color(color.Color::hex(0x94a3b8)).no_wrap())
+            )
+            .child(ui.div().w(1.0).h(20.0).bg(th.border_default))
+            // Edit Tools
+            .child(ctrl.button_sized(th, "Split", .Secondary, .Sm, ID_SPLIT_CLIP).key("btn_split"))
+            .child(ctrl.button_sized(th, "+ Key", .Secondary, .Sm, ID_ADD_KEY).key("btn_key"))
+            .child(ctrl.button_sized(th, "Curve", if self.show_curve_editor { .Primary } else { .Secondary }, .Sm, ID_TOGGLE_CURVE).key("btn_curve"))
+            .child(ctrl.button_sized(th, "Snap", if self.snap_enabled { .Primary } else { .Secondary }, .Sm, ID_TOGGLE_SNAP).key("btn_snap"))
+            .child(ui.spacer())
+            // Right cluster: Undo/Redo, Export PNG, Theme, Cmd+K
+            .child(ctrl.button_sized(th, "Undo", .Ghost, .Sm, ID_UNDO).key("btn_undo"))
+            .child(ctrl.button_sized(th, "Redo", .Ghost, .Sm, ID_REDO).key("btn_redo"))
+            .child(ctrl.button_sized(th, "Export PNG", .Secondary, .Sm, ID_EXPORT_PNG).key("btn_export"))
+            .child(ctrl.button_sized(th, if self.dark_mode { "Light" } else { "Dark" }, .Ghost, .Sm, ID_TOGGLE_THEME).key("btn_theme"))
+            .child(ctrl.button_sized(th, "Cmd+K", .Secondary, .Sm, ID_OPEN_PALETTE).key("btn_palette"))
+    }
+
+    // 2. Live 120Hz Metal Compositing Preview Monitor
+    fn view_preview_monitor(&self, th: &theme.Theme, pane_w: f32, pane_h: f32) -> ui.Node {
+        fr := self.comp.playhead_frame
+        bg_tr := self.comp.eval_track(0, fr)
+        hero_tr := self.comp.eval_track(1, fr)
+        title_tr := self.comp.eval_track(2, fr)
+        glass_tr := self.comp.eval_track(3, fr)
+        glow_tr := self.comp.eval_track(4, fr)
+
+        mut active_layers := 0
+        for i in 0..self.comp.tracks.len {
+            if self.comp.eval_track(i, fr).active { active_layers += 1 }
+        }
+
+        // Fit 16:9 stage cleanly inside preview surround
+        avail_w := pane_w - 36.0
+        avail_h := pane_h - RULER_H - 28.0
+        scale_w := avail_w / STAGE_W
+        scale_h := avail_h / STAGE_H
+        fit := m.clamp_f32(if scale_w < scale_h { scale_w } else { scale_h }, 0.45, 1.0)
+        sw := (STAGE_W * fit).floor()
+        sh := (STAGE_H * fit).floor()
+
+        // Evaluate animated aurora shader backdrop parameters
+        bg_rad := f64(bg_tr.rotation_deg) * (math.PI / 180.0)
+        ca := f32(math.cos(bg_rad))
+        sa := f32(math.sin(bg_rad))
+        orb1_cx := 0.28 + 0.16 * ca
+        orb1_cy := 0.34 + 0.14 * sa
+        orb2_cx := 0.74 - 0.16 * sa
+        orb2_cy := 0.62 + 0.14 * ca
+
+        // Build GPU Vector Compositing Canvas ops inside the stage
+        mut ops: []ui.CanvasOp = []
+        // Subtle studio grid inside stage
+        grid_c := color.Color::rgba(1.0, 1.0, 1.0, 0.045)
+        for gx in 1..12 {
+            x := f32(gx) * (sw / 12.0)
+            ops.push(.Line(geom.Vec2::new(x, 0.0), geom.Vec2::new(x, sh), 1.0, grid_c))
+        }
+        for gy in 1..7 {
+            y := f32(gy) * (sh / 7.0)
+            ops.push(.Line(geom.Vec2::new(0.0, y), geom.Vec2::new(sw, y), 1.0, grid_c))
+        }
+
+        // Track 5: Particle Glow (concentric orbital rings + 24 glowing particles)
+        if glow_tr.active && glow_tr.opacity > 0.01 {
+            ocx := sw * 0.5 + glow_tr.pos_x * fit
+            ocy := sh * 0.5 + glow_tr.pos_y * fit
+            base_r := 136.0 * glow_tr.scale * fit
+            ops.push(.StrokeCircle(geom.Vec2::new(ocx, ocy), base_r, 1.4, color.Color::hex(0xf43f5e).with_alpha(0.38 * glow_tr.opacity)))
+            ops.push(.StrokeCircle(geom.Vec2::new(ocx, ocy), base_r * 1.24, 1.0, color.Color::hex(0x38bdf8).with_alpha(0.24 * glow_tr.opacity)))
+            ops.push(.StrokeCircle(geom.Vec2::new(ocx, ocy), base_r * 0.72, 1.0, color.Color::hex(0xa78bfa).with_alpha(0.28 * glow_tr.opacity)))
+
+            rot_base := f64(glow_tr.rotation_deg) * (math.PI / 180.0)
+            for pi in 0..24 {
+                a := rot_base + f64(pi) * (2.0 * math.PI / 24.0)
+                r_mult: f32 = if pi % 3 == 0 { 1.24 } else if pi % 2 == 0 { 1.0 } else { 0.72 }
+                rr := base_r * r_mult
+                px := ocx + f32(math.cos(a)) * rr
+                py := ocy + f32(math.sin(a)) * rr
+                // Soft motion trail segment
+                a_prev := a - 0.14
+                tx := ocx + f32(math.cos(a_prev)) * rr
+                ty := ocy + f32(math.sin(a_prev)) * rr
+                pcol := if pi % 3 == 0 {
+                    color.Color::hex(0x38bdf8)
+                } else if pi % 2 == 0 {
+                    color.Color::hex(0xf43f5e)
+                } else {
+                    color.Color::hex(0xfbbf24)
+                }
+                ops.push(.Line(geom.Vec2::new(tx, ty), geom.Vec2::new(px, py), 2.2 * fit, pcol.with_alpha(0.45 * glow_tr.opacity)))
+                ops.push(.FillCircle(geom.Vec2::new(px, py), 4.8 * fit, pcol.with_alpha(0.28 * glow_tr.opacity)))
+                ops.push(.FillCircle(geom.Vec2::new(px, py), 2.4 * fit, color.Color::white().with_alpha(0.92 * glow_tr.opacity)))
+            }
+        }
+
+        // Motion Path Preview for Hero Card (sampled along frames 18..560!)
+        if self.show_guides {
+            mut prev_pt := geom.Vec2::zero()
+            for si in 0..28 {
+                sf := 18.0 + f32(si) * (542.0 / 27.0)
+                pt := geom.Vec2::new(
+                    sw * 0.5 + self.comp.tracks[1].pos_x.eval(sf) * fit,
+                    sh * 0.5 + self.comp.tracks[1].pos_y.eval(sf) * fit,
+                )
+                if si > 0 {
+                    ops.push(.Line(prev_pt, pt, 1.2, color.Color::hex(0x22d3ee).with_alpha(0.32)))
+                }
+                if si % 3 == 0 {
+                    ops.push(.FillCircle(pt, 2.0, color.Color::hex(0x67e8f9).with_alpha(0.48)))
+                }
+                prev_pt = pt
+            }
+        }
+
+        // Track 2: Hero Card (Kinetic Squircle + rotated geometric emblem + animated audio-reactive bars)
+        if hero_tr.active && hero_tr.opacity > 0.01 {
+            hcx := sw * 0.5 + hero_tr.pos_x * fit
+            hcy := sh * 0.5 + hero_tr.pos_y * fit
+            cw := 248.0 * hero_tr.scale * fit
+            ch := 142.0 * hero_tr.scale * fit
+            card_r := geom.Rect::new(hcx - cw * 0.5, hcy - ch * 0.5, cw, ch)
+            radii := geom.CornerRadii::all(22.0 * hero_tr.scale * fit)
+
+            ops.push(.DropShadow(card_r, radii, st.DropShadow::new(0.0, 14.0 * fit, 30.0 * fit, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.55 * hero_tr.opacity))))
+            ops.push(.FillSquircle(card_r, radii, 4.5, color.Color::hex(0x0f172a).with_alpha(0.84 * hero_tr.opacity)))
+            // Luminous inner accent band
+            inner_r := geom.Rect::new(card_r.x + 8.0 * fit, card_r.y + 8.0 * fit, cw - 16.0 * fit, ch - 16.0 * fit)
+            ops.push(.FillSquircle(inner_r, geom.CornerRadii::all(16.0 * hero_tr.scale * fit), 4.0, color.Color::hex(0x0891b2).with_alpha(0.24 * hero_tr.opacity)))
+            ops.push(.StrokeRoundedRect(card_r, radii, 1.6, color.Color::hex(0x38bdf8).with_alpha(0.85 * hero_tr.opacity)))
+
+            // Rotated kinetic geometric emblem on left half of Hero Card
+            ec_x := card_r.x + cw * 0.28
+            ec_y := hcy
+            er := 32.0 * hero_tr.scale * fit
+            rad := f64(hero_tr.rotation_deg) * (math.PI / 180.0)
+            ops.push(.FillCircle(geom.Vec2::new(ec_x, ec_y), er, color.Color::hex(0x06b6d4).with_alpha(0.24 * hero_tr.opacity)))
+            ops.push(.StrokeCircle(geom.Vec2::new(ec_x, ec_y), er, 2.0, color.Color::hex(0x67e8f9).with_alpha(0.9 * hero_tr.opacity)))
+            // Rotating 4-point star/diamond inside emblem
+            for vi in 0..4 {
+                a0 := rad + f64(vi) * (math.PI * 0.5)
+                a1 := a0 + math.PI * 0.5
+                p0 := geom.Vec2::new(ec_x + f32(math.cos(a0)) * er * 0.74, ec_y + f32(math.sin(a0)) * er * 0.74)
+                p1 := geom.Vec2::new(ec_x + f32(math.cos(a1)) * er * 0.74, ec_y + f32(math.sin(a1)) * er * 0.74)
+                ops.push(.Line(p0, p1, 2.4 * fit, color.Color::white().with_alpha(0.95 * hero_tr.opacity)))
+            }
+            ops.push(.FillCircle(geom.Vec2::new(ec_x, ec_y), 5.0 * fit, color.Color::hex(0xfbbf24).with_alpha(hero_tr.opacity)))
+
+            // Live beat-synchronized mini spectrum bars on right half of Hero Card
+            bx0 := card_r.x + cw * 0.50
+            by_base := card_r.y + ch * 0.74
+            for bi in 0..10 {
+                amp := m.audio_beat_sample(i32(fr) + bi * 3)
+                bh := (12.0 + amp * 42.0) * hero_tr.scale * fit
+                bw := 6.5 * hero_tr.scale * fit
+                bx := bx0 + f32(bi) * (bw + 3.5 * hero_tr.scale * fit)
+                bcol := if bi % 2 == 0 { color.Color::hex(0x38bdf8) } else { color.Color::hex(0xa78bfa) }
+                ops.push(.FillRoundedRect(
+                    geom.Rect::new(bx, by_base - bh, bw, bh),
+                    geom.CornerRadii::all(2.5),
+                    bcol.with_alpha(0.88 * hero_tr.opacity),
+                ))
+            }
+            // Keyframe anchor crosshair at Hero Card center
+            if self.show_guides && self.comp.selected_track == 1 {
+                ops.push(.StrokeCircle(geom.Vec2::new(hcx, hcy), 5.5, 1.4, color.Color::hex(0xfbbf24)))
+                ops.push(.Line(geom.Vec2::new(hcx - 10.0, hcy), geom.Vec2::new(hcx + 10.0, hcy), 1.0, color.Color::hex(0xfbbf24)))
+                ops.push(.Line(geom.Vec2::new(hcx, hcy - 10.0), geom.Vec2::new(hcx, hcy + 10.0), 1.0, color.Color::hex(0xfbbf24)))
+            }
+        }
+
+        // Safe-Area Guides (90% Action Safe + 80% Title Safe corners)
+        if self.show_guides {
+            gc := color.Color::rgba(1.0, 1.0, 1.0, 0.22)
+            ax := sw * 0.05
+            ay := sh * 0.05
+            aw := sw * 0.90
+            ah := sh * 0.90
+            ops.push(.StrokeRect(geom.Rect::new(ax, ay, aw, ah), 1.0, gc))
+            tx := sw * 0.10
+            ty := sh * 0.10
+            tw := sw * 0.80
+            th_ := sh * 0.80
+            ops.push(.StrokeRect(geom.Rect::new(tx, ty, tw, th_), 1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.12)))
+        }
+
+        // Compose the layered 16:9 Stage Node
+        mut stage := ui.div()
+            .key("preview_stage")
+            .size(sw, sh)
+            .rounded(10.0)
+            .bg(color.Color::hex(0x070911))
+            .border(1.0, th.border_strong)
+            .shadow(st.DropShadow::new(0.0, 14.0, 32.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.55)))
+            .clip_rounded(10.0)
+
+        // Layer 1: Animated Shader BG (Multi-stop linear + two orbiting radial aurora glows)
+        if bg_tr.active && bg_tr.opacity > 0.01 {
+            stage.push_child(
+                ui.div()
+                    .absolute()
+                    .inset_px(0.0, 0.0, 0.0, 0.0)
+                    .size(sw, sh)
+                    .with_opacity(bg_tr.opacity)
+                    .gradient(.Linear(st.LinearGradient::three(
+                        bg_tr.rotation_deg,
+                        color.Color::hex(0x090d1f),
+                        color.Color::hex(0x1e1b4b),
+                        color.Color::hex(0x0c2438),
+                    )))
+            )
+            stage.push_child(
+                ui.div()
+                    .absolute()
+                    .inset_px(0.0, 0.0, 0.0, 0.0)
+                    .size(sw, sh)
+                    .with_opacity(bg_tr.opacity * 0.78)
+                    .gradient(.Radial(st.RadialGradient::two(
+                        orb1_cx, orb1_cy, 0.56 * bg_tr.scale,
+                        color.Color::hex(0x7c3aed).with_alpha(0.68),
+                        color.Color::hex(0x7c3aed).with_alpha(0.0),
+                    )))
+            )
+            stage.push_child(
+                ui.div()
+                    .absolute()
+                    .inset_px(0.0, 0.0, 0.0, 0.0)
+                    .size(sw, sh)
+                    .with_opacity(bg_tr.opacity * 0.72)
+                    .gradient(.Radial(st.RadialGradient::two(
+                        orb2_cx, orb2_cy, 0.52 * bg_tr.scale,
+                        color.Color::hex(0x06b6d4).with_alpha(0.58),
+                        color.Color::hex(0x06b6d4).with_alpha(0.0),
+                    )))
+            )
+        }
+
+        // Layer 2: GPU Vector Compositor Canvas (ParticleGlow + Motion Path + HeroCard + Safe Guides)
+        stage.push_child(
+            ui.canvas(move ops)
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .size(sw, sh)
+        )
+
+        // Layer 3: Kinetic Typography Overlay
+        if title_tr.active && title_tr.opacity > 0.01 {
+            tw := 420.0 * fit
+            th_box := 60.0 * fit
+            tx := m.clamp_f32(sw * 0.5 + title_tr.pos_x * fit - tw * 0.5, 8.0, sw - tw - 8.0)
+            ty := m.clamp_f32(sh * 0.5 + title_tr.pos_y * fit - th_box * 0.5, 8.0, sh - th_box - 8.0)
+            headline := if fr >= 402.0 { "120HZ METAL ENGINE" } else { "STILRENT MOTION" }
+            stage.push_child(
+                ui.col()
+                    .absolute()
+                    .size(tw, th_box)
+                    .inset_px(ty, 0.0, 0.0, tx)
+                    .items(.Center)
+                    .justify(.Center)
+                    .gap(2.0)
+                    .with_opacity(title_tr.opacity)
+                    .child(
+                        ui.text(headline)
+                            .font_size(24.0 * title_tr.scale * fit)
+                            .bold()
+                            .text_color(color.Color::white())
+                            .no_wrap()
+                    )
+                    .child(
+                        ui.text("KEYFRAME COMPOSITING  ·  PURE DUNDER GPU")
+                            .font_size(10.0 * fit)
+                            .mono()
+                            .text_color(color.Color::hex(0x93c5fd))
+                            .no_wrap()
+                    )
+            )
+        }
+
+        // Layer 4: Real 2-Pass Compute Liquid Glass Lower-Third Overlay!
+        if glass_tr.active && glass_tr.opacity > 0.01 {
+            gw := 356.0 * glass_tr.scale * fit
+            gh := 62.0 * glass_tr.scale * fit
+            gx := m.clamp_f32(sw * 0.5 + glass_tr.pos_x * fit - gw * 0.5, 10.0, sw - gw - 10.0)
+            gy := m.clamp_f32(sh * 0.5 + glass_tr.pos_y * fit - gh * 0.5, 10.0, sh - gh - 10.0)
+            g := st.Glass {
+                enabled: true,
+                blur_sigma: glass_tr.blur_sigma,
+                saturation: 1.6,
+                refraction: 0.24,
+                dispersion: 0.18,
+                tint: color.Color::rgba(0.08, 0.14, 0.22, 0.36),
+                rim: color.Color::rgba(0.62, 0.94, 0.86, 0.52),
+            }
+            tc_short := m.format_timecode(fr, self.comp.fps)
+            stage.push_child(
+                ui.row()
+                    .key("glass_lower_third")
+                    .absolute()
+                    .size(gw, gh)
+                    .inset_px(gy, 0.0, 0.0, gx)
+                    .px_py(12.0 * fit, 8.0 * fit)
+                    .gap(10.0 * fit)
+                    .items(.Center)
+                    .rounded(14.0 * fit)
+                    .squircle(4.5)
+                    .with_glass(g)
+                    .border(1.0, color.Color::rgba(0.75, 0.96, 0.90, 0.42))
+                    .shadow(st.DropShadow::new(0.0, 10.0 * fit, 24.0 * fit, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.42)))
+                    .with_opacity(glass_tr.opacity)
+                    .child(ui.div().size(4.0, gh - 20.0 * fit).rounded(2.0).bg(color.Color::hex(0x10b981)))
+                    .child(
+                        ui.col()
+                            .gap(2.0)
+                            .flex_1()
+                            .child(ui.text("LIQUID GLASS LOWER-THIRD").font_size(11.5 * fit).bold().text_color(color.Color::white()).no_wrap())
+                            .child(ui.text(f"Blur sigma {m.format_channel_value(.BlurSigma, glass_tr.blur_sigma)} · Metal 2-Pass").font_size(9.5 * fit).mono().text_color(color.Color::hex(0xa7f3d0)).no_wrap())
+                    )
+                    .child(
+                        ui.div()
+                            .px_py(6.0, 3.0)
+                            .rounded(5.0)
+                            .bg(color.Color::rgba(0.0, 0.0, 0.0, 0.38))
+                            .border(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.16))
+                            .child(ui.text(tc_short).font_size(10.0 * fit).mono().bold().text_color(color.Color::hex(0x34d399)).no_wrap())
+                    )
+            )
+        }
+
+        // Monitor sub-header + dark surround
+        ui.col()
+            .size(pane_w, pane_h)
+            .bg(color.Color::hex(0x090c12))
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w(pane_w)
+                    .h(RULER_H)
+                    .px_py(12.0, 0.0)
+                    .gap(8.0)
+                    .items(.Center)
+                    .bg(th.bg_surface)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("COMPOSITOR MONITOR").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+                    .child(ctrl.badge(th, f"{active_layers}/{self.comp.tracks.len} Layers", .Accent))
+                    .child(ui.spacer())
+                    .child(ctrl.button_sized(th, if self.show_guides { "Guides ON" } else { "Guides" }, if self.show_guides { .Secondary } else { .Ghost }, .Sm, ID_TOGGLE_GUIDES))
+                    .child(ui.text("1920x1080 · 60fps · Metal").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+            )
+            .child(
+                ui.col()
+                    .w(pane_w)
+                    .h(pane_h - RULER_H)
+                    .items(.Center)
+                    .justify(.Center)
+                    .bg(if self.dark_mode { color.Color::hex(0x080a10) } else { color.Color::hex(0x181c24) })
+                    .child(move stage)
+            )
+    }
+
+    // 3. Right Properties Inspector
+    fn view_inspector(&self, th: &theme.Theme, w: f32, h: f32) -> ui.Node {
+        ti := self.comp.selected_track
+        tr := &self.comp.tracks[ti]
+        fr := self.comp.playhead_frame
+        fr_i := i32(fr.round())
+
+        mut chan_list := ui.col().w(w - 20.0).gap(5.0)
+        for ci in 0..6 {
+            ch := m.channel_from_index(ci)
+            kt := tr.channel_ref(ch)
+            val := kt.eval(fr)
+            (lo, hi) := m.channel_range(ch)
+            v01 := m.clamp_f32((val - lo) / (hi - lo), 0.0, 1.0)
+            is_sel := ch == self.comp.selected_channel
+            has_key := kt.key_index_at(fr_i) >= 0
+
+            mut kf_ops: []ui.CanvasOp = []
+            if has_key {
+                push_diamond(&mut kf_ops, 7.0, 7.0, 4.6, color.Color::hex(0xfbbf24), color.Color::hex(0xf59e0b))
+            } else {
+                push_diamond(&mut kf_ops, 7.0, 7.0, 4.2, color.Color::transparent(), th.text_muted)
+            }
+
+            chan_card := ui.col()
+                .w(w - 20.0)
+                .px_py(8.0, 4.0)
+                .gap(2.0)
+                .rounded(7.0)
+                .bg(if is_sel { th.bg_selected.with_alpha(0.55) } else { th.bg_elevated.with_alpha(0.6) })
+                .border(1.0, if is_sel { tr.accent } else { th.border_subtle })
+                .child(
+                    ui.row()
+                        .w(w - 38.0)
+                        .items(.Center)
+                        .gap(6.0)
+                        .child(
+                            ui.div()
+                                .size(18.0, 18.0)
+                                .items(.Center)
+                                .justify(.Center)
+                                .rounded(4.0)
+                                .bg(if has_key { color.Color::hex(0xf59e0b).with_alpha(0.20) } else { th.bg_base })
+                                .border(1.0, if has_key { color.Color::hex(0xf59e0b) } else { th.border_default })
+                                .cursor(.Pointer)
+                                .on_click(ID_CHAN_KEY_BASE + u64(ci))
+                                .child(ui.canvas(move kf_ops).size(14.0, 14.0))
+                        )
+                        .child(
+                            ui.div()
+                                .flex_1()
+                                .cursor(.Pointer)
+                                .on_click(ID_CHAN_SELECT_BASE + u64(ci))
+                                .child(
+                                    ui.text(m.channel_label(ch))
+                                        .font_size(11.5)
+                                        .bold()
+                                        .text_color(if is_sel { th.text_primary } else { th.text_secondary })
+                                        .no_wrap()
+                                )
+                        )
+                        .child(
+                            ui.text(m.format_channel_value(ch, val))
+                                .font_size(11.0)
+                                .mono()
+                                .text_color(if is_sel { tr.accent } else { th.text_muted })
+                                .no_wrap()
+                        )
+                )
+                .child(ctrl.slider(th, v01, w - 38.0, "", "", ID_CHAN_SLIDER_BASE + u64(ci)))
+            chan_list.push_child(move chan_card)
+        }
+
+        // Active Bezier segment handles readout
+        seg := self.selected_key_segment()
+        act_kt := tr.channel_ref(self.comp.selected_channel)
+        mut cur_preset: m.EasePreset = .EaseInOut
+        mut cp_summary := "Add >= 2 keys to edit curve"
+        if act_kt.keys.len >= 2 && seg < act_kt.keys.len - 1 {
+            k := act_kt.keys[seg]
+            cur_preset = k.preset
+            cp_summary = f"CP1({fmt_f32_2(k.cp1_x)},{fmt_f32_2(k.cp1_y)})  CP2({fmt_f32_2(k.cp2_x)},{fmt_f32_2(k.cp2_y)})"
+        }
+
+        // Selected clip readout
+        (cti, cci) := self.comp.selected_clip_indices()
+        clip_label := if cti >= 0 && cci >= 0 {
+            c := &self.comp.tracks[cti].clips[cci]
+            f"{c.name}  [f{c.start_frame}..f{c.end_frame}]"
+        } else {
+            "No clip selected"
+        }
+
+        ui.col()
+            .size(w, h)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w(w)
+                    .h(RULER_H)
+                    .px_py(10.0, 0.0)
+                    .gap(7.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(tr.accent))
+                    .child(ui.text(tr.name.clone()).font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.spacer())
+                    .child(ctrl.badge(th, f"{tr.total_keyframes()} keys", .Neutral))
+            )
+            .child(
+                ui.col()
+                    .w(w)
+                    .h(h - RULER_H)
+                    .px_py(10.0, 8.0)
+                    .gap(7.0)
+                    .child(move chan_list)
+                    // Easing presets strip
+                    .child(
+                        ui.col()
+                            .w(w - 20.0)
+                            .gap(4.0)
+                            .child(
+                                ui.row()
+                                    .w(w - 20.0)
+                                    .items(.Center)
+                                    .child(ui.text("EASING CURVE").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                                    .child(ui.spacer())
+                                    .child(ui.text(m.preset_label(cur_preset)).font_size(9.5).mono().text_color(th.accent).no_wrap())
+                            )
+                            .child(
+                                ui.row()
+                                    .w(w - 20.0)
+                                    .gap(4.0)
+                                    .child(ctrl.button_sized(th, "Lin", if cur_preset == .Linear { .Primary } else { .Secondary }, .Sm, ID_PRESET_BASE))
+                                    .child(ctrl.button_sized(th, "InOut", if cur_preset == .EaseInOut { .Primary } else { .Secondary }, .Sm, ID_PRESET_BASE + 1))
+                                    .child(ctrl.button_sized(th, "Out", if cur_preset == .EaseOut { .Primary } else { .Secondary }, .Sm, ID_PRESET_BASE + 2))
+                                    .child(ctrl.button_sized(th, "Spring", if cur_preset == .Spring { .Primary } else { .Secondary }, .Sm, ID_PRESET_BASE + 3))
+                            )
+                            .child(ui.text(cp_summary).font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+                    )
+                    // Clip trim/split strip
+                    .child(
+                        ui.col()
+                            .w(w - 20.0)
+                            .gap(4.0)
+                            .child(ui.text(clip_label).font_size(10.0).mono().text_color(th.text_secondary).ellipsis())
+                            .child(
+                                ui.row()
+                                    .w(w - 20.0)
+                                    .gap(5.0)
+                                    .child(ctrl.button_sized(th, "Trim In", .Secondary, .Sm, ID_TRIM_IN))
+                                    .child(ctrl.button_sized(th, "Split", .Secondary, .Sm, ID_SPLIT_CLIP))
+                                    .child(ctrl.button_sized(th, "Trim Out", .Secondary, .Sm, ID_TRIM_OUT))
+                            )
+                    )
+            )
+    }
+
+    // 4. Bottom Dock: Multi-Track Timeline + Interactive Bezier Keyframe Curve Editor
+    fn view_bottom_dock(&self, th: &theme.Theme) -> ui.Node {
+        tl_w := self.timeline_panel_w()
+        mut dock := ui.row()
+            .w(self.view_w)
+            .h(BOTTOM_H)
+            .bg(th.bg_base)
+            .border(1.0, th.border_strong)
+            .child(self.view_timeline(th, tl_w, BOTTOM_H))
+
+        if self.show_curve_editor {
+            dock.push_child(self.view_curve_editor(th, CURVE_PANEL_W, BOTTOM_H))
+        }
+        dock
+    }
+
+    fn view_timeline(&self, th: &theme.Theme, w: f32, h: f32) -> ui.Node {
+        lane_w := self.lane_width()
+        zoom_pct := i32((self.timeline_zoom * 100.0).round())
+
+        // Timecode Ruler Canvas
+        mut ruler_ops: []ui.CanvasOp = []
+        ruler_ops.push(.FillRect(geom.Rect::new(0.0, 0.0, lane_w, RULER_H), th.bg_elevated))
+        // Tick marks every 15 frames, major ticks every 60 frames (1s)
+        mut f := 0
+        while f <= self.comp.duration_frames {
+            x := self.frame_to_lane_x(f32(f))
+            if x >= -2.0 && x <= lane_w + 2.0 {
+                if f % 60 == 0 {
+                    ruler_ops.push(.Line(geom.Vec2::new(x, 12.0), geom.Vec2::new(x, RULER_H), 1.2, th.text_muted))
+                    sec := f / 60
+                    if x < lane_w - 34.0 {
+                        ruler_ops.push(.Text(geom.Vec2::new(x + 4.0, 3.0), m.format_ruler_sec(sec), 9.5, 4, th.text_secondary))
+                    }
+                } else if f % 30 == 0 {
+                    ruler_ops.push(.Line(geom.Vec2::new(x, 18.0), geom.Vec2::new(x, RULER_H), 1.0, th.border_strong))
+                } else {
+                    ruler_ops.push(.Line(geom.Vec2::new(x, 23.0), geom.Vec2::new(x, RULER_H), 1.0, th.border_subtle))
+                }
+            }
+            f += 15
+        }
+        // Playhead Scrubber Head on Ruler
+        ph_x := self.frame_to_lane_x(self.comp.playhead_frame)
+        if ph_x >= -8.0 && ph_x <= lane_w + 8.0 {
+            ruler_ops.push(.FillRoundedRect(geom.Rect::new(ph_x - 6.0, 3.0, 12.0, 14.0), geom.CornerRadii::all(3.0), color.Color::hex(0xf43f5e)))
+            ruler_ops.push(.Line(geom.Vec2::new(ph_x, 16.0), geom.Vec2::new(ph_x, RULER_H), 2.0, color.Color::hex(0xf43f5e)))
+        }
+
+        mut col := ui.col()
+            .size(w, h)
+            .bg(th.bg_base)
+            .border(1.0, th.border_subtle)
+            .clip_content()
+            .child(
+                ui.row()
+                    .w(w)
+                    .h(RULER_H)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(
+                        ui.row()
+                            .size(TRACK_HDR_W, RULER_H)
+                            .px_py(8.0, 0.0)
+                            .gap(5.0)
+                            .items(.Center)
+                            .border(1.0, th.border_subtle)
+                            .child(ui.text("TIMELINE").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                            .child(ui.spacer())
+                            .child(ctrl.button_sized(th, "-", .Ghost, .Sm, ID_ZOOM_OUT))
+                            .child(ui.text(f"{zoom_pct}%").font_size(9.5).mono().text_color(th.text_secondary).no_wrap())
+                            .child(ctrl.button_sized(th, "+", .Ghost, .Sm, ID_ZOOM_IN))
+                    )
+                    .child(
+                        ui.canvas(move ruler_ops)
+                            .key("timeline_ruler")
+                            .size(lane_w, RULER_H)
+                            .cursor(.ResizeEW)
+                            .on_click(ID_RULER_SCRUB)
+                            .on_drag(ID_RULER_SCRUB)
+                    )
+            )
+
+        // 6 Track Rows
+        for ti in 0..self.comp.tracks.len {
+            col.push_child(self.view_track_row(th, ti, w, lane_w))
+        }
+        col
+    }
+
+    fn view_track_row(&self, th: &theme.Theme, ti: i32, total_w: f32, lane_w: f32) -> ui.Node {
+        tr := &self.comp.tracks[ti]
+        is_sel := ti == self.comp.selected_track
+        dimmed := tr.muted || !tr.visible || !self.comp.is_track_active_for_solo(ti)
+
+        // Track Lane Canvas (clips, waveforms, diamond keyframes, snap guide, playhead needle)
+        mut ops: []ui.CanvasOp = []
+        lane_bg := if is_sel {
+            th.bg_surface.lighten(0.03)
+        } else if ti % 2 == 0 {
+            th.bg_base
+        } else {
+            th.bg_surface.with_alpha(0.55)
+        }
+        ops.push(.FillRect(geom.Rect::new(0.0, 0.0, lane_w, TRACK_ROW_H), lane_bg))
+
+        // Vertical beat grid lines every 30 frames
+        mut bf := 0
+        while bf <= self.comp.duration_frames {
+            gx := self.frame_to_lane_x(f32(bf))
+            if gx >= 0.0 && gx <= lane_w {
+                gc := if bf % 60 == 0 { th.border_default.with_alpha(0.55) } else { th.border_subtle.with_alpha(0.35) }
+                ops.push(.Line(geom.Vec2::new(gx, 0.0), geom.Vec2::new(gx, TRACK_ROW_H), 1.0, gc))
+            }
+            bf += 30
+        }
+
+        // Draw Clips
+        for ci in 0..tr.clips.len {
+            c := &tr.clips[ci]
+            x0 := self.frame_to_lane_x(f32(c.start_frame))
+            x1 := self.frame_to_lane_x(f32(c.end_frame))
+            cw := x1 - x0
+            if cw >= 3.0 && x1 >= 0.0 && x0 <= lane_w {
+                clip_sel := c.id == self.comp.selected_clip_id
+                rect := geom.Rect::new(x0, 7.0, cw, TRACK_ROW_H - 14.0)
+                alpha: f32 = if dimmed { 0.32 } else { 0.86 }
+                fill := c.color.with_alpha(alpha)
+                ops.push(.FillSquircle(rect, geom.CornerRadii::all(6.5), 4.0, fill))
+                // Top specular accent stripe
+                ops.push(.FillRoundedRect(geom.Rect::new(x0 + 2.0, 7.5, cw - 4.0, 3.0), geom.CornerRadii::all(1.5), c.color.lighten(0.32).with_alpha(alpha)))
+                // Audio Beat waveform bars inside AudioBeat clips
+                if tr.kind == .AudioBeat {
+                    mut wf := c.start_frame + 3
+                    while wf < c.end_frame - 3 {
+                        wx := self.frame_to_lane_x(f32(wf))
+                        if wx > x0 + 4.0 && wx < x1 - 4.0 {
+                            amp := m.audio_beat_sample(wf)
+                            bh := amp * (TRACK_ROW_H - 26.0)
+                            ops.push(.Line(
+                                geom.Vec2::new(wx, TRACK_ROW_H * 0.5 + 3.0 - bh * 0.5),
+                                geom.Vec2::new(wx, TRACK_ROW_H * 0.5 + 3.0 + bh * 0.5),
+                                2.0,
+                                color.Color::hex(0x93c5fd).with_alpha(0.75 * alpha),
+                            ))
+                        }
+                        wf += 6
+                    }
+                }
+                // Left/Right trim grip ticks
+                if cw > 24.0 {
+                    ops.push(.FillRoundedRect(geom.Rect::new(x0 + 3.0, 16.0, 3.0, TRACK_ROW_H - 32.0), geom.CornerRadii::all(1.5), color.Color::white().with_alpha(0.45)))
+                    ops.push(.FillRoundedRect(geom.Rect::new(x1 - 6.0, 16.0, 3.0, TRACK_ROW_H - 32.0), geom.CornerRadii::all(1.5), color.Color::white().with_alpha(0.45)))
+                }
+                // Selection outline
+                border_c := if clip_sel { color.Color::white() } else { c.color.lighten(0.22).with_alpha(0.75) }
+                ops.push(.StrokeRoundedRect(rect, geom.CornerRadii::all(6.5), if clip_sel { 1.8 } else { 1.0 }, border_c))
+                // Clip title
+                if cw > 48.0 {
+                    ops.push(.Text(geom.Vec2::new(x0 + 10.0, 13.0), c.name.clone(), 10.5, 1, color.Color::white().with_alpha(if dimmed { 0.5 } else { 0.96 })))
+                }
+            }
+        }
+
+        // Draw Keyframe Diamond Markers along bottom rail of the track lane
+        kframes := tr.collect_unique_key_frames()
+        for ki in 0..kframes.len {
+            kx := self.frame_to_lane_x(f32(kframes[ki]))
+            if kx >= 2.0 && kx <= lane_w - 2.0 {
+                at_ph := (f32(kframes[ki]) - self.comp.playhead_frame).abs() <= 1.5
+                kf_fill := if at_ph { color.Color::white() } else { color.Color::hex(0xfbbf24) }
+                kf_stroke := if at_ph { color.Color::hex(0xf59e0b) } else { color.Color::hex(0x78350f) }
+                push_diamond(&mut ops, kx, TRACK_ROW_H - 13.0, 4.5, kf_fill, kf_stroke)
+            }
+        }
+
+        // Magnetic Snap Guide Line (`snap_span`)
+        if self.snap_guide_active {
+            sx := self.frame_to_lane_x(self.snap_guide_frame)
+            if sx >= 0.0 && sx <= lane_w {
+                ops.push(.Line(geom.Vec2::new(sx, 0.0), geom.Vec2::new(sx, TRACK_ROW_H), 2.0, color.Color::hex(0xfbbf24)))
+            }
+        }
+
+        // Full-height Playhead Needle
+        ph_x := self.frame_to_lane_x(self.comp.playhead_frame)
+        if ph_x >= -2.0 && ph_x <= lane_w + 2.0 {
+            ops.push(.Line(geom.Vec2::new(ph_x, 0.0), geom.Vec2::new(ph_x, TRACK_ROW_H), 5.0, color.Color::hex(0xf43f5e).with_alpha(0.22)))
+            ops.push(.Line(geom.Vec2::new(ph_x, 0.0), geom.Vec2::new(ph_x, TRACK_ROW_H), 1.8, color.Color::hex(0xf43f5e)))
+        }
+
+        // Bottom hairline
+        ops.push(.Line(geom.Vec2::new(0.0, TRACK_ROW_H - 0.5), geom.Vec2::new(lane_w, TRACK_ROW_H - 0.5), 1.0, th.border_subtle))
+
+        // Left Track Header
+        hdr := ui.row()
+            .size(TRACK_HDR_W, TRACK_ROW_H)
+            .px_py(6.0, 4.0)
+            .gap(6.0)
+            .items(.Center)
+            .bg(if is_sel { th.bg_selected.with_alpha(0.65) } else { th.bg_surface })
+            .border(1.0, th.border_subtle)
+            .cursor(.Pointer)
+            .on_click(ID_TRACK_SELECT_BASE + u64(ti))
+            .child(ui.div().size(4.0, TRACK_ROW_H - 14.0).rounded(2.0).bg(tr.accent))
+            .child(
+                ui.col()
+                    .gap(2.0)
+                    .flex_1()
+                    .child(ui.text(tr.name.clone()).font_size(11.0).bold().text_color(if dimmed { th.text_muted } else { th.text_primary }).ellipsis())
+                    .child(ui.text(f"{tr.clips.len} clips · {tr.total_keyframes()}k").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+            )
+            // Compact M / S / V toggle pills
+            .child(
+                ui.row()
+                    .gap(3.0)
+                    .child(
+                        ui.div()
+                            .size(18.0, 18.0)
+                            .rounded(4.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .bg(if tr.muted { color.Color::hex(0xef4444) } else { th.bg_elevated })
+                            .border(1.0, th.border_default)
+                            .cursor(.Pointer)
+                            .on_click(ID_TRACK_MUTE_BASE + u64(ti))
+                            .child(ui.text("M").font_size(9.0).bold().text_color(if tr.muted { color.Color::white() } else { th.text_muted }).no_wrap())
+                    )
+                    .child(
+                        ui.div()
+                            .size(18.0, 18.0)
+                            .rounded(4.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .bg(if tr.solo { color.Color::hex(0xf59e0b) } else { th.bg_elevated })
+                            .border(1.0, th.border_default)
+                            .cursor(.Pointer)
+                            .on_click(ID_TRACK_SOLO_BASE + u64(ti))
+                            .child(ui.text("S").font_size(9.0).bold().text_color(if tr.solo { color.Color::hex(0x090d14) } else { th.text_muted }).no_wrap())
+                    )
+                    .child(
+                        ui.div()
+                            .size(18.0, 18.0)
+                            .rounded(4.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .bg(if tr.visible { tr.accent.with_alpha(0.28) } else { th.bg_base })
+                            .border(1.0, if tr.visible { tr.accent } else { th.border_default })
+                            .cursor(.Pointer)
+                            .on_click(ID_TRACK_VIS_BASE + u64(ti))
+                            .child(ui.text("V").font_size(9.0).bold().text_color(if tr.visible { th.text_primary } else { th.text_muted }).no_wrap())
+                    )
+            )
+
+        ui.row()
+            .size(total_w, TRACK_ROW_H)
+            .child(move hdr)
+            .child(
+                ui.canvas(move ops)
+                    .key(f"track_lane_{ti}")
+                    .size(lane_w, TRACK_ROW_H)
+                    .cursor(.Pointer)
+                    .on_click(ID_TRACK_LANE_BASE + u64(ti))
+                    .on_drag(ID_TRACK_LANE_BASE + u64(ti))
+            )
+    }
+
+    // 5. Interactive GPU Bezier Keyframe Curve Editor
+    fn view_curve_editor(&self, th: &theme.Theme, w: f32, h: f32) -> ui.Node {
+        ti := self.comp.selected_track
+        tr := &self.comp.tracks[ti]
+        ch := self.comp.selected_channel
+        kt := tr.channel_ref(ch)
+        seg := self.selected_key_segment()
+
+        (cw, ch_h) := self.curve_canvas_size()
+        plot_l := CURVE_PAD_L
+        plot_r := cw - CURVE_PAD_R
+        plot_t := CURVE_PAD_T
+        plot_b := ch_h - CURVE_PAD_B
+        (v_lo, v_hi) := self.curve_value_bounds()
+
+        mut ops: []ui.CanvasOp = []
+        ops.push(.FillRect(geom.Rect::new(0.0, 0.0, cw, ch_h), if self.dark_mode { color.Color::hex(0x0b0f17) } else { th.bg_base }))
+
+        // Horizontal grid lines + value labels
+        for gi in 0..5 {
+            t := f32(gi) / 4.0
+            y := plot_t + t * (plot_b - plot_t)
+            val := v_hi - t * (v_hi - v_lo)
+            ops.push(.Line(geom.Vec2::new(plot_l, y), geom.Vec2::new(plot_r, y), 1.0, th.border_subtle.with_alpha(0.55)))
+            lbl := if ch == .Scale || ch == .Opacity {
+                f"{i32((val * 100.0).round())}%"
+            } else {
+                f"{i32(val.round())}"
+            }
+            ops.push(.Text(geom.Vec2::new(6.0, y - 5.5), lbl, 9.0, 4, th.text_muted))
+        }
+
+        // Vertical grid lines (every 120 frames = 2s)
+        mut gf := 0
+        while gf <= self.comp.duration_frames {
+            x := self.curve_frame_to_x(f32(gf))
+            ops.push(.Line(geom.Vec2::new(x, plot_t), geom.Vec2::new(x, plot_b), 1.0, th.border_subtle.with_alpha(0.5)))
+            lx_off: f32 = if gf == self.comp.duration_frames { -26.0 } else if gf == 0 { -2.0 } else { -12.0 }
+            ops.push(.Text(geom.Vec2::new(x + lx_off, plot_b + 6.0), m.format_ruler_sec(gf / 60), 9.0, 4, th.text_muted))
+            gf += 120
+        }
+
+        // Plot frame outline
+        ops.push(.StrokeRect(geom.Rect::new(plot_l, plot_t, plot_r - plot_l, plot_b - plot_t), 1.0, th.border_default))
+
+        // Render GPU CubicBezier curves between every pair of keyframes!
+        if kt.keys.len >= 2 {
+            // Flat hold lines before first & after last keyframe
+            first_x := self.curve_frame_to_x(f32(kt.keys[0].frame))
+            first_y := self.curve_val_to_y(kt.keys[0].value)
+            if first_x > plot_l {
+                ops.push(.Line(geom.Vec2::new(plot_l, first_y), geom.Vec2::new(first_x, first_y), 1.6, tr.accent.with_alpha(0.45)))
+            }
+            last_k := kt.keys[kt.keys.len - 1]
+            last_x := self.curve_frame_to_x(f32(last_k.frame))
+            last_y := self.curve_val_to_y(last_k.value)
+            if last_x < plot_r {
+                ops.push(.Line(geom.Vec2::new(last_x, last_y), geom.Vec2::new(plot_r, last_y), 1.6, tr.accent.with_alpha(0.45)))
+            }
+
+            for i in 0..(kt.keys.len - 1) {
+                k0 := kt.keys[i]
+                k1 := kt.keys[i + 1]
+                p0 := geom.Vec2::new(self.curve_frame_to_x(f32(k0.frame)), self.curve_val_to_y(k0.value))
+                p3 := geom.Vec2::new(self.curve_frame_to_x(f32(k1.frame)), self.curve_val_to_y(k1.value))
+                c1 := geom.Vec2::new(p0.x + k0.cp1_x * (p3.x - p0.x), p0.y + k0.cp1_y * (p3.y - p0.y))
+                c2 := geom.Vec2::new(p0.x + k0.cp2_x * (p3.x - p0.x), p0.y + k0.cp2_y * (p3.y - p0.y))
+
+                is_active_seg := i == seg
+                // Soft luminous glow under curve
+                ops.push(.CubicBezier(p0, c1, c2, p3, if is_active_seg { 6.5 } else { 4.5 }, tr.accent.with_alpha(if is_active_seg { 0.34 } else { 0.16 })))
+                // Crisp foreground GPU CubicBezier
+                ops.push(.CubicBezier(p0, c1, c2, p3, if is_active_seg { 2.6 } else { 1.8 }, if is_active_seg { color.Color::hex(0x38bdf8) } else { tr.accent }))
+
+                // Draw draggable Cubic-Bezier Tangent Handles on the active segment!
+                if is_active_seg {
+                    ops.push(.Line(p0, c1, 1.5, color.Color::hex(0x22d3ee).with_alpha(0.85)))
+                    ops.push(.Line(p3, c2, 1.5, color.Color::hex(0xfbbf24).with_alpha(0.85)))
+                    // CP1 handle (cyan)
+                    ops.push(.FillCircle(c1, 6.2, color.Color::hex(0x06b6d4)))
+                    ops.push(.StrokeCircle(c1, 6.2, 1.6, color.Color::white()))
+                    ops.push(.Text(geom.Vec2::new(c1.x + 8.0, c1.y - 10.0), "CP1", 8.5, 4, color.Color::hex(0x67e8f9)))
+                    // CP2 handle (amber)
+                    ops.push(.FillCircle(c2, 6.2, color.Color::hex(0xf59e0b)))
+                    ops.push(.StrokeCircle(c2, 6.2, 1.6, color.Color::white()))
+                    ops.push(.Text(geom.Vec2::new(c2.x - 10.0, c2.y + 10.0), "CP2", 8.5, 4, color.Color::hex(0xfde68a)))
+                }
+            }
+        }
+
+        // Playhead vertical line + evaluated value dot on curve
+        ph_x := self.curve_frame_to_x(self.comp.playhead_frame)
+        eval_v := kt.eval(self.comp.playhead_frame)
+        eval_y := self.curve_val_to_y(eval_v)
+        ops.push(.Line(geom.Vec2::new(ph_x, plot_t), geom.Vec2::new(ph_x, plot_b), 1.6, color.Color::hex(0xf43f5e)))
+        ops.push(.FillCircle(geom.Vec2::new(ph_x, eval_y), 7.0, color.Color::hex(0xf43f5e).with_alpha(0.32)))
+        ops.push(.FillCircle(geom.Vec2::new(ph_x, eval_y), 3.6, color.Color::hex(0xf43f5e)))
+        ops.push(.StrokeCircle(geom.Vec2::new(ph_x, eval_y), 3.6, 1.2, color.Color::white()))
+
+        // Keyframe Diamond Nodes
+        for i in 0..kt.keys.len {
+            kx := self.curve_frame_to_x(f32(kt.keys[i].frame))
+            ky := self.curve_val_to_y(kt.keys[i].value)
+            is_seg_end := i == seg || i == seg + 1
+            push_diamond(
+                &mut ops,
+                kx,
+                ky,
+                if is_seg_end { 6.2 } else { 5.0 },
+                if i == seg { color.Color::hex(0xfbbf24) } else { color.Color::white() },
+                if is_seg_end { color.Color::hex(0x06b6d4) } else { tr.accent },
+            )
+        }
+
+        // Quick channel pills in header
+        mut ch_pills := ui.row().gap(3.0).items(.Center)
+        for ci in 0..6 {
+            c_item := m.channel_from_index(ci)
+            active := c_item == ch
+            ch_pills.push_child(
+                ui.div()
+                    .size(20.0, 18.0)
+                    .rounded(4.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .bg(if active { tr.accent } else { th.bg_base })
+                    .border(1.0, if active { tr.accent } else { th.border_default })
+                    .cursor(.Pointer)
+                    .on_click(ID_CHAN_SELECT_BASE + u64(ci))
+                    .child(ui.text(m.channel_short(c_item)).font_size(9.5).mono().bold().text_color(if active { color.Color::white() } else { th.text_muted }).no_wrap())
+            )
+        }
+
+        ui.col()
+            .size(w, h)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w(w)
+                    .h(RULER_H)
+                    .px_py(10.0, 0.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("BEZIER CURVE").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.text(f"· {tr.name} / {m.channel_label(ch)}").font_size(10.5).bold().text_color(tr.accent).ellipsis().flex_1())
+                    .child(move ch_pills)
+            )
+            .child(
+                ui.canvas(move ops)
+                    .key("bezier_curve_canvas")
+                    .size(cw, ch_h)
+                    .cursor(.Crosshair)
+                    .on_drag(ID_CURVE_CANVAS)
+            )
+    }
+
+    // 6. Bottom Status Bar
+    fn view_status_bar(&self, th: &theme.Theme) -> ui.Node {
+        snap_lbl := if self.snap_enabled { "Snap: ON" } else { "Snap: OFF" }
+        ui.row()
+            .w(self.view_w)
+            .h(STATUS_H)
+            .px_py(12.0, 0.0)
+            .gap(12.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(if self.snap_guide_active { color.Color::hex(0xfbbf24) } else { color.Color::hex(0x10b981) }))
+            .child(ui.text(self.status_text.clone()).font_size(10.5).text_color(th.text_secondary).ellipsis().flex_1())
+            .child(ui.text(snap_lbl).font_size(10.0).mono().text_color(if self.snap_enabled { th.accent } else { th.text_muted }).no_wrap())
+            .child(ui.text(f"Undo:{self.undo_stack.undo_len()} Redo:{self.undo_stack.redo_len()}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+            .child(ui.text("Tidslinje · 120Hz Metal GPU").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+    }
+}

@@ -1,0 +1,857 @@
+// Live Git Repository Loader (`stilrent.pro.process.run_git`) +
+// Deterministic 5-Lane Multi-Branch/Merge Studio Showcase Fixture for Smed.
+
+capability process
+
+import std.text as text
+import stilrent.pro.process as proc
+import .diff as diff
+import .model as model
+
+fn split_by_byte(s: string, sep: u8) -> []string {
+    mut out: []string = []
+    mut start := 0
+    mut i := 0
+    while i < s.len {
+        if s[i] == sep {
+            out.push(if i > start { s[start..i] } else { "" })
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= s.len {
+        tail := if start < s.len { s[start..s.len] } else { "" }
+        if tail.len > 0 || out.len > 0 {
+            out.push(move tail)
+        }
+    }
+    out
+}
+
+fn trim_ws(s: string) -> string {
+    mut a := 0
+    mut b := s.len
+    while a < b && (s[a] == u8(32) || s[a] == u8(9) || s[a] == u8(10) || s[a] == u8(13)) {
+        a += 1
+    }
+    while b > a && (s[b - 1] == u8(32) || s[b - 1] == u8(9) || s[b - 1] == u8(10) || s[b - 1] == u8(13)) {
+        b -= 1
+    }
+    if a >= b { return "" }
+    s[a..b]
+}
+
+fn basename_of(path: string) -> string {
+    mut i := path.len - 1
+    while i >= 0 && path[i] == u8(47) { i -= 1 }
+    end := i + 1
+    while i >= 0 && path[i] != u8(47) { i -= 1 }
+    if i + 1 < end { path[(i + 1)..end] } else { path.clone() }
+}
+
+fn parse_decorations(raw: string, sha: string, head_branch: string) -> []model.GitRef {
+    mut refs: []model.GitRef = []
+    cleaned := trim_ws(raw)
+    if cleaned.len == 0 { return refs }
+    parts := split_by_byte(cleaned, u8(44)) // ','
+    for i in 0..parts.len {
+        item := trim_ws(parts[i].clone())
+        if item.len == 0 { continue }
+        if text.starts_with(item.clone(), "HEAD -> ") {
+            bn := trim_ws(item[8..item.len])
+            refs.push(model.GitRef::new(bn.clone(), bn, sha.clone(), .HeadBranch, 0, 0, 0))
+        } else if item == "HEAD" {
+            refs.push(model.GitRef::new("HEAD", "HEAD", sha.clone(), .HeadBranch, 0, 0, 0))
+        } else if text.starts_with(item.clone(), "tag: ") {
+            tn := trim_ws(item[5..item.len])
+            refs.push(model.GitRef::new(tn.clone(), tn, sha.clone(), .Tag, 3, 0, 0))
+        } else if text.starts_with(item.clone(), "origin/") || text.starts_with(item.clone(), "upstream/") {
+            refs.push(model.GitRef::new(item.clone(), item, sha.clone(), .RemoteBranch, 2, 0, 0))
+        } else if item == head_branch {
+            refs.push(model.GitRef::new(item.clone(), item, sha.clone(), .HeadBranch, 0, 0, 0))
+        } else {
+            refs.push(model.GitRef::new(item.clone(), item, sha.clone(), .LocalBranch, 1, 0, 0))
+        }
+    }
+    refs
+}
+
+// --- Real Local Git Operations via `stilrent.pro.process.run_git` ---
+
+pub fn load_commit_diff(repo_dir: string, sha: string) -> []model.FileDiff {
+    out := proc.run_git(["show", "--unified=3", "--no-color", "--format=", sha.clone()], repo_dir)
+    if !out.succeeded() { return [] }
+    diff.parse_unified_diff(out.stdout, 1000)
+}
+
+pub fn load_file_blame(repo_dir: string, rel_path: string, rev: string) -> []model.BlameLine {
+    target_rev := if rev.len > 0 { rev.clone() } else { "HEAD" }
+    out := proc.run_git(["blame", "--line-porcelain", target_rev, "--", rel_path.clone()], repo_dir)
+    if !out.succeeded() { return [] }
+
+    lines := split_by_byte(out.stdout, u8(10))
+    mut blame: []model.BlameLine = []
+    mut cur_sha := ""
+    mut cur_author := ""
+    mut cur_line_no := 0
+
+    for i in 0..lines.len {
+        ln := &lines[i]
+        if ln.len == 0 { continue }
+        if ln[0] == u8(9) { // '\t' -> actual source line closes porcelain entry
+            code := if ln.len > 1 { ln[1..ln.len] } else { "" }
+            cur_line_no += 1
+            short_s := if cur_sha.len >= 7 { cur_sha[0..7] } else { cur_sha.clone() }
+            blame.push(model.BlameLine {
+                line_no: cur_line_no,
+                short_sha: short_s,
+                author: cur_author.clone(),
+                date_rel: "live",
+                age_01: 0.75,
+                text: code,
+            })
+            if blame.len >= 200 { break }
+        } else if text.starts_with(ln.clone(), "author ") {
+            cur_author = ln[7..ln.len]
+        } else if ln.len >= 40 && ln[40] == u8(32) {
+            cur_sha = ln[0..40]
+        }
+    }
+    blame
+}
+
+pub fn load_live_repo(repo_dir: string) -> Result<model.GitRepoSnapshot, string> {
+    top_out := proc.run_git(["rev-parse", "--show-toplevel"], repo_dir.clone())
+    if !top_out.succeeded() {
+        return .Err(f"not a git repository: {repo_dir} ({trim_ws(top_out.stderr)})")
+    }
+    root_path := trim_ws(top_out.stdout)
+    repo_name := basename_of(root_path.clone())
+
+    head_br_out := proc.run_git(["rev-parse", "--abbrev-ref", "HEAD"], root_path.clone())
+    head_branch := if head_br_out.succeeded() { trim_ws(head_br_out.stdout) } else { "HEAD" }
+
+    head_sha_out := proc.run_git(["rev-parse", "HEAD"], root_path.clone())
+    head_sha := if head_sha_out.succeeded() { trim_ws(head_sha_out.stdout) } else { "" }
+
+    // Fetch commit log with ASCII RS (0x1e) / US (0x1f) delimiters
+    log_out := proc.run_git([
+        "log", "--all", "--topo-order", "-n", "60",
+        "--date=short",
+        "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%ad%x1f%s%x1f%D%x1e",
+    ], root_path.clone())
+
+    mut commits: []model.CommitNode = []
+    if log_out.succeeded() {
+        records := split_by_byte(log_out.stdout, u8(30)) // 0x1e
+        for ri in 0..records.len {
+            rec := trim_ws(records[ri].clone())
+            if rec.len == 0 { continue }
+            fields := split_by_byte(rec, u8(31)) // 0x1f
+            if fields.len < 6 { continue }
+            sha := trim_ws(fields[0].clone())
+            if sha.len < 7 { continue }
+            short_sha := sha[0..7]
+            parents_raw := trim_ws(fields[1].clone())
+            mut parents: []string = []
+            if parents_raw.len > 0 {
+                pp := split_by_byte(parents_raw, u8(32))
+                for pi in 0..pp.len {
+                    ps := trim_ws(pp[pi].clone())
+                    if ps.len > 0 { parents.push(move ps) }
+                }
+            }
+            author := trim_ws(fields[2].clone())
+            date_rel := trim_ws(fields[3].clone())
+            date_iso := trim_ws(fields[4].clone())
+            subject := trim_ws(fields[5].clone())
+            deco := if fields.len >= 7 { fields[6].clone() } else { "" }
+            refs := parse_decorations(deco, sha.clone(), head_branch.clone())
+
+            commits.push(model.CommitNode {
+                sha: sha,
+                short_sha: short_sha,
+                parents: move parents,
+                subject: subject,
+                body: "",
+                author: author.clone(),
+                author_initials: model.make_initials(author),
+                date_rel: date_rel,
+                date_iso: date_iso,
+                refs: move refs,
+                files_changed: 0,
+                insertions: 0,
+                deletions: 0,
+                file_diffs: [],
+                diffs_loaded: false,
+                is_merge: false,
+            })
+        }
+    }
+
+    for i in 0..commits.len {
+        if commits[i].parents.len > 1 {
+            commits[i].is_merge = true
+        }
+    }
+
+    // Load local branches
+    mut local_branches: []model.GitRef = []
+    br_out := proc.run_git(["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads"], root_path.clone())
+    if br_out.succeeded() {
+        blines := split_by_byte(br_out.stdout, u8(10))
+        for i in 0..blines.len {
+            ln := trim_ws(blines[i].clone())
+            if ln.len == 0 { continue }
+            parts := split_by_byte(ln, u8(9))
+            if parts.len >= 2 {
+                bn := parts[0].clone()
+                bsha := parts[1].clone()
+                k := if bn == head_branch { model.RefKind.HeadBranch } else { model.RefKind.LocalBranch }
+                local_branches.push(model.GitRef::new(bn.clone(), bn, bsha, k, i % 6, 0, 0))
+            }
+        }
+    }
+
+    // Load remote branches
+    mut remote_branches: []model.GitRef = []
+    rbr_out := proc.run_git(["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/remotes"], root_path.clone())
+    if rbr_out.succeeded() {
+        rlines := split_by_byte(rbr_out.stdout, u8(10))
+        for i in 0..rlines.len {
+            ln := trim_ws(rlines[i].clone())
+            if ln.len == 0 { continue }
+            parts := split_by_byte(ln, u8(9))
+            if parts.len >= 2 {
+                remote_branches.push(model.GitRef::new(parts[0].clone(), parts[0].clone(), parts[1].clone(), .RemoteBranch, 2, 0, 0))
+            }
+        }
+    }
+
+    // Load tags
+    mut tags: []model.GitRef = []
+    tag_out := proc.run_git(["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/tags"], root_path.clone())
+    if tag_out.succeeded() {
+        tlines := split_by_byte(tag_out.stdout, u8(10))
+        for i in 0..tlines.len {
+            ln := trim_ws(tlines[i].clone())
+            if ln.len == 0 { continue }
+            parts := split_by_byte(ln, u8(9))
+            if parts.len >= 2 {
+                tags.push(model.GitRef::new(parts[0].clone(), parts[0].clone(), parts[1].clone(), .Tag, 3, 0, 0))
+            }
+        }
+    }
+
+    // Load working tree status
+    mut working_files: []model.WorkingFile = []
+    st_out := proc.run_git(["status", "--porcelain=v1"], root_path.clone())
+    if st_out.succeeded() {
+        slines := split_by_byte(st_out.stdout, u8(10))
+        for i in 0..slines.len {
+            ln := slines[i].clone()
+            if ln.len < 4 { continue }
+            x := ln[0]
+            y := ln[1]
+            p := trim_ws(ln[3..ln.len])
+            staged := x != u8(32) && x != u8(63)
+            status := if x == u8(65) || x == u8(63) { model.FileStatus.Added }
+                else if x == u8(68) || y == u8(68) { model.FileStatus.Deleted }
+                else if x == u8(82) { model.FileStatus.Renamed }
+                else { model.FileStatus.Modified }
+            working_files.push(model.WorkingFile {
+                path: p.clone(),
+                status: status,
+                staged: staged,
+                insertions: 0,
+                deletions: 0,
+                diff: model.FileDiff {
+                    path: p.clone(),
+                    old_path: p,
+                    status: status,
+                    insertions: 0,
+                    deletions: 0,
+                    hunks: [],
+                    collapsed: false,
+                },
+            })
+        }
+    }
+
+    // Preload first commit diff & blame for immediate inspection
+    mut blame_path := ""
+    mut blame_lines: []model.BlameLine = []
+    if commits.len > 0 {
+        fdiffs := load_commit_diff(root_path.clone(), commits[0].sha.clone())
+        mut total_ins := 0
+        mut total_del := 0
+        for fi in 0..fdiffs.len {
+            total_ins += fdiffs[fi].insertions
+            total_del += fdiffs[fi].deletions
+        }
+        commits[0].files_changed = fdiffs.len
+        commits[0].insertions = total_ins
+        commits[0].deletions = total_del
+        if fdiffs.len > 0 {
+            blame_path = fdiffs[0].path.clone()
+            blame_lines = load_file_blame(root_path.clone(), blame_path.clone(), commits[0].sha.clone())
+        }
+        commits[0].file_diffs = move fdiffs
+        commits[0].diffs_loaded = true
+    }
+
+    .Ok(model.GitRepoSnapshot {
+        repo_path: root_path,
+        repo_name: repo_name,
+        head_branch: head_branch,
+        head_sha: head_sha,
+        commits: move commits,
+        local_branches: move local_branches,
+        remote_branches: move remote_branches,
+        tags: move tags,
+        stashes: [],
+        working_files: move working_files,
+        blame_path: blame_path,
+        blame_lines: move blame_lines,
+        is_live_repo: true,
+    })
+}
+
+// --- Rich Deterministic 5-Lane Multi-Branch/Merge Studio Showcase Fixture ---
+
+fn mk_commit(
+    sha: string,
+    move parents: []string,
+    subject: string,
+    body: string,
+    author: string,
+    date_rel: string,
+    date_iso: string,
+    move refs: []model.GitRef,
+    files_changed: i32,
+    insertions: i32,
+    deletions: i32,
+    move file_diffs: []model.FileDiff,
+) -> model.CommitNode {
+    is_m := parents.len > 1
+    model.CommitNode {
+        sha: sha.clone(),
+        short_sha: sha[0..7],
+        parents: move parents,
+        subject: subject.clone(),
+        body: body.clone(),
+        author: author.clone(),
+        author_initials: model.make_initials(author),
+        date_rel: date_rel.clone(),
+        date_iso: date_iso.clone(),
+        refs: move refs,
+        files_changed: files_changed,
+        insertions: insertions,
+        deletions: deletions,
+        file_diffs: move file_diffs,
+        diffs_loaded: true,
+        is_merge: is_m,
+    }
+}
+
+fn build_head_commit_diffs() -> []model.FileDiff {
+    raw := "diff --git a/src/metal/sdf_shader.metal b/src/metal/sdf_shader.metal\n" +
+        "--- a/src/metal/sdf_shader.metal\n" +
+        "+++ b/src/metal/sdf_shader.metal\n" +
+        "@@ -42,10 +42,13 @@ fragment float4 sdf_fragment(Varying in [[stage_in]])\n" +
+        "     float2 p = in.local_pos;\n" +
+        "-    float d = sd_bezier_approx(p, inst.p0, inst.p1, inst.p2, inst.p3);\n" +
+        "-    float aa = 0.75;\n" +
+        "-    float alpha = 1.0 - smoothstep(half_w - aa, half_w + aa, d);\n" +
+        "+    float d = sd_bezier_exact(p, inst.p0, inst.p1, inst.p2, inst.p3, 3);\n" +
+        "+    float aa = max(fwidth(d) * 0.75, 0.5 / uniforms.scale);\n" +
+        "+    float alpha = 1.0 - smoothstep(half_w - aa, half_w + aa, d);\n" +
+        "+    alpha *= clip_mask(in.world_pos, inst.clip_rect, inst.clip_rad);\n" +
+        "     float4 col = unpack_premul_rgba(inst.fill_color);\n" +
+        "     return float4(col.rgb * alpha, col.a * alpha);\n" +
+        " }\n" +
+        "@@ -118,6 +121,8 @@ inline float sd_rounded_box(float2 p, float2 b, float4 r)\n" +
+        "     float2 q = abs(p) - b + r.x;\n" +
+        "-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;\n" +
+        "+    float n = max(inst.squircle_n, 2.0);\n" +
+        "+    float d = pow(pow(max(q.x, 0.0), n) + pow(max(q.y, 0.0), n), 1.0 / n);\n" +
+        "+    return min(max(q.x, q.y), 0.0) + d - r.x;\n" +
+        " }\n" +
+        "diff --git a/src/scene/scene.ddr b/src/scene/scene.ddr\n" +
+        "--- a/src/scene/scene.ddr\n" +
+        "+++ b/src/scene/scene.ddr\n" +
+        "@@ -184,9 +184,12 @@ impl GpuScene\n" +
+        "     pub fn push_bezier(&mut self, p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, w: f32, c: Color, op: f32) {\n" +
+        "-        bounds := Rect::from_points(p0, p3).inflate(w + 4.0)\n" +
+        "-        if !self.is_visible(bounds) { return }\n" +
+        "+        // Expand bounding hull over all 4 control points before frustum cull\n" +
+        "+        hull := cubic_control_bounds(p0, c1, c2, p3).inflate(w + 2.0)\n" +
+        "+        if !self.is_visible(hull) { return }\n" +
+        "+        inst := SdfInstance::bezier(hull, p0, c1, c2, p3, w, c.with_alpha(c.a * op))\n" +
+        "         self.push_clipped_instance(inst)\n" +
+        "     }\n" +
+        "diff --git a/src/runtime/pipeline.ddr b/src/runtime/pipeline.ddr\n" +
+        "--- a/src/runtime/pipeline.ddr\n" +
+        "+++ b/src/runtime/pipeline.ddr\n" +
+        "@@ -554,7 +554,8 @@ impl FramePipeline\n" +
+        "                         .CubicBezier(p0, p1, p2, p3, sw, c) => {\n" +
+        "                             o := rect.origin()\n" +
+        "-                            gpu_scene.push_bezier(p0, p1, p2, p3, sw, c, op)\n" +
+        "+                            // Translate local canvas Bezier points into window space\n" +
+        "+                            gpu_scene.push_bezier(p0.add(o), p1.add(o), p2.add(o), p3.add(o), sw, c, op)\n" +
+        "                         },\n"
+    diff.parse_unified_diff(raw, 100)
+}
+
+fn build_shaper_commit_diffs() -> []model.FileDiff {
+    raw := "diff --git a/src/metal/coretext.ddr b/src/metal/coretext.ddr\n" +
+        "--- a/src/metal/coretext.ddr\n" +
+        "+++ b/src/metal/coretext.ddr\n" +
+        "@@ -210,10 +210,14 @@ impl FontSystem\n" +
+        "     pub fn rasterize_glyph(&mut self, font_id: u32, glyph: u16, size_q: i32) -> Option<AtlasEntry> {\n" +
+        "-        key := (u64(font_id).shl(32)).bit_or(u64(glyph))\n" +
+        "-        if let .Some(entry) = self.cache.get(key) { return .Some(entry) }\n" +
+        "+        key := pack_glyph_key(font_id, glyph, size_q, self.backing_scale_q)\n" +
+        "+        match self.cache.get(key) {\n" +
+        "+            .Some(entry) => return .Some(entry),\n" +
+        "+            .None => {},\n" +
+        "+        }\n" +
+        "+        // Subpixel-quantized 2x Retina CoreGraphics bitmap rasterization\n" +
+        "         entry := self.rasterize_to_atlas(font_id, glyph, size_q)?\n" +
+        "         self.cache.insert(key, entry)\n" +
+        "         .Some(entry)\n" +
+        "     }\n"
+    diff.parse_unified_diff(raw, 200)
+}
+
+fn build_diff_engine_commit_diffs() -> []model.FileDiff {
+    raw := "diff --git a/src/edit/search.ddr b/src/edit/search.ddr\n" +
+        "--- a/src/edit/search.ddr\n" +
+        "+++ b/src/edit/search.ddr\n" +
+        "@@ -88,10 +88,13 @@ pub fn fuzzy_score(pattern: string, candidate: string) -> Option<FuzzyMatch>\n" +
+        "     if pattern.len == 0 { return .Some(FuzzyMatch::empty()) }\n" +
+        "-    // Greedy first-match scan\n" +
+        "-    mut score := 0\n" +
+        "+    // Optimal O(P*C) dynamic programming subsequence alignment\n" +
+        "+    mut dp: []i32 = allocate_dp_matrix(pattern.len, candidate.len)\n" +
+        "+    mut bonus_camel := 14\n" +
+        "+    mut bonus_boundary := 18\n" +
+        "     return align_optimal_path(&dp, pattern, candidate)\n"
+    diff.parse_unified_diff(raw, 300)
+}
+
+fn build_working_files_fixture() -> []model.WorkingFile {
+    raw_dag := "diff --git a/src/scene/canvas.ddr b/src/scene/canvas.ddr\n" +
+        "--- a/src/scene/canvas.ddr\n" +
+        "+++ b/src/scene/canvas.ddr\n" +
+        "@@ -64,8 +64,12 @@ impl Canvas\n" +
+        "     pub fn cubic_bezier(&mut self, p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, width: f32, c: Color) {\n" +
+        "-        self.scene.push_line(p0, p3, width, c, 1.0)\n" +
+        "+        // Direct GPU SDF cubic Bezier primitive (zero CPU tessellation)\n" +
+        "+        w := if width < 0.75 { 0.75 } else { width }\n" +
+        "+        self.scene.push_bezier(p0, c1, c2, p3, w, c, self.opacity)\n" +
+        "     }\n" +
+        "@@ -112,6 +116,9 @@ impl Canvas\n" +
+        "     pub fn circle_ring(&mut self, center: Vec2, radius: f32, stroke: f32, fill: Color, ring: Color) {\n" +
+        "         self.scene.push_circle(center, radius, fill, stroke, ring, self.opacity)\n" +
+        "+        if self.glow_enabled {\n" +
+        "+            self.scene.push_circle(center, radius + 3.5, ring.with_alpha(0.22), 0.0, Color::transparent(), self.opacity)\n" +
+        "+        }\n" +
+        "     }\n"
+
+    raw_win := "diff --git a/src/runtime/windowed.ddr b/src/runtime/windowed.ddr\n" +
+        "--- a/src/runtime/windowed.ddr\n" +
+        "+++ b/src/runtime/windowed.ddr\n" +
+        "@@ -155,7 +155,9 @@ impl WindowedApp\n" +
+        "         mut raw_events: []input.InputEvent = []\n" +
+        "-        timeout := if animating { 0.008 } else { 0.25 }\n" +
+        "+        // 120Hz ProMotion frame pacing when springs or scroll glide are active\n" +
+        "+        timeout := if animating { 0.004 } else { 0.25 }\n" +
+        "+        self.app.set_coalesce_scroll(true)\n" +
+        "         self.app.wait_window_events(timeout, &mut self.window, &mut raw_events)\n"
+
+    raw_theme := "diff --git a/src/style/theme.ddr b/src/style/theme.ddr\n" +
+        "--- a/src/style/theme.ddr\n" +
+        "+++ b/src/style/theme.ddr\n" +
+        "@@ -92,6 +92,8 @@ impl Theme\n" +
+        "             accent: color.Color::hex(0x3b82f6),\n" +
+        "             accent_hover: color.Color::hex(0x60a5fa),\n" +
+        "+            diff_add_bg: color.Color::hexa(0x22c55e24),\n" +
+        "+            diff_del_bg: color.Color::hexa(0xef444426),\n" +
+        "             success: color.Color::hex(0x22c55e),\n"
+
+    raw_keys := "diff --git a/src/runtime/keymap.ddr b/src/runtime/keymap.ddr\n" +
+        "--- a/src/runtime/keymap.ddr\n" +
+        "+++ b/src/runtime/keymap.ddr\n" +
+        "@@ -44,5 +44,7 @@ impl Keymap\n" +
+        "         km.bind(\"global\", KeyStroke::cmd(KEY_K), \"command_palette\")\n" +
+        "+        km.bind(\"diff\", KeyStroke::plain(KEY_S), \"toggle_split_diff\")\n" +
+        "+        km.bind(\"diff\", KeyStroke::plain(KEY_B), \"toggle_blame_view\")\n" +
+        "         km\n"
+
+    mut f_dag := diff.parse_unified_diff(raw_dag, 500)
+    mut f_win := diff.parse_unified_diff(raw_win, 520)
+    mut f_theme := diff.parse_unified_diff(raw_theme, 540)
+    mut f_keys := diff.parse_unified_diff(raw_keys, 560)
+
+    // Mark first hunk of canvas.ddr and windowed.ddr as staged initially
+    if f_dag.len > 0 && f_dag[0].hunks.len > 0 {
+        f_dag[0].hunks[0].staged = true
+    }
+    if f_win.len > 0 && f_win[0].hunks.len > 0 {
+        f_win[0].hunks[0].staged = true
+    }
+
+    mut out: []model.WorkingFile = []
+    if f_dag.len > 0 {
+        d0 := f_dag.remove(0)
+        ins := d0.insertions
+        del := d0.deletions
+        out.push(model.WorkingFile {
+            path: "src/scene/canvas.ddr",
+            status: .Modified,
+            staged: false, // partial (1 of 2 hunks staged!)
+            insertions: ins,
+            deletions: del,
+            diff: move d0,
+        })
+    }
+    if f_win.len > 0 {
+        d0 := f_win.remove(0)
+        ins := d0.insertions
+        del := d0.deletions
+        out.push(model.WorkingFile {
+            path: "src/runtime/windowed.ddr",
+            status: .Modified,
+            staged: true,
+            insertions: ins,
+            deletions: del,
+            diff: move d0,
+        })
+    }
+    if f_theme.len > 0 {
+        d0 := f_theme.remove(0)
+        ins := d0.insertions
+        del := d0.deletions
+        out.push(model.WorkingFile {
+            path: "src/style/theme.ddr",
+            status: .Modified,
+            staged: false,
+            insertions: ins,
+            deletions: del,
+            diff: move d0,
+        })
+    }
+    if f_keys.len > 0 {
+        d0 := f_keys.remove(0)
+        ins := d0.insertions
+        del := d0.deletions
+        out.push(model.WorkingFile {
+            path: "src/runtime/keymap.ddr",
+            status: .Added,
+            staged: false,
+            insertions: ins,
+            deletions: del,
+            diff: move d0,
+        })
+    }
+    out
+}
+
+fn build_blame_fixture() -> []model.BlameLine {
+    mut b: []model.BlameLine = []
+    b.push(model.BlameLine { line_no: 41, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "fragment float4 sdf_fragment(Varying in [[stage_in]]) {" })
+    b.push(model.BlameLine { line_no: 42, short_sha: "5f3389b", author: "Mikael Holm", date_rel: "4h ago", age_01: 0.72, text: "    float2 p = in.local_pos;" })
+    b.push(model.BlameLine { line_no: 43, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "    // Analytical Newton-Raphson distance with Retina fwidth anti-aliasing" })
+    b.push(model.BlameLine { line_no: 44, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "    float d = sd_cubic_bezier_exact(p, inst.p0, inst.p1, inst.p2, inst.p3, 3);" })
+    b.push(model.BlameLine { line_no: 45, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "    float aa = max(fwidth(d) * 0.75, 0.5 / uniforms.scale);" })
+    b.push(model.BlameLine { line_no: 46, short_sha: "d91c04f", author: "Soren Berg", date_rel: "2h ago", age_01: 0.86, text: "    float alpha = 1.0 - smoothstep(stroke_half - aa, stroke_half + aa, d);" })
+    b.push(model.BlameLine { line_no: 47, short_sha: "7c20e11", author: "Linnea Ek", date_rel: "1d ago", age_01: 0.45, text: "    alpha *= compute_clip_mask(in.world_pos, inst.clip_rect, inst.clip_radius);" })
+    b.push(model.BlameLine { line_no: 48, short_sha: "5f3389b", author: "Mikael Holm", date_rel: "4h ago", age_01: 0.72, text: "    float4 col = unpack_premul_rgba(inst.fill_color);" })
+    b.push(model.BlameLine { line_no: 49, short_sha: "3b0a912", author: "Mikael Holm", date_rel: "3d ago", age_01: 0.25, text: "    return float4(col.rgb * alpha, col.a * alpha);" })
+    b.push(model.BlameLine { line_no: 50, short_sha: "3b0a912", author: "Mikael Holm", date_rel: "3d ago", age_01: 0.25, text: "}" })
+    b.push(model.BlameLine { line_no: 51, short_sha: "1e88a01", author: "Soren Berg", date_rel: "5d ago", age_01: 0.12, text: "" })
+    b.push(model.BlameLine { line_no: 52, short_sha: "c03f82a", author: "Astrid Lind", date_rel: "6h ago", age_01: 0.65, text: "inline float sd_rounded_box(float2 p, float2 b, float4 r) {" })
+    b.push(model.BlameLine { line_no: 53, short_sha: "c03f82a", author: "Astrid Lind", date_rel: "6h ago", age_01: 0.65, text: "    float2 q = abs(p) - b + r.x;" })
+    b.push(model.BlameLine { line_no: 54, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "    float exp_n = max(inst.squircle_n, 2.0);" })
+    b.push(model.BlameLine { line_no: 55, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "    float norm = pow(pow(max(q.x, 0.0), exp_n) + pow(max(q.y, 0.0), exp_n), 1.0 / exp_n);" })
+    b.push(model.BlameLine { line_no: 56, short_sha: "a4e91c2", author: "Astrid Lind", date_rel: "14m ago", age_01: 1.0, text: "    return min(max(q.x, q.y), 0.0) + norm - r.x;" })
+    b.push(model.BlameLine { line_no: 57, short_sha: "c03f82a", author: "Astrid Lind", date_rel: "6h ago", age_01: 0.65, text: "}" })
+    b
+}
+
+pub fn build_studio_fixture(display_path: string) -> model.GitRepoSnapshot {
+    // Dramatic 5-lane concurrent branching & merging DAG (18 commits)
+    // Lanes active simultaneously across rows 2..10:
+    //   Lane 0: main
+    //   Lane 1: feat/metal-bezier-aa
+    //   Lane 2: feat/coretext-shaper
+    //   Lane 3: feat/split-diff-engine
+    //   Lane 4: fix/retina-clip-stack
+    mut commits: []model.CommitNode = []
+
+    // Row 0: HEAD on main — Merge branch 'feat/metal-bezier-aa' into main
+    commits.push(mk_commit(
+        "a4e91c2800000000000000000000000000000001",
+        ["9d72b14000000000000000000000000000000002", "d91c04f000000000000000000000000000000003"],
+        "Merge branch 'feat/metal-bezier-aa' into main",
+        "Brings analytical Newton-Raphson cubic Bezier SDFs, Retina fwidth AA, and squircle corners into main.",
+        "Astrid Lind", "14m ago", "2026-12-06",
+        [
+            model.GitRef::new("main", "main", "a4e91c2800000000000000000000000000000001", .HeadBranch, 0, 2, 0),
+            model.GitRef::new("v2.0.0-rc1", "v2.0.0-rc1", "a4e91c2800000000000000000000000000000001", .Tag, 3, 0, 0),
+        ],
+        3, 18, 7,
+        build_head_commit_diffs(),
+    ))
+
+    // Row 1: feat/metal-bezier-aa tip (lane 1)
+    commits.push(mk_commit(
+        "d91c04f000000000000000000000000000000003",
+        ["b318e90000000000000000000000000000000005"],
+        "metal: exact cubic Bezier SDF + squircle superellipse norm",
+        "Eliminates tessellation seams on 2x Retina displays at arbitrary zoom.",
+        "Soren Berg", "48m ago", "2026-12-06",
+        [
+            model.GitRef::new("feat/metal-bezier-aa", "feat/metal-bezier-aa", "d91c04f000000000000000000000000000000003", .LocalBranch, 1, 0, 0),
+            model.GitRef::new("origin/feat/metal-bezier-aa", "origin/feat/metal-bezier-aa", "d91c04f000000000000000000000000000000003", .RemoteBranch, 1, 0, 0),
+        ],
+        2, 14, 5,
+        build_head_commit_diffs(),
+    ))
+
+    // Row 2: main — Merge 'feat/coretext-shaper' into main (spawns lane 2)
+    commits.push(mk_commit(
+        "9d72b14000000000000000000000000000000002",
+        ["6f40a81000000000000000000000000000000004", "81e5c22000000000000000000000000000000006"],
+        "Merge pull request #142 from stilrent/feat/coretext-shaper",
+        "Subpixel-quantized CoreText glyph atlas with zero-copy Metal texture streaming.",
+        "Mikael Holm", "1h ago", "2026-12-06",
+        [
+            model.GitRef::new("origin/main", "origin/main", "9d72b14000000000000000000000000000000002", .RemoteBranch, 0, 0, 0),
+        ],
+        4, 142, 31,
+        build_shaper_commit_diffs(),
+    ))
+
+    // Row 3: feat/split-diff-engine independent active branch tip (allocates lane 3!)
+    commits.push(mk_commit(
+        "e45b190000000000000000000000000000000007",
+        ["c03f82a000000000000000000000000000000008"],
+        "diff: optimal O(P*C) inline word-level LCS highlighter",
+        "Merges syntax token spans with word-level change highlights inside RichText runs.",
+        "Linnea Ek", "2h ago", "2026-12-06",
+        [
+            model.GitRef::new("feat/split-diff-engine", "feat/split-diff-engine", "e45b190000000000000000000000000000000007", .LocalBranch, 3, 3, 1),
+        ],
+        2, 96, 18,
+        build_diff_engine_commit_diffs(),
+    ))
+
+    // Row 4: fix/retina-clip-stack independent hotfix branch tip (allocates lane 4!)
+    commits.push(mk_commit(
+        "7c20e11000000000000000000000000000000009",
+        ["5f3389b000000000000000000000000000000010"],
+        "fix(pipeline): propagate nested scroll offset into rounded clip stack",
+        "Fixes child clipping shift inside scrolled split diff and inspector panes.",
+        "Linnea Ek", "3h ago", "2026-12-06",
+        [
+            model.GitRef::new("fix/retina-clip-stack", "fix/retina-clip-stack", "7c20e11000000000000000000000000000000009", .LocalBranch, 4, 1, 2),
+        ],
+        1, 24, 9,
+        build_head_commit_diffs(),
+    ))
+
+    // Row 5: feat/coretext-shaper commit (lane 2)
+    commits.push(mk_commit(
+        "81e5c22000000000000000000000000000000006",
+        ["2a99d31000000000000000000000000000000011"],
+        "coretext: 4-phase subpixel glyph atlas & ligature run caching",
+        "",
+        "Astrid Lind", "3h ago", "2026-12-06",
+        [
+            model.GitRef::new("feat/coretext-shaper", "feat/coretext-shaper", "81e5c22000000000000000000000000000000006", .LocalBranch, 2, 0, 0),
+        ],
+        3, 118, 22,
+        build_shaper_commit_diffs(),
+    ))
+
+    // Row 6: feat/metal-bezier-aa second commit (lane 1)
+    commits.push(mk_commit(
+        "b318e90000000000000000000000000000000005",
+        ["6f40a81000000000000000000000000000000004"],
+        "scene: compute exact cubic control-point hull for frustum culling",
+        "",
+        "Soren Berg", "4h ago", "2026-12-06",
+        [],
+        2, 46, 12,
+        build_head_commit_diffs(),
+    ))
+
+    // Row 7: feat/split-diff-engine earlier commit (lane 3)
+    commits.push(mk_commit(
+        "c03f82a000000000000000000000000000000008",
+        ["5f3389b000000000000000000000000000000010"],
+        "edit: incremental multi-language syntax lexer with early convergence",
+        "",
+        "Linnea Ek", "5h ago", "2026-12-06",
+        [],
+        3, 214, 41,
+        build_diff_engine_commit_diffs(),
+    ))
+
+    // Row 8: main commit (lane 0) — feat/metal-bezier-aa converges here!
+    commits.push(mk_commit(
+        "6f40a81000000000000000000000000000000004",
+        ["5f3389b000000000000000000000000000000010", "2a99d31000000000000000000000000000000011"],
+        "Merge branch 'release/v2.0-prep' into main",
+        "Stabilizes LayoutTree flex/grid solver and headless Metal snapshot pipeline.",
+        "Mikael Holm", "6h ago", "2026-12-06",
+        [],
+        5, 88, 19,
+        build_shaper_commit_diffs(),
+    ))
+
+    // Row 9: coretext base commit (lane 2)
+    commits.push(mk_commit(
+        "2a99d31000000000000000000000000000000011",
+        ["4e12f77000000000000000000000000000000012"],
+        "layout: add TextRun background pill & underline support",
+        "",
+        "Astrid Lind", "8h ago", "2026-12-05",
+        [
+            model.GitRef::new("release/v2.0", "release/v2.0", "2a99d31000000000000000000000000000000011", .LocalBranch, 5, 0, 4),
+        ],
+        2, 74, 8,
+        build_shaper_commit_diffs(),
+    ))
+
+    // Row 10: main milestone commit (lane 0) — lanes 3 and 4 converge cleanly here!
+    commits.push(mk_commit(
+        "5f3389b000000000000000000000000000000010",
+        ["4e12f77000000000000000000000000000000012"],
+        "feat: Stilrent pure-Dunder Metal GUI framework core (33k LOC)",
+        "Complete Phase 1+2 stack: core, reactive, style, scene, objc, metal, layout, macos, edit, pro, dock, kit, runtime, extra.",
+        "Mikael Holm", "1d ago", "2026-12-05",
+        [
+            model.GitRef::new("v1.9.4", "v1.9.4", "5f3389b000000000000000000000000000000010", .Tag, 3, 0, 0),
+        ],
+        73, 33424, 0,
+        build_head_commit_diffs(),
+    ))
+
+    // Row 11: main (lane 0) — lane 2 converges here!
+    commits.push(mk_commit(
+        "4e12f77000000000000000000000000000000012",
+        ["3b0a912000000000000000000000000000000013", "f09c441000000000000000000000000000000014"],
+        "Merge branch 'feat/dock-and-kit' into main",
+        "",
+        "Soren Berg", "2d ago", "2026-12-04",
+        [],
+        11, 2410, 120,
+        build_diff_engine_commit_diffs(),
+    ))
+
+    // Row 12: feat/dock-and-kit (lane 1)
+    commits.push(mk_commit(
+        "f09c441000000000000000000000000000000014",
+        ["3b0a912000000000000000000000000000000013"],
+        "kit: Spotlight CommandPalette with fuzzy_score + frosted glass modal",
+        "",
+        "Astrid Lind", "2d ago", "2026-12-04",
+        [],
+        4, 680, 34,
+        build_shaper_commit_diffs(),
+    ))
+
+    // Row 13: main (lane 0)
+    commits.push(mk_commit(
+        "3b0a912000000000000000000000000000000013",
+        ["1e88a01000000000000000000000000000000015"],
+        "runtime: 120Hz ProMotion WindowedApp & zero-AppKit HeadlessApp",
+        "",
+        "Mikael Holm", "3d ago", "2026-12-03",
+        [],
+        6, 1280, 95,
+        build_head_commit_diffs(),
+    ))
+
+    // Row 14: main (lane 0)
+    commits.push(mk_commit(
+        "1e88a01000000000000000000000000000000015",
+        ["0a14c70000000000000000000000000000000016"],
+        "edit: Piece-Table UTF-8 TextBuffer + multi-cursor atomic undo",
+        "",
+        "Linnea Ek", "4d ago", "2026-12-02",
+        [],
+        5, 1640, 42,
+        build_diff_engine_commit_diffs(),
+    ))
+
+    // Row 15: root commit
+    commits.push(mk_commit(
+        "0a14c70000000000000000000000000000000016",
+        [],
+        "chore: bootstrap Stilrent workspace & pure-Dunder Metal FFI spike",
+        "",
+        "Mikael Holm", "5d ago", "2026-12-01",
+        [],
+        12, 920, 0,
+        build_head_commit_diffs(),
+    ))
+
+    mut local_branches: []model.GitRef = [
+        model.GitRef::new("main", "main", "a4e91c2800000000000000000000000000000001", .HeadBranch, 0, 2, 0),
+        model.GitRef::new("feat/metal-bezier-aa", "feat/metal-bezier-aa", "d91c04f000000000000000000000000000000003", .LocalBranch, 1, 0, 0),
+        model.GitRef::new("feat/coretext-shaper", "feat/coretext-shaper", "81e5c22000000000000000000000000000000006", .LocalBranch, 2, 0, 1),
+        model.GitRef::new("feat/split-diff-engine", "feat/split-diff-engine", "e45b190000000000000000000000000000000007", .LocalBranch, 3, 3, 1),
+        model.GitRef::new("fix/retina-clip-stack", "fix/retina-clip-stack", "7c20e11000000000000000000000000000000009", .LocalBranch, 4, 1, 2),
+        model.GitRef::new("release/v2.0", "release/v2.0", "2a99d31000000000000000000000000000000011", .LocalBranch, 5, 0, 4),
+    ]
+
+    mut remote_branches: []model.GitRef = [
+        model.GitRef::new("origin/main", "origin/main", "9d72b14000000000000000000000000000000002", .RemoteBranch, 0, 0, 0),
+        model.GitRef::new("origin/feat/metal-bezier-aa", "origin/feat/metal-bezier-aa", "d91c04f000000000000000000000000000000003", .RemoteBranch, 1, 0, 0),
+    ]
+
+    mut tags: []model.GitRef = [
+        model.GitRef::new("v2.0.0-rc1", "v2.0.0-rc1", "a4e91c2800000000000000000000000000000001", .Tag, 3, 0, 0),
+        model.GitRef::new("v1.9.4", "v1.9.4", "5f3389b000000000000000000000000000000010", .Tag, 3, 0, 0),
+    ]
+
+    mut stashes: []model.StashEntry = [
+        model.StashEntry {
+            index: 0,
+            ref_name: "stash@{0}",
+            branch: "main",
+            message: "WIP: Metal liquid glass refraction shader",
+            files_count: 3,
+            date_rel: "35m ago",
+        },
+        model.StashEntry {
+            index: 1,
+            ref_name: "stash@{1}",
+            branch: "feat/split-diff-engine",
+            message: "WIP: hunk partial-line staging prototype",
+            files_count: 2,
+            date_rel: "3h ago",
+        },
+    ]
+
+    rp := if display_path.len > 0 { display_path.clone() } else { "/Users/mikpe/dev/stilrent" }
+    model.GitRepoSnapshot {
+        repo_path: rp.clone(),
+        repo_name: basename_of(rp),
+        head_branch: "main",
+        head_sha: "a4e91c2800000000000000000000000000000001",
+        commits: move commits,
+        local_branches: move local_branches,
+        remote_branches: move remote_branches,
+        tags: move tags,
+        stashes: move stashes,
+        working_files: build_working_files_fixture(),
+        blame_path: "src/metal/sdf_shader.metal",
+        blame_lines: build_blame_fixture(),
+        is_live_repo: false,
+    }
+}

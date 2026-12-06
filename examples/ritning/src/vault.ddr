@@ -1,0 +1,849 @@
+// Ritning Knowledge Vault: 14-Note Interconnected Research Vault + Local `.md` Directory Loader,
+// Live `stilrent.extra.markdown` Parser, `[[wikilink]]` / Backlink / Unlinked-Mention Graph Indexer,
+// `#tag` Extractor, Interactive Checklist Toggler, and Full-Text Search Engine.
+
+capability filesystem
+
+import std.fs as fs
+import std.sys as ssys
+import std.text as stext
+import stilrent.extra.markdown as md
+
+pub struct BacklinkRef {
+    source_idx: i32,
+    source_title: string,
+    snippet: string,
+    is_unlinked: bool,
+}
+
+pub struct SearchHit {
+    note_idx: i32,
+    title: string,
+    snippet: string,
+    score: i32,
+}
+
+pub struct NoteEntry {
+    id: i32,
+    title: string,
+    folder: string,
+    markdown: string,
+    doc: md.MarkdownDoc,
+    tags: []string,
+    outgoing: []i32,
+    backlinks: []BacklinkRef,
+    unlinked: []BacklinkRef,
+    word_count: i32,
+    tasks_done: i32,
+    tasks_total: i32,
+}
+
+pub struct VaultIndex {
+    vault_name: string,
+    notes: []NoteEntry,
+    all_tags: []string,
+    tag_counts: []i32,
+    total_links: i32,
+}
+
+fn is_tag_char(b: u8) -> bool {
+    (b >= u8(97) && b <= u8(122)) ||
+        (b >= u8(65) && b <= u8(90)) ||
+        (b >= u8(48) && b <= u8(57)) ||
+        b == u8(45) ||
+        b == u8(95)
+}
+
+fn is_word_sep(b: u8) -> bool {
+    b == u8(32) || b == u8(9) || b == u8(10) || b == u8(13) ||
+        b == u8(44) || b == u8(46) || b == u8(58) || b == u8(59) ||
+        b == u8(40) || b == u8(41) || b == u8(91) || b == u8(93)
+}
+
+fn contains_ci(hay: &str, needle: &str) -> i32 {
+    hl := stext.lower(hay.to_string())
+    nl := stext.lower(needle.to_string())
+    hb := hl.as_bytes()
+    nb := nl.as_bytes()
+    if nb.len == 0 || nb.len > hb.len { return -1 }
+    limit := hb.len - nb.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return i }
+    }
+    -1
+}
+
+fn split_lines_owned(src: &str) -> []string {
+    mut out: []string = []
+    bytes := src.as_bytes()
+    mut start: i32 = 0
+    for i in 0..bytes.len {
+        if bytes[i] == u8(10) {
+            out.push(src[start..i].to_string())
+            start = i + 1
+        }
+    }
+    if start <= bytes.len {
+        out.push(src[start..bytes.len].to_string())
+    }
+    out
+}
+
+fn extract_tags(src: &str) -> []string {
+    mut tags: []string = []
+    bytes := src.as_bytes()
+    n := bytes.len
+    mut in_code := false
+    mut i: i32 = 0
+    while i < n {
+        // Track fenced code blocks ``` so code comments/hex colors aren't parsed as tags
+        if i + 2 < n && bytes[i] == u8(96) && bytes[i + 1] == u8(96) && bytes[i + 2] == u8(96) {
+            in_code = !in_code
+            i += 3
+            continue
+        }
+        if !in_code && bytes[i] == u8(35) {
+            prev_ok := i == 0 || is_word_sep(bytes[i - 1])
+            if prev_ok && i + 1 < n && bytes[i + 1] >= u8(97) && bytes[i + 1] <= u8(122) {
+                mut j := i + 1
+                while j < n && is_tag_char(bytes[j]) { j += 1 }
+                if j > i + 1 {
+                    tag := stext.lower(src[(i + 1)..j].to_string())
+                    mut exists := false
+                    for k in 0..tags.len {
+                        if tags[k] == tag { exists = true; break }
+                    }
+                    if !exists { tags.push(move tag) }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    tags
+}
+
+fn count_words(src: &str) -> i32 {
+    bytes := src.as_bytes()
+    mut words := 0
+    mut in_w := false
+    for i in 0..bytes.len {
+        b := bytes[i]
+        ws := b == u8(32) || b == u8(9) || b == u8(10) || b == u8(13)
+        if !ws && !in_w {
+            words += 1
+            in_w = true
+        } else if ws {
+            in_w = false
+        }
+    }
+    words
+}
+
+fn snippet_around(src: &str, needle: &str) -> string {
+    lines := split_lines_owned(src)
+    for i in 0..lines.len {
+        if contains_ci(lines[i].as_str(), needle) >= 0 {
+            trimmed := stext.trim(lines[i].clone())
+            if trimmed.len > 92 {
+                return trimmed.as_str()[0..90].to_string() + "…"
+            }
+            return trimmed
+        }
+    }
+    ""
+}
+
+fn has_i32(xs: &[]i32, v: i32) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+fn strip_md_ext(name: &str) -> string {
+    if name.len > 3 {
+        tail := stext.lower(name[(name.len - 3)..name.len].to_string())
+        if tail == ".md" {
+            return name[0..(name.len - 3)].to_string()
+        }
+    }
+    name.to_string()
+}
+
+fn is_md_file(name: &str) -> bool {
+    if name.len <= 3 { return false }
+    tail := stext.lower(name[(name.len - 3)..name.len].to_string())
+    tail == ".md"
+}
+
+impl VaultIndex {
+    pub fn open_demo() -> Self {
+        mut v := Self {
+            vault_name: "Stilrent Atelier Vault",
+            notes: [],
+            all_tags: [],
+            tag_counts: [],
+            total_links: 0,
+        }
+        seed_demo_notes(&mut v)
+        v.rebuild_graph()
+        v
+    }
+
+    pub fn open_directory(dir_path: string) -> Result<Self, string> {
+        names := match fs.list_dir(dir_path.clone()) {
+            .Ok(ns) => ns,
+            .Err(_) => return .Err("Cannot read vault directory: " + dir_path),
+        }
+        mut v := Self {
+            vault_name: dir_path.clone(),
+            notes: [],
+            all_tags: [],
+            tag_counts: [],
+            total_links: 0,
+        }
+        for i in 0..names.len {
+            nm := &names[i]
+            if !is_md_file(nm.as_str()) { continue }
+            full := if dir_path.len > 0 && dir_path[dir_path.len - 1] == u8(47) {
+                dir_path.clone() + nm.clone()
+            } else {
+                dir_path.clone() + "/" + nm.clone()
+            }
+            match ssys.read_limit(full, 524_288) {
+                .Ok(content) => {
+                    title := strip_md_ext(nm.as_str())
+                    _ := v.add_raw_note(title, "Vault", content)
+                }
+                .Err(_) => {}
+            }
+        }
+        if v.notes.len == 0 {
+            seed_demo_notes(&mut v)
+        }
+        v.rebuild_graph()
+        .Ok(move v)
+    }
+
+    pub fn add_raw_note(&mut self, title: string, folder: string, markdown: string) -> i32 {
+        idx := self.notes.len
+        doc := md.parse_markdown(markdown.as_str())
+        tags := extract_tags(markdown.as_str())
+        wc := count_words(markdown.as_str())
+        mut done := 0
+        mut total := 0
+        for i in 0..doc.blocks.len {
+            match &doc.blocks[i] {
+                .TaskItem(checked, _) => {
+                    total += 1
+                    if checked { done += 1 }
+                }
+                _ => {}
+            }
+        }
+        self.notes.push(NoteEntry {
+            id: idx,
+            title: title.clone(),
+            folder: folder.clone(),
+            markdown: markdown.clone(),
+            doc: move doc,
+            tags: move tags,
+            outgoing: [],
+            backlinks: [],
+            unlinked: [],
+            word_count: wc,
+            tasks_done: done,
+            tasks_total: total,
+        })
+        idx
+    }
+
+    pub fn find_note_by_title(&self, query: &str) -> i32 {
+        ql := stext.lower(stext.trim(query.to_string()))
+        if ql.len == 0 { return -1 }
+        // Exact case-insensitive match first
+        for i in 0..self.notes.len {
+            if stext.lower(self.notes[i].title.clone()) == ql {
+                return i
+            }
+        }
+        // Prefix / substring fallback for partial wikilink aliases
+        for i in 0..self.notes.len {
+            if contains_ci(self.notes[i].title.as_str(), ql.as_str()) >= 0 {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn update_note_markdown(&mut self, note_idx: i32, new_md: string) {
+        if note_idx < 0 || note_idx >= self.notes.len { return }
+        doc := md.parse_markdown(new_md.as_str())
+        tags := extract_tags(new_md.as_str())
+        wc := count_words(new_md.as_str())
+        mut done := 0
+        mut total := 0
+        for i in 0..doc.blocks.len {
+            match &doc.blocks[i] {
+                .TaskItem(checked, _) => {
+                    total += 1
+                    if checked { done += 1 }
+                }
+                _ => {}
+            }
+        }
+        self.notes[note_idx].markdown = new_md.clone()
+        self.notes[note_idx].doc = move doc
+        self.notes[note_idx].tags = move tags
+        self.notes[note_idx].word_count = wc
+        self.notes[note_idx].tasks_done = done
+        self.notes[note_idx].tasks_total = total
+        self.rebuild_graph()
+    }
+
+    // Flip the N-th task checkbox (`- [ ]` <-> `- [x]`) directly inside the note's Markdown source!
+    pub fn toggle_task(&mut self, note_idx: i32, task_ordinal: i32) -> bool {
+        if note_idx < 0 || note_idx >= self.notes.len || task_ordinal < 0 { return false }
+        mut lines := split_lines_owned(self.notes[note_idx].markdown.as_str())
+        mut seen := 0
+        mut toggled := false
+        for i in 0..lines.len {
+            trimmed := stext.trim(lines[i].clone())
+            ts := trimmed.as_str()
+            is_open := ts.len >= 5 && (ts[0..5] == "- [ ]" || ts[0..5] == "* [ ]")
+            is_done := ts.len >= 5 && (ts[0..5] == "- [x]" || ts[0..5] == "- [X]" || ts[0..5] == "* [x]" || ts[0..5] == "* [X]")
+            if is_open || is_done {
+                if seen == task_ordinal {
+                    rest := if ts.len > 5 { ts[5..ts.len].to_string() } else { "" }
+                    lines[i] = if is_open { "- [x]" + rest } else { "- [ ]" + rest }
+                    toggled = true
+                    break
+                }
+                seen += 1
+            }
+        }
+        if !toggled { return false }
+        mut rebuilt := ""
+        for i in 0..lines.len {
+            if i > 0 { rebuilt = rebuilt + "\n" }
+            rebuilt = rebuilt + lines[i].clone()
+        }
+        self.update_note_markdown(note_idx, rebuilt)
+        true
+    }
+
+    pub fn rebuild_graph(&mut self) {
+        n := self.notes.len
+        for i in 0..n {
+            self.notes[i].outgoing.clear()
+            self.notes[i].backlinks.clear()
+            self.notes[i].unlinked.clear()
+        }
+        self.all_tags.clear()
+        self.tag_counts.clear()
+        self.total_links = 0
+
+        // 1. Resolve outgoing [[wikilinks]] & accumulate tag counts
+        for i in 0..n {
+            for t in 0..self.notes[i].tags.len {
+                tag := self.notes[i].tags[t].clone()
+                mut found := -1
+                for k in 0..self.all_tags.len {
+                    if self.all_tags[k] == tag { found = k; break }
+                }
+                if found >= 0 {
+                    self.tag_counts[found] += 1
+                } else {
+                    self.all_tags.push(move tag)
+                    self.tag_counts.push(1)
+                }
+            }
+
+            wlinks := self.notes[i].doc.wikilinks.len
+            for w in 0..wlinks {
+                target_name := self.notes[i].doc.wikilinks[w].clone()
+                tidx := self.find_note_by_title(target_name.as_str())
+                if tidx >= 0 && tidx != i && !has_i32(&self.notes[i].outgoing, tidx) {
+                    self.notes[i].outgoing.push(tidx)
+                    self.total_links += 1
+                }
+            }
+        }
+
+        // 2. Populate Backlinks and Unlinked Mentions
+        for src in 0..n {
+            src_title := self.notes[src].title.clone()
+            src_md := self.notes[src].markdown.clone()
+            for dst in 0..n {
+                if src == dst { continue }
+                dst_title := self.notes[dst].title.clone()
+                if has_i32(&self.notes[src].outgoing, dst) {
+                    snip := snippet_around(src_md.as_str(), dst_title.as_str())
+                    self.notes[dst].backlinks.push(BacklinkRef {
+                        source_idx: src,
+                        source_title: src_title.clone(),
+                        snippet: if snip.len > 0 { snip } else { "References [[" + dst_title + "]]" },
+                        is_unlinked: false,
+                    })
+                } else if dst_title.len >= 6 && contains_ci(src_md.as_str(), dst_title.as_str()) >= 0 {
+                    snip := snippet_around(src_md.as_str(), dst_title.as_str())
+                    self.notes[dst].unlinked.push(BacklinkRef {
+                        source_idx: src,
+                        source_title: src_title.clone(),
+                        snippet: snip,
+                        is_unlinked: true,
+                    })
+                }
+            }
+        }
+    }
+
+    pub fn search(&self, query: &str) -> []SearchHit {
+        mut hits: []SearchHit = []
+        q := stext.trim(query.to_string())
+        if q.len == 0 { return hits }
+        for i in 0..self.notes.len {
+            nt := &self.notes[i]
+            mut score := 0
+            if contains_ci(nt.title.as_str(), q.as_str()) >= 0 { score += 50 }
+            for t in 0..nt.tags.len {
+                if contains_ci(nt.tags[t].as_str(), q.as_str()) >= 0 { score += 30 }
+            }
+            body_pos := contains_ci(nt.markdown.as_str(), q.as_str())
+            if body_pos >= 0 { score += 20 }
+            if score > 0 {
+                snip := snippet_around(nt.markdown.as_str(), q.as_str())
+                hits.push(SearchHit {
+                    note_idx: i,
+                    title: nt.title.clone(),
+                    snippet: if snip.len > 0 { snip } else { nt.folder.clone() + " · " + nt.word_count.to_string() + " words" },
+                    score: score,
+                })
+            }
+        }
+        // Insertion sort descending by score
+        for i in 1..hits.len {
+            mut j := i
+            while j > 0 && hits[j].score > hits[j - 1].score {
+                tmp := SearchHit {
+                    note_idx: hits[j - 1].note_idx,
+                    title: hits[j - 1].title.clone(),
+                    snippet: hits[j - 1].snippet.clone(),
+                    score: hits[j - 1].score,
+                }
+                hits[j - 1] = SearchHit {
+                    note_idx: hits[j].note_idx,
+                    title: hits[j].title.clone(),
+                    snippet: hits[j].snippet.clone(),
+                    score: hits[j].score,
+                }
+                hits[j] = move tmp
+                j -= 1
+            }
+        }
+        hits
+    }
+
+    pub fn note_has_tag(&self, idx: i32, tag: &str) -> bool {
+        if tag.len == 0 { return true }
+        if idx < 0 || idx >= self.notes.len { return false }
+        for i in 0..self.notes[idx].tags.len {
+            if self.notes[idx].tags[i].as_str() == tag { return true }
+        }
+        false
+    }
+
+    pub fn primary_tag(&self, idx: i32) -> string {
+        if idx >= 0 && idx < self.notes.len && self.notes[idx].tags.len > 0 {
+            return self.notes[idx].tags[0].clone()
+        }
+        "architecture"
+    }
+}
+
+// --- 14 Interconnected Architecture & Systems Research Notes ---
+
+fn seed_demo_notes(v: &mut VaultIndex) {
+    // 0: Hub MOC — default open note (crafted to showcase EVERY rich Markdown feature!)
+    _ := v.add_raw_note(
+        "Stilrent Architecture",
+        "Atlas",
+        r#"""# Stilrent Architecture
+
+#architecture #gpu #moc
+
+Pure-Dunder GPU GUI architecture running
+natively on Apple Silicon Metal with zero
+C, Swift, or Rust bridge shims.
+
+> [!NOTE] Design Invariant
+> Every frame lowers declarative views into
+> [[Metal SDF Pipeline]] instanced quads and
+> [[Flexbox Layout]] arena passes in <1 ms.
+
+## Core Subsystems
+
+- [[Metal SDF Pipeline]] — instanced squircles & [[Liquid Glass Optics]]
+- [[Dunder Compiler]] — 45 ms ARM64 toolchain
+- [[CoreText Typography]] — Retina glyph atlas
+- [[Piece-Table Editor]] — incremental syntax
+- [[Force-Directed Graph]] — vault topology
+
+## Ship Checklist
+
+- [x] Verify [[Flexbox Layout]] §9.7 invariants
+- [x] Ship 2-pass [[Liquid Glass Optics]] blur
+- [ ] Profile 50k spans in [[Headless Testing]]
+- [ ] Link [[SQLite Engine]] full-text search
+
+## Frame Budget
+
+| Stage | Target | Subsystem |
+| --- | --- | --- |
+| Layout | 0.14 ms | Flexbox Arena |
+| Paint | 0.22 ms | SDF Batching |
+| Metal | 0.38 ms | 120Hz Drawable |
+
+```dunder
+// Single-frame Metal scene submission
+scene.push_glass(rect, radii, blur_sigma)
+renderer.render_to_drawable(&mut scene, bg)
+```
+
+> [!TIP] Graph Navigation
+> Click any terracotta wikilink or drag nodes
+> in the Knowledge Graph to explore backlinks.
+"""#,
+    )
+
+    // 1: Metal SDF Pipeline
+    _ := v.add_raw_note(
+        "Metal SDF Pipeline",
+        "Graphics",
+        r#"""# Metal SDF Pipeline
+
+#gpu #optics
+
+Instanced signed-distance-field rendering for
+crisp Retina shapes at 120Hz ProMotion.
+
+> [!IMPORTANT] Zero Overdraw Batching
+> Quads, squircles, borders, drop shadows, and
+> linear gradients share one `QuadInstance` buffer.
+
+## Connected Systems
+
+- Consumes rects from [[Flexbox Layout]]
+- Blurs backdrops for [[Liquid Glass Optics]]
+- Samples glyphs from [[CoreText Typography]]
+- Verified via [[Headless Testing]] snapshots
+- Drives [[Shader Graph]] live preview targets
+
+```metal
+float sd_squircle(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) - r;
+}
+```
+
+- [x] Scissor & rounded-rect clip stack
+- [x] 2x Retina MSAA & crisp hairline borders
+"""#,
+    )
+
+    // 2: Liquid Glass Optics
+    _ := v.add_raw_note(
+        "Liquid Glass Optics",
+        "Graphics",
+        r#"""# Liquid Glass Optics
+
+#optics #gpu
+
+Physical frosted-glass shader layer built on
+top of [[Metal SDF Pipeline]] compute kernels.
+
+## Optical Passes
+
+1. Two-pass separable Gaussian backdrop blur
+2. Fresnel rim refraction & micro-dispersion
+3. Specular top-edge highlight over parchment
+
+> [!TIP] Editorial Restraint
+> Use subtle low-sigma vibrancy on floating HUDs
+> and command palettes over [[World Canvas]].
+
+Related: [[Stilrent Architecture]], [[Shader Graph]].
+"""#,
+    )
+
+    // 3: Dunder Compiler
+    _ := v.add_raw_note(
+        "Dunder Compiler",
+        "Systems",
+        r#"""# Dunder Compiler
+
+#compiler #architecture
+
+Self-hosted ARM64 macOS compiler compiling full
+70-module GUI applications in ~45 milliseconds.
+
+> [!NOTE] Zero External Toolchain
+> Directly emits Mach-O binaries with embedded
+> `@embed_file` Metal shaders and `dl.Library`
+> lazy dynamic binding to macOS frameworks.
+
+## Integration Points
+
+- Powers [[Stilrent Architecture]] zero-shim goal
+- Compiles [[SQLite Engine]] & [[Audio DSP]] FFI
+- Drives rapid visual loops in [[Headless Testing]]
+- Syntax-colored inside [[Piece-Table Editor]]
+
+- [x] Strict `i32` bounds & borrow safety
+- [x] Zero-`unsafe` windowed event loop API
+"""#,
+    )
+
+    // 4: Flexbox Layout
+    _ := v.add_raw_note(
+        "Flexbox Layout",
+        "Core",
+        r#"""# Flexbox Layout
+
+#layout #architecture
+
+Flat arena-allocated CSS Flexbox §9.7 + CSS Grid
+layout engine with dirty-subtree caching.
+
+## Algorithm Highlights
+
+- Two-pass intrinsic min/max-content measurement
+- Flex grow/shrink freeze loop without over-freeze
+- Feeds pixel-snapped bounds to [[Metal SDF Pipeline]]
+- Anchors overlays inside [[Dock Workspace]]
+
+> [!WARNING] Intrinsic Caching
+> Always invalidate both min- and max-content
+> flags when walking `mark_dirty` to the root.
+
+Also referenced by [[Stilrent Architecture]] and
+[[CoreText Typography]] line wrapping.
+"""#,
+    )
+
+    // 5: CoreText Typography
+    _ := v.add_raw_note(
+        "CoreText Typography",
+        "Core",
+        r#"""# CoreText Typography
+
+#layout #gpu
+
+Pure-Dunder CoreText + CoreGraphics rasterizer
+packing crisp 2x Retina glyphs into an `R8Unorm`
+Metal texture atlas.
+
+## Features
+
+- Exact subpixel advance widths for [[Flexbox Layout]]
+- Monospace Menlo atlas for [[Piece-Table Editor]]
+- Uploaded directly to [[Metal SDF Pipeline]]
+- Supports bold, italic, ellipsis, and wrapping
+
+Related: [[Stilrent Architecture]], [[Headless Testing]].
+"""#,
+    )
+
+    // 6: Piece-Table Editor
+    _ := v.add_raw_note(
+        "Piece-Table Editor",
+        "Pro",
+        r#"""# Piece-Table Editor
+
+#compiler #layout
+
+Industrial O(log P) UTF-8 piece-table text engine
+powering code IDEs, SQL buffers, and Ritning notes.
+
+## Capabilities
+
+- Multi-cursor editing & coalescing undo/redo
+- Incremental lexing for Dunder, MSL, SQL, Markdown
+- Uses [[CoreText Typography]] monospace metrics
+- Hosted in split panes by [[Dock Workspace]]
+
+See also: [[Stilrent Architecture]], [[Dunder Compiler]].
+"""#,
+    )
+
+    // 7: Force-Directed Graph
+    _ := v.add_raw_note(
+        "Force-Directed Graph",
+        "Pro",
+        r#"""# Force-Directed Graph
+
+#gpu #layout
+
+Interactive Coulomb-repulsion + Hooke-spring
+network solver visualizing vault wikilinks.
+
+## Physics Model
+
+- Repulsive force keeps note clusters separated
+- Spring attraction pulls bidirectional links close
+- Hub radius scales smoothly by backlink degree
+- Rendered inside [[World Canvas]] camera space
+
+Connected to [[Stilrent Architecture]] and
+[[Headless Testing]].
+"""#,
+    )
+
+    // 8: World Canvas
+    _ := v.add_raw_note(
+        "World Canvas",
+        "Pro",
+        r#"""# World Canvas
+
+#gpu #optics
+
+Infinite 2D camera with cursor-anchored zoom,
+uniform-grid spatial indexing, and smart guides.
+
+## Used By
+
+- [[Force-Directed Graph]] interactive vault map
+- [[Shader Graph]] Bezier node wire routing
+- [[SQLite Engine]] draggable ER diagram cards
+- [[Liquid Glass Optics]] floating toolbar HUD
+"""#,
+    )
+
+    // 9: Virtual Grid
+    _ := v.add_raw_note(
+        "Virtual Grid",
+        "Pro",
+        r#"""# Virtual Grid
+
+#layout #architecture
+
+O(visible) 2D virtualized grid supporting 100k+
+rows with prefix-sum binary search and live
+column/row divider resizing.
+
+## Integrations
+
+- Displays query results from [[SQLite Engine]]
+- Styled with [[CoreText Typography]] right-aligned
+  tabular numerals and sticky frozen headers
+- Backed by [[Flexbox Layout]] viewport sizing
+"""#,
+    )
+
+    // 10: SQLite Engine
+    _ := v.add_raw_note(
+        "SQLite Engine",
+        "Data",
+        r#"""# SQLite Engine
+
+#compiler #architecture
+
+Lazy `dl.Library` RAII wrapper around macOS
+`/usr/lib/libsqlite3.dylib` with prepared
+statements and live `EXPLAIN QUERY PLAN`.
+
+## Highlights
+
+- Zero C glue via [[Dunder Compiler]] FFI
+- Streams rows directly into [[Virtual Grid]]
+- Visualizes foreign keys on [[World Canvas]]
+- Mentioned in [[Stilrent Architecture]] roadmap
+"""#,
+    )
+
+    // 11: Audio DSP
+    _ := v.add_raw_note(
+        "Audio DSP",
+        "Media",
+        r#"""# Audio DSP
+
+#audio #architecture
+
+Real-time macOS CoreAudio AudioUnit synth &
+lock-free SPSC ring buffer written purely in Dunder.
+
+## Signal Chain
+
+- Polyphonic oscillators + biquad resonant filter
+- Waveform scopes painted via [[Metal SDF Pipeline]]
+- Compiled with zero overhead by [[Dunder Compiler]]
+
+Note: Audio DSP also benefits from Headless Testing
+determinism for offline bounce verification.
+"""#,
+    )
+
+    // 12: Shader Graph
+    _ := v.add_raw_note(
+        "Shader Graph",
+        "Graphics",
+        r#"""# Shader Graph
+
+#gpu #optics
+
+Visual MSL node compiler generating live fragment
+shaders from directed acyclic node graphs.
+
+## Pipeline
+
+- Nodes & CubicBezier wires on [[World Canvas]]
+- Compiles live MSL on [[Metal SDF Pipeline]]
+- Shares refraction math with [[Liquid Glass Optics]]
+- Docks preview & inspector in [[Dock Workspace]]
+"""#,
+    )
+
+    // 13: Dock Workspace & Headless Testing
+    _ := v.add_raw_note(
+        "Dock Workspace",
+        "Core",
+        r#"""# Dock Workspace
+
+#layout #architecture
+
+Recursive split-tree and tabbed pane manager for
+multi-panel desktop creative and IDE studios.
+
+- Splits [[Piece-Table Editor]] & preview panes
+- Computes pane rects with [[Flexbox Layout]]
+- Snapshotted across themes in [[Headless Testing]]
+"""#,
+    )
+
+    // 14: Headless Testing
+    _ := v.add_raw_note(
+        "Headless Testing",
+        "Systems",
+        r#"""# Headless Testing
+
+#compiler #gpu
+
+Offscreen 2x Retina Metal render target enabling
+sub-second automated visual & invariant testing.
+
+> [!NOTE] Every Flagship Verified
+> Asserts zero NaN bounds, zero unintended
+> overlaps, and exports 2880x1800 PNGs without
+> launching an AppKit window.
+
+Used by [[Stilrent Architecture]], [[Metal SDF Pipeline]],
+[[Dunder Compiler]], and [[Force-Directed Graph]].
+"""#,
+    )
+}

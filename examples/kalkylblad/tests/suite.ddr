@@ -1,0 +1,163 @@
+// Headless functional, scale, and visual Retina PNG verification suite for Kalkylblad.
+
+capability filesystem
+
+import ..src.app as kapp
+import ..src.workbook as wb
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.extra.formula as formula
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+
+fn approx64(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.05
+}
+
+@test fn test_100k_row_virtualization_and_scroll() {
+    mut state := kapp.KalkylbladApp::new(1440.0, 900.0)
+    state.switch_sheet(2) // 100k Ledger (100,000 rows x 256 cols)
+    assert(state.workbook.active().grid.row_count == 100000)
+    assert(state.workbook.active().grid.col_count == 256)
+
+    // Jump near the very end of the 100,000-row sheet (row 99,990 = index 99,989)
+    state.workbook.active_mut().grid.select_cell(99989, 0, false)
+    state.workbook.active_mut().grid.scroll_to_cell(99989, 0)
+    vr := state.workbook.active_mut().grid.visible_range()
+    assert(vr.row_start > 99900 && vr.row_end <= 100000)
+    assert(vr.visible_row_count() < 50) // O(visible), NEVER 100k!
+
+    // Verify deterministic virtual ledger cell at row 99,989
+    assert(state.workbook.active().get_display(0, 99989) == "TX-199989")
+
+    // Verify override edits work on row 99,989 without allocating 100k cells
+    recalc := state.workbook.active_mut().set_cell_with_undo(3, 99989, "=C99990*100")
+    assert(recalc == 1)
+    expected := state.workbook.active().numeric_value(2, 99989) * 100.0
+    assert(approx64(state.workbook.active().numeric_value(3, 99989), expected))
+}
+
+@test fn test_formula_edit_dag_recalc_and_undo_redo() {
+    mut state := kapp.KalkylbladApp::new(1440.0, 900.0)
+    // Initial Q1 Total Revenue (B5 -> col 1, row 4) = 420 + 185 + 95 = 700
+    assert(approx64(state.workbook.active().numeric_value(1, 4), 700.0))
+    // Initial FY Total Revenue (F5 -> col 5, row 4) = 700 + 875 + 1100 + 1370 = 4045
+    assert(approx64(state.workbook.active().numeric_value(5, 4), 4045.0))
+    // VLOOKUP Pro tier price at F19 (col 5, row 18) = 79
+    assert(approx64(state.workbook.active().numeric_value(5, 18), 79.0))
+
+    // Edit B2 (Enterprise ARR Q1) from 420 -> 620 (+200) via inline edit flow
+    state.workbook.active_mut().grid.select_cell(1, 1, false)
+    state.begin_edit_active(.Some("620"))
+    state.commit_edit()
+
+    // Downstream DAG must recalculate Total Revenue (B5=900, F5=4245), Gross Profit (B7=762), EBITDA (B13=295)
+    assert(approx64(state.workbook.active().numeric_value(1, 4), 900.0))
+    assert(approx64(state.workbook.active().numeric_value(5, 4), 4245.0))
+    assert(approx64(state.workbook.active().numeric_value(1, 6), 762.0))
+    assert(approx64(state.workbook.active().numeric_value(1, 12), 295.0))
+
+    // Undo restores exact original values
+    assert(state.workbook.active_mut().undo())
+    assert(approx64(state.workbook.active().numeric_value(1, 4), 700.0))
+    assert(approx64(state.workbook.active().numeric_value(5, 4), 4045.0))
+
+    // Redo re-applies +200
+    assert(state.workbook.active_mut().redo())
+    assert(approx64(state.workbook.active().numeric_value(1, 4), 900.0))
+}
+
+@test fn test_cycle_and_div0_error_handling() {
+    mut state := kapp.KalkylbladApp::new(1440.0, 900.0)
+    // Inject cycle via palette command #12 (H19 = I19+1, I19 = H19+1)
+    state.execute_palette_command(12)
+    assert(state.workbook.active().get_display(7, 18) == formula.ERR_CYCLE)
+    assert(state.workbook.active().get_display(8, 18) == formula.ERR_CYCLE)
+
+    // Inject division by zero at H20
+    _ := state.workbook.active_mut().set_cell_with_undo(7, 19, "=100/(2-2)")
+    assert(state.workbook.active().get_display(7, 19) == formula.ERR_DIV0)
+
+    // Break cycle at I19 -> recovers H19 = 11
+    _ := state.workbook.active_mut().set_cell_with_undo(8, 18, "10")
+    assert(approx64(state.workbook.active().numeric_value(7, 18), 11.0))
+}
+
+@test fn test_range_selection_summary_and_col_resize() {
+    mut state := kapp.KalkylbladApp::new(1440.0, 900.0)
+    // Select Q1..Q4 Total Revenue (B5:E5 -> cols 1..4, row 4) via range drag selection
+    state.workbook.active_mut().grid.begin_range_select(4, 1, false)
+    state.workbook.active_mut().grid.update_range_select(4, 4)
+    state.workbook.active_mut().grid.end_range_select()
+    stats := state.workbook.active().selection_stats()
+    assert(stats.num_count == 4)
+    assert(approx64(stats.sum, 4045.0))
+    assert(approx64(stats.avg, 1011.25))
+
+    // Drag column 0 divider right by +40px
+    orig_w := state.workbook.active().grid.col_width(0)
+    hr := state.workbook.active().grid.col_header_rect(0)
+    div_pt := geom.Vec2::new(state.grid_rect.x + hr.right(), state.grid_rect.y + hr.y + 10.0)
+    state.handle_event(&ui.UiEvent.DragStart(kapp.ID_GRID_CANVAS, div_pt))
+    state.handle_event(&ui.UiEvent.DragMove(kapp.ID_GRID_CANVAS, geom.Vec2::new(div_pt.x + 40.0, div_pt.y), geom.Vec2::new(40.0, 0.0)))
+    state.handle_event(&ui.UiEvent.DragEnd(kapp.ID_GRID_CANVAS, geom.Vec2::new(div_pt.x + 40.0, div_pt.y)))
+    new_w := state.workbook.active().grid.col_width(0)
+    assert((new_w - (orig_w + 40.0)).abs() < 1.0)
+}
+
+@test fn test_csv_export_and_command_palette() {
+    mut state := kapp.KalkylbladApp::new(1440.0, 900.0)
+    // Open Command Palette with Cmd+K, type "export", press Return -> exports CSV!
+    state.handle_event(&ui.UiEvent.Key(.Char(input.KEY_K), input.KEY_K, input.Modifiers::from_bits(input.MOD_CMD)))
+    assert(state.palette.open)
+    state.handle_event(&ui.UiEvent.Text("export"))
+    state.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(!state.palette.open)
+    assert(state.last_csv.len > 200)
+
+    // Open Command Palette again and execute "Jump to Row 99990"
+    state.handle_event(&ui.UiEvent.Key(.Char(input.KEY_K), input.KEY_K, input.Modifiers::from_bits(input.MOD_CMD)))
+    assert(state.palette.open)
+    state.handle_event(&ui.UiEvent.Text("99990"))
+    assert(state.palette.ranked_indices.len == 1)
+    assert(state.palette.selected_command_id(&state.palette_items).unwrap() == 1)
+    state.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(state.workbook.active_sheet == 2)
+    assert(state.workbook.active().grid.active_cell.row == 99989)
+}
+
+@test fn test_headless_retina_snapshot_and_layout_invariants() {
+    mut h := hd.HeadlessApp::new(1440.0, 900.0, 2.0).unwrap()
+    defer { h.dispose() }
+
+    mut state := kapp.KalkylbladApp::new(1440.0, 900.0)
+    th := state.current_theme()
+    h.set_clear_color(th.bg_base)
+
+    root := state.view()
+    h.render_frame(&root).unwrap()
+    h.assert_layout_invariants().unwrap()
+
+    // Click Cohort tab via HeadlessApp click_id, re-render, then switch back to SaaS P&L Model
+    evs := h.click_id("sheet_tab_1").unwrap()
+    for i in 0..evs.len { state.handle_event(&evs[i]) }
+    assert(state.workbook.active_sheet == 1)
+    root2 := state.view()
+    h.render_frame(&root2).unwrap()
+    h.assert_layout_invariants().unwrap()
+
+    // Switch back to SaaS P&L Model for primary flagship 1440x900 2x Retina snapshot
+    state.switch_sheet(0)
+    root3 := state.view()
+    h.render_frame(&root3).unwrap()
+    h.assert_layout_invariants().unwrap()
+
+    out_path := "/Users/mikpe/.gemini/antigravity/brain/57593026-428d-4083-b751-1bd891007995/kalkylblad_snapshot.png"
+    (pw, ph) := h.snapshot_png(out_path).unwrap()
+    assert(pw == 2880 && ph == 1800)
+
+    // Verify non-blank rich rendered pixels across toolbar, grid, and charts panel
+    (r0, g0, b0, a0) := h.pixel_at(400, 400)
+    assert(a0 == 255)
+    assert(r0 > 0 || g0 > 0 || b0 > 0)
+}

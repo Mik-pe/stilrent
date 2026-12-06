@@ -1,0 +1,165 @@
+// Flagship App #1: Smedja — Zed/VS Code-Class Code IDE written 100% in Dunder with Stilrent!
+// Supports BOTH native 120Hz macOS Metal windowed mode (default) and `--headless-snapshot <path.png>`.
+
+capability unsafe, filesystem, process, stdio
+
+import std.sys as sys
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.runtime.windowed as win
+import stilrent.style.theme as theme
+import .state as st_app
+import .view as view
+
+fn run_headless_snapshot(workspace_dir: string, snapshot_path: string, mode: theme.ThemeMode) -> i32 {
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(a) => a,
+        .Err(e) => {
+            _ := sys.eprint(f"smedja: Metal headless init failed: {e}")
+            return 1
+        },
+    }
+    defer { hd_app.dispose() }
+
+    mut smedja := st_app.SmedjaApp::new(workspace_dir)
+    smedja.set_theme_mode(mode)
+
+    m_str := "M"
+    cw := hd_app.renderer.measure_text(4, smedja.theme.font_size_mono, &m_str)
+    smedja.set_mono_char_width(cw)
+    smedja.terminal.ensure_glyph_table(&mut hd_app.renderer, 2.0)
+    hd_app.set_clear_color(smedja.theme.bg_base)
+
+    root := view.render_smedja(&mut smedja, 1440.0, 900.0)
+    match hd_app.render_frame(&root) {
+        .Ok(_) => {},
+        .Err(e) => {
+            _ := sys.eprint(f"smedja: render_frame failed: {e}")
+            return 1
+        },
+    }
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => {
+            _ := sys.eprint(f"smedja: layout invariant error: {e}")
+            return 1
+        },
+    }
+    match hd_app.snapshot_png(snapshot_path.clone()) {
+        .Ok((pw, ph)) => {
+            t := hd_app.last_timings()
+            print(f"Smedja headless snapshot saved: {snapshot_path} ({pw}x{ph} px, {t.node_count} nodes, {t.instance_count} SDF instances)")
+            0
+        },
+        .Err(e) => {
+            _ := sys.eprint(f"smedja: snapshot_png failed: {e}")
+            1
+        },
+    }
+}
+
+fn run_windowed(workspace_dir: string, mode: theme.ThemeMode) -> i32 {
+    mut smedja := st_app.SmedjaApp::new(workspace_dir)
+    smedja.set_theme_mode(mode)
+    _ := smedja.terminal.spawn_live_shell()
+    defer { smedja.terminal.close_pty() }
+
+    mut cfg := win.WindowedConfig::default("Smedja — Stilrent Code IDE", 1440.0, 900.0)
+    cfg.min_width = 960.0
+    cfg.min_height = 600.0
+    cfg.clear_color = smedja.theme.bg_base
+
+    mut wapp := match win.WindowedApp::new(&cfg) {
+        .Ok(w) => w,
+        .Err(e) => {
+            _ := sys.eprint(f"smedja: WindowedApp init failed: {e}")
+            return 1
+        },
+    }
+    defer { wapp.dispose() }
+
+    m_str := "M"
+    cw := wapp.renderer.measure_text(4, smedja.theme.font_size_mono, &m_str)
+    smedja.set_mono_char_width(cw)
+    smedja.terminal.ensure_glyph_table(&mut wapp.renderer, wapp.window.scale())
+
+    while wapp.is_running() {
+        wapp.set_clear_color(smedja.theme.bg_base)
+        smedja.viewport_w = wapp.window.width()
+        smedja.viewport_h = wapp.window.height()
+        smedja.terminal.ensure_glyph_table(&mut wapp.renderer, wapp.window.scale())
+        smedja_ptr := unsafe { addr_of(&mut smedja) }
+        mut on_event := fn[smedja_ptr](ev: &ui.UiEvent) {
+            mut owner: i32 = 0
+            unsafe {
+                match smedja_ptr.as_mut(&mut owner) {
+                    .Some(s) => s.handle_event(ev),
+                    .None => {},
+                }
+            }
+        }
+        mut build_tree := fn[smedja_ptr](_now_ms: f64) -> ui.Node {
+            mut owner: i32 = 0
+            unsafe {
+                match smedja_ptr.as_mut(&mut owner) {
+                    .Some(s) => {
+                        w := s.viewport_w
+                        h := s.viewport_h
+                        view.render_smedja(s, w, h)
+                    },
+                    .None => ui.div(),
+                }
+            }
+        }
+        match wapp.pump_and_render(&mut on_event, &mut build_tree) {
+            .Ok(cont) => {
+                if !cont { break }
+            },
+            .Err(e) => {
+                _ := sys.eprint(f"smedja: frame error: {e}")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+pub fn main() {
+    mut snapshot_path := ""
+    mut workspace_dir := "/Users/mikpe/dev/stilrent"
+    mut mode := theme.ThemeMode.Dark
+
+    argc := sys.arg_count()
+    mut i: i32 = 1
+    while i < argc {
+        arg := sys.arg(i)
+        if arg == "--headless-snapshot" && i + 1 < argc {
+            snapshot_path = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if arg == "--dir" && i + 1 < argc {
+            workspace_dir = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if arg == "--theme" && i + 1 < argc {
+            t := sys.arg(i + 1)
+            if t == "light" { mode = .Light }
+            else if t == "hc" || t == "high-contrast" { mode = .HighContrast }
+            else { mode = .Dark }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    code := if snapshot_path.len > 0 {
+        run_headless_snapshot(workspace_dir, snapshot_path, mode)
+    } else {
+        run_windowed(workspace_dir, mode)
+    }
+    if code != 0 {
+        _ := sys.eprint(f"smedja exited with code {code}")
+    }
+}

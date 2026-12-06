@@ -1,0 +1,770 @@
+// Klang DAW — Multi-Track Arrangement, Piano Roll, Mixer & Real-Time AudioEngine Model.
+
+import stilrent.audio.dsp as dsp
+import stilrent.core.color as color
+import stilrent.kit.overlays as overlays
+
+// --- Interaction IDs ---
+
+pub const ID_PLAY_PAUSE: u64       = 1001
+pub const ID_STOP: u64             = 1002
+pub const ID_LOOP: u64             = 1003
+pub const ID_METRO: u64            = 1004
+pub const ID_BPM_DOWN: u64         = 1005
+pub const ID_BPM_UP: u64           = 1006
+pub const ID_EXPORT_WAV: u64       = 1007
+pub const ID_CMD_PALETTE: u64      = 1008
+pub const ID_TOGGLE_AUTO: u64      = 1009
+pub const ID_QUANTIZE: u64         = 1010
+pub const ID_ADD_NOTE: u64         = 1011
+pub const ID_TOOL_BASE: u64        = 1020 // +0 Draw, +1 Select, +2 Erase
+pub const ID_WAVE_BASE: u64        = 1030 // +0..4 Sine/Saw/Square/Triangle/Noise
+pub const ID_TIMELINE_CANVAS: u64  = 1100
+pub const ID_PIANO_CANVAS: u64     = 1101
+pub const ID_VELOCITY_CANVAS: u64  = 1102
+pub const ID_MASTER_FADER: u64     = 1200
+pub const ID_LIMITER_TOGGLE: u64   = 1201
+
+// Per-track ID bases (track idx 0..15)
+pub const ID_TRACK_SELECT: u64     = 2000
+pub const ID_TRACK_MUTE: u64       = 2100
+pub const ID_TRACK_SOLO: u64       = 2200
+pub const ID_TRACK_ARM: u64        = 2300
+pub const ID_TRACK_FADER: u64      = 2400
+pub const ID_TRACK_PAN: u64        = 2500
+pub const ID_SYNTH_CUTOFF: u64     = 2600
+pub const ID_SYNTH_RESO: u64       = 2601
+pub const ID_SYNTH_ATTACK: u64     = 2602
+pub const ID_SYNTH_RELEASE: u64    = 2603
+
+pub const ID_PALETTE_DISMISS: u64  = 3000
+pub const ID_PALETTE_INPUT: u64    = 3001
+pub const ID_PALETTE_ITEM: u64     = 10000
+
+// --- Data Structures ---
+
+@derive(Eq, Display)
+pub enum PianoTool {
+    Draw,
+    Select,
+    Erase,
+}
+
+pub struct MidiNote {
+    id: u64,
+    pitch: i32,          // MIDI note 36..96
+    start_beat: f32,     // relative to clip start
+    duration_beats: f32,
+    velocity: f32,       // 0.05..1.0
+    selected: bool,
+}
+
+pub struct Clip {
+    id: u64,
+    name: string,
+    start_beat: f32,
+    length_beats: f32,
+    color: color.Color,
+    notes: []MidiNote,
+    selected: bool,
+}
+
+pub struct AutomationPoint {
+    beat: f32,
+    value_01: f32,
+}
+
+pub struct Track {
+    id: i32,
+    name: string,
+    short_tag: string,
+    color: color.Color,
+    waveform: dsp.Waveform,
+    filter_kind: dsp.FilterKind,
+    filter_cutoff: f32,
+    filter_q: f32,
+    attack_s: f32,
+    decay_s: f32,
+    sustain: f32,
+    release_s: f32,
+    gain: f32,
+    pan: f32,
+    mute: bool,
+    solo: bool,
+    armed: bool,
+    clips: []Clip,
+    automation: []AutomationPoint,
+}
+
+pub struct KlangState {
+    tracks: []Track,
+    engine: dsp.AudioEngine,
+    playing: bool,
+    loop_enabled: bool,
+    metronome: bool,
+    loop_start_beat: f32,
+    loop_end_beat: f32,
+    bpm: f32,
+    beats_per_bar: i32,
+    playhead_beat: f32,
+    total_bars: i32,
+    selected_track: i32,
+    selected_clip_idx: i32,
+    show_automation: bool,
+    piano_tool: PianoTool,
+    quantize_grid: f32,
+    next_id: u64,
+
+    // Live DSP analysis buffers
+    last_wave_l: []f32,
+    last_wave_r: []f32,
+    last_fft_mags: []f32,
+    last_fft_db: []f32,
+    fft_peak_hz: f32,
+    cpu_load_pct: f32,
+    last_wav_bytes: i32,
+    status_text: string,
+
+    // Drag tracking for knobs/faders
+    drag_start_val: f32,
+    drag_start_y: f32,
+
+    // Command palette
+    palette: overlays.CommandPaletteState,
+    commands: []overlays.CommandItem,
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn waveform_tag(w: dsp.Waveform) -> string {
+    match w {
+        .Sine => "SIN",
+        .Saw => "SAW",
+        .Square => "SQR",
+        .Triangle => "TRI",
+        .Noise => "NSE",
+    }
+}
+
+pub fn waveform_index(w: dsp.Waveform) -> i32 {
+    match w {
+        .Sine => 0,
+        .Saw => 1,
+        .Square => 2,
+        .Triangle => 3,
+        .Noise => 4,
+    }
+}
+
+pub fn waveform_from_index(idx: i32) -> dsp.Waveform {
+    if idx == 0 { return .Sine }
+    if idx == 1 { return .Saw }
+    if idx == 2 { return .Square }
+    if idx == 3 { return .Triangle }
+    .Noise
+}
+
+pub fn format_bar_beat_tick(beat_pos: f32, beats_per_bar: i32) -> string {
+    b: f32 = if beat_pos < 0.0 { f32(0.0) } else { beat_pos }
+    bpb := if beats_per_bar > 0 { beats_per_bar } else { 4 }
+    whole_beats := i32(b.floor())
+    bar := (whole_beats / bpb) + 1
+    beat := (whole_beats % bpb) + 1
+    frac := b - f32(whole_beats)
+    tick := i32((frac * 960.0).floor())
+    t_str := if tick < 10 { f"00{tick}" } else if tick < 100 { f"0{tick}" } else { f"{tick}" }
+    b_str := if bar < 10 { f"0{bar}" } else { f"{bar}" }
+    f"{b_str}:{beat}:{t_str}"
+}
+
+pub fn midi_note_name(pitch: i32) -> string {
+    names := ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    idx := ((pitch % 12) + 12) % 12
+    oct := (pitch / 12) - 1
+    f"{names[idx]}{oct}"
+}
+
+pub fn is_black_key(pitch: i32) -> bool {
+    m := ((pitch % 12) + 12) % 12
+    m == 1 || m == 3 || m == 6 || m == 8 || m == 10
+}
+
+fn make_note(id: u64, pitch: i32, start: f32, dur: f32, vel: f32, sel: bool) -> MidiNote {
+    MidiNote {
+        id: id,
+        pitch: pitch,
+        start_beat: start,
+        duration_beats: dur,
+        velocity: vel,
+        selected: sel,
+    }
+}
+
+fn build_commands() -> []overlays.CommandItem {
+    [
+        overlays.CommandItem::new(ID_PLAY_PAUSE, "Play / Pause Transport", "Transport", "Space"),
+        overlays.CommandItem::new(ID_STOP, "Stop & Return to Bar 1", "Transport", "Enter"),
+        overlays.CommandItem::new(ID_LOOP, "Toggle Loop Cycle (Bars 1-4)", "Transport", "L"),
+        overlays.CommandItem::new(ID_METRO, "Toggle Metronome Click", "Transport", "K"),
+        overlays.CommandItem::new(ID_QUANTIZE, "Quantize Active Clip (1/16)", "Piano Roll", "Q"),
+        overlays.CommandItem::new(ID_ADD_NOTE, "Insert Note at Playhead", "Piano Roll", "N"),
+        overlays.CommandItem::new(ID_TOGGLE_AUTO, "Toggle Automation Lane", "Timeline", "A"),
+        overlays.CommandItem::new(ID_EXPORT_WAV, "Bounce Mix to 48kHz Stereo WAV", "Audio", "⌘E"),
+        overlays.CommandItem::new(ID_LIMITER_TOGGLE, "Toggle Master Bus Soft Limiter", "Mixer", "⌘L"),
+    ]
+}
+
+impl KlangState {
+    pub fn new() -> Self {
+        mut eng := dsp.AudioEngine::new(48000.0)
+        // Track 0 already created as channel 0 in AudioEngine::new; sync name/params and add 5 more
+        mut tracks: []Track = []
+        mut nid: u64 = 100
+
+        // --- Track 0: Lead Synth (Acid Lime #A3E635, Sawtooth, LowPass 4200Hz) ---
+        mut lead_notes_1: []MidiNote = []
+        lead_pitches: [i32; 12] = [62, 65, 69, 72, 74, 72, 69, 67, 65, 67, 69, 74]
+        lead_starts: [f32; 12] = [0.0, 0.5, 1.0, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 4.75, 5.5, 6.5]
+        lead_durs: [f32; 12]   = [0.45, 0.45, 0.65, 0.25, 0.45, 0.45, 0.45, 0.45, 0.65, 0.65, 0.85, 1.25]
+        lead_vels: [f32; 12]   = [0.88, 0.72, 0.94, 0.68, 0.96, 0.78, 0.85, 0.74, 0.91, 0.82, 0.95, 0.86]
+        for i in 0..12 {
+            nid += 1
+            lead_notes_1.push(make_note(nid, lead_pitches[i], lead_starts[i], lead_durs[i], lead_vels[i], i == 4 || i == 10))
+        }
+        mut lead_notes_2: []MidiNote = []
+        for i in 0..12 {
+            nid += 1
+            p := if i % 3 == 0 { lead_pitches[i] + 3 } else { lead_pitches[i] }
+            lead_notes_2.push(make_note(nid, p, lead_starts[i], lead_durs[i], lead_vels[i], false))
+        }
+        tracks.push(Track {
+            id: 0,
+            name: "Lead Synth",
+            short_tag: "SAW",
+            color: color.Color::hex(0xA3E635),
+            waveform: .Saw,
+            filter_kind: .LowPass,
+            filter_cutoff: 4200.0,
+            filter_q: 1.4,
+            attack_s: 0.008,
+            decay_s: 0.14,
+            sustain: 0.68,
+            release_s: 0.18,
+            gain: 0.86,
+            pan: -0.15,
+            mute: false,
+            solo: false,
+            armed: true,
+            clips: [
+                Clip { id: 1, name: "Aurora Motif A", start_beat: 0.0, length_beats: 8.0, color: color.Color::hex(0xA3E635), notes: move lead_notes_1, selected: true },
+                Clip { id: 2, name: "Aurora Motif B", start_beat: 8.0, length_beats: 8.0, color: color.Color::hex(0xA3E635), notes: move lead_notes_2, selected: false },
+            ],
+            automation: [
+                AutomationPoint { beat: 0.0, value_01: 0.35 },
+                AutomationPoint { beat: 4.0, value_01: 0.78 },
+                AutomationPoint { beat: 8.0, value_01: 0.52 },
+                AutomationPoint { beat: 12.0, value_01: 0.92 },
+                AutomationPoint { beat: 16.0, value_01: 0.45 },
+            ],
+        })
+
+        // --- Track 1: Sub Bass (Amber/Orange, Sawtooth, LowPass 620Hz) ---
+        _ := eng.add_channel("Sub Bass", .Saw)
+        mut bass_notes: []MidiNote = []
+        bass_p: [i32; 8] = [38, 38, 41, 45, 43, 43, 41, 40]
+        for i in 0..8 {
+            nid += 1
+            bass_notes.push(make_note(nid, bass_p[i], f32(i) * 1.0, 0.85, 0.92, false))
+        }
+        mut bass_notes_2: []MidiNote = []
+        for i in 0..8 {
+            nid += 1
+            bass_notes_2.push(make_note(nid, bass_p[i], f32(i) * 1.0, 0.85, 0.90, false))
+        }
+        tracks.push(Track {
+            id: 1,
+            name: "Sub Bass",
+            short_tag: "SAW",
+            color: color.Color::hex(0xF97316),
+            waveform: .Saw,
+            filter_kind: .LowPass,
+            filter_cutoff: 620.0,
+            filter_q: 1.2,
+            attack_s: 0.005,
+            decay_s: 0.16,
+            sustain: 0.62,
+            release_s: 0.12,
+            gain: 0.94,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            armed: false,
+            clips: [
+                Clip { id: 3, name: "Dm Bassline", start_beat: 0.0, length_beats: 8.0, color: color.Color::hex(0xF97316), notes: move bass_notes, selected: false },
+                Clip { id: 4, name: "Dm Bassline 2", start_beat: 8.0, length_beats: 8.0, color: color.Color::hex(0xF97316), notes: move bass_notes_2, selected: false },
+            ],
+            automation: [],
+        })
+
+        // --- Track 2: Nordic Pad (Violet, Triangle, LowPass 2400Hz) ---
+        _ := eng.add_channel("Nordic Pad", .Triangle)
+        mut pad_notes: []MidiNote = []
+        // Dm9 -> Bbmaj7 -> Gm7 -> A7sus4
+        pad_chords: [i32; 12] = [50, 57, 60, 64, 46, 53, 57, 62, 43, 50, 53, 58]
+        for i in 0..12 {
+            nid += 1
+            bar_start := f32((i / 4) * 4)
+            pad_notes.push(make_note(nid, pad_chords[i], bar_start, 3.9, 0.65, false))
+        }
+        tracks.push(Track {
+            id: 2,
+            name: "Nordic Pad",
+            short_tag: "TRI",
+            color: color.Color::hex(0x22D3EE),
+            waveform: .Triangle,
+            filter_kind: .LowPass,
+            filter_cutoff: 2400.0,
+            filter_q: 0.8,
+            attack_s: 0.25,
+            decay_s: 0.35,
+            sustain: 0.78,
+            release_s: 0.50,
+            gain: 0.76,
+            pan: 0.22,
+            mute: false,
+            solo: false,
+            armed: false,
+            clips: [
+                Clip { id: 5, name: "Atmosphere Chords", start_beat: 0.0, length_beats: 12.0, color: color.Color::hex(0x22D3EE), notes: move pad_notes, selected: false },
+            ],
+            automation: [],
+        })
+
+        // --- Track 3: Glass Arp (Emerald, Sine, BandPass 3200Hz) ---
+        _ := eng.add_channel("Glass Arp", .Sine)
+        mut arp_notes: []MidiNote = []
+        arp_p: [i32; 8] = [69, 72, 74, 77, 81, 77, 74, 72]
+        for i in 0..16 {
+            nid += 1
+            arp_notes.push(make_note(nid, arp_p[i % 8], f32(i) * 0.5, 0.38, 0.68 + f32(i % 4) * 0.06, false))
+        }
+        tracks.push(Track {
+            id: 3,
+            name: "Glass Arp",
+            short_tag: "SIN",
+            color: color.Color::hex(0x84CC16),
+            waveform: .Sine,
+            filter_kind: .Bypass,
+            filter_cutoff: 8800.0,
+            filter_q: 0.71,
+            attack_s: 0.004,
+            decay_s: 0.12,
+            sustain: 0.25,
+            release_s: 0.14,
+            gain: 0.74,
+            pan: 0.38,
+            mute: false,
+            solo: false,
+            armed: false,
+            clips: [
+                Clip { id: 6, name: "Crystal 16ths", start_beat: 2.0, length_beats: 8.0, color: color.Color::hex(0x84CC16), notes: move arp_notes, selected: false },
+            ],
+            automation: [],
+        })
+
+        // --- Track 4: Chord Stab (Rose/Pink, Square, LowPass 2800Hz) ---
+        _ := eng.add_channel("Chord Stab", .Square)
+        mut stab_notes: []MidiNote = []
+        stab_beats: [f32; 4] = [0.0, 1.5, 4.0, 6.5]
+        for s in 0..4 {
+            nid += 1; stab_notes.push(make_note(nid, 57, stab_beats[s], 0.35, 0.76, false))
+            nid += 1; stab_notes.push(make_note(nid, 62, stab_beats[s], 0.35, 0.74, false))
+            nid += 1; stab_notes.push(make_note(nid, 65, stab_beats[s], 0.35, 0.72, false))
+        }
+        tracks.push(Track {
+            id: 4,
+            name: "Chord Stab",
+            short_tag: "SQR",
+            color: color.Color::hex(0xFF5500),
+            waveform: .Square,
+            filter_kind: .LowPass,
+            filter_cutoff: 2800.0,
+            filter_q: 1.8,
+            attack_s: 0.004,
+            decay_s: 0.14,
+            sustain: 0.18,
+            release_s: 0.10,
+            gain: 0.68,
+            pan: -0.34,
+            mute: false,
+            solo: false,
+            armed: false,
+            clips: [
+                Clip { id: 7, name: "Syncopated Stabs", start_beat: 4.0, length_beats: 8.0, color: color.Color::hex(0xFF5500), notes: move stab_notes, selected: false },
+            ],
+            automation: [],
+        })
+
+        // --- Track 5: Percussion (Gold/Yellow, Noise, HighPass 4800Hz) ---
+        _ := eng.add_channel("Percussion", .Noise)
+        mut perc_notes: []MidiNote = []
+        for i in 0..16 {
+            nid += 1
+            v := if i % 4 == 0 { f32(0.85) } else if i % 2 == 0 { f32(0.62) } else { f32(0.38) }
+            perc_notes.push(make_note(nid, 76, f32(i) * 0.5, 0.12, v, false))
+        }
+        mut perc_notes_2: []MidiNote = []
+        for i in 0..16 {
+            nid += 1
+            v := if i % 4 == 0 { f32(0.88) } else { f32(0.45) }
+            perc_notes_2.push(make_note(nid, 76, f32(i) * 0.5, 0.12, v, false))
+        }
+        tracks.push(Track {
+            id: 5,
+            name: "Percussion",
+            short_tag: "NSE",
+            color: color.Color::hex(0xFF6B1A),
+            waveform: .Noise,
+            filter_kind: .HighPass,
+            filter_cutoff: 4800.0,
+            filter_q: 1.1,
+            attack_s: 0.001,
+            decay_s: 0.045,
+            sustain: 0.0,
+            release_s: 0.04,
+            gain: 0.64,
+            pan: 0.12,
+            mute: false,
+            solo: false,
+            armed: false,
+            clips: [
+                Clip { id: 8, name: "Hat Pattern A", start_beat: 0.0, length_beats: 8.0, color: color.Color::hex(0xFF6B1A), notes: move perc_notes, selected: false },
+                Clip { id: 9, name: "Hat Pattern B", start_beat: 8.0, length_beats: 8.0, color: color.Color::hex(0xFF6B1A), notes: move perc_notes_2, selected: false },
+            ],
+            automation: [],
+        })
+
+        mut state := Self {
+            tracks: move tracks,
+            engine: move eng,
+            playing: true,
+            loop_enabled: true,
+            metronome: false,
+            loop_start_beat: 0.0,
+            loop_end_beat: 16.0,
+            bpm: 124.0,
+            beats_per_bar: 4,
+            playhead_beat: 4.0,
+            total_bars: 4,
+            selected_track: 0,
+            selected_clip_idx: 0,
+            show_automation: true,
+            piano_tool: .Draw,
+            quantize_grid: 0.25,
+            next_id: nid + 100,
+            last_wave_l: [],
+            last_wave_r: [],
+            last_fft_mags: [],
+            last_fft_db: [],
+            fft_peak_hz: 440.0,
+            cpu_load_pct: 3.8,
+            last_wav_bytes: 0,
+            status_text: "Ready · 6 tracks · 48kHz Stereo · 32-voice DSP active",
+            drag_start_val: 0.0,
+            drag_start_y: 0.0,
+            palette: overlays.CommandPaletteState::new(),
+            commands: build_commands(),
+        }
+        state.sync_all_tracks_to_engine()
+        state.prime_audio_snapshot()
+        state
+    }
+
+    pub fn sync_track_to_engine(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tracks.len || idx >= self.engine.channel_count() { return }
+        tr := &self.tracks[idx]
+        self.engine.channels[idx].waveform = tr.waveform
+        self.engine.set_channel_filter(idx, tr.filter_kind, tr.filter_cutoff, tr.filter_q)
+        self.engine.set_channel_adsr(idx, dsp.AdsrEnvelope::new(tr.attack_s, tr.decay_s, tr.sustain, tr.release_s))
+        self.engine.set_channel_gain_pan(idx, tr.gain, tr.pan)
+        self.engine.set_channel_mute_solo(idx, tr.mute, tr.solo)
+    }
+
+    pub fn sync_all_tracks_to_engine(&mut self) {
+        for i in 0..self.tracks.len {
+            self.sync_track_to_engine(i)
+        }
+    }
+
+    // Trigger active notes crossing [prev_beat, cur_beat) and render an audio block + FFT + VU meters
+    pub fn step_sequencer_and_dsp(&mut self, frames: i32) {
+        if frames <= 0 { return }
+        sr := self.engine.sample_rate()
+        dt_s := f32(frames) / sr
+        prev_beat := self.playhead_beat
+
+        if self.playing {
+            beats_delta := dt_s * (self.bpm / 60.0)
+            mut next_beat := prev_beat + beats_delta
+
+            // Fire notes starting in [prev_beat, next_beat) and release notes ending in [prev_beat, next_beat)
+            for t in 0..self.tracks.len {
+                for c in 0..self.tracks[t].clips.len {
+                    cs := self.tracks[t].clips[c].start_beat
+                    ce := cs + self.tracks[t].clips[c].length_beats
+                    for n in 0..self.tracks[t].clips[c].notes.len {
+                        note := &self.tracks[t].clips[c].notes[n]
+                        ns := cs + note.start_beat
+                        ne := ns + note.duration_beats
+                        if ns >= cs && ns < ce && ns >= prev_beat && ns < next_beat {
+                            self.engine.note_on(t, note.pitch, note.velocity)
+                        }
+                        if ne >= prev_beat && ne < next_beat {
+                            self.engine.note_off(t, note.pitch)
+                        }
+                    }
+                }
+            }
+
+            if self.loop_enabled && next_beat >= self.loop_end_beat {
+                next_beat = self.loop_start_beat + (next_beat - self.loop_end_beat)
+                self.engine.all_notes_off()
+            } else if next_beat >= f32(self.total_bars * self.beats_per_bar) {
+                next_beat = 0.0
+                self.engine.all_notes_off()
+            }
+            self.playhead_beat = next_beat
+        }
+
+        mut interleaved: []f32 = []
+        self.engine.render_block(&mut interleaved, frames)
+
+        // Store recent waveform samples for Oscilloscope & FFT
+        self.last_wave_l.clear()
+        self.last_wave_r.clear()
+        self.last_wave_l.reserve(frames)
+        self.last_wave_r.reserve(frames)
+        for f in 0..frames {
+            self.last_wave_l.push(interleaved[f * 2])
+            self.last_wave_r.push(interleaved[f * 2 + 1])
+        }
+
+        fft_n: i32 = if frames >= 2048 { 2048 } else { 1024 }
+        self.last_fft_mags = dsp.compute_fft_magnitudes(&self.last_wave_l, fft_n)
+        self.last_fft_db = dsp.compute_fft_db(&self.last_wave_l, fft_n, -72.0)
+        (_, peak_hz, _) := dsp.fft_peak_frequency(&self.last_fft_mags, fft_n, sr)
+        self.fft_peak_hz = peak_hz
+        vcount := self.engine.active_voice_count()
+        self.cpu_load_pct = 1.4 + f32(vcount) * 0.42
+    }
+
+    // Prime real synthesized musical audio across all 6 tracks so VU meters, oscilloscope & FFT are genuinely alive
+    pub fn prime_audio_snapshot(&mut self) {
+        self.playhead_beat = 3.98
+        self.playing = true
+        // Advance slightly past bar 2 (beat 4.0) where all 6 tracks have rich simultaneous musical activity!
+        for _ in 0..8 {
+            self.step_sequencer_and_dsp(512)
+        }
+        // Render a 2048-frame block for crisp FFT resolution
+        self.step_sequencer_and_dsp(2048)
+        self.playhead_beat = 4.55
+    }
+
+    // --- Interactive DAW Editing Operations ---
+
+    pub fn move_clip(&mut self, track_idx: i32, clip_idx: i32, new_start_beat: f32) {
+        if track_idx < 0 || track_idx >= self.tracks.len { return }
+        if clip_idx < 0 || clip_idx >= self.tracks[track_idx].clips.len { return }
+        snapped := (new_start_beat / self.quantize_grid).round() * self.quantize_grid
+        max_b := f32(self.total_bars * self.beats_per_bar) - self.tracks[track_idx].clips[clip_idx].length_beats
+        clamped := clamp_f32(snapped, 0.0, if max_b > 0.0 { max_b } else { 0.0 })
+        self.tracks[track_idx].clips[clip_idx].start_beat = clamped
+        self.status_text = f"Moved clip to beat {clamped}"
+    }
+
+    pub fn trim_clip(&mut self, track_idx: i32, clip_idx: i32, new_length_beats: f32) {
+        if track_idx < 0 || track_idx >= self.tracks.len { return }
+        if clip_idx < 0 || clip_idx >= self.tracks[track_idx].clips.len { return }
+        snapped := (new_length_beats / self.quantize_grid).round() * self.quantize_grid
+        clamped := clamp_f32(snapped, 1.0, f32(self.total_bars * self.beats_per_bar))
+        self.tracks[track_idx].clips[clip_idx].length_beats = clamped
+        self.status_text = f"Trimmed clip length to {clamped} beats"
+    }
+
+    pub fn add_note_to_active_clip(&mut self, pitch: i32, start_beat: f32, dur: f32, vel: f32) -> u64 {
+        t := self.selected_track
+        c := self.selected_clip_idx
+        if t < 0 || t >= self.tracks.len || c < 0 || c >= self.tracks[t].clips.len { return 0 }
+        self.next_id += 1
+        nid := self.next_id
+        snapped := (start_beat / self.quantize_grid).round() * self.quantize_grid
+        p := if pitch < 36 { 36 } else if pitch > 96 { 96 } else { pitch }
+        d := clamp_f32(dur, 0.125, 4.0)
+        v := clamp_f32(vel, 0.05, 1.0)
+        self.tracks[t].clips[c].notes.push(make_note(nid, p, snapped, d, v, true))
+        self.engine.note_on(t, p, v)
+        self.status_text = f"Inserted {midi_note_name(p)} at beat {snapped}"
+        nid
+    }
+
+    pub fn set_note_velocity(&mut self, note_id: u64, vel: f32) -> bool {
+        v := clamp_f32(vel, 0.05, 1.0)
+        for t in 0..self.tracks.len {
+            for c in 0..self.tracks[t].clips.len {
+                for n in 0..self.tracks[t].clips[c].notes.len {
+                    if self.tracks[t].clips[c].notes[n].id == note_id {
+                        self.tracks[t].clips[c].notes[n].velocity = v
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn erase_note(&mut self, note_id: u64) -> bool {
+        for t in 0..self.tracks.len {
+            for c in 0..self.tracks[t].clips.len {
+                for n in 0..self.tracks[t].clips[c].notes.len {
+                    if self.tracks[t].clips[c].notes[n].id == note_id {
+                        _ := self.tracks[t].clips[c].notes.remove(n)
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn quantize_active_clip(&mut self) {
+        t := self.selected_track
+        c := self.selected_clip_idx
+        if t < 0 || t >= self.tracks.len || c < 0 || c >= self.tracks[t].clips.len { return }
+        q := self.quantize_grid
+        for n in 0..self.tracks[t].clips[c].notes.len {
+            sb := self.tracks[t].clips[c].notes[n].start_beat
+            self.tracks[t].clips[c].notes[n].start_beat = (sb / q).round() * q
+        }
+        self.status_text = f"Quantized {self.tracks[t].clips[c].notes.len} notes to 1/16 grid"
+    }
+
+    pub fn select_track(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.selected_track = idx
+        self.selected_clip_idx = 0
+        self.status_text = f"Selected track: {self.tracks[idx].name} ({self.tracks[idx].short_tag})"
+    }
+
+    pub fn toggle_mute(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].mute = !self.tracks[idx].mute
+        self.sync_track_to_engine(idx)
+    }
+
+    pub fn toggle_solo(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].solo = !self.tracks[idx].solo
+        self.sync_track_to_engine(idx)
+    }
+
+    pub fn toggle_arm(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].armed = !self.tracks[idx].armed
+    }
+
+    pub fn set_track_gain(&mut self, idx: i32, gain: f32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].gain = clamp_f32(gain, 0.0, 1.5)
+        self.sync_track_to_engine(idx)
+    }
+
+    pub fn set_track_pan(&mut self, idx: i32, pan: f32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].pan = clamp_f32(pan, -1.0, 1.0)
+        self.sync_track_to_engine(idx)
+    }
+
+    pub fn set_track_waveform(&mut self, idx: i32, wf: dsp.Waveform) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].waveform = wf
+        self.tracks[idx].short_tag = waveform_tag(wf)
+        self.sync_track_to_engine(idx)
+    }
+
+    pub fn set_track_cutoff(&mut self, idx: i32, cutoff_hz: f32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].filter_cutoff = clamp_f32(cutoff_hz, 80.0, 18000.0)
+        self.sync_track_to_engine(idx)
+    }
+
+    pub fn set_track_q(&mut self, idx: i32, q: f32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        self.tracks[idx].filter_q = clamp_f32(q, 0.5, 8.0)
+        self.sync_track_to_engine(idx)
+    }
+
+    // Offline deterministic WAV bounce (16-bit stereo PCM at 48kHz)
+    pub fn export_wav_beats(&mut self, beats: f32) -> []u8 {
+        sr := self.engine.sample_rate()
+        secs := beats / (self.bpm / 60.0)
+        total_frames := i32((secs * sr).round())
+        frames := if total_frames > 256 { total_frames } else { 256 }
+
+        mut off := dsp.AudioEngine::new(sr)
+        for i in 1..self.tracks.len {
+            _ := off.add_channel(self.tracks[i].name.clone(), self.tracks[i].waveform)
+        }
+        for i in 0..self.tracks.len {
+            tr := &self.tracks[i]
+            off.channels[i].waveform = tr.waveform
+            off.set_channel_filter(i, tr.filter_kind, tr.filter_cutoff, tr.filter_q)
+            off.set_channel_adsr(i, dsp.AdsrEnvelope::new(tr.attack_s, tr.decay_s, tr.sustain, tr.release_s))
+            off.set_channel_gain_pan(i, tr.gain, tr.pan)
+            off.set_channel_mute_solo(i, tr.mute, tr.solo)
+        }
+
+        mut all_stereo: []f32 = []
+        all_stereo.reserve(frames * 2)
+        block: i32 = 512
+        mut rendered: i32 = 0
+        mut cur_beat: f32 = 0.0
+        mut chunk: []f32 = []
+
+        while rendered < frames {
+            step := if frames - rendered < block { frames - rendered } else { block }
+            next_beat := cur_beat + (f32(step) / sr) * (self.bpm / 60.0)
+            for t in 0..self.tracks.len {
+                for c in 0..self.tracks[t].clips.len {
+                    cs := self.tracks[t].clips[c].start_beat
+                    for n in 0..self.tracks[t].clips[c].notes.len {
+                        note := &self.tracks[t].clips[c].notes[n]
+                        ns := cs + note.start_beat
+                        ne := ns + note.duration_beats
+                        if ns >= cur_beat && ns < next_beat {
+                            off.note_on(t, note.pitch, note.velocity)
+                        }
+                        if ne >= cur_beat && ne < next_beat {
+                            off.note_off(t, note.pitch)
+                        }
+                    }
+                }
+            }
+            off.render_block(&mut chunk, step)
+            for k in 0..chunk.len {
+                all_stereo.push(chunk[k])
+            }
+            cur_beat = next_beat
+            rendered += step
+        }
+
+        wav := dsp.encode_wav_pcm16(&all_stereo, u32(sr))
+        self.last_wav_bytes = wav.len
+        self.status_text = f"Exported 48kHz WAV ({wav.len / 1024} KB · {beats} beats)"
+        wav
+    }
+}

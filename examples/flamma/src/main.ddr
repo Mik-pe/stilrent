@@ -1,0 +1,110 @@
+// Flamma — Live macOS Telemetry & 50,000-Span Interactive Flamegraph Profiler (Stilrent Flagship App #4).
+// Launches a native 120Hz macOS Metal window with live Mach/sysctl/ps telemetry by default,
+// or renders a 1440x900 2x Retina PNG snapshot with:
+//   dunder run -- --headless-snapshot /path/to/flamma.png
+
+capability filesystem, stdio
+
+import .model as m
+import .views as v
+import stilrent.core.clock as clock
+import stilrent.core.color as color
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.runtime.windowed as win
+import sys
+
+fn run_headless_snapshot(out_path: string) -> i32 {
+    mut state := m.FlammaState::new()
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(app) => app,
+        .Err(e) => {
+            print("Failed to init Metal headless renderer: " + e)
+            return 1
+        },
+    }
+    defer { h.dispose() }
+
+    h.set_clear_color(color.Color::hex(0x0E1015))
+    root := v.build_app_tree(&state)
+
+    match h.render_frame(&root) {
+        .Ok(_) => {},
+        .Err(e) => {
+            print("Render failed: " + e)
+            return 1
+        },
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => {
+            print("Layout invariant failed: " + e)
+            return 1
+        },
+    }
+    match h.snapshot_png(out_path.clone()) {
+        .Ok((pw, ph)) => {
+            t := h.last_timings()
+            print(f"Flamma snapshot saved: {out_path} ({pw}x{ph}, instances={t.instance_count}, nodes={t.node_count})")
+            0
+        },
+        .Err(e) => {
+            print("PNG snapshot failed: " + e)
+            1
+        },
+    }
+}
+
+fn main() -> i32 {
+    argc := sys.arg_count()
+    for i in 1..argc {
+        if sys.arg(i) == "--headless-snapshot" && i + 1 < argc {
+            return run_headless_snapshot(sys.arg(i + 1))
+        }
+    }
+
+    mut cfg := win.WindowedConfig::default("Flamma — Live macOS Telemetry & 50k Flamegraph Profiler", 1440.0, 900.0)
+    cfg.clear_color = color.Color::hex(0x0E1015)
+    mut window := match win.WindowedApp::new(&cfg) {
+        .Ok(w) => w,
+        .Err(e) => {
+            print("Failed to launch Flamma window: " + e)
+            return 1
+        },
+    }
+    defer { window.dispose() }
+
+    mut state := m.FlammaState::new()
+    mut last_sample_ms := clock.monotonic_ms()
+
+    while window.is_running() {
+        now_ms := clock.monotonic_ms()
+        if now_ms - last_sample_ms >= 1000.0 {
+            state.refresh_telemetry()
+            last_sample_ms = now_ms
+            window.request_redraw()
+        }
+
+        mut pending: []ui.UiEvent = []
+        mut on_event := fn[&mut pending](ev: &ui.UiEvent) {
+            pending.push(ev.clone())
+        }
+        mut build_tree := fn[&state](_now_ms: f64) -> ui.Node {
+            v.build_app_tree(state)
+        }
+        match window.pump_and_render(&mut on_event, &mut build_tree) {
+            .Ok(cont) => { if !cont { break } },
+            .Err(e) => {
+                print("Window loop error: " + e)
+                return 1
+            },
+        }
+        if pending.len > 0 {
+            for i in 0..pending.len {
+                v.handle_event(&mut state, &pending[i])
+            }
+            window.request_redraw()
+        }
+    }
+    0
+}

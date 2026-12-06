@@ -1,0 +1,880 @@
+// Kalkylblad Workbook Model: Multi-sheet 100k-Row Formula Spreadsheet Engine
+// Combines `stilrent.pro.virtual_grid.VirtualGrid2D` + `stilrent.extra.formula.FormulaSheet`
+// + per-cell formatting, conditional heat mapping, Undo/Redo, sorting, and CSV import/export.
+
+import std.Map
+import stilrent.extra.formula as formula
+import stilrent.pro.virtual_grid as vgrid
+
+@derive(Eq, Hash, Display)
+pub enum NumFormat {
+    General,
+    Currency,
+    Percent,
+    Integer,
+    Fixed2,
+}
+
+@derive(Eq, Hash, Display)
+pub enum CellAlign {
+    Auto,
+    Left,
+    Center,
+    Right,
+}
+
+pub struct CellFormat {
+    bold: bool,
+    align: CellAlign,
+    num_fmt: NumFormat,
+    cond_heat: bool,
+    is_header: bool,
+}
+
+impl CellFormat {
+    pub fn default() -> Self {
+        Self {
+            bold: false,
+            align: .Auto,
+            num_fmt: .General,
+            cond_heat: false,
+            is_header: false,
+        }
+    }
+
+    pub fn header() -> Self {
+        Self { bold: true, align: .Left, num_fmt: .General, cond_heat: false, is_header: true }
+    }
+
+    pub fn header_right() -> Self {
+        Self { bold: true, align: .Right, num_fmt: .General, cond_heat: false, is_header: true }
+    }
+
+    pub fn bold_text() -> Self {
+        Self { bold: true, align: .Left, num_fmt: .General, cond_heat: false, is_header: false }
+    }
+
+    pub fn currency(bold: bool) -> Self {
+        Self { bold: bold, align: .Right, num_fmt: .Currency, cond_heat: false, is_header: false }
+    }
+
+    pub fn percent(bold: bool, heat: bool) -> Self {
+        Self { bold: bold, align: .Right, num_fmt: .Percent, cond_heat: heat, is_header: false }
+    }
+
+    pub fn integer(bold: bool) -> Self {
+        Self { bold: bold, align: .Right, num_fmt: .Integer, cond_heat: false, is_header: false }
+    }
+
+    pub fn fixed2(bold: bool, heat: bool) -> Self {
+        Self { bold: bold, align: .Right, num_fmt: .Fixed2, cond_heat: heat, is_header: false }
+    }
+}
+
+pub struct CellEdit {
+    col: i32,
+    row: i32,
+    old_raw: string,
+    new_raw: string,
+}
+
+pub struct SelectionStats {
+    cell_count: i32,
+    num_count: i32,
+    sum: f64,
+    avg: f64,
+    min_val: f64,
+    max_val: f64,
+}
+
+// --- Number Formatting Helpers ---
+
+fn format_commas(abs_int: i64) -> string {
+    s := abs_int.to_string()
+    bytes := s.as_str().as_bytes()
+    n := bytes.len
+    if n <= 3 { return s }
+    mut out := ""
+    for i in 0..n {
+        if i > 0 && ((n - i) % 3) == 0 {
+            out = out + ","
+        }
+        out = out + s.as_str()[i..(i + 1)].to_string()
+    }
+    out
+}
+
+pub fn format_fixed(val: f64, decimals: i32, use_commas: bool) -> string {
+    neg := val < -1e-12
+    a := if neg { -val } else { val }
+    prefix := if neg { "-" } else { "" }
+
+    if decimals <= 0 {
+        rounded := i64(a.round())
+        body := if use_commas { format_commas(rounded) } else { rounded.to_string() }
+        return prefix + body
+    }
+
+    scale := if decimals == 1 { 10.0 } else { 100.0 }
+    scaled := i64((a * scale).round())
+    div := if decimals == 1 { i64(10) } else { i64(100) }
+    whole := scaled / div
+    frac := scaled % div
+    whole_s := if use_commas { format_commas(whole) } else { whole.to_string() }
+    frac_s := if decimals == 2 && frac < 10 {
+        "0" + frac.to_string()
+    } else {
+        frac.to_string()
+    }
+    prefix + whole_s + "." + frac_s
+}
+
+pub fn format_cell_value(val: &formula.CellValue, fmt: CellFormat) -> string {
+    match val {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Bool(b) => if b { "TRUE" } else { "FALSE" },
+        .Error(e) => e.clone(),
+        .Number(n) => match fmt.num_fmt {
+            .Currency => {
+                if n < -1e-12 {
+                    "-$" + format_fixed(-n, 1, true) + "k"
+                } else {
+                    "$" + format_fixed(n, 1, true) + "k"
+                }
+            }
+            .Percent => format_fixed(n * 100.0, 1, false) + "%"
+            .Integer => format_fixed(n, 0, true)
+            .Fixed2 => format_fixed(n, 2, true)
+            .General => {
+                // Clean compact formatting: integers omit decimals, else 2 decimals
+                if (n - n.round()).abs() < 1e-6 && n.abs() < 1e12 {
+                    format_fixed(n, 0, true)
+                } else {
+                    format_fixed(n, 2, true)
+                }
+            }
+        },
+    }
+}
+
+// --- SheetTab ---
+
+pub struct SheetTab {
+    name: string,
+    grid: vgrid.VirtualGrid2D,
+    sheet: formula.FormulaSheet,
+    formats: Map<u64, CellFormat>,
+    undo_edits: []CellEdit,
+    redo_edits: []CellEdit,
+    virtual_ledger: bool, // 100k-row procedural backing dataset for non-overridden rows
+    last_recalc_count: i32,
+}
+
+impl SheetTab {
+    pub fn new(name: string, rows: i64, cols: i32, virtual_ledger: bool) -> Self {
+        mut g := vgrid.VirtualGrid2D::new(rows, cols, 108.0, 26.0)
+        g.set_headers(56.0, 26.0)
+        g.set_frozen(1, 1)
+        g.set_col_width(0, 210.0)
+        Self {
+            name: name.clone(),
+            grid: move g,
+            sheet: formula.FormulaSheet::new(),
+            formats: Map::new(),
+            undo_edits: [],
+            redo_edits: [],
+            virtual_ledger: virtual_ledger,
+            last_recalc_count: 0,
+        }
+    }
+
+    pub fn set_cell_silent(&mut self, col: i32, row: i32, raw: string) {
+        self.last_recalc_count = self.sheet.set_cell(col, row, raw)
+    }
+
+    pub fn set_cell_with_undo(&mut self, col: i32, row: i32, raw: string) -> i32 {
+        old := self.get_raw(col, row)
+        if old == raw { return 0 }
+        // If writing a formula onto a virtual 100k-ledger row, materialize that row's base columns
+        // into FormulaSheet so formulas like `=C99990*100` evaluate live against real row data!
+        if self.virtual_ledger && row >= 1 && row < 100000 && raw.len > 0 && raw.as_str().as_bytes()[0] == 61 {
+            for c in 0..8 {
+                if c != col && self.sheet.get_raw(c, row).len == 0 {
+                    _ := self.sheet.set_cell(c, row, ledger_virtual_raw(c, row))
+                }
+            }
+        }
+        self.redo_edits.clear()
+        self.undo_edits.push(CellEdit { col: col, row: row, old_raw: old, new_raw: raw.clone() })
+        if self.undo_edits.len > 256 {
+            _ := self.undo_edits.remove(0)
+        }
+        n := self.sheet.set_cell(col, row, raw)
+        self.last_recalc_count = n
+        n
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.undo_edits.len == 0 { return false }
+        ed := self.undo_edits.pop()
+        self.last_recalc_count = self.sheet.set_cell(ed.col, ed.row, ed.old_raw.clone())
+        self.grid.select_cell(i64(ed.row), ed.col, false)
+        self.redo_edits.push(move ed)
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.redo_edits.len == 0 { return false }
+        ed := self.redo_edits.pop()
+        self.last_recalc_count = self.sheet.set_cell(ed.col, ed.row, ed.new_raw.clone())
+        self.grid.select_cell(i64(ed.row), ed.col, false)
+        self.undo_edits.push(move ed)
+        true
+    }
+
+    pub fn set_format(&mut self, col: i32, row: i32, fmt: CellFormat) {
+        self.formats.put(formula.cell_key(col, row), fmt)
+    }
+
+    pub fn get_format(&self, col: i32, row: i32) -> CellFormat {
+        k := formula.cell_key(col, row)
+        match self.formats.get(&k) {
+            .Some(f) => f,
+            .None => {
+                if row == 0 {
+                    return if col == 0 { CellFormat::header() } else { CellFormat::header_right() }
+                }
+                if self.virtual_ledger && row >= 1 {
+                    if col == 3 || col == 4 { return CellFormat::fixed2(false, false) }
+                    if col == 5 { return CellFormat::percent(false, true) }
+                    if col == 2 { return CellFormat::integer(false) }
+                }
+                CellFormat::default()
+            }
+        }
+    }
+
+    pub fn get_raw(&self, col: i32, row: i32) -> string {
+        r := self.sheet.get_raw(col, row)
+        if r.len > 0 { return r }
+        if self.virtual_ledger && row >= 1 && row < 100000 {
+            return ledger_virtual_raw(col, row)
+        }
+        ""
+    }
+
+    pub fn get_value(&self, col: i32, row: i32) -> formula.CellValue {
+        v := self.sheet.get_value(col, row)
+        match &v {
+            .Empty => {
+                if self.virtual_ledger && row >= 1 && row < 100000 {
+                    return ledger_virtual_value(col, row)
+                }
+                .Empty
+            }
+            _ => v,
+        }
+    }
+
+    pub fn get_display(&self, col: i32, row: i32) -> string {
+        v := self.get_value(col, row)
+        fmt := self.get_format(col, row)
+        format_cell_value(&v, fmt)
+    }
+
+    pub fn numeric_value(&self, col: i32, row: i32) -> f64 {
+        v := self.get_value(col, row)
+        match v.as_number() {
+            .Some(n) => n,
+            .None => 0.0,
+        }
+    }
+
+    pub fn selection_stats(&self) -> SelectionStats {
+        (a, b) := self.grid.selection.normalized()
+        // Cap live status aggregation at 5,000 cells so Ctrl+A stays instantaneous
+        max_r := if b.row - a.row > 499 { a.row + 499 } else { b.row }
+        max_c := if b.col - a.col > 19 { a.col + 19 } else { b.col }
+
+        mut cell_count: i32 = 0
+        mut num_count: i32 = 0
+        mut sum: f64 = 0.0
+        mut min_v: f64 = 1.0e30
+        mut max_v: f64 = -1.0e30
+
+        mut r := a.row
+        while r <= max_r {
+            for c in a.col..(max_c + 1) {
+                v := self.get_value(c, i32(r))
+                match &v {
+                    .Empty => {}
+                    .Number(n) => {
+                        cell_count += 1
+                        num_count += 1
+                        sum += n
+                        if n < min_v { min_v = n }
+                        if n > max_v { max_v = n }
+                    }
+                    _ => { cell_count += 1 }
+                }
+            }
+            r += 1
+        }
+        avg := if num_count > 0 { sum / f64(num_count) } else { 0.0 }
+        SelectionStats {
+            cell_count: cell_count,
+            num_count: num_count,
+            sum: sum,
+            avg: avg,
+            min_val: if num_count > 0 { min_v } else { 0.0 },
+            max_val: if num_count > 0 { max_v } else { 0.0 },
+        }
+    }
+
+    pub fn toggle_bold_selection(&mut self) {
+        ac := self.grid.active_cell
+        cur := self.get_format(ac.col, i32(ac.row)).bold
+        (a, b) := self.grid.selection.normalized()
+        max_r := if b.row - a.row > 200 { a.row + 200 } else { b.row }
+        mut r := a.row
+        while r <= max_r {
+            for c in a.col..(b.col + 1) {
+                mut f := self.get_format(c, i32(r))
+                f.bold = !cur
+                self.set_format(c, i32(r), f)
+            }
+            r += 1
+        }
+    }
+
+    pub fn set_format_selection(&mut self, nf: NumFormat) {
+        (a, b) := self.grid.selection.normalized()
+        max_r := if b.row - a.row > 200 { a.row + 200 } else { b.row }
+        mut r := a.row
+        while r <= max_r {
+            for c in a.col..(b.col + 1) {
+                mut f := self.get_format(c, i32(r))
+                f.num_fmt = nf
+                self.set_format(c, i32(r), f)
+            }
+            r += 1
+        }
+    }
+
+    pub fn set_align_selection(&mut self, align: CellAlign) {
+        (a, b) := self.grid.selection.normalized()
+        max_r := if b.row - a.row > 200 { a.row + 200 } else { b.row }
+        mut r := a.row
+        while r <= max_r {
+            for c in a.col..(b.col + 1) {
+                mut f := self.get_format(c, i32(r))
+                f.align = align
+                self.set_format(c, i32(r), f)
+            }
+            r += 1
+        }
+    }
+
+    pub fn toggle_heat_selection(&mut self) {
+        ac := self.grid.active_cell
+        cur := self.get_format(ac.col, i32(ac.row)).cond_heat
+        (a, b) := self.grid.selection.normalized()
+        max_r := if b.row - a.row > 200 { a.row + 200 } else { b.row }
+        mut r := a.row
+        while r <= max_r {
+            for c in a.col..(b.col + 1) {
+                mut f := self.get_format(c, i32(r))
+                f.cond_heat = !cur
+                self.set_format(c, i32(r), f)
+            }
+            r += 1
+        }
+    }
+
+    // Sort a contiguous block of rows [start_row..end_row] by numeric value in `col` (moves raw + formats).
+    pub fn sort_rows_by_col(&mut self, col: i32, start_row: i32, end_row: i32, max_cols: i32, ascending: bool) {
+        if end_row <= start_row { return }
+        // Simple insertion sort on non-formula data tables (preserves formats)
+        for i in (start_row + 1)..(end_row + 1) {
+            mut j := i
+            while j > start_row {
+                v_prev := self.numeric_value(col, j - 1)
+                v_cur := self.numeric_value(col, j)
+                should_swap := if ascending { v_prev > v_cur } else { v_prev < v_cur }
+                if !should_swap { break }
+                for c in 0..max_cols {
+                    r1 := self.sheet.get_raw(c, j - 1)
+                    r2 := self.sheet.get_raw(c, j)
+                    f1 := self.get_format(c, j - 1)
+                    f2 := self.get_format(c, j)
+                    _ := self.sheet.set_cell(c, j - 1, r2)
+                    _ := self.sheet.set_cell(c, j, r1)
+                    self.set_format(c, j - 1, f2)
+                    self.set_format(c, j, f1)
+                }
+                j -= 1
+            }
+        }
+    }
+
+    pub fn export_csv(&self, max_rows: i32, max_cols: i32) -> string {
+        mut out := ""
+        for r in 0..max_rows {
+            mut row_has_data := false
+            mut line := ""
+            for c in 0..max_cols {
+                if c > 0 { line = line + "," }
+                disp := self.get_display(c, r)
+                if disp.len > 0 { row_has_data = true }
+                // Quote cells containing commas
+                mut needs_quote := false
+                db := disp.as_str().as_bytes()
+                for k in 0..db.len {
+                    if db[k] == 44 || db[k] == 34 { needs_quote = true; break }
+                }
+                if needs_quote {
+                    line = line + "\"" + disp + "\""
+                } else {
+                    line = line + disp
+                }
+            }
+            if row_has_data {
+                if out.len > 0 { out = out + "\n" }
+                out = out + line
+            }
+        }
+        out
+    }
+}
+
+// --- Deterministic 100,000-Row Virtualized Ledger Dataset (O(1) memory, instant scroll to row 99,999) ---
+
+fn ledger_region(row: i32) -> string {
+    m := row % 5
+    if m == 0 { return "Nordics" }
+    if m == 1 { return "US-East" }
+    if m == 2 { return "EU-West" }
+    if m == 3 { return "US-West" }
+    "APAC"
+}
+
+fn ledger_plan(row: i32) -> string {
+    m := (row * 7 + 3) % 4
+    if m == 0 { return "Enterprise" }
+    if m == 1 { return "Scale" }
+    if m == 2 { return "Pro" }
+    "Starter"
+}
+
+fn ledger_virtual_value(col: i32, row: i32) -> formula.CellValue {
+    if col == 0 {
+        return .Text("TX-" + (100000 + row).to_string())
+    }
+    if col == 1 {
+        return .Text(ledger_region(row))
+    }
+    if col == 2 {
+        seats := 5 + ((row * 17 + 13) % 195)
+        return .Number(f64(seats))
+    }
+    if col == 3 {
+        seats := f64(5 + ((row * 17 + 13) % 195))
+        unit := 29.0 + f64(((row * 31) % 5) * 20)
+        return .Number(seats * unit)
+    }
+    if col == 4 {
+        seats := f64(5 + ((row * 17 + 13) % 195))
+        unit := 29.0 + f64(((row * 31) % 5) * 20)
+        cost := seats * unit * (0.14 + f64((row * 11) % 18) * 0.01)
+        return .Number(cost)
+    }
+    if col == 5 {
+        margin := 0.68 + f64((row * 13) % 24) * 0.01
+        return .Number(margin)
+    }
+    if col == 6 {
+        return .Text(ledger_plan(row))
+    }
+    if col == 7 {
+        ok := (row % 19) != 0
+        return .Text(if ok { "SETTLED" } else { "REVIEW" })
+    }
+    .Empty
+}
+
+fn ledger_virtual_raw(col: i32, row: i32) -> string {
+    v := ledger_virtual_value(col, row)
+    v.to_display()
+}
+
+// --- Pre-loaded Executive Financial & Engineering Workbook ---
+
+pub struct Workbook {
+    sheets: []SheetTab,
+    active_sheet: i32,
+}
+
+impl Workbook {
+    pub fn default_demo() -> Self {
+        mut sheets: []SheetTab = []
+        sheets.push(build_saas_pnl_sheet())
+        sheets.push(build_cohort_sheet())
+        sheets.push(build_100k_ledger_sheet())
+        Self { sheets: move sheets, active_sheet: 0 }
+    }
+
+    pub fn active(&self) -> &SheetTab from self {
+        &self.sheets[self.active_sheet]
+    }
+
+    pub fn active_mut(&mut self) -> &mut SheetTab from self {
+        &mut self.sheets[self.active_sheet]
+    }
+
+    pub fn add_blank_sheet(&mut self) -> i32 {
+        idx := self.sheets.len
+        mut s := SheetTab::new("Sheet " + (idx + 1).to_string(), 100000, 256, false)
+        s.set_cell_silent(0, 0, "Item")
+        s.set_cell_silent(1, 0, "Value A")
+        s.set_cell_silent(2, 0, "Value B")
+        s.set_cell_silent(3, 0, "Total")
+        s.set_cell_silent(0, 1, "Sample")
+        s.set_cell_silent(1, 1, "120")
+        s.set_cell_silent(2, 1, "80")
+        s.set_cell_silent(3, 1, "=SUM(B2:C2)")
+        self.sheets.push(move s)
+        self.active_sheet = idx
+        idx
+    }
+}
+
+fn build_saas_pnl_sheet() -> SheetTab {
+    mut s := SheetTab::new("SaaS P&L Model", 100000, 256, false)
+    s.grid.set_col_width(0, 192.0)
+    s.grid.set_col_width(1, 98.0)
+    s.grid.set_col_width(2, 98.0)
+    s.grid.set_col_width(3, 98.0)
+    s.grid.set_col_width(4, 98.0)
+    s.grid.set_col_width(5, 108.0)
+    s.grid.set_col_width(6, 86.0)
+    s.grid.set_col_width(7, 94.0)
+    s.grid.set_col_width(8, 178.0)
+    // Left-align text column headers (Status & Notes)
+    s.set_format(7, 0, CellFormat::header())
+    s.set_format(8, 0, CellFormat::header())
+
+    // Row 0 (Frozen Headers)
+    s.set_cell_silent(0, 0, "Line Item ($k USD)")
+    s.set_cell_silent(1, 0, "Q1 2026")
+    s.set_cell_silent(2, 0, "Q2 2026")
+    s.set_cell_silent(3, 0, "Q3 2026")
+    s.set_cell_silent(4, 0, "Q4 2026")
+    s.set_cell_silent(5, 0, "FY 2026")
+    s.set_cell_silent(6, 0, "QoQ Q4")
+    s.set_cell_silent(7, 0, "Status")
+    s.set_cell_silent(8, 0, "Formula / Notes")
+
+    // Revenue lines (rows 1..3 -> Excel rows 2..4)
+    s.set_cell_silent(0, 1, "Enterprise ARR")
+    s.set_cell_silent(1, 1, "420")
+    s.set_cell_silent(2, 1, "515")
+    s.set_cell_silent(3, 1, "640")
+    s.set_cell_silent(4, 1, "790")
+    s.set_cell_silent(5, 1, "=SUM(B2:E2)")
+    s.set_cell_silent(6, 1, "=(E2-D2)/D2")
+    s.set_cell_silent(7, 1, "=IF(G2>=0.2, \"BEAT\", \"PLAN\")")
+    s.set_cell_silent(8, 1, "Core 12-seat+ contracts")
+
+    s.set_cell_silent(0, 2, "Self-Serve Pro")
+    s.set_cell_silent(1, 2, "185")
+    s.set_cell_silent(2, 2, "228")
+    s.set_cell_silent(3, 2, "282")
+    s.set_cell_silent(4, 2, "345")
+    s.set_cell_silent(5, 2, "=SUM(B3:E3)")
+    s.set_cell_silent(6, 2, "=(E3-D3)/D3")
+    s.set_cell_silent(7, 2, "=IF(G3>=0.18, \"BEAT\", \"PLAN\")")
+    s.set_cell_silent(8, 2, "PLG card conversions")
+
+    s.set_cell_silent(0, 3, "GPU Compute Usage")
+    s.set_cell_silent(1, 3, "95")
+    s.set_cell_silent(2, 3, "132")
+    s.set_cell_silent(3, 3, "178")
+    s.set_cell_silent(4, 3, "235")
+    s.set_cell_silent(5, 3, "=SUM(B4:E4)")
+    s.set_cell_silent(6, 3, "=(E4-D4)/D4")
+    s.set_cell_silent(7, 3, "=IF(G4>=0.25, \"SURGE\", \"PLAN\")")
+    s.set_cell_silent(8, 3, "Metered Metal clusters")
+
+    // Row 4 (Excel row 5): Total Revenue
+    s.set_cell_silent(0, 4, "Total Revenue")
+    s.set_cell_silent(1, 4, "=SUM(B2:B4)")
+    s.set_cell_silent(2, 4, "=SUM(C2:C4)")
+    s.set_cell_silent(3, 4, "=SUM(D2:D4)")
+    s.set_cell_silent(4, 4, "=SUM(E2:E4)")
+    s.set_cell_silent(5, 4, "=SUM(B5:E5)")
+    s.set_cell_silent(6, 4, "=(E5-D5)/D5")
+    s.set_cell_silent(7, 4, "=IF(F5>=3500, \"TARGET\", \"BELOW\")")
+    s.set_cell_silent(8, 4, "Sum of all revenue lines")
+
+    // Row 5 (Excel row 6): COGS
+    s.set_cell_silent(0, 5, "COGS (Cloud & Metal)")
+    s.set_cell_silent(1, 5, "138")
+    s.set_cell_silent(2, 5, "162")
+    s.set_cell_silent(3, 5, "194")
+    s.set_cell_silent(4, 5, "228")
+    s.set_cell_silent(5, 5, "=SUM(B6:E6)")
+    s.set_cell_silent(6, 5, "=(E6-D6)/D6")
+    s.set_cell_silent(7, 5, "OPTIMIZED")
+    s.set_cell_silent(8, 5, "Apple Silicon colocation")
+
+    // Row 6 (Excel row 7): Gross Profit
+    s.set_cell_silent(0, 6, "Gross Profit")
+    s.set_cell_silent(1, 6, "=B5-B6")
+    s.set_cell_silent(2, 6, "=C5-C6")
+    s.set_cell_silent(3, 6, "=D5-D6")
+    s.set_cell_silent(4, 6, "=E5-E6")
+    s.set_cell_silent(5, 6, "=SUM(B7:E7)")
+    s.set_cell_silent(6, 6, "=(E7-D7)/D7")
+    s.set_cell_silent(7, 6, "STRONG")
+    s.set_cell_silent(8, 6, "Revenue minus COGS")
+
+    // Row 7 (Excel row 8): Gross Margin %
+    s.set_cell_silent(0, 7, "Gross Margin %")
+    s.set_cell_silent(1, 7, "=B7/B5")
+    s.set_cell_silent(2, 7, "=C7/C5")
+    s.set_cell_silent(3, 7, "=D7/D5")
+    s.set_cell_silent(4, 7, "=E7/E5")
+    s.set_cell_silent(5, 7, "=F7/F5")
+    s.set_cell_silent(6, 7, "=E8-D8")
+    s.set_cell_silent(7, 7, "=IF(F8>=0.8, \"ELITE\", \"GOOD\")")
+    s.set_cell_silent(8, 7, "Target >= 80.0%")
+
+    // OpEx rows 8..10 (Excel rows 9..11)
+    s.set_cell_silent(0, 8, "R&D Engineering")
+    s.set_cell_silent(1, 8, "245")
+    s.set_cell_silent(2, 8, "268")
+    s.set_cell_silent(3, 8, "295")
+    s.set_cell_silent(4, 8, "320")
+    s.set_cell_silent(5, 8, "=SUM(B9:E9)")
+    s.set_cell_silent(6, 8, "=(E9-D9)/D9")
+    s.set_cell_silent(7, 8, "CORE")
+    s.set_cell_silent(8, 8, "Compiler + GPU engine")
+
+    s.set_cell_silent(0, 9, "Sales & Marketing")
+    s.set_cell_silent(1, 9, "148")
+    s.set_cell_silent(2, 9, "172")
+    s.set_cell_silent(3, 9, "198")
+    s.set_cell_silent(4, 9, "225")
+    s.set_cell_silent(5, 9, "=SUM(B10:E10)")
+    s.set_cell_silent(6, 9, "=(E10-D10)/D10")
+    s.set_cell_silent(7, 9, "EFFICIENT")
+    s.set_cell_silent(8, 9, "Magic Number 1.4x")
+
+    s.set_cell_silent(0, 10, "G&A Operations")
+    s.set_cell_silent(1, 10, "74")
+    s.set_cell_silent(2, 10, "78")
+    s.set_cell_silent(3, 10, "84")
+    s.set_cell_silent(4, 10, "92")
+    s.set_cell_silent(5, 10, "=SUM(B11:E11)")
+    s.set_cell_silent(6, 10, "=(E11-D11)/D11")
+    s.set_cell_silent(7, 10, "LEAN")
+    s.set_cell_silent(8, 10, "Legal, finance, office")
+
+    // Row 11 (Excel row 12): Total OpEx
+    s.set_cell_silent(0, 11, "Total OpEx")
+    s.set_cell_silent(1, 11, "=SUM(B9:B11)")
+    s.set_cell_silent(2, 11, "=SUM(C9:C11)")
+    s.set_cell_silent(3, 11, "=SUM(D9:D11)")
+    s.set_cell_silent(4, 11, "=SUM(E9:E11)")
+    s.set_cell_silent(5, 11, "=SUM(B12:E12)")
+    s.set_cell_silent(6, 11, "=(E12-D12)/D12")
+    s.set_cell_silent(7, 11, "DISCIPLINED")
+    s.set_cell_silent(8, 11, "Total operating spend")
+
+    // Row 12 (Excel row 13): EBITDA
+    s.set_cell_silent(0, 12, "EBITDA")
+    s.set_cell_silent(1, 12, "=B7-B12")
+    s.set_cell_silent(2, 12, "=C7-C12")
+    s.set_cell_silent(3, 12, "=D7-D12")
+    s.set_cell_silent(4, 12, "=E7-E12")
+    s.set_cell_silent(5, 12, "=SUM(B13:E13)")
+    s.set_cell_silent(6, 12, "=(E13-D13)/D13")
+    s.set_cell_silent(7, 12, "=IF(F13>0, \"PROFITABLE\", \"BURN\")")
+    s.set_cell_silent(8, 12, "Gross Profit - OpEx")
+
+    // Row 13 (Excel row 14): EBITDA Margin %
+    s.set_cell_silent(0, 13, "EBITDA Margin %")
+    s.set_cell_silent(1, 13, "=B13/B5")
+    s.set_cell_silent(2, 13, "=C13/C5")
+    s.set_cell_silent(3, 13, "=D13/D5")
+    s.set_cell_silent(4, 13, "=E13/E5")
+    s.set_cell_silent(5, 13, "=F13/F5")
+    s.set_cell_silent(6, 13, "=E14-D14")
+    s.set_cell_silent(7, 13, "=IF(E14>=0.3, \"RULE 40+\", \"SCALING\")")
+    s.set_cell_silent(8, 13, "Operating leverage")
+
+    // Row 14 (Excel row 15): Active Customers
+    s.set_cell_silent(0, 14, "Active Customers")
+    s.set_cell_silent(1, 14, "1420")
+    s.set_cell_silent(2, 14, "1710")
+    s.set_cell_silent(3, 14, "2090")
+    s.set_cell_silent(4, 14, "2560")
+    s.set_cell_silent(5, 14, "=MAX(B15:E15)")
+    s.set_cell_silent(6, 14, "=(E15-D15)/D15")
+    s.set_cell_silent(7, 14, "GROWING")
+    s.set_cell_silent(8, 14, "Ending paid accounts")
+
+    // Row 15 (Excel row 16): Quarterly ARPU ($)
+    s.set_cell_silent(0, 15, "Quarterly ARPU ($)")
+    s.set_cell_silent(1, 15, "=ROUND(B5*1000/B15, 2)")
+    s.set_cell_silent(2, 15, "=ROUND(C5*1000/C15, 2)")
+    s.set_cell_silent(3, 15, "=ROUND(D5*1000/D15, 2)")
+    s.set_cell_silent(4, 15, "=ROUND(E5*1000/E15, 2)")
+    s.set_cell_silent(5, 15, "=ROUND(AVG(B16:E16), 2)")
+    s.set_cell_silent(6, 15, "=(E16-D16)/D16")
+    s.set_cell_silent(7, 15, "EXPANDING")
+    s.set_cell_silent(8, 15, "Net dollar expansion")
+
+    // Row 17..20: Pricing Tier Lookup & 2027 Compound Forecast (VLOOKUP + POW)
+    s.set_cell_silent(0, 17, "Tier Lookup Table")
+    s.set_cell_silent(1, 17, "Seat Price")
+    s.set_cell_silent(2, 17, "SLA")
+    s.set_cell_silent(4, 17, "Scenario")
+    s.set_cell_silent(5, 17, "Output")
+
+    s.set_cell_silent(0, 18, "Starter")
+    s.set_cell_silent(1, 18, "29")
+    s.set_cell_silent(2, 18, "99.5%")
+    s.set_cell_silent(4, 18, "Pro Tier")
+    s.set_cell_silent(5, 18, "=VLOOKUP(\"Pro\", A19:C21, 2)")
+
+    s.set_cell_silent(0, 19, "Pro")
+    s.set_cell_silent(1, 19, "79")
+    s.set_cell_silent(2, 19, "99.9%")
+    s.set_cell_silent(4, 19, "2027 ARR")
+    s.set_cell_silent(5, 19, "=ROUND(E5*POW(1.18, 4), 1)")
+
+    s.set_cell_silent(0, 20, "Enterprise")
+    s.set_cell_silent(1, 20, "149")
+    s.set_cell_silent(2, 20, "99.99%")
+    s.set_cell_silent(4, 20, "Avg Qtr")
+    s.set_cell_silent(5, 20, "=ROUND(AVG(B5:E5), 1)")
+
+    // Apply rich cell formats
+    for r in 1..14 {
+        is_total := r == 4 || r == 6 || r == 7 || r == 11 || r == 12 || r == 13
+        is_pct := r == 7 || r == 13
+        if is_total { s.set_format(0, r, CellFormat::bold_text()) }
+        for c in 1..6 {
+            if is_pct {
+                s.set_format(c, r, CellFormat::percent(true, true))
+            } else {
+                s.set_format(c, r, CellFormat::currency(is_total))
+            }
+        }
+        s.set_format(6, r, CellFormat::percent(is_total, true))
+    }
+    for c in 1..6 {
+        s.set_format(c, 14, CellFormat::integer(c == 5))
+        s.set_format(c, 15, CellFormat::fixed2(c == 5, false))
+    }
+    s.set_format(6, 14, CellFormat::percent(false, true))
+    s.set_format(6, 15, CellFormat::percent(false, true))
+    s.set_format(0, 17, CellFormat::bold_text())
+    s.set_format(1, 17, CellFormat::header_right())
+    s.set_format(2, 17, CellFormat::header())
+    s.set_format(4, 17, CellFormat::bold_text())
+    s.set_format(5, 17, CellFormat::header_right())
+    s.set_format(5, 18, CellFormat::fixed2(true, false))
+    s.set_format(5, 19, CellFormat::currency(true))
+    s.set_format(5, 20, CellFormat::currency(true))
+
+    // Pre-select Total Revenue row B5:F5 with active cell F5 (`=SUM(B5:E5)`)
+    s.grid.select_cell(4, 5, false)
+    s.grid.selection = vgrid.CellRange::new(vgrid.CellCoord::new(4, 1), vgrid.CellCoord::new(4, 5))
+    s
+}
+
+fn build_cohort_sheet() -> SheetTab {
+    mut s := SheetTab::new("Cohort & Unit Econ", 100000, 256, false)
+    s.grid.set_col_width(0, 165.0)
+    for c in 1..8 { s.grid.set_col_width(c, 96.0) }
+
+    s.set_cell_silent(0, 0, "Cohort Month")
+    s.set_cell_silent(1, 0, "New Accts")
+    s.set_cell_silent(2, 0, "M1 Ret")
+    s.set_cell_silent(3, 0, "M3 Ret")
+    s.set_cell_silent(4, 0, "M6 Ret")
+    s.set_cell_silent(5, 0, "M12 NDR")
+    s.set_cell_silent(6, 0, "LTV / CAC")
+    s.set_cell_silent(7, 0, "Health")
+
+    months: [string; 6] = ["2025-Q3", "2025-Q4", "2026-Jan", "2026-Feb", "2026-Mar", "2026-Apr"]
+    accts: [string; 6] = ["280", "340", "410", "465", "520", "590"]
+    m1: [string; 6] = ["0.96", "0.97", "0.97", "0.98", "0.98", "0.99"]
+    m3: [string; 6] = ["0.91", "0.92", "0.94", "0.95", "0.96", "0.97"]
+    m6: [string; 6] = ["0.87", "0.89", "0.91", "0.92", "0.93", "0.95"]
+    ndr: [string; 6] = ["1.14", "1.18", "1.21", "1.23", "1.26", "1.29"]
+    ltv: [string; 6] = ["4.2", "4.6", "5.1", "5.4", "5.8", "6.2"]
+
+    for i in 0..6 {
+        r := i + 1
+        er := (r + 1).to_string()
+        s.set_cell_silent(0, r, months[i].clone())
+        s.set_cell_silent(1, r, accts[i].clone())
+        s.set_cell_silent(2, r, m1[i].clone())
+        s.set_cell_silent(3, r, m3[i].clone())
+        s.set_cell_silent(4, r, m6[i].clone())
+        s.set_cell_silent(5, r, ndr[i].clone())
+        s.set_cell_silent(6, r, ltv[i].clone())
+        s.set_cell_silent(7, r, "=IF(F" + er + ">=1.2, \"ELITE\", \"HEALTHY\")")
+
+        s.set_format(1, r, CellFormat::integer(false))
+        s.set_format(2, r, CellFormat::percent(false, true))
+        s.set_format(3, r, CellFormat::percent(false, true))
+        s.set_format(4, r, CellFormat::percent(false, true))
+        s.set_format(5, r, CellFormat::percent(true, true))
+        s.set_format(6, r, CellFormat::fixed2(true, false))
+    }
+
+    s.set_cell_silent(0, 7, "Average")
+    s.set_cell_silent(1, 7, "=SUM(B2:B7)")
+    s.set_cell_silent(2, 7, "=AVG(C2:C7)")
+    s.set_cell_silent(3, 7, "=AVG(D2:D7)")
+    s.set_cell_silent(4, 7, "=AVG(E2:E7)")
+    s.set_cell_silent(5, 7, "=AVG(F2:F7)")
+    s.set_cell_silent(6, 7, "=ROUND(AVG(G2:G7), 2)")
+    s.set_cell_silent(7, 7, "=IF(F8>=1.2, \"BEST-IN-CLASS\", \"SOLID\")")
+    s.set_format(0, 7, CellFormat::bold_text())
+    s.set_format(1, 7, CellFormat::integer(true))
+    for c in 2..6 { s.set_format(c, 7, CellFormat::percent(true, true)) }
+    s.set_format(6, 7, CellFormat::fixed2(true, false))
+
+    s.grid.select_cell(7, 5, false)
+    s
+}
+
+fn build_100k_ledger_sheet() -> SheetTab {
+    mut s := SheetTab::new("100k Ledger", 100000, 256, true)
+    s.grid.set_col_width(0, 128.0)
+    s.grid.set_col_width(1, 110.0)
+    s.grid.set_col_width(2, 86.0)
+    s.grid.set_col_width(3, 120.0)
+    s.grid.set_col_width(4, 114.0)
+    s.grid.set_col_width(5, 96.0)
+    s.grid.set_col_width(6, 112.0)
+    s.grid.set_col_width(7, 98.0)
+
+    s.set_cell_silent(0, 0, "Order ID")
+    s.set_cell_silent(1, 0, "Region")
+    s.set_cell_silent(2, 0, "Seats")
+    s.set_cell_silent(3, 0, "Gross ($)")
+    s.set_cell_silent(4, 0, "Infra Cost ($)")
+    s.set_cell_silent(5, 0, "Margin %")
+    s.set_cell_silent(6, 0, "Tier")
+    s.set_cell_silent(7, 0, "State")
+
+    s.grid.select_cell(1, 0, false)
+    s
+}

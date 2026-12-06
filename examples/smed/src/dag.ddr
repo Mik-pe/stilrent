@@ -1,0 +1,327 @@
+// GPU Multi-Lane Topological DAG Commit Graph Layout & Bezier Rail Renderer for Smed.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .model as model
+
+pub struct DagSegment {
+    from_row: i32,
+    from_lane: i32,
+    to_row: i32,
+    to_lane: i32,
+    color_idx: i32,
+    curved: bool,
+}
+
+pub struct DagRow {
+    commit_idx: i32,
+    lane: i32,
+    color_idx: i32,
+    is_merge: bool,
+    is_head: bool,
+}
+
+pub struct DagLayout {
+    rows: []DagRow,
+    segments: []DagSegment,
+    max_lanes: i32,
+}
+
+pub fn lane_palette_color(idx: i32) -> color.Color {
+    k := if idx < 0 { 0 } else { idx % 6 }
+    if k == 0 { return color.Color::hex(0xE08E45) } // Warm Copper (main / HEAD rail)
+    if k == 1 { return color.Color::hex(0x2DD4BF) } // Luminous Teal
+    if k == 2 { return color.Color::hex(0xA78BFA) } // Soft Violet
+    if k == 3 { return color.Color::hex(0x34D399) } // Nordic Emerald
+    if k == 4 { return color.Color::hex(0xF5B749) } // Warm Amber Gold
+    color.Color::hex(0xF07178)                       // Warm Coral
+}
+
+pub fn compute_dag_layout(commits: &[]model.CommitNode) -> DagLayout {
+    mut rows: []DagRow = []
+    mut segments: []DagSegment = []
+    mut lanes: []string = []
+    mut lane_colors: []i32 = []
+    mut lane_spawned: []bool = []
+    mut next_color: i32 = 0
+    mut max_lanes: i32 = 1
+
+    n := commits.len
+    for r in 0..n {
+        c := &commits[r]
+
+        // 1. Find all lanes currently expecting c.sha
+        mut primary: i32 = -1
+        mut extra_matches: []i32 = []
+        for k in 0..lanes.len {
+            if lanes[k] == c.sha {
+                if primary < 0 {
+                    primary = k
+                } else {
+                    extra_matches.push(k)
+                }
+            }
+        }
+
+        mut primary_existed := primary >= 0
+        if primary < 0 {
+            // Allocate first free lane or append new lane
+            for k in 0..lanes.len {
+                if lanes[k].len == 0 {
+                    primary = k
+                    break
+                }
+            }
+            if primary < 0 {
+                primary = lanes.len
+                lanes.push("")
+                lane_colors.push(next_color)
+                lane_spawned.push(false)
+                next_color += 1
+            } else {
+                lane_colors[primary] = next_color
+                lane_spawned[primary] = false
+                next_color += 1
+            }
+        }
+
+        col_idx := lane_colors[primary]
+        if primary + 1 > max_lanes { max_lanes = primary + 1 }
+
+        // 2. Emit incoming segments from row r - 1 -> row r
+        if r > 0 {
+            if primary_existed && !lane_spawned[primary] {
+                segments.push(DagSegment {
+                    from_row: r - 1,
+                    from_lane: primary,
+                    to_row: r,
+                    to_lane: primary,
+                    color_idx: col_idx,
+                    curved: false,
+                })
+            }
+            lane_spawned[primary] = false
+
+            // Converging lanes matching this commit curve smoothly into primary
+            for mi in 0..extra_matches.len {
+                ek := extra_matches[mi]
+                if !lane_spawned[ek] {
+                    segments.push(DagSegment {
+                        from_row: r - 1,
+                        from_lane: ek,
+                        to_row: r,
+                        to_lane: primary,
+                        color_idx: lane_colors[ek],
+                        curved: true,
+                    })
+                }
+                lanes[ek] = ""
+                lane_spawned[ek] = false
+            }
+
+            // All other active lanes pass straight through row r - 1 -> row r
+            for k in 0..lanes.len {
+                if k == primary { continue }
+                if lanes[k].len == 0 { continue }
+                if !lane_spawned[k] {
+                    segments.push(DagSegment {
+                        from_row: r - 1,
+                        from_lane: k,
+                        to_row: r,
+                        to_lane: k,
+                        color_idx: lane_colors[k],
+                        curved: false,
+                    })
+                }
+                lane_spawned[k] = false
+            }
+        } else {
+            for k in 0..lane_spawned.len {
+                lane_spawned[k] = false
+            }
+        }
+
+        // Record row layout
+        rows.push(DagRow {
+            commit_idx: r,
+            lane: primary,
+            color_idx: col_idx,
+            is_merge: c.parents.len > 1 || c.is_merge,
+            is_head: c.has_head_ref(),
+        })
+
+        // 3. Assign outgoing parent expectations for row r -> row r + 1
+        if c.parents.len == 0 {
+            lanes[primary] = ""
+        } else {
+            // First parent continues straight in primary lane
+            lanes[primary] = c.parents[0].clone()
+            lane_spawned[primary] = false
+
+            // Secondary parents (merge commits) curve out to existing or freshly allocated lanes
+            for pi in 1..c.parents.len {
+                psha := c.parents[pi].clone()
+                mut existing: i32 = -1
+                for k in 0..lanes.len {
+                    if lanes[k] == psha {
+                        existing = k
+                        break
+                    }
+                }
+                if existing >= 0 {
+                    if r + 1 < n {
+                        segments.push(DagSegment {
+                            from_row: r,
+                            from_lane: primary,
+                            to_row: r + 1,
+                            to_lane: existing,
+                            color_idx: lane_colors[existing],
+                            curved: true,
+                        })
+                    }
+                } else {
+                    mut free_lane: i32 = -1
+                    // Prefer a free lane to the right of primary for clean left-to-right fanout
+                    for k in (primary + 1)..lanes.len {
+                        if lanes[k].len == 0 {
+                            free_lane = k
+                            break
+                        }
+                    }
+                    if free_lane < 0 {
+                        for k in 0..lanes.len {
+                            if lanes[k].len == 0 {
+                                free_lane = k
+                                break
+                            }
+                        }
+                    }
+                    if free_lane < 0 {
+                        free_lane = lanes.len
+                        lanes.push(move psha)
+                        lane_colors.push(next_color)
+                        lane_spawned.push(true)
+                        next_color += 1
+                    } else {
+                        lanes[free_lane] = psha
+                        lane_colors[free_lane] = next_color
+                        lane_spawned[free_lane] = true
+                        next_color += 1
+                    }
+                    if free_lane + 1 > max_lanes { max_lanes = free_lane + 1 }
+                    if r + 1 < n {
+                        segments.push(DagSegment {
+                            from_row: r,
+                            from_lane: primary,
+                            to_row: r + 1,
+                            to_lane: free_lane,
+                            color_idx: lane_colors[free_lane],
+                            curved: true,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    DagLayout {
+        rows: move rows,
+        segments: move segments,
+        max_lanes: max_lanes,
+    }
+}
+
+pub fn graph_column_width(max_lanes: i32) -> f32 {
+    lanes := if max_lanes < 3 { 3 } else if max_lanes > 7 { 7 } else { max_lanes }
+    22.0 + f32(lanes) * 18.0
+}
+
+// Build GPU vector CanvasOps for the visible slice of the multi-lane DAG graph.
+// Coordinates are local to the Graph canvas (origin at top-left of the visible slice).
+pub fn build_dag_canvas_ops(
+    layout: &DagLayout,
+    start_row: i32,
+    visible_rows: i32,
+    row_h: f32,
+    selected_row: i32,
+    th: &theme.Theme,
+) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    left_pad: f32 = 16.0
+    lane_w: f32 = 18.0
+    end_row := start_row + visible_rows
+
+    // 1. Subtle alternating row guide lines behind rails
+    for i in 0..visible_rows {
+        r := start_row + i
+        if r >= layout.rows.len { break }
+        if r == selected_row {
+            ops.push(.FillRect(
+                geom.Rect::new(0.0, f32(i) * row_h, graph_column_width(layout.max_lanes), row_h),
+                th.bg_selected.with_alpha(0.55),
+            ))
+        }
+    }
+
+    // 2. Render rail segments (straight lines + smooth S-curve CubicBeziers)
+    for si in 0..layout.segments.len {
+        seg := &layout.segments[si]
+        if seg.to_row < start_row || seg.from_row > end_row { continue }
+
+        x0 := left_pad + f32(seg.from_lane) * lane_w
+        y0 := (f32(seg.from_row - start_row) + 0.5) * row_h
+        x1 := left_pad + f32(seg.to_lane) * lane_w
+        y1 := (f32(seg.to_row - start_row) + 0.5) * row_h
+        c := lane_palette_color(seg.color_idx)
+
+        if seg.curved || seg.from_lane != seg.to_lane {
+            // C1-continuous S-curve with vertical tangents
+            dy := y1 - y0
+            p0 := geom.Vec2::new(x0, y0)
+            c1 := geom.Vec2::new(x0, y0 + dy * 0.56)
+            c2 := geom.Vec2::new(x1, y1 - dy * 0.56)
+            p3 := geom.Vec2::new(x1, y1)
+            ops.push(.CubicBezier(p0, c1, c2, p3, 2.25, c))
+        } else {
+            ops.push(.Line(geom.Vec2::new(x0, y0), geom.Vec2::new(x1, y1), 2.25, c))
+        }
+    }
+
+    // 3. Render commit nodes on top of rails
+    for i in 0..visible_rows {
+        r := start_row + i
+        if r < 0 || r >= layout.rows.len { continue }
+        dr := &layout.rows[r]
+        cx := left_pad + f32(dr.lane) * lane_w
+        cy := (f32(i) + 0.5) * row_h
+        center := geom.Vec2::new(cx, cy)
+        c := lane_palette_color(dr.color_idx)
+
+        if r == selected_row {
+            ops.push(.FillCircle(center, 9.5, c.with_alpha(0.24)))
+        }
+
+        if dr.is_head {
+            // HEAD commit: glowing outer ring + solid bright core
+            ops.push(.FillCircle(center, 7.2, th.bg_base))
+            ops.push(.StrokeCircle(center, 6.8, 2.2, c))
+            ops.push(.FillCircle(center, 3.6, color.Color::white()))
+        } else if dr.is_merge {
+            // Merge commit: crisp double-ring hollow node
+            ops.push(.FillCircle(center, 6.2, th.bg_base))
+            ops.push(.StrokeCircle(center, 5.8, 2.2, c))
+            ops.push(.FillCircle(center, 2.1, c))
+        } else {
+            // Standard commit: solid node with subtle dark halo separating from rails
+            ops.push(.FillCircle(center, 5.8, th.bg_base))
+            ops.push(.FillCircle(center, 4.4, c))
+            if r == selected_row {
+                ops.push(.FillCircle(center, 1.8, color.Color::white()))
+            }
+        }
+    }
+
+    ops
+}

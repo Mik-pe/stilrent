@@ -1,0 +1,1011 @@
+// Tidslinje Motion & Keyframe Compositing Engine (100% pure Dunder, zero unsafe).
+// Cubic-Bezier keyframe interpolation, multi-track clip editing (move/trim/split),
+// magnetic snap_span alignment, transactional UndoStack, and pure-Dunder PNG frame export.
+
+capability filesystem
+
+import std.bytes as bytes
+import std.math as math
+import stilrent.core.color as color
+import stilrent.core.png as png
+import stilrent.pro.world_canvas as wc
+import stilrent.reactive.spring as sp
+
+pub const TOTAL_FRAMES: i32 = 600
+pub const DEFAULT_FPS: i32 = 60
+pub const MIN_CLIP_FRAMES: i32 = 12
+
+@derive(Eq, Hash, Display)
+pub enum EasePreset {
+    Linear,
+    EaseInOut,
+    EaseOut,
+    Spring,
+    Custom,
+}
+
+pub fn preset_handles(p: EasePreset) -> (f32, f32, f32, f32) {
+    match p {
+        .Linear => (f32(0.0), f32(0.0), f32(1.0), f32(1.0)),
+        .EaseInOut => (f32(0.42), f32(0.0), f32(0.58), f32(1.0)),
+        .EaseOut => (f32(0.22), f32(1.0), f32(0.36), f32(1.0)),
+        .Spring => (f32(0.18), f32(1.34), f32(0.32), f32(1.0)),
+        .Custom => (f32(0.35), f32(0.10), f32(0.65), f32(0.90)),
+    }
+}
+
+pub fn preset_label(p: EasePreset) -> string {
+    match p {
+        .Linear => "Linear",
+        .EaseInOut => "EaseInOut",
+        .EaseOut => "EaseOut",
+        .Spring => "Spring",
+        .Custom => "Custom",
+    }
+}
+
+@derive(Eq, Hash, Display)
+pub enum PropChannel {
+    PosX,
+    PosY,
+    Scale,
+    Rotation,
+    Opacity,
+    BlurSigma,
+}
+
+pub fn channel_label(ch: PropChannel) -> string {
+    match ch {
+        .PosX => "Position X",
+        .PosY => "Position Y",
+        .Scale => "Scale",
+        .Rotation => "Rotation",
+        .Opacity => "Opacity",
+        .BlurSigma => "Blur Sigma",
+    }
+}
+
+pub fn channel_short(ch: PropChannel) -> string {
+    match ch {
+        .PosX => "X",
+        .PosY => "Y",
+        .Scale => "S",
+        .Rotation => "R",
+        .Opacity => "A",
+        .BlurSigma => "B",
+    }
+}
+
+pub fn channel_range(ch: PropChannel) -> (f32, f32) {
+    match ch {
+        .PosX => (f32(-300.0), f32(300.0)),
+        .PosY => (f32(-180.0), f32(180.0)),
+        .Scale => (f32(0.2), f32(1.8)),
+        .Rotation => (f32(-180.0), f32(360.0)),
+        .Opacity => (f32(0.0), f32(1.0)),
+        .BlurSigma => (f32(0.0), f32(32.0)),
+    }
+}
+
+pub fn channel_index(ch: PropChannel) -> i32 {
+    match ch {
+        .PosX => 0,
+        .PosY => 1,
+        .Scale => 2,
+        .Rotation => 3,
+        .Opacity => 4,
+        .BlurSigma => 5,
+    }
+}
+
+pub fn channel_from_index(idx: i32) -> PropChannel {
+    if idx == 0 { return .PosX }
+    if idx == 1 { return .PosY }
+    if idx == 2 { return .Scale }
+    if idx == 3 { return .Rotation }
+    if idx == 4 { return .Opacity }
+    .BlurSigma
+}
+
+pub fn format_channel_value(ch: PropChannel, v: f32) -> string {
+    match ch {
+        .PosX | .PosY => {
+            iv := i32(v.round())
+            f"{iv} px"
+        },
+        .Scale => {
+            pct := i32((v * 100.0).round())
+            f"{pct}%"
+        },
+        .Rotation => {
+            deg := i32(v.round())
+            f"{deg} deg"
+        },
+        .Opacity => {
+            pct := i32((v * 100.0).round())
+            f"{pct}%"
+        },
+        .BlurSigma => {
+            tenths := i32((v * 10.0).round())
+            whole := tenths / 10
+            frac := (tenths % 10).abs()
+            f"{whole}.{frac} px"
+        },
+    }
+}
+
+@derive(Eq, Hash, Display)
+pub enum TrackKind {
+    ShaderBg,
+    HeroCard,
+    KineticTitle,
+    GlassLowerThird,
+    ParticleGlow,
+    AudioBeat,
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub struct Keyframe {
+    frame: i32,
+    value: f32,
+    cp1_x: f32,
+    cp1_y: f32,
+    cp2_x: f32,
+    cp2_y: f32,
+    preset: EasePreset,
+}
+
+impl Keyframe {
+    pub fn new(frame: i32, value: f32, preset: EasePreset) -> Self {
+        (x1, y1, x2, y2) := preset_handles(preset)
+        Self {
+            frame: frame,
+            value: value,
+            cp1_x: x1,
+            cp1_y: y1,
+            cp2_x: x2,
+            cp2_y: y2,
+            preset: preset,
+        }
+    }
+}
+
+pub fn eval_bezier_ease(t: f32, cp1_x: f32, cp1_y: f32, cp2_x: f32, cp2_y: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    x1 := clamp_f32(cp1_x, 0.0, 1.0)
+    x2 := clamp_f32(cp2_x, 0.0, 1.0)
+    cb := sp.CubicBezier::new(x1, cp1_y, x2, cp2_y)
+    cb.sample(t)
+}
+
+pub struct KeyframeTrack {
+    keys: []Keyframe,
+    default_value: f32,
+}
+
+impl KeyframeTrack {
+    pub fn new(default_value: f32) -> Self {
+        Self {
+            keys: [],
+            default_value: default_value,
+        }
+    }
+
+    pub fn sort_keys(&mut self) {
+        n := self.keys.len
+        for i in 1..n {
+            cur := self.keys[i]
+            mut j := i - 1
+            while j >= 0 && self.keys[j].frame > cur.frame {
+                self.keys[j + 1] = self.keys[j]
+                j -= 1
+            }
+            self.keys[j + 1] = cur
+        }
+    }
+
+    pub fn add_key(&mut self, frame: i32, value: f32, preset: EasePreset) {
+        f := clamp_i32(frame, 0, TOTAL_FRAMES)
+        for i in 0..self.keys.len {
+            if self.keys[i].frame == f {
+                self.keys[i].value = value
+                return
+            }
+        }
+        self.keys.push(Keyframe::new(f, value, preset))
+        self.sort_keys()
+    }
+
+    pub fn set_or_insert(&mut self, frame: i32, value: f32) {
+        f := clamp_i32(frame, 0, TOTAL_FRAMES)
+        for i in 0..self.keys.len {
+            if (self.keys[i].frame - f).abs() <= 1 {
+                self.keys[i].value = value
+                return
+            }
+        }
+        self.keys.push(Keyframe::new(f, value, .EaseInOut))
+        self.sort_keys()
+    }
+
+    pub fn key_index_at(&self, frame: i32) -> i32 {
+        for i in 0..self.keys.len {
+            if (self.keys[i].frame - frame).abs() <= 1 {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn toggle_key(&mut self, frame: i32) -> bool {
+        idx := self.key_index_at(frame)
+        if idx >= 0 && self.keys.len > 1 {
+            _ := self.keys.remove(idx)
+            return false
+        }
+        val := self.eval(f32(frame))
+        self.add_key(frame, val, .EaseInOut)
+        true
+    }
+
+    pub fn eval(&self, frame: f32) -> f32 {
+        n := self.keys.len
+        if n == 0 { return self.default_value }
+        if n == 1 { return self.keys[0].value }
+        if frame <= f32(self.keys[0].frame) { return self.keys[0].value }
+        if frame >= f32(self.keys[n - 1].frame) { return self.keys[n - 1].value }
+
+        for i in 0..(n - 1) {
+            k0 := self.keys[i]
+            k1 := self.keys[i + 1]
+            f0 := f32(k0.frame)
+            f1 := f32(k1.frame)
+            if frame >= f0 && frame <= f1 {
+                span := f1 - f0
+                if span <= 1e-4 { return k1.value }
+                t := (frame - f0) / span
+                eased := eval_bezier_ease(t, k0.cp1_x, k0.cp1_y, k0.cp2_x, k0.cp2_y)
+                return k0.value + (k1.value - k0.value) * eased
+            }
+        }
+        self.keys[n - 1].value
+    }
+
+    pub fn set_tangents(&mut self, idx: i32, cp1_x: f32, cp1_y: f32, cp2_x: f32, cp2_y: f32) {
+        if idx < 0 || idx >= self.keys.len { return }
+        self.keys[idx].cp1_x = clamp_f32(cp1_x, 0.02, 0.98)
+        self.keys[idx].cp1_y = clamp_f32(cp1_y, -0.5, 1.6)
+        self.keys[idx].cp2_x = clamp_f32(cp2_x, 0.02, 0.98)
+        self.keys[idx].cp2_y = clamp_f32(cp2_y, -0.5, 1.6)
+        self.keys[idx].preset = .Custom
+    }
+
+    pub fn apply_preset(&mut self, idx: i32, preset: EasePreset) {
+        if idx < 0 || idx >= self.keys.len { return }
+        (x1, y1, x2, y2) := preset_handles(preset)
+        self.keys[idx].cp1_x = x1
+        self.keys[idx].cp1_y = y1
+        self.keys[idx].cp2_x = x2
+        self.keys[idx].cp2_y = y2
+        self.keys[idx].preset = preset
+    }
+
+    pub fn move_key(&mut self, idx: i32, new_frame: i32, new_value: f32) -> i32 {
+        if idx < 0 || idx >= self.keys.len { return idx }
+        f := clamp_i32(new_frame, 0, TOTAL_FRAMES)
+        self.keys[idx].frame = f
+        self.keys[idx].value = new_value
+        // Keep sorted and return the updated index
+        self.sort_keys()
+        for i in 0..self.keys.len {
+            if self.keys[i].frame == f { return i }
+        }
+        0
+    }
+}
+
+pub struct TimelineClip {
+    id: u64,
+    name: string,
+    start_frame: i32,
+    end_frame: i32,
+    color: color.Color,
+    muted: bool,
+}
+
+impl TimelineClip {
+    pub fn duration(&self) -> i32 {
+        d := self.end_frame - self.start_frame
+        if d > 0 { d } else { 0 }
+    }
+
+    pub fn contains_frame(&self, f: f32) -> bool {
+        !self.muted && f >= f32(self.start_frame) && f <= f32(self.end_frame)
+    }
+}
+
+pub struct LayerTransform {
+    pos_x: f32,
+    pos_y: f32,
+    scale: f32,
+    rotation_deg: f32,
+    opacity: f32,
+    blur_sigma: f32,
+    active: bool,
+}
+
+pub struct MotionTrack {
+    id: u64,
+    name: string,
+    kind: TrackKind,
+    accent: color.Color,
+    visible: bool,
+    muted: bool,
+    solo: bool,
+    clips: []TimelineClip,
+    pos_x: KeyframeTrack,
+    pos_y: KeyframeTrack,
+    scale: KeyframeTrack,
+    rotation: KeyframeTrack,
+    opacity: KeyframeTrack,
+    blur_sigma: KeyframeTrack,
+}
+
+impl MotionTrack {
+    pub fn channel_ref(&self, ch: PropChannel) -> &KeyframeTrack {
+        if ch == .PosX { return &self.pos_x }
+        if ch == .PosY { return &self.pos_y }
+        if ch == .Scale { return &self.scale }
+        if ch == .Rotation { return &self.rotation }
+        if ch == .Opacity { return &self.opacity }
+        &self.blur_sigma
+    }
+
+    pub fn channel_mut(&mut self, ch: PropChannel) -> &mut KeyframeTrack {
+        if ch == .PosX { return &mut self.pos_x }
+        if ch == .PosY { return &mut self.pos_y }
+        if ch == .Scale { return &mut self.scale }
+        if ch == .Rotation { return &mut self.rotation }
+        if ch == .Opacity { return &mut self.opacity }
+        &mut self.blur_sigma
+    }
+
+    pub fn total_keyframes(&self) -> i32 {
+        self.pos_x.keys.len + self.pos_y.keys.len + self.scale.keys.len +
+        self.rotation.keys.len + self.opacity.keys.len + self.blur_sigma.keys.len
+    }
+
+    pub fn collect_unique_key_frames(&self) -> []i32 {
+        mut out: []i32 = []
+        for c in 0..6 {
+            kt := self.channel_ref(channel_from_index(c))
+            for i in 0..kt.keys.len {
+                fr := kt.keys[i].frame
+                mut seen := false
+                for j in 0..out.len {
+                    if out[j] == fr { seen = true; break }
+                }
+                if !seen { out.push(fr) }
+            }
+        }
+        out
+    }
+
+    pub fn has_active_clip(&self, frame: f32) -> bool {
+        for i in 0..self.clips.len {
+            if self.clips[i].contains_frame(frame) {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn eval_at(&self, frame: f32, visible_override: bool) -> LayerTransform {
+        act := visible_override && self.visible && !self.muted && self.has_active_clip(frame)
+        LayerTransform {
+            pos_x: self.pos_x.eval(frame),
+            pos_y: self.pos_y.eval(frame),
+            scale: clamp_f32(self.scale.eval(frame), 0.05, 4.0),
+            rotation_deg: self.rotation.eval(frame),
+            opacity: clamp_f32(self.opacity.eval(frame), 0.0, 1.0),
+            blur_sigma: clamp_f32(self.blur_sigma.eval(frame), 0.0, 48.0),
+            active: act,
+        }
+    }
+}
+
+pub struct ClipSnapFeedback {
+    snapped: bool,
+    guide_frame: f32,
+    new_start: i32,
+    new_end: i32,
+}
+
+pub struct Composition {
+    name: string,
+    width: i32,
+    height: i32,
+    fps: i32,
+    duration_frames: i32,
+    playhead_frame: f32,
+    loop_playback: bool,
+    tracks: []MotionTrack,
+    selected_track: i32,
+    selected_clip_id: u64,
+    selected_channel: PropChannel,
+    selected_key_idx: i32,
+    next_clip_id: u64,
+}
+
+pub fn format_timecode(frame: f32, fps: i32) -> string {
+    f_clamped := if frame < 0.0 { 0 } else { i32(frame.floor()) }
+    rate := if fps > 0 { fps } else { 60 }
+    total_secs := f_clamped / rate
+    rem_frames := f_clamped % rate
+    mins := total_secs / 60
+    secs := total_secs % 60
+    mm := if mins < 10 { f"0{mins}" } else { f"{mins}" }
+    ss := if secs < 10 { f"0{secs}" } else { f"{secs}" }
+    ff := if rem_frames < 10 { f"0{rem_frames}" } else { f"{rem_frames}" }
+    f"{mm}:{ss}:{ff}"
+}
+
+pub fn format_timecode_full(frame: f32, fps: i32) -> string {
+    tc := format_timecode(frame, fps)
+    f"{tc} @ {fps}fps"
+}
+
+pub fn format_ruler_sec(sec: i32) -> string {
+    mins := sec / 60
+    s := sec % 60
+    mm := if mins < 10 { f"0{mins}" } else { f"{mins}" }
+    ss := if s < 10 { f"0{s}" } else { f"{s}" }
+    f"{mm}:{ss}"
+}
+
+impl Composition {
+    pub fn demo() -> Self {
+        // 1. Shader BG track
+        mut t0 := MotionTrack {
+            id: 1,
+            name: "Shader BG",
+            kind: .ShaderBg,
+            accent: color.Color::hex(0x8b5cf6),
+            visible: true,
+            muted: false,
+            solo: false,
+            clips: [
+                TimelineClip { id: 101, name: "Aurora Mesh 01", start_frame: 0, end_frame: 330, color: color.Color::hex(0x7c3aed), muted: false },
+                TimelineClip { id: 102, name: "Deep Pulse 02", start_frame: 330, end_frame: 600, color: color.Color::hex(0x6d28d9), muted: false },
+            ],
+            pos_x: KeyframeTrack::new(0.0),
+            pos_y: KeyframeTrack::new(0.0),
+            scale: KeyframeTrack::new(1.0),
+            rotation: KeyframeTrack::new(25.0),
+            opacity: KeyframeTrack::new(1.0),
+            blur_sigma: KeyframeTrack::new(0.0),
+        }
+        t0.rotation.add_key(0, 18.0, .EaseInOut)
+        t0.rotation.add_key(240, 145.0, .EaseInOut)
+        t0.rotation.add_key(480, 290.0, .EaseOut)
+        t0.rotation.add_key(600, 360.0, .Linear)
+        t0.scale.add_key(0, 1.0, .EaseInOut)
+        t0.scale.add_key(300, 1.18, .EaseInOut)
+        t0.scale.add_key(600, 1.0, .Linear)
+
+        // 2. Hero Card track (default selected — rich multi-segment Bezier curves!)
+        mut t1 := MotionTrack {
+            id: 2,
+            name: "Hero Card",
+            kind: .HeroCard,
+            accent: color.Color::hex(0x06b6d4),
+            visible: true,
+            muted: false,
+            solo: false,
+            clips: [
+                TimelineClip { id: 201, name: "Squircle Reveal", start_frame: 18, end_frame: 450, color: color.Color::hex(0x0891b2), muted: false },
+                TimelineClip { id: 202, name: "Outro Hold", start_frame: 462, end_frame: 588, color: color.Color::hex(0x0e7490), muted: false },
+            ],
+            pos_x: KeyframeTrack::new(0.0),
+            pos_y: KeyframeTrack::new(0.0),
+            scale: KeyframeTrack::new(1.0),
+            rotation: KeyframeTrack::new(0.0),
+            opacity: KeyframeTrack::new(1.0),
+            blur_sigma: KeyframeTrack::new(0.0),
+        }
+        t1.pos_x.add_key(18, -170.0, .EaseOut)
+        t1.pos_x.add_key(120, -24.0, .Spring)
+        t1.pos_x.add_key(260, 48.0, .EaseInOut)
+        t1.pos_x.add_key(420, 0.0, .EaseOut)
+        t1.pos_x.add_key(560, 110.0, .Linear)
+
+        t1.pos_y.add_key(18, 42.0, .EaseOut)
+        t1.pos_y.add_key(140, -18.0, .EaseInOut)
+        t1.pos_y.add_key(310, 10.0, .EaseInOut)
+        t1.pos_y.add_key(520, -22.0, .Linear)
+
+        t1.scale.add_key(18, 0.45, .Spring)
+        t1.scale.add_key(110, 1.12, .EaseInOut)
+        t1.scale.add_key(240, 0.96, .EaseOut)
+        t1.scale.add_key(390, 1.24, .EaseInOut)
+        t1.scale.add_key(550, 0.85, .Linear)
+
+        t1.rotation.add_key(18, -28.0, .EaseOut)
+        t1.rotation.add_key(150, 8.0, .EaseInOut)
+        t1.rotation.add_key(340, -12.0, .EaseInOut)
+        t1.rotation.add_key(540, 22.0, .Linear)
+
+        t1.opacity.add_key(18, 0.0, .EaseOut)
+        t1.opacity.add_key(54, 1.0, .Linear)
+        t1.opacity.add_key(520, 1.0, .EaseInOut)
+        t1.opacity.add_key(588, 0.25, .Linear)
+
+        // 3. Kinetic Title track
+        mut t2 := MotionTrack {
+            id: 3,
+            name: "Kinetic Title",
+            kind: .KineticTitle,
+            accent: color.Color::hex(0xf59e0b),
+            visible: true,
+            muted: false,
+            solo: false,
+            clips: [
+                TimelineClip { id: 301, name: "STILRENT MOTION", start_frame: 48, end_frame: 390, color: color.Color::hex(0xd97706), muted: false },
+                TimelineClip { id: 302, name: "120HZ METAL", start_frame: 402, end_frame: 576, color: color.Color::hex(0xb45309), muted: false },
+            ],
+            pos_x: KeyframeTrack::new(0.0),
+            pos_y: KeyframeTrack::new(-108.0),
+            scale: KeyframeTrack::new(1.0),
+            rotation: KeyframeTrack::new(0.0),
+            opacity: KeyframeTrack::new(1.0),
+            blur_sigma: KeyframeTrack::new(0.0),
+        }
+        t2.pos_y.add_key(48, -162.0, .EaseOut)
+        t2.pos_y.add_key(115, -132.0, .EaseInOut)
+        t2.pos_y.add_key(360, -128.0, .EaseInOut)
+        t2.pos_y.add_key(440, -138.0, .Linear)
+        t2.scale.add_key(48, 0.84, .Spring)
+        t2.scale.add_key(125, 1.04, .EaseInOut)
+        t2.scale.add_key(350, 1.0, .Linear)
+        t2.opacity.add_key(48, 0.0, .EaseOut)
+        t2.opacity.add_key(84, 1.0, .Linear)
+        t2.opacity.add_key(540, 1.0, .EaseInOut)
+        t2.opacity.add_key(576, 0.0, .Linear)
+
+        // 4. Glass Lower-Third track (live Liquid Glass blur_sigma!)
+        mut t3 := MotionTrack {
+            id: 4,
+            name: "Glass Lower-3rd",
+            kind: .GlassLowerThird,
+            accent: color.Color::hex(0x10b981),
+            visible: true,
+            muted: false,
+            solo: false,
+            clips: [
+                TimelineClip { id: 401, name: "Liquid Glass Tag", start_frame: 72, end_frame: 492, color: color.Color::hex(0x059669), muted: false },
+            ],
+            pos_x: KeyframeTrack::new(0.0),
+            pos_y: KeyframeTrack::new(112.0),
+            scale: KeyframeTrack::new(1.0),
+            rotation: KeyframeTrack::new(0.0),
+            opacity: KeyframeTrack::new(1.0),
+            blur_sigma: KeyframeTrack::new(20.0),
+        }
+        t3.pos_x.add_key(72, -160.0, .EaseOut)
+        t3.pos_x.add_key(138, -28.0, .EaseInOut)
+        t3.pos_x.add_key(390, -16.0, .EaseInOut)
+        t3.pos_x.add_key(492, 120.0, .Linear)
+        t3.blur_sigma.add_key(72, 4.0, .EaseInOut)
+        t3.blur_sigma.add_key(150, 22.0, .EaseInOut)
+        t3.blur_sigma.add_key(360, 16.0, .EaseOut)
+        t3.blur_sigma.add_key(492, 6.0, .Linear)
+        t3.opacity.add_key(72, 0.0, .EaseOut)
+        t3.opacity.add_key(110, 1.0, .Linear)
+        t3.opacity.add_key(450, 1.0, .EaseInOut)
+        t3.opacity.add_key(492, 0.0, .Linear)
+
+        // 5. Particle Glow track
+        mut t4 := MotionTrack {
+            id: 5,
+            name: "Particle Glow",
+            kind: .ParticleGlow,
+            accent: color.Color::hex(0xf43f5e),
+            visible: true,
+            muted: false,
+            solo: false,
+            clips: [
+                TimelineClip { id: 501, name: "Orbital Halo FX", start_frame: 12, end_frame: 540, color: color.Color::hex(0xe11d48), muted: false },
+            ],
+            pos_x: KeyframeTrack::new(0.0),
+            pos_y: KeyframeTrack::new(0.0),
+            scale: KeyframeTrack::new(1.0),
+            rotation: KeyframeTrack::new(0.0),
+            opacity: KeyframeTrack::new(0.92),
+            blur_sigma: KeyframeTrack::new(8.0),
+        }
+        t4.rotation.add_key(12, 0.0, .Linear)
+        t4.rotation.add_key(276, 180.0, .EaseInOut)
+        t4.rotation.add_key(540, 360.0, .Linear)
+        t4.scale.add_key(12, 0.72, .EaseInOut)
+        t4.scale.add_key(180, 1.15, .EaseInOut)
+        t4.scale.add_key(390, 0.92, .EaseInOut)
+        t4.scale.add_key(540, 1.08, .Linear)
+
+        // 6. Audio Beat Ref track
+        mut t5 := MotionTrack {
+            id: 6,
+            name: "Audio Beat Ref",
+            kind: .AudioBeat,
+            accent: color.Color::hex(0x3b82f6),
+            visible: true,
+            muted: false,
+            solo: false,
+            clips: [
+                TimelineClip { id: 601, name: "120 BPM Pulse.wav", start_frame: 0, end_frame: 588, color: color.Color::hex(0x2563eb), muted: false },
+            ],
+            pos_x: KeyframeTrack::new(0.0),
+            pos_y: KeyframeTrack::new(0.0),
+            scale: KeyframeTrack::new(1.0),
+            rotation: KeyframeTrack::new(0.0),
+            opacity: KeyframeTrack::new(0.85),
+            blur_sigma: KeyframeTrack::new(0.0),
+        }
+        t5.opacity.add_key(0, 0.85, .Linear)
+        t5.opacity.add_key(588, 0.85, .Linear)
+
+        Self {
+            name: "Main Comp",
+            width: 1920,
+            height: 1080,
+            fps: DEFAULT_FPS,
+            duration_frames: TOTAL_FRAMES,
+            playhead_frame: 150.0, // 00:02:30 @ 60fps — peak dramatic composition!
+            loop_playback: true,
+            tracks: [move t0, move t1, move t2, move t3, move t4, move t5],
+            selected_track: 1, // Hero Card
+            selected_clip_id: 201,
+            selected_channel: .Scale,
+            selected_key_idx: 0,
+            next_clip_id: 700,
+        }
+    }
+
+    pub fn has_any_solo(&self) -> bool {
+        for i in 0..self.tracks.len {
+            if self.tracks[i].solo { return true }
+        }
+        false
+    }
+
+    pub fn is_track_active_for_solo(&self, idx: i32) -> bool {
+        if idx < 0 || idx >= self.tracks.len { return false }
+        if !self.has_any_solo() { return true }
+        self.tracks[idx].solo
+    }
+
+    pub fn eval_track(&self, idx: i32, frame: f32) -> LayerTransform {
+        if idx < 0 || idx >= self.tracks.len {
+            return LayerTransform {
+                pos_x: 0.0, pos_y: 0.0, scale: 1.0, rotation_deg: 0.0, opacity: 0.0, blur_sigma: 0.0, active: false,
+            }
+        }
+        solo_ok := self.is_track_active_for_solo(idx)
+        self.tracks[idx].eval_at(frame, solo_ok)
+    }
+
+    pub fn set_playhead(&mut self, frame: f32) {
+        self.playhead_frame = clamp_f32(frame, 0.0, f32(self.duration_frames))
+    }
+
+    pub fn step_frames(&mut self, delta: f32) {
+        mut nf := self.playhead_frame + delta
+        dur := f32(self.duration_frames)
+        if nf > dur {
+            nf = if self.loop_playback { nf - dur } else { dur }
+        }
+        if nf < 0.0 {
+            nf = if self.loop_playback { dur + nf } else { 0.0 }
+        }
+        self.playhead_frame = clamp_f32(nf, 0.0, dur)
+    }
+
+    pub fn selected_clip_indices(&self) -> (i32, i32) {
+        for ti in 0..self.tracks.len {
+            t := &self.tracks[ti]
+            for ci in 0..t.clips.len {
+                if t.clips[ci].id == self.selected_clip_id {
+                    return (ti, ci)
+                }
+            }
+        }
+        if self.selected_track >= 0 && self.selected_track < self.tracks.len {
+            if self.tracks[self.selected_track].clips.len > 0 {
+                return (self.selected_track, 0)
+            }
+        }
+        (-1, -1)
+    }
+
+    // Move a clip using Stilrent's `snap_span` alignment solver against other clip edges,
+    // the playhead, and the 30-frame (0.5s) beat grid.
+    pub fn move_clip_snapped(
+        &mut self,
+        track_idx: i32,
+        clip_idx: i32,
+        desired_start: f32,
+        snap_enabled: bool,
+        snap_threshold_frames: f32,
+    ) -> ClipSnapFeedback {
+        if track_idx < 0 || track_idx >= self.tracks.len {
+            return ClipSnapFeedback { snapped: false, guide_frame: 0.0, new_start: 0, new_end: 0 }
+        }
+        if clip_idx < 0 || clip_idx >= self.tracks[track_idx].clips.len {
+            return ClipSnapFeedback { snapped: false, guide_frame: 0.0, new_start: 0, new_end: 0 }
+        }
+
+        clip_id := self.tracks[track_idx].clips[clip_idx].id
+        dur := self.tracks[track_idx].clips[clip_idx].duration()
+        max_start := f32(self.duration_frames - dur)
+        clamped_start := clamp_f32(desired_start, 0.0, if max_start > 0.0 { max_start } else { 0.0 })
+        moving_min := clamped_start
+        moving_max := clamped_start + f32(dur)
+
+        mut final_start := clamped_start
+        mut snapped := false
+        mut guide_frame: f32 = 0.0
+
+        if snap_enabled {
+            mut t_mins: []f32 = []
+            mut t_maxs: []f32 = []
+            // Playhead as zero-width target span
+            t_mins.push(self.playhead_frame)
+            t_maxs.push(self.playhead_frame)
+            // All other clips across all tracks
+            for ti in 0..self.tracks.len {
+                tr := &self.tracks[ti]
+                for ci in 0..tr.clips.len {
+                    if tr.clips[ci].id != clip_id {
+                        t_mins.push(f32(tr.clips[ci].start_frame))
+                        t_maxs.push(f32(tr.clips[ci].end_frame))
+                    }
+                }
+            }
+            res := wc.snap_span(moving_min, moving_max, &t_mins, &t_maxs, 30.0, snap_threshold_frames)
+            if res.snapped {
+                cand := clamp_f32(moving_min + res.delta, 0.0, if max_start > 0.0 { max_start } else { 0.0 })
+                final_start = cand
+                snapped = true
+                guide_frame = res.guide_coord
+            }
+        }
+
+        ns := clamp_i32(i32(final_start.round()), 0, self.duration_frames - dur)
+        ne := ns + dur
+        self.tracks[track_idx].clips[clip_idx].start_frame = ns
+        self.tracks[track_idx].clips[clip_idx].end_frame = ne
+        ClipSnapFeedback {
+            snapped: snapped,
+            guide_frame: guide_frame,
+            new_start: ns,
+            new_end: ne,
+        }
+    }
+
+    pub fn trim_clip_left(&mut self, track_idx: i32, clip_idx: i32, new_start: i32) {
+        if track_idx < 0 || track_idx >= self.tracks.len { return }
+        if clip_idx < 0 || clip_idx >= self.tracks[track_idx].clips.len { return }
+        end_f := self.tracks[track_idx].clips[clip_idx].end_frame
+        clamped := clamp_i32(new_start, 0, end_f - MIN_CLIP_FRAMES)
+        self.tracks[track_idx].clips[clip_idx].start_frame = clamped
+    }
+
+    pub fn trim_clip_right(&mut self, track_idx: i32, clip_idx: i32, new_end: i32) {
+        if track_idx < 0 || track_idx >= self.tracks.len { return }
+        if clip_idx < 0 || clip_idx >= self.tracks[track_idx].clips.len { return }
+        start_f := self.tracks[track_idx].clips[clip_idx].start_frame
+        clamped := clamp_i32(new_end, start_f + MIN_CLIP_FRAMES, self.duration_frames)
+        self.tracks[track_idx].clips[clip_idx].end_frame = clamped
+    }
+
+    // Split clip under playhead on selected_track into two adjacent clips.
+    pub fn split_at_playhead(&mut self) -> bool {
+        ti := self.selected_track
+        if ti < 0 || ti >= self.tracks.len { return false }
+        cut := i32(self.playhead_frame.round())
+        mut hit_ci := -1
+        for ci in 0..self.tracks[ti].clips.len {
+            c := &self.tracks[ti].clips[ci]
+            if cut >= c.start_frame + MIN_CLIP_FRAMES && cut <= c.end_frame - MIN_CLIP_FRAMES {
+                hit_ci = ci
+                break
+            }
+        }
+        if hit_ci < 0 { return false }
+
+        orig_end := self.tracks[ti].clips[hit_ci].end_frame
+        orig_name := self.tracks[ti].clips[hit_ci].name.clone()
+        orig_col := self.tracks[ti].clips[hit_ci].color
+        orig_muted := self.tracks[ti].clips[hit_ci].muted
+
+        self.tracks[ti].clips[hit_ci].end_frame = cut
+        new_id := self.next_clip_id
+        self.next_clip_id += 1
+        right_clip := TimelineClip {
+            id: new_id,
+            name: f"{orig_name} B",
+            start_frame: cut,
+            end_frame: orig_end,
+            color: orig_col.lighten(0.08),
+            muted: orig_muted,
+        }
+        mut updated: []TimelineClip = []
+        for ci in 0..self.tracks[ti].clips.len {
+            updated.push(self.tracks[ti].clips[ci].clone())
+            if ci == hit_ci {
+                updated.push(right_clip.clone())
+            }
+        }
+        self.tracks[ti].clips = move updated
+        self.selected_clip_id = new_id
+        true
+    }
+}
+
+// Deterministic waveform amplitude (0..1) for Track 6 Audio Beat Ref (120 BPM = beat every 30 frames).
+pub fn audio_beat_sample(frame: i32) -> f32 {
+    phase := frame % 30
+    kick := math.exp(-f64(phase) * 0.19)
+    hihat := if (frame % 15) < 3 { 0.35 } else { 0.0 }
+    harm := (math.sin(f64(frame) * 0.43) * 0.22 + math.cos(f64(frame) * 1.17) * 0.14).abs()
+    clamp_f32(f32(kick * 0.78 + hihat + harm), 0.08, 1.0)
+}
+
+// --- Pure-Dunder Software Frame Exporter (PNG) ---
+// Evaluates the active composition at `comp.playhead_frame` and exports a crisp RGBA PNG
+// directly to disk using `stilrent.core.png.write_rgba_file` (works headlessly & windowed!).
+
+fn blend_pixel(buf: &mut []u8, idx: i32, r: f32, g: f32, b: f32, a: f32) {
+    if a <= 0.001 { return }
+    ia := clamp_f32(a, 0.0, 1.0)
+    dr := f32(buf[idx]) / 255.0
+    dg := f32(buf[idx + 1]) / 255.0
+    db := f32(buf[idx + 2]) / 255.0
+    or_ := dr * (1.0 - ia) + r * ia
+    og := dg * (1.0 - ia) + g * ia
+    ob := db * (1.0 - ia) + b * ia
+    buf[idx] = u8(clamp_f32(or_ * 255.0, 0.0, 255.0))
+    buf[idx + 1] = u8(clamp_f32(og * 255.0, 0.0, 255.0))
+    buf[idx + 2] = u8(clamp_f32(ob * 255.0, 0.0, 255.0))
+    buf[idx + 3] = u8(255)
+}
+
+@requires(filesystem)
+pub fn export_frame_png(comp: &Composition, path: string, width: i32, height: i32) -> Result<(i32, i32), string> {
+    w := if width > 32 { width } else { 640 }
+    h := if height > 32 { height } else { 360 }
+    mut rgba: []u8 = []
+    bytes.pad(&mut rgba, w * h * 4)
+
+    fr := comp.playhead_frame
+    bg_tr := comp.eval_track(0, fr)
+    hero_tr := comp.eval_track(1, fr)
+    glass_tr := comp.eval_track(3, fr)
+    glow_tr := comp.eval_track(4, fr)
+
+    bg_ang := f64(bg_tr.rotation_deg) * (math.PI / 180.0)
+    ca := f32(math.cos(bg_ang))
+    sa := f32(math.sin(bg_ang))
+
+    // Hero card center & half-extents in export pixels
+    sx := f32(w) / 760.0
+    sy := f32(h) / 428.0
+    hcx := f32(w) * 0.5 + hero_tr.pos_x * sx
+    hcy := f32(h) * 0.5 + hero_tr.pos_y * sy
+    hhw := 125.0 * hero_tr.scale * sx
+    hhh := 74.0 * hero_tr.scale * sy
+    h_ang := f64(-hero_tr.rotation_deg) * (math.PI / 180.0)
+    hca := f32(math.cos(h_ang))
+    hsa := f32(math.sin(h_ang))
+
+    // Glass lower-third rect
+    gl_w := 310.0 * glass_tr.scale * sx
+    gl_h := 56.0 * glass_tr.scale * sy
+    gl_x := f32(w) * 0.5 + glass_tr.pos_x * sx - gl_w * 0.5
+    gl_y := f32(h) * 0.5 + glass_tr.pos_y * sy - gl_h * 0.5
+
+    // Orbital glow ring center & radius
+    orb_r := 142.0 * glow_tr.scale * sy
+
+    for y in 0..h {
+        ny := f32(y) / f32(h)
+        for x in 0..w {
+            nx := f32(x) / f32(w)
+            idx := (y * w + x) * 4
+
+            // 1. Aurora Shader BG
+            mut r: f32 = 0.04
+            mut g: f32 = 0.05
+            mut b: f32 = 0.09
+            if bg_tr.active {
+                proj := clamp_f32((nx - 0.5) * ca + (ny - 0.5) * sa + 0.5, 0.0, 1.0)
+                dx0 := nx - (0.32 + 0.14 * ca)
+                dy0 := ny - (0.36 + 0.12 * sa)
+                glow0 := f32(math.exp(-f64((dx0 * dx0 + dy0 * dy0) * 6.5)))
+                dx1 := nx - (0.72 - 0.14 * sa)
+                dy1 := ny - (0.64 + 0.12 * ca)
+                glow1 := f32(math.exp(-f64((dx1 * dx1 + dy1 * dy1) * 5.8)))
+                r = (0.05 + 0.22 * proj + 0.34 * glow0 + 0.06 * glow1) * bg_tr.opacity
+                g = (0.06 + 0.10 * (1.0 - proj) + 0.12 * glow0 + 0.42 * glow1) * bg_tr.opacity
+                b = (0.14 + 0.34 * proj + 0.58 * glow0 + 0.52 * glow1) * bg_tr.opacity
+            }
+            rgba[idx] = u8(clamp_f32(r * 255.0, 0.0, 255.0))
+            rgba[idx + 1] = u8(clamp_f32(g * 255.0, 0.0, 255.0))
+            rgba[idx + 2] = u8(clamp_f32(b * 255.0, 0.0, 255.0))
+            rgba[idx + 3] = u8(255)
+
+            // 2. Orbital Glow Ring
+            if glow_tr.active && orb_r > 2.0 {
+                odx := f32(x) - f32(w) * 0.5
+                ody := f32(y) - f32(h) * 0.5
+                dist := (odx * odx + ody * ody).sqrt()
+                ring := (dist - orb_r).abs()
+                if ring < 4.0 {
+                    ra := (1.0 - ring / 4.0) * 0.55 * glow_tr.opacity
+                    blend_pixel(&mut rgba, idx, 0.96, 0.32, 0.50, ra)
+                }
+            }
+
+            // 3. Rotated Hero Squircle Card
+            if hero_tr.active {
+                dx := f32(x) - hcx
+                dy := f32(y) - hcy
+                lx := dx * hca - dy * hsa
+                ly := dx * hsa + dy * hca
+                qx := lx.abs() - hhw + 14.0
+                qy := ly.abs() - hhh + 14.0
+                ex := if qx > 0.0 { qx } else { 0.0 }
+                ey := if qy > 0.0 { qy } else { 0.0 }
+                sdf := (ex * ex + ey * ey).sqrt() + (if qx > qy { if qx < 0.0 { qx } else { 0.0 } } else { if qy < 0.0 { qy } else { 0.0 } }) - 14.0
+                if sdf < 1.5 {
+                    cov := clamp_f32(1.0 - sdf * 0.6, 0.0, 1.0) * hero_tr.opacity
+                    u := clamp_f32((lx + hhw) / (2.0 * hhw + 1.0), 0.0, 1.0)
+                    cr := 0.08 + 0.14 * u
+                    cg := 0.42 + 0.34 * u
+                    cb := 0.68 + 0.24 * (1.0 - u)
+                    if sdf > -2.0 {
+                        blend_pixel(&mut rgba, idx, 0.72, 0.94, 1.0, cov)
+                    } else {
+                        blend_pixel(&mut rgba, idx, cr, cg, cb, cov * 0.92)
+                    }
+                }
+            }
+
+            // 4. Translucent Glass Lower-Third Card
+            if glass_tr.active {
+                px := f32(x)
+                py := f32(y)
+                if px >= gl_x && px <= gl_x + gl_w && py >= gl_y && py <= gl_y + gl_h {
+                    border := px < gl_x + 1.5 || px > gl_x + gl_w - 1.5 || py < gl_y + 1.5 || py > gl_y + gl_h - 1.5
+                    if border {
+                        blend_pixel(&mut rgba, idx, 0.78, 0.96, 0.90, 0.65 * glass_tr.opacity)
+                    } else if px < gl_x + 6.0 {
+                        blend_pixel(&mut rgba, idx, 0.06, 0.78, 0.56, 0.95 * glass_tr.opacity)
+                    } else {
+                        blend_pixel(&mut rgba, idx, 0.12, 0.16, 0.22, 0.58 * glass_tr.opacity)
+                    }
+                }
+            }
+        }
+    }
+
+    png.write_rgba_file(path, w, h, &rgba)?
+    .Ok((w, h))
+}

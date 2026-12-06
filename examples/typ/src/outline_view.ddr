@@ -1,0 +1,429 @@
+// Typ — High-Precision Vector Glyph Outline Renderer:
+// - Blueprint font-unit coordinate grid
+// - Metric guide rails (Ascender 800, Cap Height 700, x-Height 510, Baseline 0, Descender -200)
+//   + vertical LSB & Advance Width / RSB sidebearing rails
+// - Mathematically exact Even-Odd Scanline Multi-Contour Cubic Bezier Fill (renders inner counters!)
+// - Anti-aliased GPU Cubic Bezier contour outlines (`GpuScene.push_bezier` / `push_line`)
+// - Tangent handle lines + square on-curve nodes + circular off-curve Bezier handles + active highlight
+// - Live 8pt-144pt Retina Raster Preview Strip & Kerning Headline Canvas
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.theme as theme
+import .glyphs as glyphs
+import .state as st_app
+
+pub const OUTLINE_PAINT_HOOK_ID: u64 = 81001
+
+struct Seg2D {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+fn eval_cubic(p0: geom.Vec2, p1: geom.Vec2, p2: geom.Vec2, p3: geom.Vec2, t: f32) -> geom.Vec2 {
+    u := 1.0 - t
+    u2 := u * u
+    u3 := u2 * u
+    t2 := t * t
+    t3 := t2 * t
+    x := u3 * p0.x + 3.0 * u2 * t * p1.x + 3.0 * u * t2 * p2.x + t3 * p3.x
+    y := u3 * p0.y + 3.0 * u2 * t * p1.y + 3.0 * u * t2 * p2.y + t3 * p3.y
+    geom.Vec2::new(x, y)
+}
+
+// Flatten all contours of a GlyphDef into screen-space polyline edges for exact even-odd scanline fill
+pub fn flatten_glyph_screen_edges(app: &st_app.TypState, g: &glyphs.GlyphDef) -> []Seg2D {
+    mut segs: []Seg2D = []
+    for ci in 0..g.contours.len {
+        pts := &g.contours[ci].points
+        n := pts.len
+        if n < 2 { continue }
+        mut i: i32 = 0
+        while i < n {
+            p0 := app.font_to_screen(pts[i].x, pts[i].y)
+            i1 := (i + 1) % n
+            if pts[i1].on_curve {
+                p1 := app.font_to_screen(pts[i1].x, pts[i1].y)
+                segs.push(Seg2D { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y })
+                i += 1
+            } else {
+                // Cubic Bezier: p0 (on), p1 (off), p2 (off), p3 (on)
+                i2 := (i + 2) % n
+                i3 := (i + 3) % n
+                p1 := app.font_to_screen(pts[i1].x, pts[i1].y)
+                p2 := app.font_to_screen(pts[i2].x, pts[i2].y)
+                p3 := app.font_to_screen(pts[i3].x, pts[i3].y)
+                steps: i32 = 14
+                mut prev := p0
+                for si in 1..=steps {
+                    t := f32(si) / f32(steps)
+                    cur := eval_cubic(p0, p1, p2, p3, t)
+                    segs.push(Seg2D { x0: prev.x, y0: prev.y, x1: cur.x, y1: cur.y })
+                    prev = cur
+                }
+                i += 3
+            }
+        }
+    }
+    segs
+}
+
+// Exact Even-Odd Scanline Multi-Contour Fill (supports arbitrary inner counters/holes!)
+fn paint_scanline_fill(segs: &[]Seg2D, viewport: geom.Rect, fill_c: color.Color, gpu: &mut sc.GpuScene) {
+    if segs.len == 0 { return }
+    mut min_y := segs[0].y0
+    mut max_y := segs[0].y0
+    for i in 0..segs.len {
+        s := segs[i]
+        if s.y0 < min_y { min_y = s.y0 }
+        if s.y1 < min_y { min_y = s.y1 }
+        if s.y0 > max_y { max_y = s.y0 }
+        if s.y1 > max_y { max_y = s.y1 }
+    }
+    if min_y < viewport.y { min_y = viewport.y }
+    if max_y > viewport.bottom() { max_y = viewport.bottom() }
+
+    step: f32 = 1.5
+    mut xs: []f32 = []
+    mut y := min_y + 0.5
+    while y <= max_y {
+        xs.clear()
+        for i in 0..segs.len {
+            s := segs[i]
+            // Half-open interval [min, max) avoids double-counting vertices
+            if (s.y0 <= y && s.y1 > y) || (s.y1 <= y && s.y0 > y) {
+                t := (y - s.y0) / (s.y1 - s.y0)
+                xs.push(s.x0 + t * (s.x1 - s.x0))
+            }
+        }
+        // Insertion sort crossings
+        for i in 1..xs.len {
+            val := xs[i]
+            mut j := i - 1
+            while j >= 0 && xs[j] > val {
+                xs[j + 1] = xs[j]
+                j -= 1
+            }
+            xs[j + 1] = val
+        }
+        mut xi: i32 = 0
+        while xi + 1 < xs.len {
+            x0 := xs[xi]
+            x1 := xs[xi + 1]
+            if x1 > x0 + 0.3 {
+                gpu.push_rect(
+                    geom.Rect::new(x0, y - 0.85, x1 - x0, step + 0.35),
+                    geom.CornerRadii::zero(),
+                    fill_c,
+                    0.0,
+                    color.Color::transparent(),
+                    1.0,
+                )
+            }
+            xi += 2
+        }
+        y += step
+    }
+}
+
+fn paint_blueprint_grid(app: &st_app.TypState, viewport: geom.Rect, gpu: &mut sc.GpuScene) {
+    bg := if app.theme_dark { color.Color::hex(0x0c0f15) } else { color.Color::hex(0xf4efe3) }
+    gpu.push_rect(viewport, geom.CornerRadii::zero(), bg, 0.0, color.Color::transparent(), 1.0)
+
+    minor_c := if app.theme_dark { color.Color::rgba(1.0, 1.0, 1.0, 0.035) } else { color.Color::rgba(0.18, 0.14, 0.10, 0.055) }
+    major_c := if app.theme_dark { color.Color::rgba(1.0, 1.0, 1.0, 0.08) } else { color.Color::rgba(0.18, 0.14, 0.10, 0.12) }
+
+    // Vertical font-unit grid lines every 50 UPM (major every 200)
+    mut fx: f32 = -400.0
+    while fx <= 1400.0 {
+        sp := app.font_to_screen(fx, 0.0)
+        if sp.x >= viewport.x && sp.x <= viewport.right() {
+            is_maj := i32(fx) % 200 == 0
+            gpu.push_line(
+                geom.Vec2::new(sp.x, viewport.y),
+                geom.Vec2::new(sp.x, viewport.bottom()),
+                1.0,
+                if is_maj { major_c } else { minor_c },
+                1.0,
+            )
+        }
+        fx += 50.0
+    }
+    // Horizontal font-unit grid lines every 50 UPM
+    mut fy: f32 = -400.0
+    while fy <= 1100.0 {
+        sp := app.font_to_screen(0.0, fy)
+        if sp.y >= viewport.y && sp.y <= viewport.bottom() {
+            is_maj := i32(fy) % 200 == 0
+            gpu.push_line(
+                geom.Vec2::new(viewport.x, sp.y),
+                geom.Vec2::new(viewport.right(), sp.y),
+                1.0,
+                if is_maj { major_c } else { minor_c },
+                1.0,
+            )
+        }
+        fy += 50.0
+    }
+}
+
+pub fn paint_glyph_outline_canvas(
+    app: &st_app.TypState,
+    th: &theme.Theme,
+    viewport: geom.Rect,
+    gpu: &mut sc.GpuScene,
+) {
+    g := app.active_glyph()
+    m := &app.metrics
+
+    // Layer 1: Blueprint Grid & Metric Guide Rails
+    gpu.set_layer(1)
+    paint_blueprint_grid(app, viewport, gpu)
+
+    if app.show_metrics {
+        // Vertical LSB (x=0) & Advance Width / RSB (x=advance_width) sidebearing bands
+        sb_left := app.font_to_screen(0.0, 0.0).x
+        sb_right := app.font_to_screen(g.advance_width, 0.0).x
+        y_top := app.font_to_screen(0.0, m.ascender).y
+        y_bot := app.font_to_screen(0.0, m.descender).y
+        em_bg := if app.theme_dark { color.Color::rgba(0.22, 0.45, 0.90, 0.05) } else { color.Color::rgba(0.85, 0.22, 0.12, 0.035) }
+        gpu.push_rect(
+            geom.Rect::from_min_max(sb_left, y_top, sb_right, y_bot),
+            geom.CornerRadii::zero(),
+            em_bg,
+            0.0,
+            color.Color::transparent(),
+            1.0,
+        )
+
+        // Vertical LSB & Advance Width rails
+        rail_c := if app.theme_dark { color.Color::hex(0x38bdf8).with_alpha(0.55) } else { color.Color::hex(0x1e4e79).with_alpha(0.55) }
+        gpu.push_line(geom.Vec2::new(sb_left, viewport.y), geom.Vec2::new(sb_left, viewport.bottom()), 1.25, rail_c, 1.0)
+        gpu.push_line(geom.Vec2::new(sb_right, viewport.y), geom.Vec2::new(sb_right, viewport.bottom()), 1.25, rail_c, 1.0)
+
+        // Horizontal typographic metric rails
+        ys: [f32; 5] = [m.ascender, m.cap_height, m.x_height, m.baseline, m.descender]
+        cols: [u32; 5] = if app.theme_dark {
+            [0x64748b, 0x38bdf8, 0xa855f7, 0xf43f5e, 0x64748b]
+        } else {
+            [0x7c7469, 0x1e4e79, 0x9a3412, 0xd9381e, 0x7c7469]
+        }
+        for mi in 0..5 {
+            sy := app.font_to_screen(0.0, ys[mi]).y
+            lw: f32 = if mi == 3 { 1.6 } else { 1.1 }
+            al: f32 = if mi == 3 { 0.88 } else { 0.58 }
+            gpu.push_line(
+                geom.Vec2::new(viewport.x, sy),
+                geom.Vec2::new(viewport.right(), sy),
+                lw,
+                color.Color::hex(cols[mi]).with_alpha(al),
+                1.0,
+            )
+        }
+    }
+
+    // Layer 2: Even-Odd Scanline Multi-Contour Vector Fill
+    gpu.set_layer(2)
+    if app.show_fill {
+        segs := flatten_glyph_screen_edges(app, g)
+        fill_c := if app.theme_dark {
+            color.Color::rgba(0.88, 0.93, 1.0, 0.19)
+        } else {
+            color.Color::rgba(0.08, 0.07, 0.06, 0.14)
+        }
+        paint_scanline_fill(&segs, viewport, fill_c, gpu)
+    }
+
+    // Layer 4: Exact GPU Cubic Bezier & Line Contour Outlines
+    gpu.set_layer(4)
+    if app.show_wireframe {
+        stroke_c := if app.theme_dark { color.Color::hex(0x38bdf8) } else { color.Color::hex(0x141210) }
+        counter_c := if app.theme_dark { color.Color::hex(0xa855f7) } else { color.Color::hex(0x1e4e79) }
+        for ci in 0..g.contours.len {
+            pts := &g.contours[ci].points
+            n := pts.len
+            if n < 2 { continue }
+            col := if ci == 0 { stroke_c } else { counter_c }
+            mut i: i32 = 0
+            while i < n {
+                p0 := app.font_to_screen(pts[i].x, pts[i].y)
+                i1 := (i + 1) % n
+                if pts[i1].on_curve {
+                    p1 := app.font_to_screen(pts[i1].x, pts[i1].y)
+                    gpu.push_line(p0, p1, 2.2, col, 1.0)
+                    i += 1
+                } else {
+                    i2 := (i + 2) % n
+                    i3 := (i + 3) % n
+                    p1 := app.font_to_screen(pts[i1].x, pts[i1].y)
+                    p2 := app.font_to_screen(pts[i2].x, pts[i2].y)
+                    p3 := app.font_to_screen(pts[i3].x, pts[i3].y)
+                    gpu.push_bezier(p0, p1, p2, p3, 2.2, col, 1.0)
+                    i += 3
+                }
+            }
+        }
+    }
+
+    // Layer 6: Tangent Handle Lines + On-Curve Square Anchors + Off-Curve Circular Control Points
+    gpu.set_layer(6)
+    if app.show_nodes {
+        tan_line_c := if app.theme_dark { color.Color::rgba(0.75, 0.56, 1.0, 0.68) } else { color.Color::hex(0xd9381e).with_alpha(0.62) }
+        on_fill := color.Color::white()
+        on_stroke := if app.theme_dark { color.Color::hex(0x38bdf8) } else { color.Color::hex(0xd9381e) }
+        off_fill := if app.theme_dark { color.Color::hex(0x0f172a) } else { color.Color::hex(0xfbf8f1) }
+        off_stroke := if app.theme_dark { color.Color::hex(0xf472b6) } else { color.Color::hex(0xd9381e) }
+        sel_gold := if app.theme_dark { color.Color::hex(0xfbbf24) } else { color.Color::hex(0xd9381e) }
+
+        for ci in 0..g.contours.len {
+            pts := &g.contours[ci].points
+            n := pts.len
+            // 1. Draw tangent handle lines connecting off-curve points to nearest on-curve anchor
+            for pi in 0..n {
+                if !pts[pi].on_curve {
+                    sp := app.font_to_screen(pts[pi].x, pts[pi].y)
+                    prev_i := (pi - 1 + n) % n
+                    next_i := (pi + 1) % n
+                    if pts[prev_i].on_curve {
+                        ap := app.font_to_screen(pts[prev_i].x, pts[prev_i].y)
+                        gpu.push_line(ap, sp, 1.15, tan_line_c, 1.0)
+                    }
+                    if pts[next_i].on_curve {
+                        ap := app.font_to_screen(pts[next_i].x, pts[next_i].y)
+                        gpu.push_line(ap, sp, 1.15, tan_line_c, 1.0)
+                    }
+                }
+            }
+            // 2. Draw nodes (on-curve = square/diamond, off-curve = circle)
+            for pi in 0..n {
+                pt := pts[pi]
+                sp := app.font_to_screen(pt.x, pt.y)
+                is_sel := ci == app.selected_contour && pi == app.selected_point
+                if pt.on_curve {
+                    half: f32 = if is_sel { 5.2 } else { 3.8 }
+                    r := geom.Rect::new(sp.x - half, sp.y - half, half * 2.0, half * 2.0)
+                    rad := if pt.smooth { geom.CornerRadii::all(half) } else { geom.CornerRadii::all(1.2) }
+                    gpu.push_rect(r, rad, if is_sel { sel_gold } else { on_fill }, 1.6, if is_sel { color.Color::white() } else { on_stroke }, 1.0)
+                } else {
+                    cr: f32 = if is_sel { 4.8 } else { 3.4 }
+                    gpu.push_circle(sp, cr, if is_sel { sel_gold } else { off_fill }, 1.5, if is_sel { color.Color::white() } else { off_stroke }, 1.0)
+                }
+            }
+        }
+    }
+    _ := th
+}
+
+// Overlay text labels on the glyph outline canvas (metric labels, LSB/RSB pills, active node coords)
+pub fn build_outline_label_ops(app: &st_app.TypState, th: &theme.Theme, viewport: geom.Rect) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    ox := viewport.x
+    oy := viewport.y
+    g := app.active_glyph()
+    m := &app.metrics
+
+    if app.show_metrics {
+        names: [string; 5] = ["Ascender 800", "Cap Height 700", "x-Height 510", "Baseline 0", "Descender -200"]
+        ys: [f32; 5] = [m.ascender, m.cap_height, m.x_height, m.baseline, m.descender]
+        cols: [u32; 5] = if app.theme_dark {
+            [0x94a3b8, 0x38bdf8, 0xc084fc, 0xfb7185, 0x94a3b8]
+        } else {
+            [0x7c7469, 0x1e4e79, 0x9a3412, 0xd9381e, 0x7c7469]
+        }
+        for mi in 0..5 {
+            sy := app.font_to_screen(0.0, ys[mi]).y - oy
+            if sy >= 6.0 && sy <= viewport.h - 16.0 {
+                ops.push(.Text(geom.Vec2::new(12.0, sy - 14.0), names[mi].clone(), 10.5, u32(4), color.Color::hex(cols[mi])))
+            }
+        }
+        // LSB & RSB / Advance Width header labels
+        lx := app.font_to_screen(0.0, 0.0).x - ox
+        rx := app.font_to_screen(g.advance_width, 0.0).x - ox
+        sb_col := if app.theme_dark { color.Color::hex(0x38bdf8) } else { color.Color::hex(0x1e4e79) }
+        ops.push(.Text(geom.Vec2::new(lx + 4.0, 10.0), f"LSB {i32(g.lsb.round())}", 10.5, u32(4), sb_col))
+        ops.push(.Text(geom.Vec2::new(rx - 76.0, 10.0), f"ADV {i32(g.advance_width.round())}", 10.5, u32(4), sb_col))
+    }
+
+    // Active selected control point coordinate badge
+    if app.show_coords && app.selected_contour >= 0 && app.selected_contour < g.contours.len {
+        pts := &g.contours[app.selected_contour].points
+        if app.selected_point >= 0 && app.selected_point < pts.len {
+            pt := pts[app.selected_point]
+            sp := app.font_to_screen(pt.x, pt.y)
+            lx := sp.x - ox + 10.0
+            ly := sp.y - oy - 14.0
+            tag := if pt.on_curve { "ON" } else { "OFF" }
+            lbl := f"{tag} ({i32(pt.x.round())}, {i32(pt.y.round())})"
+            badge_bg := if app.theme_dark { color.Color::rgba(0.08, 0.11, 0.18, 0.92) } else { color.Color::hex(0xd9381e) }
+            badge_fg := if app.theme_dark { color.Color::hex(0xfbbf24) } else { color.Color::white() }
+            badge_bc := if app.theme_dark { color.Color::hex(0xfbbf24) } else { color.Color::hex(0x9a1f0c) }
+            ops.push(.FillRoundedRect(geom.Rect::new(lx - 4.0, ly - 2.0, 114.0, 18.0), geom.CornerRadii::all(4.5), badge_bg))
+            ops.push(.StrokeRoundedRect(geom.Rect::new(lx - 4.0, ly - 2.0, 114.0, 18.0), geom.CornerRadii::all(4.5), 1.0, badge_bc))
+            ops.push(.Text(geom.Vec2::new(lx + 2.0, ly + 1.0), lbl, 10.5, u32(4), badge_fg))
+        }
+    }
+    _ := th
+    ops
+}
+
+// Live 8pt - 144pt Retina Raster Preview Strip rendered via CoreText + miniature live edited vector outline
+pub fn build_raster_strip_ops(app: &st_app.TypState, th: &theme.Theme, strip_w: f32) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    g := app.active_glyph()
+    fam := app.active_family_id()
+    fg := th.text_primary
+    muted := th.text_muted
+
+    // Preview sizes across the strip: 8pt, 12pt, 18pt, 28pt, 44pt, 68pt, 100pt
+    sizes: [f32; 7] = [8.0, 12.0, 18.0, 28.0, 44.0, 68.0, 100.0]
+    labels: [string; 7] = ["8pt", "12pt", "18pt", "28pt", "44pt", "68pt", "100pt"]
+    mut x: f32 = 16.0
+    baseline_y: f32 = 96.0
+
+    for i in 0..7 {
+        sz := sizes[i]
+        txt := if i < 3 { f"{g.ch}agRÅ" } else if i < 5 { f"{g.ch}a" } else { g.ch.clone() }
+        top_y := baseline_y - sz * 0.90
+        ops.push(.Text(geom.Vec2::new(x, top_y), txt, sz, fam, fg))
+        ops.push(.Text(geom.Vec2::new(x, 104.0), labels[i].clone(), 9.5, u32(4), muted))
+        x += if i == 0 { 56.0 } else if i == 1 { 76.0 } else if i == 2 { 106.0 } else if i == 3 { 88.0 } else if i == 4 { 112.0 } else if i == 5 { 96.0 } else { 112.0 }
+        if x > strip_w - 60.0 { break }
+    }
+    ops
+}
+
+// Live Kerning Headline Preview Canvas (renders `AV To Wa LT Ve Åv` with live optical kerning offsets!)
+pub fn build_kerning_preview_ops(app: &st_app.TypState, th: &theme.Theme, w: f32, font_sz: f32) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    fam := app.active_family_id()
+    kern_on := app.is_ot_enabled("kern")
+    mut x: f32 = 14.0
+    y: f32 = 14.0
+    for i in 0..6 {
+        if i >= app.kerning_pairs.len { break }
+        kp := &app.kerning_pairs[i]
+        is_active := i == app.active_kern_idx
+        col := if is_active { th.accent } else { th.text_primary }
+        k_px := if kern_on { f32(kp.value) * (font_sz / 1000.0) } else { 0.0 }
+        t_px := app.tracking_em * (font_sz / 1000.0)
+
+        left_adv_mult: f32 = if kp.left == "W" { 0.88 } else if kp.left == "L" { 0.56 } else if kp.left == "T" { 0.60 } else { 0.66 }
+        if is_active {
+            ops.push(.FillRoundedRect(
+                geom.Rect::new(x - 4.0, y - 4.0, font_sz * (left_adv_mult + 0.64) + k_px, font_sz * 1.32),
+                geom.CornerRadii::all(6.0),
+                th.accent.with_alpha(0.16),
+            ))
+        }
+        ops.push(.Text(geom.Vec2::new(x, y), kp.left.clone(), font_sz, fam, col))
+        x2 := x + font_sz * left_adv_mult + k_px + t_px
+        ops.push(.Text(geom.Vec2::new(x2, y), kp.right.clone(), font_sz, fam, col))
+        x = x2 + font_sz * 0.84 + t_px
+        if x > w - 24.0 { break }
+    }
+    ops
+}

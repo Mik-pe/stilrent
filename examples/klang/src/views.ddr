@@ -1,0 +1,1449 @@
+// Klang DAW — Pro Studio UI Views (Transport LCD, Multi-Track Arrangement Timeline,
+// Interactive Piano Roll + Velocity Lane, Live Oscilloscope + Radix-2 FFT Spectrum Analyzer,
+// Synth Inspector with Rotary Knobs, and 6-Channel + Master Mixing Console with 60Hz VU Meters).
+
+import .model as m
+import stilrent.audio.dsp as dsp
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.kit.controls as ctrl
+import stilrent.kit.overlays as overlays
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import std.math as math
+
+// --- Helper Math & Formatting ---
+
+fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+// Convert linear amplitude [0..1.2] to visual VU meter fill [0..1] (logarithmic dB curve, -48dB..0dB)
+fn linear_to_meter01(amp: f32) -> f32 {
+    if amp <= 0.004 { return 0.0 }
+    db := f32(20.0 * math.log(f64(amp)) / 2.302585092994046)
+    clamp01((db + 48.0) / 48.0)
+}
+
+fn gain_to_db_str(gain: f32) -> string {
+    if gain <= 0.005 { return "-inf" }
+    db := f32(20.0 * math.log(f64(gain)) / 2.302585092994046)
+    t := i32((db * 10.0).round())
+    whole := t / 10
+    frac := if t < 0 { -(t % 10) } else { t % 10 }
+    sign := if db >= 0.05 { "+" } else if t < 0 && whole == 0 { "-" } else { "" }
+    f"{sign}{whole}.{frac}dB"
+}
+
+fn pan_str(pan: f32) -> string {
+    p := i32((pan * 50.0).round())
+    if p == 0 { return "C" }
+    if p < 0 { return f"L{-p}" }
+    f"R{p}"
+}
+
+fn cutoff_str(hz: f32) -> string {
+    if hz >= 1000.0 {
+        khz := i32((hz / 100.0).round())
+        return f"{khz / 10}.{khz % 10}k"
+    }
+    f"{i32(hz.round())}Hz"
+}
+
+fn cutoff_to_01(hz: f32) -> f32 {
+    // Log scale 80Hz..18000Hz
+    lo := math.log(80.0)
+    hi := math.log(18000.0)
+    clamped_hz: f32 = if hz < 80.0 { f32(80.0) } else { hz }
+    clamp01(f32((math.log(f64(clamped_hz)) - lo) / (hi - lo)))
+}
+
+fn cutoff_from_01(v: f32) -> f32 {
+    lo := math.log(80.0)
+    hi := math.log(18000.0)
+    f32(math.exp(lo + f64(clamp01(v)) * (hi - lo)))
+}
+
+// Teenage Engineering / Ableton Warm Matte Graphite + Acid Lime & Safety Orange Hardware Theme
+pub fn klang_hardware_theme() -> theme.Theme {
+    mut th := theme.Theme::dark()
+    th.bg_base = color.Color::hex(0x141518)
+    th.bg_surface = color.Color::hex(0x1C1D20)
+    th.bg_elevated = color.Color::hex(0x25272B)
+    th.bg_overlay = color.Color::hexa(0x1C1D20F2)
+    th.bg_hover = color.Color::hex(0x2F3238)
+    th.bg_active = color.Color::hex(0x3A3D45)
+    th.bg_selected = color.Color::hexa(0xA3E6352E)
+    th.border_subtle = color.Color::hex(0x2B2D33)
+    th.border_default = color.Color::hex(0x383B42)
+    th.border_strong = color.Color::hex(0x4D515B)
+    th.border_focus = color.Color::hex(0xA3E635)
+    th.text_primary = color.Color::hex(0xF3F4F6)
+    th.text_secondary = color.Color::hex(0xB8BCC4)
+    th.text_muted = color.Color::hex(0x7A7E88)
+    th.text_on_accent = color.Color::hex(0x141518)
+    th.accent = color.Color::hex(0xA3E635)
+    th.accent_hover = color.Color::hex(0xBEF264)
+    th.accent_muted = color.Color::hexa(0xA3E63524)
+    th.success = color.Color::hex(0xA3E635)
+    th.warning = color.Color::hex(0xF59E0B)
+    th.danger = color.Color::hex(0xFF5500)
+    th.info = color.Color::hex(0x22D3EE)
+    th
+}
+
+// Custom Teenage Engineering / Ableton Hardware Rotary Knob with color-coded segmented LED collar arc!
+fn hardware_knob_impl(
+    th: &theme.Theme,
+    value_01: f32,
+    diameter: f32,
+    arc_color: color.Color,
+    bipolar: bool,
+    label: string,
+    value_text: string,
+    drag_id: u64,
+) -> ui.Node {
+    v := clamp01(value_01)
+    d := if diameter >= 26.0 { diameter } else { 36.0 }
+    pad: f32 = 5.0
+    canvas_sz := d + pad * 2.0
+    cx := canvas_sz * 0.5
+    cy := canvas_sz * 0.5
+    arc_r := d * 0.5 + 1.5
+    cap_r := d * 0.37
+
+    start_deg: f64 = 135.0
+    sweep_deg: f64 = 270.0
+    deg_to_rad := math.PI / 180.0
+    segs: i32 = 22
+    lit_segs := i32((f32(segs) * v).round())
+    mid_seg: i32 = segs / 2
+
+    mut ops: []ui.CanvasOp = []
+    // Matte hardware dial body & machined bevel rim
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), cap_r + 2.2, color.Color::hex(0x101114)))
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), cap_r, color.Color::hex(0x27292F)))
+    ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), cap_r, 1.1, color.Color::hex(0x4A4E58)))
+
+    // Segmented LED collar arc (inactive matte ticks + glowing accent ticks matching klang.jpg!)
+    for s in 0..segs {
+        a0 := (start_deg + (f64(s) / f64(segs)) * sweep_deg) * deg_to_rad
+        a1 := (start_deg + ((f64(s) + 0.74) / f64(segs)) * sweep_deg) * deg_to_rad
+        p0 := geom.Vec2::new(cx + f32(math.cos(a0)) * arc_r, cy + f32(math.sin(a0)) * arc_r)
+        p1 := geom.Vec2::new(cx + f32(math.cos(a1)) * arc_r, cy + f32(math.sin(a1)) * arc_r)
+        is_lit := if bipolar {
+            if lit_segs < mid_seg {
+                s >= lit_segs && s < mid_seg
+            } else if lit_segs > mid_seg {
+                s >= mid_seg && s < lit_segs
+            } else {
+                s == mid_seg - 1 || s == mid_seg
+            }
+        } else {
+            s < lit_segs
+        }
+        if is_lit {
+            ops.push(.Line(p0, p1, 4.8, arc_color.with_alpha(0.24)))
+            ops.push(.Line(p0, p1, 2.9, arc_color))
+        } else {
+            ops.push(.Line(p0, p1, 2.4, color.Color::hex(0x2F323A)))
+        }
+    }
+
+    // Precision pointer notch on dial cap
+    ang := (start_deg + f64(v) * sweep_deg) * deg_to_rad
+    ip0 := geom.Vec2::new(cx + f32(math.cos(ang)) * (cap_r * 0.22), cy + f32(math.sin(ang)) * (cap_r * 0.22))
+    ip1 := geom.Vec2::new(cx + f32(math.cos(ang)) * (cap_r * 0.88), cy + f32(math.sin(ang)) * (cap_r * 0.88))
+    ops.push(.Line(ip0, ip1, 2.2, arc_color))
+
+    mut col := ui.col().gap(1.0).items(.Center).cursor(.ResizeNS).on_drag(drag_id)
+    col.push_child(ui.canvas(move ops).size(canvas_sz, canvas_sz))
+    if label.len > 0 {
+        col.push_child(ui.text(label).font_size(9.0).bold().text_color(th.text_secondary).no_wrap())
+    }
+    if value_text.len > 0 {
+        col.push_child(ui.text(value_text).font_size(8.5).mono().text_color(arc_color).no_wrap())
+    }
+    col
+}
+
+fn hardware_knob(
+    th: &theme.Theme,
+    value_01: f32,
+    diameter: f32,
+    arc_color: color.Color,
+    label: string,
+    value_text: string,
+    drag_id: u64,
+) -> ui.Node {
+    hardware_knob_impl(th, value_01, diameter, arc_color, false, label, value_text, drag_id)
+}
+
+fn hardware_pan_knob(
+    th: &theme.Theme,
+    value_01: f32,
+    diameter: f32,
+    arc_color: color.Color,
+    value_text: string,
+    drag_id: u64,
+) -> ui.Node {
+    hardware_knob_impl(th, value_01, diameter, arc_color, true, "", value_text, drag_id)
+}
+
+fn led_color_for_ratio(r: f32) -> color.Color {
+    if r >= 0.86 { return color.Color::hex(0xFF5500) }      // Safety Orange hot peak (> -6dB)
+    if r >= 0.68 { return color.Color::hex(0xF59E0B) }      // Warm Amber drive zone
+    if r >= 0.42 { return color.Color::hex(0xA3E635) }      // Acid Lime nominal
+    color.Color::hex(0x84CC16)                              // Deep Hardware Lime base
+}
+
+fn push_vu_bar_ops(
+    ops: &mut []ui.CanvasOp,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    peak: f32,
+    rms: f32,
+    segments: i32,
+) {
+    ops.push(.FillRoundedRect(geom.Rect::new(x, y, w, h), geom.CornerRadii::all(2.0), color.Color::hex(0x101114)))
+    peak_n := linear_to_meter01(peak)
+    rms_n := linear_to_meter01(rms)
+    gap: f32 = 1.5
+    seg_h := (h - gap * f32(segments + 1)) / f32(segments)
+    if seg_h < 1.5 { return }
+
+    for s in 0..segments {
+        ratio := f32(s + 1) / f32(segments)
+        sy := y + h - gap - f32(s + 1) * seg_h - f32(s) * gap
+        base_c := led_color_for_ratio(ratio)
+        col := if ratio <= rms_n {
+            base_c
+        } else if ratio <= peak_n {
+            base_c.with_alpha(0.75)
+        } else {
+            color.Color::hex(0x23252A)
+        }
+        ops.push(.FillRoundedRect(geom.Rect::new(x + 1.0, sy, w - 2.0, seg_h), geom.CornerRadii::all(1.0), col))
+    }
+
+    // Crisp peak hold cap
+    if peak_n > 0.04 {
+        py := y + h * (1.0 - peak_n)
+        ops.push(.FillRect(geom.Rect::new(x + 1.0, py, w - 2.0, 2.0), color.Color::hex(0xF8FAFC).with_alpha(0.92)))
+    }
+}
+
+// --- 1. Top Transport & LCD Header Bar (52px) ---
+
+fn build_transport_bar(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    // Master mini stereo horizontal segmented Acid Lime -> Amber -> Safety Orange LED bar
+    mut master_ops: []ui.CanvasOp = []
+    ml := linear_to_meter01(state.engine.master_peak_l)
+    mr := linear_to_meter01(state.engine.master_peak_r)
+    mw: f32 = 104.0
+    master_ops.push(.FillRoundedRect(geom.Rect::new(0.0, 2.0, mw, 6.0), geom.CornerRadii::all(2.0), color.Color::hex(0x111214)))
+    master_ops.push(.FillRoundedRect(geom.Rect::new(0.0, 11.0, mw, 6.0), geom.CornerRadii::all(2.0), color.Color::hex(0x111214)))
+    hsegs: i32 = 16
+    hgap: f32 = 1.5
+    hseg_w := (mw - hgap * f32(hsegs + 1)) / f32(hsegs)
+    for s in 0..hsegs {
+        ratio := f32(s + 1) / f32(hsegs)
+        sx := hgap + f32(s) * (hseg_w + hgap)
+        lc := led_color_for_ratio(ratio)
+        col_l := if ratio <= ml { lc } else { color.Color::hex(0x23252A) }
+        col_r := if ratio <= mr { lc } else { color.Color::hex(0x23252A) }
+        master_ops.push(.FillRoundedRect(geom.Rect::new(sx, 3.0, hseg_w, 4.0), geom.CornerRadii::all(1.0), col_l))
+        master_ops.push(.FillRoundedRect(geom.Rect::new(sx, 12.0, hseg_w, 4.0), geom.CornerRadii::all(1.0), col_r))
+    }
+
+    // Teenage Engineering iconic Acid Lime PLAY + Safety Orange LOOP/REC hardware cluster!
+    play_bg := if state.playing { color.Color::hex(0xA3E635) } else { th.bg_elevated }
+    play_fg := if state.playing { color.Color::hex(0x141518) } else { th.text_primary }
+    play_lbl := if state.playing { "▶ PLAYING" } else { "▶ PLAY" }
+
+    loop_bg := if state.loop_enabled { color.Color::hex(0xFF5500) } else { th.bg_elevated }
+    loop_bc := if state.loop_enabled { color.Color::hex(0xFF7733) } else { th.border_default }
+    loop_fg := if state.loop_enabled { color.Color::white() } else { th.text_secondary }
+
+    metro_bg := if state.metronome { color.Color::hex(0xA3E635).with_alpha(0.24) } else { th.bg_elevated }
+    metro_fg := if state.metronome { color.Color::hex(0xA3E635) } else { th.text_secondary }
+
+    bbt := m.format_bar_beat_tick(state.playhead_beat, state.beats_per_bar)
+    bpm_i := i32(state.bpm.round())
+    cpu_t := i32((state.cpu_load_pct * 10.0).round())
+    cpu_str := f"{cpu_t / 10}.{cpu_t % 10}%"
+
+    ui.row()
+        .h(52.0)
+        .w_pct(100.0)
+        .px_py(12.0, 6.0)
+        .gap(10.0)
+        .items(.Center)
+        .bg(color.Color::hex(0x1C1D20))
+        .border(1.0, color.Color::hex(0x2D2F35))
+        .key("klang_transport")
+        // Brand Badge
+        .child(
+            ui.row()
+                .gap(8.0)
+                .items(.Center)
+                .child(
+                    ui.div()
+                        .size(28.0, 28.0)
+                        .rounded(7.0)
+                        .squircle(4.0)
+                        .bg(color.Color::hex(0x25272B))
+                        .border(1.5, color.Color::hex(0xA3E635))
+                        .items(.Center)
+                        .justify(.Center)
+                        .child(ui.text("K").font_size(14.0).bold().text_color(color.Color::hex(0xA3E635)).no_wrap())
+                )
+                .child(
+                    ui.col()
+                        .gap(0.0)
+                        .child(ui.text("KLANG").font_size(13.0).bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.text("Hardware Synth Studio").font_size(9.5).text_color(th.text_muted).no_wrap())
+                )
+        )
+        .child(ctrl.divider_v(th).h(28.0))
+        // Transport Controls Cluster
+        .child(
+            ui.row()
+                .gap(5.0)
+                .items(.Center)
+                .child(
+                    ui.row()
+                        .px_py(10.0, 6.0)
+                        .rounded(6.0)
+                        .squircle(4.0)
+                        .bg(color.Color::hex(0x2A2C31))
+                        .border(1.0, color.Color::hex(0x3D4048))
+                        .hover_bg(th.bg_hover)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_STOP)
+                        .key("btn_stop")
+                        .child(ui.text("■ STOP").font_size(11.0).bold().text_color(th.text_primary).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .px_py(12.0, 6.0)
+                        .rounded(6.0)
+                        .squircle(4.0)
+                        .bg(play_bg)
+                        .border(1.0, if state.playing { color.Color::hex(0xBEF264) } else { th.border_default })
+                        .cursor(.Pointer)
+                        .on_click(m.ID_PLAY_PAUSE)
+                        .key("btn_play")
+                        .child(ui.text(play_lbl).font_size(11.0).bold().text_color(play_fg).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .px_py(9.0, 6.0)
+                        .rounded(6.0)
+                        .squircle(4.0)
+                        .bg(loop_bg)
+                        .border(1.0, loop_bc)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_LOOP)
+                        .key("btn_loop")
+                        .child(ui.text("● LOOP").font_size(11.0).bold().text_color(loop_fg).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .px_py(9.0, 6.0)
+                        .rounded(6.0)
+                        .bg(metro_bg)
+                        .border(1.0, th.border_default)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_METRO)
+                        .child(ui.text("CLICK").font_size(11.0).bold().text_color(metro_fg).no_wrap())
+                )
+        )
+        // Precision Studio LCD Display (Bar:Beat:Tick | BPM | Time Sig | Key)
+        .child(
+            ui.row()
+                .px_py(12.0, 5.0)
+                .gap(14.0)
+                .items(.Center)
+                .rounded(7.0)
+                .bg(color.Color::hex(0x111214))
+                .border(1.0, color.Color::hex(0x32353B))
+                .child(
+                    ui.col()
+                        .gap(0.0)
+                        .child(ui.text("BAR : BEAT : TICK").font_size(8.5).text_color(color.Color::hex(0x71757F)).no_wrap())
+                        .child(ui.text(bbt).font_size(14.5).mono().bold().text_color(color.Color::hex(0x67E8F9)).no_wrap())
+                )
+                .child(ctrl.divider_v(th).h(24.0))
+                .child(
+                    ui.row()
+                        .gap(5.0)
+                        .items(.Center)
+                        .child(
+                            ui.div()
+                                .px_py(5.0, 2.0)
+                                .rounded(4.0)
+                                .bg(color.Color::hex(0x23252A))
+                                .hover_bg(th.bg_hover)
+                                .cursor(.Pointer)
+                                .on_click(m.ID_BPM_DOWN)
+                                .child(ui.text("-").font_size(11.0).bold().text_color(th.text_secondary).no_wrap())
+                        )
+                        .child(
+                            ui.col()
+                                .gap(0.0)
+                                .items(.Center)
+                                .child(ui.text("TEMPO").font_size(8.5).text_color(color.Color::hex(0x71757F)).no_wrap())
+                                .child(ui.text(f"{bpm_i}.0 BPM").font_size(13.0).mono().bold().text_color(color.Color::hex(0xF3F4F6)).no_wrap())
+                        )
+                        .child(
+                            ui.div()
+                                .px_py(5.0, 2.0)
+                                .rounded(4.0)
+                                .bg(color.Color::hex(0x23252A))
+                                .hover_bg(th.bg_hover)
+                                .cursor(.Pointer)
+                                .on_click(m.ID_BPM_UP)
+                                .child(ui.text("+").font_size(11.0).bold().text_color(th.text_secondary).no_wrap())
+                        )
+                )
+                .child(ctrl.divider_v(th).h(24.0))
+                .child(
+                    ui.col()
+                        .gap(0.0)
+                        .child(ui.text("SIG / KEY").font_size(8.5).text_color(color.Color::hex(0x71757F)).no_wrap())
+                        .child(ui.text("4/4 · D min").font_size(12.5).mono().bold().text_color(color.Color::hex(0xE5E7EB)).no_wrap())
+                )
+        )
+        .child(ui.spacer())
+        // DSP Load & Master Peak Pill
+        .child(
+            ui.row()
+                .px_py(10.0, 5.0)
+                .gap(10.0)
+                .items(.Center)
+                .rounded(6.0)
+                .bg(color.Color::hex(0x131417))
+                .border(1.0, color.Color::hex(0x2E3137))
+                .child(
+                    ui.col()
+                        .gap(0.0)
+                        .child(ui.text(f"CPU {cpu_str} · {state.engine.active_voice_count()}/32v").font_size(10.0).mono().bold().text_color(color.Color::hex(0xA3E635)).no_wrap())
+                        .child(ui.text("48.0 kHz · 32f Stereo").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+                )
+                .child(ui.canvas(move master_ops).size(mw, 20.0))
+        )
+        // Action buttons
+        .child(ctrl.button_sized(th, "Export WAV", .Primary, .Sm, m.ID_EXPORT_WAV).key("btn_export_wav"))
+        .child(ctrl.button_with_shortcut(th, "Commands", "⌘K", .Secondary, m.ID_CMD_PALETTE).key("btn_cmd_palette"))
+}
+
+// --- 2. Multi-Track Arrangement Timeline (278px) ---
+
+fn build_track_header_row(th: &theme.Theme, state: &m.KlangState, idx: i32) -> ui.Node {
+    tr := &state.tracks[idx]
+    is_sel := idx == state.selected_track
+    bg := if is_sel { color.Color::hex(0x25272C) } else { color.Color::hex(0x1C1D20) }
+    bc := if is_sel { tr.color.with_alpha(0.70) } else { color.Color::hex(0x2A2C32) }
+
+    // Mini track level bar
+    pk := if idx < state.engine.channel_count() {
+        l := state.engine.channels[idx].peak_l
+        r := state.engine.channels[idx].peak_r
+        if l > r { l } else { r }
+    } else { 0.0 }
+    lvl := linear_to_meter01(pk)
+    mut mini_ops: []ui.CanvasOp = []
+    mini_ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, 6.0, 26.0), geom.CornerRadii::all(2.0), color.Color::hex(0x111214)))
+    if lvl > 0.02 {
+        fh := 26.0 * lvl
+        mini_ops.push(.FillRoundedRect(geom.Rect::new(0.0, 26.0 - fh, 6.0, fh), geom.CornerRadii::all(2.0), led_color_for_ratio(lvl)))
+    }
+
+    m_bg := if tr.mute { color.Color::hex(0xA3E635) } else { color.Color::hex(0x26282D) }
+    m_fg := if tr.mute { color.Color::hex(0x141518) } else { color.Color::hex(0xA3E635).with_alpha(0.75) }
+    s_bg := if tr.solo { color.Color::hex(0x22D3EE) } else { color.Color::hex(0x26282D) }
+    s_fg := if tr.solo { color.Color::hex(0x101318) } else { th.text_muted }
+    r_bg := if tr.armed { color.Color::hex(0xFF5500) } else { color.Color::hex(0x26282D) }
+    r_fg := if tr.armed { color.Color::white() } else { th.text_muted }
+
+    ui.row()
+        .h(41.0)
+        .w(224.0)
+        .px_py(6.0, 4.0)
+        .gap(6.0)
+        .items(.Center)
+        .bg(bg)
+        .border(1.0, bc)
+        .cursor(.Pointer)
+        .on_click(m.ID_TRACK_SELECT + u64(idx))
+        .key(f"track_hdr_{idx}")
+        // Color accent strip
+        .child(ui.div().w(4.0).h(28.0).rounded(2.0).bg(tr.color))
+        // Name + tag
+        .child(
+            ui.col()
+                .flex_1()
+                .gap(1.0)
+                .child(ui.text(tr.name.clone()).font_size(11.5).bold().text_color(if is_sel { color.Color::white() } else { th.text_primary }).no_wrap())
+                .child(ui.text(f"{tr.short_tag} · {cutoff_str(tr.filter_cutoff)}").font_size(9.5).mono().text_color(tr.color.with_alpha(0.85)).no_wrap())
+        )
+        // M / S / R pills
+        .child(
+            ui.row()
+                .gap(3.0)
+                .items(.Center)
+                .child(
+                    ui.div()
+                        .size(20.0, 20.0)
+                        .rounded(4.0)
+                        .bg(m_bg)
+                        .items(.Center)
+                        .justify(.Center)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_TRACK_MUTE + u64(idx))
+                        .key(f"btn_mute_{idx}")
+                        .child(ui.text("M").font_size(9.5).bold().text_color(m_fg).no_wrap())
+                )
+                .child(
+                    ui.div()
+                        .size(20.0, 20.0)
+                        .rounded(4.0)
+                        .bg(s_bg)
+                        .items(.Center)
+                        .justify(.Center)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_TRACK_SOLO + u64(idx))
+                        .key(f"btn_solo_{idx}")
+                        .child(ui.text("S").font_size(9.5).bold().text_color(s_fg).no_wrap())
+                )
+                .child(
+                    ui.div()
+                        .size(20.0, 20.0)
+                        .rounded(4.0)
+                        .bg(r_bg)
+                        .items(.Center)
+                        .justify(.Center)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_TRACK_ARM + u64(idx))
+                        .child(ui.text("R").font_size(9.5).bold().text_color(r_fg).no_wrap())
+                )
+        )
+        .child(ui.canvas(move mini_ops).size(6.0, 26.0))
+}
+
+fn build_arrangement_timeline(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    ruler_h: f32 = 24.0
+    lane_h: f32 = 41.0
+    canvas_w: f32 = 1200.0
+    canvas_h: f32 = ruler_h + lane_h * f32(state.tracks.len)
+    total_beats := f32(state.total_bars * state.beats_per_bar)
+    px_per_beat := canvas_w / total_beats
+
+    mut ops: []ui.CanvasOp = []
+    // Warm matte graphite timeline background
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, canvas_w, canvas_h), color.Color::hex(0x151619)))
+    // Ruler strip
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, canvas_w, ruler_h), color.Color::hex(0x1C1D20)))
+    ops.push(.Line(geom.Vec2::new(0.0, ruler_h), geom.Vec2::new(canvas_w, ruler_h), 1.0, color.Color::hex(0x303238)))
+
+    // Loop cycle bracket in ruler (Acid Lime)
+    if state.loop_enabled {
+        lx0 := state.loop_start_beat * px_per_beat
+        lx1 := state.loop_end_beat * px_per_beat
+        ops.push(.FillRoundedRect(
+            geom.Rect::new(lx0 + 1.0, 2.0, lx1 - lx0 - 2.0, 6.0),
+            geom.CornerRadii::all(3.0),
+            color.Color::hex(0xA3E635).with_alpha(0.80),
+        ))
+    }
+
+    // Track lane horizontal bands
+    for t in 0..state.tracks.len {
+        ly := ruler_h + f32(t) * lane_h
+        lane_bg := if t == state.selected_track {
+            color.Color::hex(0x1F2126)
+        } else if t % 2 == 0 {
+            color.Color::hex(0x16171B)
+        } else {
+            color.Color::hex(0x191B1F)
+        }
+        ops.push(.FillRect(geom.Rect::new(0.0, ly, canvas_w, lane_h), lane_bg))
+        ops.push(.Line(geom.Vec2::new(0.0, ly + lane_h), geom.Vec2::new(canvas_w, ly + lane_h), 1.0, color.Color::hex(0x25272D)))
+    }
+
+    // Vertical bar & beat grid lines + bar labels
+    total_beats_i := state.total_bars * state.beats_per_bar
+    for b in 0..total_beats_i {
+        bx := f32(b) * px_per_beat
+        is_bar := (b % state.beats_per_bar) == 0
+        line_c := if is_bar { color.Color::hex(0x32353C) } else { color.Color::hex(0x202227) }
+        ops.push(.Line(geom.Vec2::new(bx, ruler_h), geom.Vec2::new(bx, canvas_h), 1.0, line_c))
+        if is_bar {
+            bar_num := (b / state.beats_per_bar) + 1
+            ops.push(.Text(geom.Vec2::new(bx + 5.0, 10.0), f"BAR {bar_num}", 9.5, 4, color.Color::hex(0xA1A6B2)))
+        } else {
+            beat_in_bar := (b % state.beats_per_bar) + 1
+            ops.push(.Text(geom.Vec2::new(bx + 4.0, 11.0), f".{beat_in_bar}", 8.5, 4, color.Color::hex(0x5A5E68)))
+        }
+    }
+
+    // Bold Teenage Engineering / Ableton hardware MIDI Clips (vibrant matte blocks + crisp dark note ticks!)
+    for t in 0..state.tracks.len {
+        tr := &state.tracks[t]
+        ly := ruler_h + f32(t) * lane_h
+        for c in 0..tr.clips.len {
+            cl := &tr.clips[c]
+            cx := cl.start_beat * px_per_beat + 2.0
+            cw := cl.length_beats * px_per_beat - 4.0
+            cy := ly + 3.0
+            ch := lane_h - 6.0
+            is_active := t == state.selected_track && c == state.selected_clip_idx
+
+            // Saturated matte clip body matching klang.jpg!
+            ops.push(.FillRoundedRect(
+                geom.Rect::new(cx, cy, cw, ch),
+                geom.CornerRadii::all(5.0),
+                cl.color.with_alpha(if tr.mute { 0.16 } else { 0.86 }),
+            ))
+            // Subtle darker top header strip for clip label
+            ops.push(.FillRoundedRect(
+                geom.Rect::new(cx, cy, cw, 13.0),
+                geom.CornerRadii::top(5.0),
+                color.Color::hex(0x111214).with_alpha(0.24),
+            ))
+            // Clip border
+            ops.push(.StrokeRoundedRect(
+                geom.Rect::new(cx, cy, cw, ch),
+                geom.CornerRadii::all(5.0),
+                if is_active { 1.6 } else { 1.0 },
+                if is_active { color.Color::white().with_alpha(0.95) } else { cl.color.darken(0.18) },
+            ))
+            ops.push(.Text(geom.Vec2::new(cx + 6.0, cy + 1.5), cl.name.clone(), 9.0, 1, color.Color::hex(0x111214)))
+
+            // Miniature high-contrast dark note ticks inside vibrant clip body (exact klang.jpg style!)
+            if cl.notes.len > 0 {
+                mut min_p := cl.notes[0].pitch
+                mut max_p := cl.notes[0].pitch
+                for n in 1..cl.notes.len {
+                    p := cl.notes[n].pitch
+                    if p < min_p { min_p = p }
+                    if p > max_p { max_p = p }
+                }
+                span := if max_p > min_p { f32(max_p - min_p) } else { 12.0 }
+                body_top := cy + 15.0
+                body_h := ch - 18.0
+                for n in 0..cl.notes.len {
+                    nt := &cl.notes[n]
+                    nx := cx + (nt.start_beat / cl.length_beats) * cw
+                    nw := (nt.duration_beats / cl.length_beats) * cw
+                    if nw > 1.5 && nx < cx + cw {
+                        norm_p := f32(nt.pitch - min_p) / span
+                        ny := body_top + (1.0 - norm_p) * (body_h - 3.0)
+                        w_clamped := if nx + nw > cx + cw - 2.0 { cx + cw - 2.0 - nx } else { nw }
+                        ops.push(.FillRoundedRect(
+                            geom.Rect::new(nx, ny, w_clamped, 2.8),
+                            geom.CornerRadii::all(1.0),
+                            color.Color::hex(0x141619).with_alpha(if tr.mute { 0.25 } else { 0.72 }),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    // Smooth Safety Orange CubicBezier Automation Curve Overlay (matching klang.jpg!)
+    if state.show_automation && state.tracks.len > 1 && state.tracks[0].automation.len >= 2 {
+        pts := &state.tracks[0].automation
+        auto_top := ruler_h + lane_h + 6.0
+        auto_h := lane_h - 12.0
+        auto_c := color.Color::hex(0xFF5500)
+        for i in 0..(pts.len - 1) {
+            p0 := geom.Vec2::new(pts[i].beat * px_per_beat, auto_top + (1.0 - pts[i].value_01) * auto_h)
+            p3 := geom.Vec2::new(pts[i + 1].beat * px_per_beat, auto_top + (1.0 - pts[i + 1].value_01) * auto_h)
+            mid_x := (p0.x + p3.x) * 0.5
+            p1 := geom.Vec2::new(mid_x, p0.y)
+            p2 := geom.Vec2::new(mid_x, p3.y)
+            ops.push(.CubicBezier(p0, p1, p2, p3, 4.6, color.Color::hex(0x141518).with_alpha(0.75)))
+            ops.push(.CubicBezier(p0, p1, p2, p3, 2.4, auto_c))
+        }
+        for i in 0..pts.len {
+            pt := geom.Vec2::new(pts[i].beat * px_per_beat, auto_top + (1.0 - pts[i].value_01) * auto_h)
+            ops.push(.FillCircle(pt, 4.6, color.Color::hex(0x141518)))
+            ops.push(.FillCircle(pt, 3.4, auto_c))
+            ops.push(.FillCircle(pt, 1.3, color.Color::hex(0x141518)))
+        }
+    }
+
+    // Playhead indicator across ruler & all tracks (crisp white needle + white/lime flag)
+    ph_x := state.playhead_beat * px_per_beat
+    ops.push(.Line(geom.Vec2::new(ph_x, 0.0), geom.Vec2::new(ph_x, canvas_h), 2.0, color.Color::hex(0xF8FAFC)))
+    ops.push(.FillRoundedRect(geom.Rect::new(ph_x - 5.0, 0.0, 10.0, 10.0), geom.CornerRadii::bottom(4.0), color.Color::hex(0xF8FAFC)))
+
+    // Left Track Column
+    mut track_col := ui.col().w(224.0).h(canvas_h).bg(color.Color::hex(0x1A1B1E))
+    track_col.push_child(
+        ui.row()
+            .h(ruler_h)
+            .w(224.0)
+            .px_py(8.0, 0.0)
+            .items(.Center)
+            .bg(color.Color::hex(0x1C1D20))
+            .border(1.0, color.Color::hex(0x2D2F36))
+            .child(ui.text("TRACKS (6)").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+            .child(ui.spacer())
+            .child(
+                ui.div()
+                    .px_py(5.0, 1.5)
+                    .rounded(4.0)
+                    .bg(if state.show_automation { color.Color::hex(0xFF5500).with_alpha(0.22) } else { th.bg_elevated })
+                    .cursor(.Pointer)
+                    .on_click(m.ID_TOGGLE_AUTO)
+                    .child(ui.text("AUTO").font_size(9.0).bold().text_color(if state.show_automation { color.Color::hex(0xFF5500) } else { th.text_muted }).no_wrap())
+            )
+    )
+    for t in 0..state.tracks.len {
+        track_col.push_child(build_track_header_row(th, state, t))
+    }
+
+    ui.row()
+        .h(canvas_h + 4.0)
+        .w_pct(100.0)
+        .px_py(6.0, 2.0)
+        .gap(0.0)
+        .key("klang_timeline")
+        .child(move track_col)
+        .child(
+            ui.div()
+                .flex_1()
+                .h(canvas_h)
+                .clip_content()
+                .border(1.0, color.Color::hex(0x2D2F36))
+                .child(
+                    ui.canvas(move ops)
+                        .size(canvas_w, canvas_h)
+                        .cursor(.Pointer)
+                        .on_click(m.ID_TIMELINE_CANVAS)
+                )
+        )
+}
+
+// --- 3. Middle Row: Piano Roll + Velocity Lane (Left) & Live Oscilloscope + FFT + Synth (Right) ---
+
+fn build_piano_roll_panel(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    tr := &state.tracks[state.selected_track]
+    has_clip := state.selected_clip_idx >= 0 && state.selected_clip_idx < tr.clips.len
+    clip_name := if has_clip { tr.clips[state.selected_clip_idx].name.clone() } else { "No Clip" }
+    clip_len := if has_clip { tr.clips[state.selected_clip_idx].length_beats } else { 8.0 }
+    note_count := if has_clip { tr.clips[state.selected_clip_idx].notes.len } else { 0 }
+
+    // Choose 16-semitone pitch window centered nicely on the clip's notes
+    mut low_pitch: i32 = 60 // C4
+    if has_clip && tr.clips[state.selected_clip_idx].notes.len > 0 {
+        mut min_p := tr.clips[state.selected_clip_idx].notes[0].pitch
+        for n in 1..tr.clips[state.selected_clip_idx].notes.len {
+            p := tr.clips[state.selected_clip_idx].notes[n].pitch
+            if p < min_p { min_p = p }
+        }
+        low_pitch = if min_p > 2 { min_p - 2 } else { 36 }
+    }
+    num_keys: i32 = 16
+    high_pitch := low_pitch + num_keys - 1
+
+    roll_w: f32 = 910.0
+    roll_h: f32 = 186.0
+    vel_h: f32 = 54.0
+    key_w: f32 = 46.0
+    grid_w := roll_w - key_w
+    row_h := roll_h / f32(num_keys)
+    px_per_beat := grid_w / clip_len
+
+    mut roll_ops: []ui.CanvasOp = []
+    roll_ops.push(.FillRect(geom.Rect::new(0.0, 0.0, roll_w, roll_h), color.Color::hex(0x141518)))
+
+    // Piano Keyboard Rail & Horizontal Pitch Rows
+    for i in 0..num_keys {
+        pitch := high_pitch - i
+        y := f32(i) * row_h
+        black := m.is_black_key(pitch)
+        row_bg := if black { color.Color::hex(0x15171A) } else { color.Color::hex(0x1B1D21) }
+        roll_ops.push(.FillRect(geom.Rect::new(key_w, y, grid_w, row_h), row_bg))
+        roll_ops.push(.Line(geom.Vec2::new(key_w, y + row_h), geom.Vec2::new(roll_w, y + row_h), 0.75, color.Color::hex(0x25272D)))
+
+        // Tactile ivory & matte obsidian piano keys (matching klang.jpg!)
+        k_bg := if black { color.Color::hex(0x222428) } else { color.Color::hex(0xE8EAEE) }
+        k_fg := if black { color.Color::hex(0x8C909A) } else { color.Color::hex(0x18191C) }
+        roll_ops.push(.FillRect(geom.Rect::new(0.0, y, key_w - 1.0, row_h - 0.8), k_bg))
+        if black {
+            roll_ops.push(.FillRect(geom.Rect::new(0.0, y, key_w * 0.65, row_h - 0.8), color.Color::hex(0x101114)))
+        }
+        if ((pitch % 12) + 12) % 12 == 0 || i == 0 {
+            roll_ops.push(.Text(geom.Vec2::new(4.0, y + 0.5), m.midi_note_name(pitch), 8.0, 4, k_fg))
+        }
+    }
+    roll_ops.push(.Line(geom.Vec2::new(key_w, 0.0), geom.Vec2::new(key_w, roll_h), 1.0, color.Color::hex(0x383B42)))
+
+    // Vertical 1/4 beat (16th) & whole-beat grid lines
+    subdivisions := i32(clip_len * 4.0)
+    for s in 0..subdivisions {
+        sx := key_w + (f32(s) * 0.25) * px_per_beat
+        is_bar := (s % 16) == 0
+        is_beat := (s % 4) == 0
+        gc := if is_bar {
+            color.Color::hex(0x383B43)
+        } else if is_beat {
+            color.Color::hex(0x292C33)
+        } else {
+            color.Color::hex(0x1F2126)
+        }
+        roll_ops.push(.Line(geom.Vec2::new(sx, 0.0), geom.Vec2::new(sx, roll_h), 1.0, gc))
+    }
+
+    // MIDI Notes + Velocity Lane Ops
+    mut vel_ops: []ui.CanvasOp = []
+    vel_ops.push(.FillRect(geom.Rect::new(0.0, 0.0, roll_w, vel_h), color.Color::hex(0x141518)))
+    vel_ops.push(.FillRect(geom.Rect::new(0.0, 0.0, key_w, vel_h), color.Color::hex(0x1B1D20)))
+    vel_ops.push(.Text(geom.Vec2::new(8.0, 12.0), "VEL", 9.5, 4, color.Color::hex(0x8C909A)))
+    vel_ops.push(.Text(geom.Vec2::new(6.0, 28.0), "0-127", 8.0, 4, color.Color::hex(0x5E626C)))
+    vel_ops.push(.Line(geom.Vec2::new(key_w, 0.0), geom.Vec2::new(key_w, vel_h), 1.0, color.Color::hex(0x383B42)))
+    vel_ops.push(.Line(geom.Vec2::new(key_w, vel_h * 0.5), geom.Vec2::new(roll_w, vel_h * 0.5), 0.75, color.Color::hex(0x24262C)))
+
+    for s in 0..subdivisions {
+        if (s % 4) == 0 {
+            sx := key_w + (f32(s) * 0.25) * px_per_beat
+            vel_ops.push(.Line(geom.Vec2::new(sx, 0.0), geom.Vec2::new(sx, vel_h), 1.0, color.Color::hex(0x25282E)))
+        }
+    }
+
+    if has_clip {
+        cl := &tr.clips[state.selected_clip_idx]
+        for n in 0..cl.notes.len {
+            nt := &cl.notes[n]
+            nx := key_w + nt.start_beat * px_per_beat + 1.0
+            nw := nt.duration_beats * px_per_beat - 2.0
+            // Alternate vibrant Acid Lime & Electric Cyan highlight notes matching klang.jpg!
+            accent_cyan := nt.selected || (n % 5 == 3)
+            note_col := if accent_cyan { color.Color::hex(0x22D3EE) } else { tr.color }
+            if nt.pitch >= low_pitch && nt.pitch <= high_pitch && nw > 2.0 {
+                row_i := high_pitch - nt.pitch
+                ny := f32(row_i) * row_h + 1.2
+                nh := row_h - 2.4
+                roll_ops.push(.FillRoundedRect(geom.Rect::new(nx, ny, nw, nh), geom.CornerRadii::all(3.0), note_col.with_alpha(0.92)))
+                // Velocity intensity bottom accent bar inside note
+                vel_w := nw * clamp01(nt.velocity)
+                roll_ops.push(.FillRect(geom.Rect::new(nx + 2.0, ny + nh - 2.5, if vel_w > 4.0 { vel_w - 4.0 } else { 2.0 }, 1.8), color.Color::hex(0x141518).with_alpha(0.45)))
+                if nt.selected {
+                    roll_ops.push(.StrokeRoundedRect(geom.Rect::new(nx, ny, nw, nh), geom.CornerRadii::all(3.0), 1.3, color.Color::white()))
+                }
+                if nw > 28.0 {
+                    roll_ops.push(.Text(geom.Vec2::new(nx + 4.0, ny + 0.5), m.midi_note_name(nt.pitch), 8.0, 1, color.Color::hex(0x111214)))
+                }
+            }
+
+            // Crisp hardware vertical Velocity bar in Velocity Lane (matching klang.jpg!)
+            vx := nx + 4.0
+            vh := clamp01(nt.velocity) * (vel_h - 12.0)
+            vy := vel_h - 4.0 - vh
+            vel_ops.push(.FillRoundedRect(geom.Rect::new(vx - 2.0, vy, 4.0, vh), geom.CornerRadii::top(1.5), note_col.with_alpha(0.92)))
+        }
+
+        // Playhead inside clip if within range
+        rel_ph := state.playhead_beat - cl.start_beat
+        if rel_ph >= 0.0 && rel_ph <= clip_len {
+            px := key_w + rel_ph * px_per_beat
+            roll_ops.push(.Line(geom.Vec2::new(px, 0.0), geom.Vec2::new(px, roll_h), 1.8, color.Color::hex(0xF8FAFC)))
+            vel_ops.push(.Line(geom.Vec2::new(px, 0.0), geom.Vec2::new(px, vel_h), 1.8, color.Color::hex(0xF8FAFC)))
+        }
+    }
+
+    tool_labels := ["Draw", "Select", "Erase"]
+    tool_idx := match state.piano_tool { .Draw => 0, .Select => 1, .Erase => 2 }
+
+    ui.col()
+        .w(924.0)
+        .h(284.0)
+        .p(6.0)
+        .gap(4.0)
+        .rounded(8.0)
+        .bg(color.Color::hex(0x1C1D20))
+        .border(1.0, color.Color::hex(0x2E3138))
+        .key("klang_piano_roll")
+        // Header bar
+        .child(
+            ui.row()
+                .h(28.0)
+                .w_pct(100.0)
+                .gap(8.0)
+                .items(.Center)
+                .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(tr.color))
+                .child(ui.text(f"Piano Roll · {tr.name} — {clip_name}").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ctrl.badge(th, f"{note_count} notes", .Neutral))
+                .child(ui.spacer())
+                .child(ctrl.segmented_control(th, &tool_labels, tool_idx, m.ID_TOOL_BASE))
+                .child(ctrl.button_sized(th, "Quantize 1/16", .Secondary, .Sm, m.ID_QUANTIZE).key("btn_quantize"))
+                .child(ctrl.button_sized(th, "+ Note", .Secondary, .Sm, m.ID_ADD_NOTE).key("btn_add_note"))
+        )
+        // Piano Roll Grid Canvas
+        .child(
+            ui.div()
+                .w(roll_w)
+                .h(roll_h)
+                .rounded(5.0)
+                .clip_content()
+                .border(1.0, color.Color::hex(0x2F3239))
+                .child(ui.canvas(move roll_ops).size(roll_w, roll_h).cursor(.Crosshair).on_click(m.ID_PIANO_CANVAS))
+        )
+        // Synchronized Velocity Lane Canvas
+        .child(
+            ui.div()
+                .w(roll_w)
+                .h(vel_h)
+                .rounded(5.0)
+                .clip_content()
+                .border(1.0, color.Color::hex(0x2F3239))
+                .child(ui.canvas(move vel_ops).size(roll_w, vel_h).cursor(.ResizeNS).on_click(m.ID_VELOCITY_CANVAS))
+        )
+}
+
+fn build_analyzer_and_synth_panel(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    tr := &state.tracks[state.selected_track]
+    an_w: f32 = 478.0
+    an_h: f32 = 122.0
+    wave_w: f32 = 200.0
+    fft_x: f32 = 210.0
+    fft_w: f32 = an_w - fft_x - 6.0
+
+    mut ops: []ui.CanvasOp = []
+    // Recessed Hardware CRT Oscilloscope (Electric Cyan rim!) & FFT Spectrum (Matte Graphite)
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, wave_w, an_h), geom.CornerRadii::all(6.0), color.Color::hex(0x101215)))
+    ops.push(.StrokeRoundedRect(geom.Rect::new(0.0, 0.0, wave_w, an_h), geom.CornerRadii::all(6.0), 1.4, color.Color::hex(0x22D3EE).with_alpha(0.75)))
+    ops.push(.FillRoundedRect(geom.Rect::new(fft_x, 0.0, fft_w + 6.0, an_h), geom.CornerRadii::all(6.0), color.Color::hex(0x101215)))
+    ops.push(.StrokeRoundedRect(geom.Rect::new(fft_x, 0.0, fft_w + 6.0, an_h), geom.CornerRadii::all(6.0), 1.0, color.Color::hex(0x2F323A)))
+
+    // Oscilloscope grid & zero line
+    mid_y := an_h * 0.5
+    ops.push(.Line(geom.Vec2::new(4.0, mid_y), geom.Vec2::new(wave_w - 4.0, mid_y), 1.0, color.Color::hex(0x232A32)))
+    ops.push(.Line(geom.Vec2::new(4.0, an_h * 0.25), geom.Vec2::new(wave_w - 4.0, an_h * 0.25), 0.75, color.Color::hex(0x1A1E24)))
+    ops.push(.Line(geom.Vec2::new(4.0, an_h * 0.75), geom.Vec2::new(wave_w - 4.0, an_h * 0.75), 0.75, color.Color::hex(0x1A1E24)))
+    ops.push(.Text(geom.Vec2::new(7.0, 4.0), "OSCILLOSCOPE L/R", 8.5, 4, color.Color::hex(0x67E8F9).with_alpha(0.85)))
+
+    // Draw live synthesized stereo oscilloscope waveform (Electric Cyan L + Acid Lime R)
+    if state.last_wave_l.len >= 64 {
+        pts: i32 = 96
+        step := state.last_wave_l.len / pts
+        step_clamped := if step > 0 { step } else { 1 }
+        for i in 0..(pts - 1) {
+            i0 := i * step_clamped
+            i1 := (i + 1) * step_clamped
+            if i1 < state.last_wave_l.len {
+                x0 := 6.0 + (f32(i) / f32(pts - 1)) * (wave_w - 12.0)
+                x1 := 6.0 + (f32(i + 1) / f32(pts - 1)) * (wave_w - 12.0)
+                ry0 := mid_y - clamp01((state.last_wave_r[i0] + 1.0) * 0.5) * (an_h - 24.0) + (an_h - 24.0) * 0.5
+                ry1 := mid_y - clamp01((state.last_wave_r[i1] + 1.0) * 0.5) * (an_h - 24.0) + (an_h - 24.0) * 0.5
+                ops.push(.Line(geom.Vec2::new(x0, ry0), geom.Vec2::new(x1, ry1), 1.2, color.Color::hex(0xA3E635).with_alpha(0.42)))
+                ly0 := mid_y - state.last_wave_l[i0] * (an_h * 0.42)
+                ly1 := mid_y - state.last_wave_l[i1] * (an_h * 0.42)
+                ops.push(.Line(geom.Vec2::new(x0, ly0), geom.Vec2::new(x1, ly1), 1.9, color.Color::hex(0x22D3EE)))
+            }
+        }
+    }
+
+    // FFT Spectrum grid & frequency labels
+    ops.push(.Text(geom.Vec2::new(fft_x + 6.0, 4.0), "RADIX-2 FFT SPECTRUM", 8.5, 4, color.Color::hex(0x8C909A)))
+    ops.push(.Text(geom.Vec2::new(fft_x + fft_w - 64.0, 4.0), f"PK {i32(state.fft_peak_hz.round())}Hz", 8.5, 4, color.Color::hex(0xA3E635)))
+    ops.push(.Line(geom.Vec2::new(fft_x + 4.0, an_h * 0.35), geom.Vec2::new(fft_x + fft_w, an_h * 0.35), 0.75, color.Color::hex(0x1D1F24)))
+    ops.push(.Line(geom.Vec2::new(fft_x + 4.0, an_h * 0.65), geom.Vec2::new(fft_x + fft_w, an_h * 0.65), 0.75, color.Color::hex(0x1D1F24)))
+
+    // 32 logarithmic-spaced spectrum bars: iconic klang.jpg Acid Lime -> Amber -> Safety Orange gradient!
+    bars: i32 = 32
+    bar_gap: f32 = 2.0
+    bar_w := (fft_w - 8.0 - bar_gap * f32(bars - 1)) / f32(bars)
+    bar_bottom := an_h - 15.0
+    bar_max_h := an_h - 34.0
+    if state.last_fft_db.len > 4 {
+        max_bin := state.last_fft_db.len - 1
+        for b in 0..bars {
+            t0 := f64(b) / f64(bars)
+            t1 := f64(b + 1) / f64(bars)
+            b0 := i32(math.pow(f64(max_bin / 2), t0))
+            b1 := i32(math.pow(f64(max_bin / 2), t1))
+            lo_b := if b0 < 1 { 1 } else if b0 > max_bin { max_bin } else { b0 }
+            hi_b := if b1 <= lo_b { lo_b + 1 } else if b1 > max_bin { max_bin } else { b1 }
+            mut peak_db: f32 = -72.0
+            for k in lo_b..hi_b {
+                if state.last_fft_db[k] > peak_db { peak_db = state.last_fft_db[k] }
+            }
+            norm := clamp01((peak_db + 72.0) / 68.0)
+            bh := norm * bar_max_h
+            bx := fft_x + 6.0 + f32(b) * (bar_w + bar_gap)
+            frac := f32(b) / f32(bars)
+            bc := if frac < 0.55 {
+                color.Color::hex(0xA3E635).lerp(color.Color::hex(0xF59E0B), frac / 0.55)
+            } else {
+                color.Color::hex(0xF59E0B).lerp(color.Color::hex(0xFF5500), (frac - 0.55) / 0.45)
+            }
+            if bh > 1.5 {
+                ops.push(.FillRoundedRect(geom.Rect::new(bx, bar_bottom - bh, bar_w, bh), geom.CornerRadii::top(1.5), bc.with_alpha(0.92)))
+                ops.push(.FillRect(geom.Rect::new(bx, bar_bottom - bh, bar_w, 2.0), bc.lighten(0.18)))
+            } else {
+                ops.push(.FillRect(geom.Rect::new(bx, bar_bottom - 2.0, bar_w, 2.0), color.Color::hex(0x25282E)))
+            }
+        }
+    }
+    ops.push(.Text(geom.Vec2::new(fft_x + 6.0, an_h - 12.0), "60Hz", 8.0, 4, color.Color::hex(0x636772)))
+    ops.push(.Text(geom.Vec2::new(fft_x + fft_w * 0.34, an_h - 12.0), "440Hz", 8.0, 4, color.Color::hex(0x636772)))
+    ops.push(.Text(geom.Vec2::new(fft_x + fft_w * 0.66, an_h - 12.0), "2kHz", 8.0, 4, color.Color::hex(0x636772)))
+    ops.push(.Text(geom.Vec2::new(fft_x + fft_w - 28.0, an_h - 12.0), "10kHz", 8.0, 4, color.Color::hex(0x636772)))
+
+    // Waveform selector pills + 4 color-coded Teenage Engineering hardware rotary knobs!
+    // Perceptual logarithmic pot scaling so hardware LED collars read vividly like real analog dials.
+    wf_labels := ["SIN", "SAW", "SQR", "TRI", "NSE"]
+    wf_idx := m.waveform_index(tr.waveform)
+    q_01 := clamp01(f32(math.pow(f64(clamp01((tr.filter_q - 0.5) / 7.5)), 0.5)))
+    atk_01 := clamp01(f32(math.log(f64(tr.attack_s * 1000.0 + 1.0)) / math.log(501.0)))
+    rel_01 := clamp01(f32(math.log(f64(tr.release_s * 1000.0 + 1.0)) / math.log(801.0)))
+
+    ui.col()
+        .flex_1()
+        .h(284.0)
+        .p(6.0)
+        .gap(5.0)
+        .rounded(8.0)
+        .bg(color.Color::hex(0x1C1D20))
+        .border(1.0, color.Color::hex(0x2E3138))
+        .key("klang_analyzer")
+        .child(
+            ui.row()
+                .h(24.0)
+                .w_pct(100.0)
+                .items(.Center)
+                .gap(6.0)
+                .child(ui.text("Audio Analyzer & Synth").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(ctrl.badge(th, tr.name.clone(), .Accent))
+        )
+        .child(ui.canvas(move ops).size(an_w, an_h))
+        // Synth Inspector strip
+        .child(
+            ui.col()
+                .flex_1()
+                .w_pct(100.0)
+                .px_py(8.0, 5.0)
+                .gap(5.0)
+                .rounded(6.0)
+                .bg(color.Color::hex(0x151619))
+                .border(1.0, color.Color::hex(0x2B2D34))
+                .child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .items(.Center)
+                        .gap(8.0)
+                        .child(ui.text("OSC").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                        .child(ctrl.segmented_control(th, &wf_labels, wf_idx, m.ID_WAVE_BASE))
+                )
+                .child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .justify(.SpaceAround)
+                        .items(.Center)
+                        .child(hardware_knob(th, cutoff_to_01(tr.filter_cutoff), 36.0, color.Color::hex(0xA3E635), "CUTOFF", cutoff_str(tr.filter_cutoff), m.ID_SYNTH_CUTOFF))
+                        .child(hardware_knob(th, q_01, 36.0, color.Color::hex(0xF59E0B), "RESO Q", f"{i32((tr.filter_q * 10.0).round()) / 10}.{i32((tr.filter_q * 10.0).round()) % 10}", m.ID_SYNTH_RESO))
+                        .child(hardware_knob(th, atk_01, 36.0, color.Color::hex(0xFF5500), "ATTACK", f"{i32((tr.attack_s * 1000.0).round())}ms", m.ID_SYNTH_ATTACK))
+                        .child(hardware_knob(th, rel_01, 36.0, color.Color::hex(0x22D3EE), "RELEASE", f"{i32((tr.release_s * 1000.0).round())}ms", m.ID_SYNTH_RELEASE))
+                )
+        )
+}
+
+// --- 4. Bottom Mixing Console (244px) ---
+
+fn build_channel_strip(th: &theme.Theme, state: &m.KlangState, idx: i32) -> ui.Node {
+    tr := &state.tracks[idx]
+    is_sel := idx == state.selected_track
+    pan_01 := (tr.pan + 1.0) * 0.5
+    fader_01 := clamp01(tr.gain / 1.5)
+
+    (pk_l, pk_r, rms_l, rms_r) := if idx < state.engine.channel_count() {
+        ch := &state.engine.channels[idx]
+        (ch.peak_l, ch.peak_r, ch.rms_l, ch.rms_r)
+    } else {
+        (f32(0.0), f32(0.0), f32(0.0), f32(0.0))
+    }
+
+    // Vertical Fader + Dual Stereo Peak/RMS VU Meter Canvas
+    fw: f32 = 88.0
+    fh: f32 = 104.0
+    mut fops: []ui.CanvasOp = []
+    // Fader slot (left half: x = 14..32)
+    rail_x: f32 = 22.0
+    rail_y: f32 = 6.0
+    rail_h: f32 = fh - 12.0
+    fops.push(.FillRoundedRect(geom.Rect::new(rail_x - 2.0, rail_y, 4.0, rail_h), geom.CornerRadii::all(2.0), color.Color::hex(0x101114)))
+    // Tick marks beside fader
+    for tk in 0..5 {
+        ty := rail_y + (f32(tk) / 4.0) * rail_h
+        fops.push(.Line(geom.Vec2::new(6.0, ty), geom.Vec2::new(14.0, ty), 1.0, color.Color::hex(0x3E414A)))
+    }
+    fill_h := rail_h * fader_01
+    fops.push(.FillRoundedRect(geom.Rect::new(rail_x - 2.0, rail_y + rail_h - fill_h, 4.0, fill_h), geom.CornerRadii::all(2.0), tr.color.with_alpha(0.88)))
+    // Brushed Aluminum Hardware Fader Cap (matching klang.jpg!)
+    cap_y := rail_y + rail_h - fill_h - 6.0
+    fops.push(.FillRoundedRect(geom.Rect::new(rail_x - 11.0, cap_y, 22.0, 12.0), geom.CornerRadii::all(3.0), color.Color::hex(0xD4D7DD)))
+    fops.push(.StrokeRoundedRect(geom.Rect::new(rail_x - 11.0, cap_y, 22.0, 12.0), geom.CornerRadii::all(3.0), 1.0, color.Color::hex(0x4E525B)))
+    fops.push(.Line(geom.Vec2::new(rail_x - 7.0, cap_y + 6.0), geom.Vec2::new(rail_x + 7.0, cap_y + 6.0), 1.6, color.Color::hex(0x141518)))
+
+    // Dual Stereo Segmented LED Peak/RMS VU Meters (right half: x = 48..80)
+    push_vu_bar_ops(&mut fops, 48.0, 4.0, 13.0, fh - 8.0, pk_l, rms_l, 14)
+    push_vu_bar_ops(&mut fops, 64.0, 4.0, 13.0, fh - 8.0, pk_r, rms_r, 14)
+
+    m_bg := if tr.mute { color.Color::hex(0xA3E635) } else { color.Color::hex(0x27292E) }
+    m_fg := if tr.mute { color.Color::hex(0x141518) } else { color.Color::hex(0xA3E635).with_alpha(0.75) }
+    s_bg := if tr.solo { color.Color::hex(0x22D3EE) } else { color.Color::hex(0x27292E) }
+    s_fg := if tr.solo { color.Color::hex(0x101318) } else { th.text_muted }
+
+    ui.col()
+        .w(182.0)
+        .h(208.0)
+        .p(6.0)
+        .gap(4.0)
+        .items(.Center)
+        .rounded(7.0)
+        .bg(if is_sel { color.Color::hex(0x23252A) } else { color.Color::hex(0x1C1D20) })
+        .border(1.0, if is_sel { tr.color.with_alpha(0.68) } else { color.Color::hex(0x2D3037) })
+        // Top track color bar
+        .child(ui.div().w_pct(100.0).h(3.0).rounded(2.0).bg(tr.color))
+        // Header row: track name + M/S
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .gap(4.0)
+                .child(ui.text(tr.name.clone()).font_size(10.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(
+                    ui.div()
+                        .size(18.0, 18.0).rounded(3.0).bg(m_bg).items(.Center).justify(.Center)
+                        .cursor(.Pointer).on_click(m.ID_TRACK_MUTE + u64(idx))
+                        .child(ui.text("M").font_size(9.0).bold().text_color(m_fg).no_wrap())
+                )
+                .child(
+                    ui.div()
+                        .size(18.0, 18.0).rounded(3.0).bg(s_bg).items(.Center).justify(.Center)
+                        .cursor(.Pointer).on_click(m.ID_TRACK_SOLO + u64(idx))
+                        .child(ui.text("S").font_size(9.0).bold().text_color(s_fg).no_wrap())
+                )
+        )
+        // Pan hardware rotary knob + Gain readout row
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .justify(.SpaceAround)
+                .items(.Center)
+                .child(hardware_pan_knob(th, pan_01, 28.0, color.Color::hex(0xA3E635), pan_str(tr.pan), m.ID_TRACK_PAN + u64(idx)))
+                .child(
+                    ui.col()
+                        .gap(1.0)
+                        .items(.End)
+                        .child(ui.text(gain_to_db_str(tr.gain)).font_size(10.0).mono().bold().text_color(tr.color).no_wrap())
+                        .child(ui.text(tr.short_tag.clone()).font_size(8.5).mono().text_color(th.text_muted).no_wrap())
+                )
+        )
+        // Vertical Fader + Dual Stereo VU Meter
+        .child(
+            ui.canvas(move fops)
+                .size(fw, fh)
+                .cursor(.ResizeNS)
+                .on_drag(m.ID_TRACK_FADER + u64(idx))
+        )
+}
+
+fn build_master_strip(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    fader_01 := clamp01(state.engine.master_gain / 1.5)
+    mw: f32 = 160.0
+    mh: f32 = 132.0
+    mut mops: []ui.CanvasOp = []
+
+    // Wide Master Fader (left: x = 28)
+    rx: f32 = 28.0
+    ry: f32 = 8.0
+    rh: f32 = mh - 16.0
+    mops.push(.FillRoundedRect(geom.Rect::new(rx - 3.0, ry, 6.0, rh), geom.CornerRadii::all(3.0), color.Color::hex(0x101114)))
+    fh := rh * fader_01
+    mops.push(.FillRoundedRect(geom.Rect::new(rx - 3.0, ry + rh - fh, 6.0, fh), geom.CornerRadii::all(3.0), color.Color::hex(0xA3E635)))
+    cap_y := ry + rh - fh - 7.0
+    mops.push(.FillRoundedRect(geom.Rect::new(rx - 14.0, cap_y, 28.0, 14.0), geom.CornerRadii::all(3.0), color.Color::hex(0xE2E4E9)))
+    mops.push(.StrokeRoundedRect(geom.Rect::new(rx - 14.0, cap_y, 28.0, 14.0), geom.CornerRadii::all(3.0), 1.0, color.Color::hex(0x454850)))
+    mops.push(.Line(geom.Vec2::new(rx - 9.0, cap_y + 7.0), geom.Vec2::new(rx + 9.0, cap_y + 7.0), 1.8, color.Color::hex(0x141518)))
+
+    // Wide Stereo Master Peak/RMS VU Meters (x = 72..126) + dB scale labels
+    push_vu_bar_ops(&mut mops, 72.0, 6.0, 22.0, mh - 12.0, state.engine.master_peak_l, state.engine.master_rms_l, 18)
+    push_vu_bar_ops(&mut mops, 98.0, 6.0, 22.0, mh - 12.0, state.engine.master_peak_r, state.engine.master_rms_r, 18)
+    mops.push(.Text(geom.Vec2::new(126.0, 6.0), "0dB", 8.0, 4, color.Color::hex(0xFF5500)))
+    mops.push(.Text(geom.Vec2::new(126.0, 32.0), "-12", 8.0, 4, color.Color::hex(0x9CA0AA)))
+    mops.push(.Text(geom.Vec2::new(126.0, 62.0), "-24", 8.0, 4, color.Color::hex(0x737781)))
+    mops.push(.Text(geom.Vec2::new(126.0, 96.0), "-48", 8.0, 4, color.Color::hex(0x52555E)))
+
+    lim_on := state.engine.limiter_enabled
+    lim_bg := if lim_on { color.Color::hex(0xA3E635).with_alpha(0.20) } else { th.bg_elevated }
+    lim_fg := if lim_on { color.Color::hex(0xA3E635) } else { th.text_muted }
+
+    ui.col()
+        .flex_1()
+        .h(208.0)
+        .p(8.0)
+        .gap(6.0)
+        .items(.Center)
+        .rounded(7.0)
+        .bg(color.Color::hex(0x212328))
+        .border(1.0, color.Color::hex(0x383B44))
+        .child(ui.div().w_pct(100.0).h(3.0).rounded(2.0).bg(color.Color::hex(0xA3E635)))
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text("MASTER BUS").font_size(11.0).bold().text_color(color.Color::white()).no_wrap())
+                .child(ui.spacer())
+                .child(
+                    ui.div()
+                        .px_py(6.0, 2.0)
+                        .rounded(4.0)
+                        .bg(lim_bg)
+                        .border(1.0, if lim_on { color.Color::hex(0xA3E635).with_alpha(0.55) } else { th.border_default })
+                        .cursor(.Pointer)
+                        .on_click(m.ID_LIMITER_TOGGLE)
+                        .child(ui.text(if lim_on { "LIM ON" } else { "LIM OFF" }).font_size(9.0).bold().text_color(lim_fg).no_wrap())
+                )
+        )
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text(f"OUT {gain_to_db_str(state.engine.master_gain)}").font_size(10.0).mono().bold().text_color(color.Color::hex(0xA3E635)).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text("L / R PEAK · RMS").font_size(9.0).mono().text_color(th.text_muted).no_wrap())
+        )
+        .child(
+            ui.canvas(move mops)
+                .size(mw, mh)
+                .cursor(.ResizeNS)
+                .on_drag(m.ID_MASTER_FADER)
+        )
+}
+
+fn build_mixer_console(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    mut strips := ui.row()
+        .w_pct(100.0)
+        .h(210.0)
+        .gap(6.0)
+        .items(.Center)
+    for t in 0..state.tracks.len {
+        strips.push_child(build_channel_strip(th, state, t))
+    }
+    strips.push_child(build_master_strip(th, state))
+
+    ui.col()
+        .h(242.0)
+        .w_pct(100.0)
+        .px_py(6.0, 3.0)
+        .gap(4.0)
+        .bg(color.Color::hex(0x16171A))
+        .border(1.0, color.Color::hex(0x2B2D33))
+        .key("klang_mixer")
+        .child(
+            ui.row()
+                .h(20.0)
+                .w_pct(100.0)
+                .px_py(4.0, 0.0)
+                .items(.Center)
+                .gap(8.0)
+                .child(ui.text("MIXING CONSOLE").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                .child(ctrl.badge(th, "60Hz Peak / RMS VU", .Success))
+                .child(ui.spacer())
+                .child(ui.text("Drag faders & knobs vertically · M = Mute · S = Solo").font_size(9.5).text_color(th.text_muted).no_wrap())
+        )
+        .child(move strips)
+}
+
+// --- 5. Full Root Klang App Tree (1440x900) ---
+
+pub fn build_app_tree(th: &theme.Theme, state: &m.KlangState) -> ui.Node {
+    mut root := ui.col()
+        .size_full()
+        .gap(3.0)
+        .bg(color.Color::hex(0x141518))
+        .key("klang_root")
+        .child(build_transport_bar(th, state))
+        .child(build_arrangement_timeline(th, state))
+        .child(
+            ui.row()
+                .h(284.0)
+                .w_pct(100.0)
+                .px_py(6.0, 0.0)
+                .gap(6.0)
+                .child(build_piano_roll_panel(th, state))
+                .child(build_analyzer_and_synth_panel(th, state))
+        )
+        .child(build_mixer_console(th, state))
+        .child(
+            ctrl.status_bar(
+                th,
+                [ctrl.status_item(th, state.status_text.clone(), .Success, 0)],
+                [
+                    ctrl.status_item(th, f"FFT Peak: {i32(state.fft_peak_hz.round())} Hz", .Accent, 0),
+                    ctrl.status_item(th, "Stilrent Metal 120Hz · Pure-Dunder Audio DSP", .Neutral, 0),
+                ],
+            )
+        )
+
+    if state.palette.open {
+        root.push_child(
+            overlays.command_palette(
+                th,
+                &state.palette,
+                &state.commands,
+                m.ID_PALETTE_INPUT,
+                m.ID_PALETTE_DISMISS,
+                m.ID_PALETTE_ITEM,
+            )
+        )
+    }
+    root
+}
+
+// --- Interactive Event Handler ---
+
+pub fn execute_command(state: &mut m.KlangState, cmd_id: u64) {
+    if cmd_id == m.ID_PLAY_PAUSE {
+        state.playing = !state.playing
+        if !state.playing { state.engine.all_notes_off() }
+        state.status_text = if state.playing { "Playing transport" } else { "Transport paused" }
+    } else if cmd_id == m.ID_STOP {
+        state.playing = false
+        state.playhead_beat = 0.0
+        state.engine.panic_silence()
+        state.status_text = "Stopped · Playhead reset to 01:1:000"
+    } else if cmd_id == m.ID_LOOP {
+        state.loop_enabled = !state.loop_enabled
+        state.status_text = if state.loop_enabled { "Loop enabled (Bars 1-4)" } else { "Loop disabled" }
+    } else if cmd_id == m.ID_METRO {
+        state.metronome = !state.metronome
+    } else if cmd_id == m.ID_BPM_DOWN {
+        state.bpm = if state.bpm > 60.0 { state.bpm - 2.0 } else { 60.0 }
+    } else if cmd_id == m.ID_BPM_UP {
+        state.bpm = if state.bpm < 220.0 { state.bpm + 2.0 } else { 220.0 }
+    } else if cmd_id == m.ID_TOGGLE_AUTO {
+        state.show_automation = !state.show_automation
+    } else if cmd_id == m.ID_QUANTIZE {
+        state.quantize_active_clip()
+    } else if cmd_id == m.ID_ADD_NOTE {
+        _ := state.add_note_to_active_clip(69, state.playhead_beat, 0.5, 0.88)
+    } else if cmd_id == m.ID_EXPORT_WAV {
+        _ := state.export_wav_beats(4.0)
+    } else if cmd_id == m.ID_LIMITER_TOGGLE {
+        state.engine.limiter_enabled = !state.engine.limiter_enabled
+        state.status_text = if state.engine.limiter_enabled { "Master soft limiter enabled" } else { "Master soft limiter bypassed" }
+    } else if cmd_id == m.ID_CMD_PALETTE {
+        state.palette.toggle(&state.commands)
+    } else if cmd_id == m.ID_PALETTE_DISMISS {
+        state.palette.open = false
+    } else if cmd_id >= m.ID_TOOL_BASE && cmd_id < m.ID_TOOL_BASE + 3 {
+        idx := i32(cmd_id - m.ID_TOOL_BASE)
+        state.piano_tool = if idx == 0 { .Draw } else if idx == 1 { .Select } else { .Erase }
+    } else if cmd_id >= m.ID_WAVE_BASE && cmd_id < m.ID_WAVE_BASE + 5 {
+        idx := i32(cmd_id - m.ID_WAVE_BASE)
+        state.set_track_waveform(state.selected_track, m.waveform_from_index(idx))
+    } else if cmd_id >= m.ID_TRACK_SELECT && cmd_id < m.ID_TRACK_SELECT + 16 {
+        state.select_track(i32(cmd_id - m.ID_TRACK_SELECT))
+    } else if cmd_id >= m.ID_TRACK_MUTE && cmd_id < m.ID_TRACK_MUTE + 16 {
+        state.toggle_mute(i32(cmd_id - m.ID_TRACK_MUTE))
+    } else if cmd_id >= m.ID_TRACK_SOLO && cmd_id < m.ID_TRACK_SOLO + 16 {
+        state.toggle_solo(i32(cmd_id - m.ID_TRACK_SOLO))
+    } else if cmd_id >= m.ID_TRACK_ARM && cmd_id < m.ID_TRACK_ARM + 16 {
+        state.toggle_arm(i32(cmd_id - m.ID_TRACK_ARM))
+    } else if cmd_id >= m.ID_PALETTE_ITEM {
+        target := cmd_id - m.ID_PALETTE_ITEM
+        state.palette.open = false
+        execute_command(state, target)
+    }
+}
+
+pub fn handle_event(state: &mut m.KlangState, ev: &ui.UiEvent) {
+    match ev {
+        .Click(id, _, _) => {
+            execute_command(state, id)
+        },
+        .DragStart(id, pos) => {
+            state.drag_start_y = pos.y
+            if id == m.ID_MASTER_FADER {
+                state.drag_start_val = state.engine.master_gain / 1.5
+            } else if id >= m.ID_TRACK_FADER && id < m.ID_TRACK_FADER + 16 {
+                t := i32(id - m.ID_TRACK_FADER)
+                if t >= 0 && t < state.tracks.len { state.drag_start_val = state.tracks[t].gain / 1.5 }
+            } else if id >= m.ID_TRACK_PAN && id < m.ID_TRACK_PAN + 16 {
+                t := i32(id - m.ID_TRACK_PAN)
+                if t >= 0 && t < state.tracks.len { state.drag_start_val = (state.tracks[t].pan + 1.0) * 0.5 }
+            } else if id == m.ID_SYNTH_CUTOFF {
+                state.drag_start_val = cutoff_to_01(state.tracks[state.selected_track].filter_cutoff)
+            } else if id == m.ID_SYNTH_RESO {
+                state.drag_start_val = clamp01((state.tracks[state.selected_track].filter_q - 0.5) / 7.5)
+            } else if id == m.ID_SYNTH_ATTACK {
+                state.drag_start_val = clamp01(state.tracks[state.selected_track].attack_s / 0.5)
+            } else if id == m.ID_SYNTH_RELEASE {
+                state.drag_start_val = clamp01(state.tracks[state.selected_track].release_s / 0.8)
+            }
+        },
+        .DragMove(id, pos, _) => {
+            dy := pos.y - state.drag_start_y
+            v := ctrl.knob_value_from_drag(state.drag_start_val, dy, 120.0)
+            if id == m.ID_MASTER_FADER {
+                state.engine.master_gain = v * 1.5
+            } else if id >= m.ID_TRACK_FADER && id < m.ID_TRACK_FADER + 16 {
+                state.set_track_gain(i32(id - m.ID_TRACK_FADER), v * 1.5)
+            } else if id >= m.ID_TRACK_PAN && id < m.ID_TRACK_PAN + 16 {
+                state.set_track_pan(i32(id - m.ID_TRACK_PAN), v * 2.0 - 1.0)
+            } else if id == m.ID_SYNTH_CUTOFF {
+                state.set_track_cutoff(state.selected_track, cutoff_from_01(v))
+            } else if id == m.ID_SYNTH_RESO {
+                state.set_track_q(state.selected_track, 0.5 + v * 7.5)
+            } else if id == m.ID_SYNTH_ATTACK {
+                state.tracks[state.selected_track].attack_s = 0.002 + v * 0.498
+                state.sync_track_to_engine(state.selected_track)
+            } else if id == m.ID_SYNTH_RELEASE {
+                state.tracks[state.selected_track].release_s = 0.01 + v * 0.79
+                state.sync_track_to_engine(state.selected_track)
+            }
+        },
+        .Key(code, vk, mods) => {
+            if mods.cmd() && vk == input.KEY_K {
+                state.palette.toggle(&state.commands)
+                return
+            }
+            if state.palette.open {
+                match code {
+                    .Escape => { state.palette.open = false },
+                    .Up => { state.palette.move_up() },
+                    .Down => { state.palette.move_down() },
+                    .Return => {
+                        match state.palette.selected_command_id(&state.commands) {
+                            .Some(target) => {
+                                state.palette.open = false
+                                execute_command(state, target)
+                            },
+                            .None => { state.palette.open = false },
+                        }
+                    },
+                    _ => {},
+                }
+                return
+            }
+            match code {
+                .Space => { execute_command(state, m.ID_PLAY_PAUSE) },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}

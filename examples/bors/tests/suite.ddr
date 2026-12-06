@@ -1,0 +1,210 @@
+// Börs Financial Trading Workstation — Comprehensive Headless Test Suite.
+// Verifies:
+//   1. 50,000-candle pan/zoom & O(visible) GPU viewport culling
+//   2. Heikin-Ashi + EMA(20)/EMA(50)/Bollinger(20,2)/VWAP/RSI(14)/MACD(12,26,9) math invariants
+//   3. Synchronized Crosshair readout + Trendline & Fibonacci Retracement placement
+//   4. Multi-asset Ticker switching, Level-2 Order Book spread, and Buy/Sell Order Ticket fills
+//   5. Cmd+K Fuzzy Ticker/Command Palette & Dark/Light theme toggle
+//   6. Full 1440x900 2x Retina Metal headless PNG snapshot + layout invariants
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import std.sys as sys
+import ..src.app as app
+import ..src.drawings as draw
+import ..src.market as mkt
+
+@test
+fn test_50k_candles_viewport_culling_pan_and_zoom() {
+    mut bors := app.BorsApp::new(true)
+    assert(bors.raw_series.bars.len == 50000)
+    assert(bors.ha_series.bars.len == 50000)
+
+    // Pan deep into the 50,000-bar history and zoom in/out
+    init_start := bors.start_bar
+    bors.pan_bars(-10000)
+    assert(bors.start_bar == init_start - 10000)
+
+    init_vis := bors.visible_count
+    bors.zoom_bars(0.5)
+    assert(bors.visible_count < init_vis)
+    bors.zoom_bars(2.5)
+    assert(bors.visible_count > init_vis)
+
+    // Verify O(visible) GPU emission (not O(50,000)!)
+    mut gpu := sc.GpuScene::new(1440.0, 900.0, 2.0)
+    bors.paint_hook(50_001, geom.Rect::new(240.0, 74.0, 840.0, 460.0), &mut gpu)
+    assert(gpu.instance_count() > 100)
+    assert(gpu.instance_count() < 15000)
+}
+
+@test
+fn test_heikin_ashi_and_indicators_math() {
+    bors := app.BorsApp::new(true)
+    n := bors.raw_series.bars.len
+    assert(n == 50000)
+    assert(bors.indicators.ema20.len == n)
+    assert(bors.indicators.ema50.len == n)
+    assert(bors.indicators.bb.upper.len == n)
+    assert(bors.indicators.bb.middle.len == n)
+    assert(bors.indicators.bb.lower.len == n)
+    assert(bors.indicators.vwap.len == n)
+    assert(bors.indicators.rsi14.len == n)
+    assert(bors.indicators.macd_line.len == n)
+    assert(bors.indicators.macd_signal.len == n)
+    assert(bors.indicators.macd_hist.len == n)
+
+    // Spot-check mathematical invariants across the tail
+    for i in (n - 200)..n {
+        assert(bors.indicators.bb.lower[i] <= bors.indicators.bb.middle[i] + 1e-6)
+        assert(bors.indicators.bb.middle[i] <= bors.indicators.bb.upper[i] + 1e-6)
+        assert(bors.indicators.rsi14[i] >= 0.0 && bors.indicators.rsi14[i] <= 100.0)
+        assert(bors.indicators.ema20[i].is_finite() && bors.indicators.ema50[i].is_finite())
+        assert(bors.indicators.vwap[i].is_finite() && bors.indicators.macd_hist[i].is_finite())
+        ha := bors.ha_series.bars[i]
+        assert(ha.high >= ha.low)
+        assert(ha.high >= ha.open && ha.high >= ha.close)
+        assert(ha.low <= ha.open && ha.low <= ha.close)
+    }
+}
+
+@test
+fn test_synchronized_crosshair_and_drawing_tools() {
+    mut bors := app.BorsApp::new(true)
+    bors.last_main_rect = geom.Rect::new(240.0, 74.0, 840.0, 460.0)
+
+    // Synchronized crosshair query inside main chart
+    ro := bors.update_crosshair_from_pos(geom.Vec2::new(660.0, 260.0))
+    assert(ro.valid)
+    assert(ro.bar_index >= bors.start_bar && ro.bar_index < bors.start_bar + bors.visible_count)
+    assert(bors.crosshair_bar == ro.bar_index)
+
+    // Place a new Trendline (2 clicks)
+    before_tl := bors.trendlines.len
+    bors.active_tool = .Trendline
+    bors.place_drawing_point(bors.start_bar + 15, 240.0)
+    assert(bors.pending_draw_active)
+    bors.place_drawing_point(bors.start_bar + 75, 255.0)
+    assert(!bors.pending_draw_active)
+    assert(bors.trendlines.len == before_tl + 1)
+
+    // Place a new Fibonacci Retracement and verify level pricing
+    before_fib := bors.fibs.len
+    bors.active_tool = .Fibonacci
+    bors.place_drawing_point(bors.start_bar + 20, 200.0)
+    bors.place_drawing_point(bors.start_bar + 80, 300.0)
+    assert(bors.fibs.len == before_fib + 1)
+    latest_fib := &bors.fibs[bors.fibs.len - 1]
+    assert((draw.fib_level_price(latest_fib, 0.5) - 250.0).abs() < 1e-6)
+    assert((draw.fib_level_price(latest_fib, 0.618) - 238.2).abs() < 1e-4)
+}
+
+@test
+fn test_ticker_switching_orderbook_spread_and_order_ticket() {
+    mut bors := app.BorsApp::new(true)
+    assert(bors.tickers.len == 8)
+    assert(bors.book.bids.len == 10 && bors.book.asks.len == 10)
+    assert(bors.book.bids[0].price < bors.book.asks[0].price)
+    assert(bors.book.spread > 0.0 && bors.book.spread_bps > 0.0)
+
+    // Switch ticker to NVDA & timeframe to 1H
+    assert(bors.select_ticker_by_symbol("NVDA"))
+    assert(bors.tickers[bors.active_ticker].symbol == "NVDA")
+    bors.set_timeframe(.H1)
+    assert(bors.timeframe == .H1)
+    assert(bors.book.bids[0].price < bors.book.asks[0].price)
+
+    // Submit a Buy order and verify portfolio position + trade tape update
+    before_orders := bors.portfolio.order_count
+    bors.order_side = .Buy
+    bors.order_qty = 50
+    bors.submit_order()
+    assert(bors.portfolio.order_count == before_orders + 1)
+    assert(bors.tape[0].is_buy && bors.tape[0].size == 50.0)
+    match bors.portfolio.position_for(&"NVDA") {
+        .Some(pos) => { assert(pos.qty == 50.0) },
+        .None => { assert(false) },
+    }
+}
+
+@test
+fn test_command_palette_and_theme_toggle() {
+    mut bors := app.BorsApp::new(true)
+    assert(bors.dark_mode)
+
+    // Cmd+K opens fuzzy Ticker/Command Palette, typing "btc" + Enter switches to BTC/USD!
+    bors.handle_event(&ui.UiEvent.Action("command_palette"))
+    assert(bors.palette.open)
+    bors.handle_event(&ui.UiEvent.Text("btc"))
+    assert(bors.palette.ranked_indices.len >= 1)
+    bors.handle_event(&ui.UiEvent.Key(.Return, input.KEY_RETURN, input.Modifiers::none()))
+    assert(!bors.palette.open)
+    assert(bors.tickers[bors.active_ticker].symbol == "BTC/USD")
+
+    // Toggle Dark -> Light -> Dark
+    bors.toggle_theme()
+    assert(!bors.dark_mode)
+    bors.toggle_theme()
+    assert(bors.dark_mode)
+}
+
+@test
+fn test_headless_retina_snapshot_and_layout_invariants() {
+    mut bors := app.BorsApp::new(true)
+    bors.set_viewport(1440.0, 900.0)
+
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(h) => h,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    defer { hd_app.dispose() }
+    hd_app.set_clear_color(bors.clear_color())
+
+    for _ in 0..2 {
+        root := bors.build_ui()
+        mut hook := fn[&mut bors](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+            bors.paint_hook(pid, rect, s)
+        }
+        assert(hd_app.render_frame_with_hook(&root, &mut hook).is_ok())
+    }
+
+    assert(hd_app.assert_layout_invariants().is_ok())
+    assert(hd_app.rect_of("bors_topbar").is_some())
+    assert(hd_app.rect_of("bors_watchlist").is_some())
+    assert(hd_app.rect_of("bors_main_chart").is_some())
+    assert(hd_app.rect_of("bors_rsi_pane").is_some())
+    assert(hd_app.rect_of("bors_macd_pane").is_some())
+    assert(hd_app.rect_of("bors_depth_chart").is_some())
+    assert(hd_app.rect_of("bors_order_ticket").is_some())
+    assert(hd_app.rect_of("bors_statusbar").is_some())
+
+    // Write 1440x900 2x Retina PNG (2880x1800 px)
+    out_path := "bors_snapshot.png"
+    dims := match hd_app.snapshot_png(out_path.clone()) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(dims.0 == 2880)
+    assert(dims.1 == 1800)
+
+    png_bytes := match sys.read_bytes(out_path) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(png_bytes.len > 25000)
+    assert(png_bytes[0] == u8(0x89) && png_bytes[1] == u8(0x50) && png_bytes[2] == u8(0x4e) && png_bytes[3] == u8(0x47))
+}

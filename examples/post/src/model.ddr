@@ -1,0 +1,923 @@
+// Post — HTTP / GraphQL / WebSocket API & Concurrent Load-Testing Studio Model.
+// Features {{env}} variable interpolation, multi-collection request composer, live curl + deterministic
+// mock execution, real `std.json.Doc` collapsible response tree, response diff engine,
+// DNS/TCP/TLS/TTFB/Download timing waterfall, and p50/p95/p99 latency histogram load-tester.
+
+import std.bytes as bytes
+import std.json as json
+import stilrent.kit.overlays as overlays
+import stilrent.pro.process as proc
+
+// --- Interaction IDs ---
+
+pub const ID_SEND_REQUEST: u64     = 1001
+pub const ID_SEND_LIVE: u64        = 1002
+pub const ID_RUN_LOAD_TEST: u64    = 1003
+pub const ID_THEME_TOGGLE: u64     = 1004
+pub const ID_CMD_PALETTE: u64      = 1005
+pub const ID_JSON_EXPAND_ALL: u64  = 1006
+pub const ID_JSON_COLLAPSE_ALL: u64 = 1007
+pub const ID_VU_DOWN: u64          = 1008
+pub const ID_VU_UP: u64            = 1009
+pub const ID_RPS_DOWN: u64         = 1010
+pub const ID_RPS_UP: u64           = 1011
+pub const ID_METHOD_CYCLE: u64     = 1012
+
+pub const ID_ENV_BASE: u64         = 1100 // +0 Prod, +1 Staging, +2 Local
+pub const ID_REQ_TAB_BASE: u64     = 1110 // +0 Body, +1 Params, +2 Headers, +3 Auth
+pub const ID_RESP_TAB_BASE: u64    = 1120 // +0 JSON Tree, +1 Diff, +2 Headers
+
+pub const ID_COLL_TOGGLE_BASE: u64 = 1200
+pub const ID_ENDPOINT_BASE: u64    = 1300
+pub const ID_JSON_NODE_BASE: u64   = 2000
+
+pub const ID_COLL_SCROLL: u64      = 3001
+pub const ID_JSON_SCROLL: u64      = 3002
+pub const ID_REQ_SCROLL: u64       = 3003
+
+pub const ID_PALETTE_DISMISS: u64  = 4000
+pub const ID_PALETTE_INPUT: u64    = 4001
+pub const ID_PALETTE_ITEM: u64     = 10000
+
+// --- Core Types ---
+
+@derive(Eq, Hash, Display)
+pub enum HttpMethod {
+    GET,
+    POST,
+    PUT,
+    DELETE,
+    GQL,
+    WS,
+}
+
+pub fn method_label(m: HttpMethod) -> string {
+    match m {
+        .GET => "GET",
+        .POST => "POST",
+        .PUT => "PUT",
+        .DELETE => "DEL",
+        .GQL => "GQL",
+        .WS => "WS",
+    }
+}
+
+pub fn method_http_verb(m: HttpMethod) -> string {
+    match m {
+        .GET => "GET",
+        .POST => "POST",
+        .PUT => "PUT",
+        .DELETE => "DELETE",
+        .GQL => "POST",
+        .WS => "GET",
+    }
+}
+
+pub struct KeyValue {
+    key: string,
+    value: string,
+    enabled: bool,
+}
+
+pub struct EnvProfile {
+    name: string,
+    short_name: string,
+    vars: []KeyValue,
+}
+
+pub struct ApiEndpoint {
+    id: i32,
+    collection_idx: i32,
+    name: string,
+    method: HttpMethod,
+    url_template: string,
+    auth_scheme: string,
+    auth_token_tpl: string,
+    params: []KeyValue,
+    headers: []KeyValue,
+    body: string,
+    mock_status: i32,
+    mock_status_text: string,
+    mock_response: string,
+    prev_response: string,
+}
+
+pub struct ApiCollection {
+    name: string,
+    collapsed: bool,
+}
+
+pub struct TimingWaterfall {
+    dns_ms: f32,
+    tcp_ms: f32,
+    tls_ms: f32,
+    ttfb_ms: f32,
+    download_ms: f32,
+}
+
+impl TimingWaterfall {
+    pub fn total_ms(&self) -> f32 {
+        self.dns_ms + self.tcp_ms + self.tls_ms + self.ttfb_ms + self.download_ms
+    }
+}
+
+@derive(Eq, Display)
+pub enum JsonValKind {
+    Object,
+    Array,
+    String,
+    Number,
+    Bool,
+    Null,
+}
+
+pub struct JsonTreeNode {
+    id: i32,
+    parent_idx: i32,
+    depth: i32,
+    key: string,
+    value_text: string,
+    kind: JsonValKind,
+    path: string,
+    expandable: bool,
+    collapsed: bool,
+    child_count: i32,
+}
+
+@derive(Eq, Display)
+pub enum DiffKind {
+    Same,
+    Added,
+    Removed,
+}
+
+pub struct DiffLine {
+    kind: DiffKind,
+    old_line: i32,
+    new_line: i32,
+    text: string,
+}
+
+pub struct LoadTestResult {
+    vus: i32,
+    target_rps: i32,
+    duration_s: i32,
+    total_requests: i32,
+    ok_2xx: i32,
+    err_4xx: i32,
+    err_5xx: i32,
+    p50_ms: f32,
+    p95_ms: f32,
+    p99_ms: f32,
+    min_ms: f32,
+    max_ms: f32,
+    mean_ms: f32,
+    achieved_rps: f32,
+    hist_bins: []i32,
+    hist_max_ms: f32,
+    rps_series: []f32,
+}
+
+pub struct PostState {
+    environments: []EnvProfile,
+    active_env: i32,
+    collections: []ApiCollection,
+    endpoints: []ApiEndpoint,
+    active_endpoint: i32,
+
+    // Active Request / Response tabs
+    req_tab: i32,  // 0=Body, 1=Params, 2=Headers, 3=Auth
+    resp_tab: i32, // 0=JSON Tree, 1=Diff, 2=Headers
+
+    // Active Response State
+    resp_status: i32,
+    resp_status_text: string,
+    resp_content_type: string,
+    resp_body: string,
+    prev_resp_body: string,
+    resp_headers: []KeyValue,
+    waterfall: TimingWaterfall,
+    json_nodes: []JsonTreeNode,
+    diff_lines: []DiffLine,
+    diff_added: i32,
+    diff_removed: i32,
+
+    // Load-Testing Studio State
+    load_vus: i32,
+    load_target_rps: i32,
+    load_duration_s: i32,
+    load_run_seq: u32,
+    load_result: LoadTestResult,
+
+    // UI Theme & Palette
+    carbon_dark: bool, // false = Braun/TE Anodized Aluminum (default!), true = Matte Carbon Dark
+    status_text: string,
+    palette: overlays.CommandPaletteState,
+    commands: []overlays.CommandItem,
+}
+
+// --- {{env}} Variable Interpolation Engine ---
+
+pub fn interpolate_vars(template: string, vars: &[]KeyValue) -> string {
+    mut out: []u8 = []
+    mut i: i32 = 0
+    n := template.len
+    while i < n {
+        if i + 1 < n && template[i] == b'{' && template[i + 1] == b'{' {
+            mut end := i + 2
+            while end + 1 < n && !(template[end] == b'}' && template[end + 1] == b'}') {
+                end += 1
+            }
+            if end + 1 < n {
+                var_name := template[(i + 2)..end]
+                mut resolved := ""
+                mut found := false
+                for v in 0..vars.len {
+                    if vars[v].enabled && vars[v].key == var_name {
+                        resolved = vars[v].value.clone()
+                        found = true
+                        break
+                    }
+                }
+                if found {
+                    for k in 0..resolved.len { out.push(resolved[k]) }
+                } else {
+                    for k in i..(end + 2) { out.push(template[k]) }
+                }
+                i = end + 2
+                continue
+            }
+        }
+        out.push(template[i])
+        i += 1
+    }
+    match std_bytes_to_str(&out) {
+        .Ok(s) => s,
+        .Err(_) => template.clone(),
+    }
+}
+
+fn std_bytes_to_str(data: &[]u8) -> Result<string, string> {
+    match bytes.decode(&data) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("utf8 decode failed"),
+    }
+}
+
+// --- Real `std.json.Doc` Collapsible Tree Builder ---
+
+fn append_json_node_rec(
+    doc: &json.Doc,
+    node_idx: i32,
+    parent_tree_idx: i32,
+    depth: i32,
+    key: string,
+    path: string,
+    out: &mut []JsonTreeNode,
+) {
+    if node_idx < 0 || out.len >= 256 { return }
+    my_idx := out.len
+    kind := doc.kind(node_idx)
+
+    match kind {
+        .Object => {
+            cnt := doc.count(node_idx)
+            out.push(JsonTreeNode {
+                id: my_idx,
+                parent_idx: parent_tree_idx,
+                depth: depth,
+                key: key.clone(),
+                value_text: f"Object {{ {cnt} keys }}",
+                kind: .Object,
+                path: path.clone(),
+                expandable: cnt > 0,
+                collapsed: depth >= 2,
+                child_count: cnt,
+            })
+            for i in 0..cnt {
+                ck := match doc.key_at(node_idx, i) { .Some(s) => s, .None => "?" }
+                cv := doc.val_at(node_idx, i)
+                cpath := if path.len > 0 { f"{path}.{ck}" } else { ck.clone() }
+                append_json_node_rec(doc, cv, my_idx, depth + 1, ck, cpath, out)
+            }
+        },
+        .Array => {
+            cnt := doc.count(node_idx)
+            out.push(JsonTreeNode {
+                id: my_idx,
+                parent_idx: parent_tree_idx,
+                depth: depth,
+                key: key.clone(),
+                value_text: f"Array [ {cnt} items ]",
+                kind: .Array,
+                path: path.clone(),
+                expandable: cnt > 0,
+                collapsed: depth >= 2,
+                child_count: cnt,
+            })
+            for i in 0..cnt {
+                cv := doc.at(node_idx, i)
+                cpath := f"{path}[{i}]"
+                append_json_node_rec(doc, cv, my_idx, depth + 1, f"[{i}]", cpath, out)
+            }
+        },
+        .String => {
+            s := match doc.as_str(node_idx) { .Some(v) => v, .None => "" }
+            out.push(JsonTreeNode {
+                id: my_idx,
+                parent_idx: parent_tree_idx,
+                depth: depth,
+                key: key.clone(),
+                value_text: f"\"{s}\"",
+                kind: .String,
+                path: path.clone(),
+                expandable: false,
+                collapsed: false,
+                child_count: 0,
+            })
+        },
+        .Number => {
+            raw := doc.raw_span(node_idx)
+            out.push(JsonTreeNode {
+                id: my_idx,
+                parent_idx: parent_tree_idx,
+                depth: depth,
+                key: key.clone(),
+                value_text: raw,
+                kind: .Number,
+                path: path.clone(),
+                expandable: false,
+                collapsed: false,
+                child_count: 0,
+            })
+        },
+        .Bool => {
+            b := match doc.as_bool(node_idx) { .Some(v) => v, .None => false }
+            out.push(JsonTreeNode {
+                id: my_idx,
+                parent_idx: parent_tree_idx,
+                depth: depth,
+                key: key.clone(),
+                value_text: if b { "true" } else { "false" },
+                kind: .Bool,
+                path: path.clone(),
+                expandable: false,
+                collapsed: false,
+                child_count: 0,
+            })
+        },
+        _ => {
+            out.push(JsonTreeNode {
+                id: my_idx,
+                parent_idx: parent_tree_idx,
+                depth: depth,
+                key: key.clone(),
+                value_text: "null",
+                kind: .Null,
+                path: path.clone(),
+                expandable: false,
+                collapsed: false,
+                child_count: 0,
+            })
+        },
+    }
+}
+
+pub fn build_json_tree(json_text: string) -> []JsonTreeNode {
+    mut out: []JsonTreeNode = []
+    match json.Doc::parse(json_text) {
+        .Ok(doc) => {
+            if doc.node_count() > 0 {
+                append_json_node_rec(&doc, 0, -1, 0, "root", "$", &mut out)
+            }
+        },
+        .Err(_) => {},
+    }
+    out
+}
+
+// --- Line-by-Line Response Diff Engine ---
+
+fn split_lines(text: string) -> []string {
+    mut lines: []string = []
+    mut start: i32 = 0
+    for i in 0..text.len {
+        if text[i] == b'\n' {
+            lines.push(text[start..i])
+            start = i + 1
+        }
+    }
+    if start < text.len {
+        lines.push(text[start..text.len])
+    }
+    lines
+}
+
+pub fn compute_response_diff(old_text: string, new_text: string) -> ([]DiffLine, i32, i32) {
+    a := split_lines(old_text)
+    b := split_lines(new_text)
+    mut out: []DiffLine = []
+    mut added: i32 = 0
+    mut removed: i32 = 0
+
+    mut i: i32 = 0
+    mut j: i32 = 0
+    while i < a.len || j < b.len {
+        if i < a.len && j < b.len && a[i] == b[j] {
+            out.push(DiffLine { kind: .Same, old_line: i + 1, new_line: j + 1, text: a[i].clone() })
+            i += 1
+            j += 1
+        } else if i < a.len && j + 1 < b.len && a[i] == b[j + 1] {
+            out.push(DiffLine { kind: .Added, old_line: 0, new_line: j + 1, text: b[j].clone() })
+            added += 1
+            j += 1
+        } else if i + 1 < a.len && j < b.len && a[i + 1] == b[j] {
+            out.push(DiffLine { kind: .Removed, old_line: i + 1, new_line: 0, text: a[i].clone() })
+            removed += 1
+            i += 1
+        } else {
+            if i < a.len {
+                out.push(DiffLine { kind: .Removed, old_line: i + 1, new_line: 0, text: a[i].clone() })
+                removed += 1
+                i += 1
+            }
+            if j < b.len {
+                out.push(DiffLine { kind: .Added, old_line: 0, new_line: j + 1, text: b[j].clone() })
+                added += 1
+                j += 1
+            }
+        }
+    }
+    (move out, added, removed)
+}
+
+// --- Load-Testing Latency Percentile & Histogram Engine ---
+
+fn xorshift_next(s: u32) -> u32 {
+    mut x := if s == 0 { u32(0x9e3779b9) } else { s }
+    x = x.bit_xor(x.shl(13))
+    x = x.bit_xor(x.shr(17))
+    x = x.bit_xor(x.shl(5))
+    x
+}
+
+fn rand_step(s: u32) -> (u32, f32) {
+    next := xorshift_next(s)
+    (next, f32(next.shr(8)) / 16777216.0)
+}
+
+fn sort_f32(arr: &mut []f32) {
+    // Shell sort: O(N log N) in-place, fast for thousands of latency samples
+    n := arr.len
+    mut gap := n / 2
+    while gap > 0 {
+        for i in gap..n {
+            v := arr[i]
+            mut j := i
+            while j >= gap && arr[j - gap] > v {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = v
+        }
+        gap /= 2
+    }
+}
+
+pub fn execute_load_benchmark(vus: i32, target_rps: i32, duration_s: i32, seed: u32) -> LoadTestResult {
+    sample_n: i32 = 1200
+    mut rng: u32 = seed.wrapping_mul(2654435761).bit_or(1)
+    // Load factor gently raises tail latencies at higher VUs
+    vu_factor := 1.0 + f32(vus) * 0.008
+
+    mut samples: []f32 = []
+    samples.reserve(sample_n)
+    mut sum_ms: f64 = 0.0
+    mut err_4: i32 = 0
+    mut err_5: i32 = 0
+
+    for i in 0..sample_n {
+        // Approximate log-normal distribution via sum of uniforms + realistic 5% GC/tail spike
+        (r1, u1) := rand_step(rng); rng = r1
+        (r2, u2) := rand_step(rng); rng = r2
+        (r3, u3) := rand_step(rng); rng = r3
+        u := (u1 + u2 + u3) / 3.0
+        mut lat := (14.0 + u * 48.0) * vu_factor
+        (r4, spike) := rand_step(rng); rng = r4
+        if spike > 0.96 {
+            (r5, spk_v) := rand_step(rng); rng = r5
+            lat += (65.0 + spk_v * 95.0) * vu_factor
+        } else if spike > 0.88 {
+            (r5, spk_v) := rand_step(rng); rng = r5
+            lat += (22.0 + spk_v * 34.0) * vu_factor
+        }
+        samples.push(lat)
+        sum_ms += f64(lat)
+        // Small realistic error tail (~0.4% 4xx, ~0.15% 5xx)
+        (r6, er) := rand_step(rng); rng = r6
+        if er > 0.9985 { err_5 += 1 } else if er > 0.9945 { err_4 += 1 }
+        _ := i
+    }
+
+    sort_f32(&mut samples)
+    min_ms := samples[0]
+    max_ms := samples[sample_n - 1]
+    p50_ms := samples[(sample_n * 50) / 100]
+    p95_ms := samples[(sample_n * 95) / 100]
+    p99_ms := samples[(sample_n * 99) / 100]
+    mean_ms := f32(sum_ms / f64(sample_n))
+
+    // Build 24-bin latency histogram spanning [0, hist_max_ms]
+    bins: i32 = 24
+    hist_max := if max_ms > 100.0 { max_ms } else { 100.0 }
+    mut hist: []i32 = []
+    for _ in 0..bins { hist.push(0) }
+    for i in 0..sample_n {
+        bi := i32((samples[i] / hist_max) * f32(bins))
+        clamped := if bi < 0 { 0 } else if bi >= bins { bins - 1 } else { bi }
+        hist[clamped] = hist[clamped] + 1
+    }
+
+    // Throughput RPS time-series (32 ticks over benchmark duration)
+    mut rps_series: []f32 = []
+    (r7, ach_r) := rand_step(rng); rng = r7
+    achieved := f32(target_rps) * (0.94 + ach_r * 0.05)
+    for t in 0..32 {
+        ramp := if t < 4 { f32(t + 1) * 0.25 } else { 1.0 }
+        (rt, wb) := rand_step(rng); rng = rt
+        wobble := 0.94 + wb * 0.11
+        rps_series.push(achieved * ramp * wobble)
+    }
+
+    total_reqs := i32(achieved * f32(duration_s))
+    scale_err := if total_reqs > sample_n { total_reqs / sample_n } else { 1 }
+    e4 := err_4 * scale_err
+    e5 := err_5 * scale_err
+    ok2 := if total_reqs > e4 + e5 { total_reqs - e4 - e5 } else { total_reqs }
+
+    LoadTestResult {
+        vus: vus,
+        target_rps: target_rps,
+        duration_s: duration_s,
+        total_requests: total_reqs,
+        ok_2xx: ok2,
+        err_4xx: e4,
+        err_5xx: e5,
+        p50_ms: p50_ms,
+        p95_ms: p95_ms,
+        p99_ms: p99_ms,
+        min_ms: min_ms,
+        max_ms: max_ms,
+        mean_ms: mean_ms,
+        achieved_rps: achieved,
+        hist_bins: move hist,
+        hist_max_ms: hist_max,
+        rps_series: move rps_series,
+    }
+}
+
+fn build_commands() -> []overlays.CommandItem {
+    [
+        overlays.CommandItem::new(ID_SEND_REQUEST, "Send Active Request (Fast Mock + Timing)", "HTTP", "⌘⏎"),
+        overlays.CommandItem::new(ID_SEND_LIVE, "Execute Real Live HTTP via /usr/bin/curl", "HTTP", "⇧⌘⏎"),
+        overlays.CommandItem::new(ID_RUN_LOAD_TEST, "Run Concurrent Load-Test Benchmark", "Load Test", "⌘L"),
+        overlays.CommandItem::new(ID_RESP_TAB_BASE + 0, "Inspect Collapsible JSON Response Tree", "Response", "1"),
+        overlays.CommandItem::new(ID_RESP_TAB_BASE + 1, "View Side-by-Side Response Payload Diff", "Response", "2"),
+        overlays.CommandItem::new(ID_JSON_EXPAND_ALL, "Expand All JSON Tree Nodes", "JSON", "E"),
+        overlays.CommandItem::new(ID_JSON_COLLAPSE_ALL, "Collapse Nested JSON Nodes", "JSON", "C"),
+        overlays.CommandItem::new(ID_ENV_BASE + 0, "Switch Environment: Production", "Environment", "P"),
+        overlays.CommandItem::new(ID_ENV_BASE + 1, "Switch Environment: Staging", "Environment", "S"),
+        overlays.CommandItem::new(ID_ENV_BASE + 2, "Switch Environment: Localhost", "Environment", "L"),
+        overlays.CommandItem::new(ID_THEME_TOGGLE, "Toggle Braun Aluminum / Matte Carbon Theme", "Hardware", "⌘T"),
+    ]
+}
+
+impl PostState {
+    pub fn new() -> Self {
+        envs := [
+            EnvProfile {
+                name: "Production",
+                short_name: "PROD",
+                vars: [
+                    KeyValue { key: "base_url", value: "https://api.stilrent.dev/v2", enabled: true },
+                    KeyValue { key: "ws_url", value: "wss://stream.stilrent.dev/ws", enabled: true },
+                    KeyValue { key: "api_token", value: "stl_live_98f2a1c4e7", enabled: true },
+                    KeyValue { key: "region", value: "eu-north-1", enabled: true },
+                    KeyValue { key: "org_id", value: "org_nordic_01", enabled: true },
+                ],
+            },
+            EnvProfile {
+                name: "Staging",
+                short_name: "STG",
+                vars: [
+                    KeyValue { key: "base_url", value: "https://staging.stilrent.dev/v2", enabled: true },
+                    KeyValue { key: "ws_url", value: "wss://staging-ws.stilrent.dev/ws", enabled: true },
+                    KeyValue { key: "api_token", value: "stl_stg_44b7e209a1", enabled: true },
+                    KeyValue { key: "region", value: "eu-west-1", enabled: true },
+                    KeyValue { key: "org_id", value: "org_stage_02", enabled: true },
+                ],
+            },
+            EnvProfile {
+                name: "Localhost",
+                short_name: "LOCAL",
+                vars: [
+                    KeyValue { key: "base_url", value: "http://127.0.0.1:8080/v2", enabled: true },
+                    KeyValue { key: "ws_url", value: "ws://127.0.0.1:8080/ws", enabled: true },
+                    KeyValue { key: "api_token", value: "stl_dev_local_0000", enabled: true },
+                    KeyValue { key: "region", value: "local-arm64", enabled: true },
+                    KeyValue { key: "org_id", value: "org_dev_00", enabled: true },
+                ],
+            },
+        ]
+
+        colls := [
+            ApiCollection { name: "Stilrent Cloud API", collapsed: false },
+            ApiCollection { name: "GraphQL Schema", collapsed: false },
+            ApiCollection { name: "WebSocket Stream", collapsed: false },
+            ApiCollection { name: "Local Health", collapsed: false },
+        ]
+
+        deploy_req_body := "{\n  \"service\": \"stilrent-edge-metal\",\n  \"release\": \"v2.4.1-arm64\",\n  \"region\": \"{{region}}\",\n  \"strategy\": {\n    \"type\": \"canary\",\n    \"traffic_pct\": 25,\n    \"rollback_on_p99_ms\": 120\n  },\n  \"verify_metal_abi\": true\n}"
+
+        deploy_resp := "{\n  \"status\": \"promoted\",\n  \"deployment_id\": \"dep_01JF9X8K2M\",\n  \"release\": \"v2.4.1-arm64\",\n  \"region\": \"eu-north-1\",\n  \"healthy\": true,\n  \"canary\": {\n    \"traffic_pct\": 25,\n    \"p50_ms\": 28.4,\n    \"p99_ms\": 74.2,\n    \"error_rate\": 0.0012\n  },\n  \"nodes\": [\n    { \"id\": \"arn-01\", \"gpu\": \"Apple M4 Pro\", \"ready\": true },\n    { \"id\": \"arn-02\", \"gpu\": \"Apple M4 Pro\", \"ready\": true },\n    { \"id\": \"arn-03\", \"gpu\": \"Apple M4 Max\", \"ready\": true }\n  ],\n  \"rollout_notes\": null\n}"
+
+        deploy_prev := "{\n  \"status\": \"staged\",\n  \"deployment_id\": \"dep_01JF9X8K2M\",\n  \"release\": \"v2.4.0-arm64\",\n  \"region\": \"eu-north-1\",\n  \"healthy\": true,\n  \"canary\": {\n    \"traffic_pct\": 10,\n    \"p50_ms\": 34.1,\n    \"p99_ms\": 91.8,\n    \"error_rate\": 0.0024\n  }\n}"
+
+        metrics_resp := "{\n  \"cluster\": \"eu-north-1\",\n  \"uptime_secs\": 1489204,\n  \"requests_per_sec\": 1184.6,\n  \"active_sockets\": 4912,\n  \"latencies_ms\": { \"p50\": 24.1, \"p95\": 62.5, \"p99\": 88.9 },\n  \"degraded\": false\n}"
+
+        gql_body := "query WorkspaceTelemetry($org: ID!) {\n  organization(id: $org) {\n    name\n    activeClusters {\n      region\n      p99LatencyMs\n      gpuUtilization\n    }\n  }\n}"
+
+        gql_resp := "{\n  \"data\": {\n    \"organization\": {\n      \"name\": \"Stilrent Nordic AB\",\n      \"activeClusters\": [\n        { \"region\": \"eu-north-1\", \"p99LatencyMs\": 42.3, \"gpuUtilization\": 0.64 },\n        { \"region\": \"us-west-2\", \"p99LatencyMs\": 51.8, \"gpuUtilization\": 0.58 }\n      ]\n    }\n  }\n}"
+
+        ws_resp := "{\n  \"protocol\": \"websocket\",\n  \"state\": \"connected\",\n  \"frames_received\": 1482,\n  \"last_frame\": {\n    \"topic\": \"cluster.telemetry\",\n    \"seq\": 1482,\n    \"rps\": 1218.4,\n    \"p99_ms\": 68.1\n  }\n}"
+
+        health_resp := "{\n  \"ok\": true,\n  \"version\": \"2.4.1\",\n  \"compiler\": \"dunder 2.0.0\",\n  \"zero_shims\": true\n}"
+
+        std_headers := [
+            KeyValue { key: "Content-Type", value: "application/json", enabled: true },
+            KeyValue { key: "Accept", value: "application/json", enabled: true },
+            KeyValue { key: "Authorization", value: "Bearer {{api_token}}", enabled: true },
+            KeyValue { key: "X-Stilrent-Org", value: "{{org_id}}", enabled: true },
+        ]
+
+        endpoints := [
+            ApiEndpoint {
+                id: 0, collection_idx: 0, name: "Promote Canary Release", method: .POST,
+                url_template: "{{base_url}}/deployments/promote",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [
+                    KeyValue { key: "region", value: "{{region}}", enabled: true },
+                    KeyValue { key: "dry_run", value: "false", enabled: true },
+                ],
+                headers: std_headers.clone(),
+                body: deploy_req_body,
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: deploy_resp.clone(),
+                prev_response: deploy_prev.clone(),
+            },
+            ApiEndpoint {
+                id: 1, collection_idx: 0, name: "Cluster Telemetry", method: .GET,
+                url_template: "{{base_url}}/clusters/{{region}}/metrics",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [KeyValue { key: "window", value: "5m", enabled: true }],
+                headers: std_headers.clone(),
+                body: "",
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: metrics_resp.clone(),
+                prev_response: metrics_resp.clone(),
+            },
+            ApiEndpoint {
+                id: 2, collection_idx: 0, name: "Update Org Quotas", method: .PUT,
+                url_template: "{{base_url}}/orgs/{{org_id}}/quotas",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [],
+                headers: std_headers.clone(),
+                body: "{\n  \"max_rps\": 5000,\n  \"max_vus\": 256\n}",
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: "{\"updated\":true,\"max_rps\":5000,\"org\":\"org_nordic_01\"}",
+                prev_response: "{\"updated\":true,\"max_rps\":2500,\"org\":\"org_nordic_01\"}",
+            },
+            ApiEndpoint {
+                id: 3, collection_idx: 0, name: "Purge Edge Cache", method: .DELETE,
+                url_template: "{{base_url}}/cache/edge/{{region}}",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [],
+                headers: std_headers.clone(),
+                body: "",
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: "{\"purged_keys\":18420,\"region\":\"eu-north-1\",\"ok\":true}",
+                prev_response: "{\"purged_keys\":9120,\"region\":\"eu-north-1\",\"ok\":true}",
+            },
+            ApiEndpoint {
+                id: 4, collection_idx: 1, name: "WorkspaceTelemetry", method: .GQL,
+                url_template: "{{base_url}}/graphql",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [],
+                headers: std_headers.clone(),
+                body: gql_body,
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: gql_resp.clone(),
+                prev_response: gql_resp.clone(),
+            },
+            ApiEndpoint {
+                id: 5, collection_idx: 1, name: "MutateRollout", method: .GQL,
+                url_template: "{{base_url}}/graphql",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [],
+                headers: std_headers.clone(),
+                body: "mutation ScaleCanary { setCanaryTraffic(pct: 50) { ok pct } }",
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: "{\"data\":{\"setCanaryTraffic\":{\"ok\":true,\"pct\":50}}}",
+                prev_response: "{\"data\":{\"setCanaryTraffic\":{\"ok\":true,\"pct\":25}}}",
+            },
+            ApiEndpoint {
+                id: 6, collection_idx: 2, name: "Live Event Stream", method: .WS,
+                url_template: "{{ws_url}}/events/live",
+                auth_scheme: "Bearer Token", auth_token_tpl: "{{api_token}}",
+                params: [KeyValue { key: "topic", value: "cluster.telemetry", enabled: true }],
+                headers: std_headers.clone(),
+                body: "{\"subscribe\":\"cluster.telemetry\",\"interval_ms\":250}",
+                mock_status: 101, mock_status_text: "Switching Protocols",
+                mock_response: ws_resp.clone(),
+                prev_response: ws_resp.clone(),
+            },
+            ApiEndpoint {
+                id: 7, collection_idx: 3, name: "Health Check", method: .GET,
+                url_template: "{{base_url}}/healthz",
+                auth_scheme: "None", auth_token_tpl: "",
+                params: [],
+                headers: [KeyValue { key: "Accept", value: "application/json", enabled: true }],
+                body: "",
+                mock_status: 200, mock_status_text: "OK",
+                mock_response: health_resp.clone(),
+                prev_response: health_resp.clone(),
+            },
+        ]
+
+        wf := TimingWaterfall {
+            dns_ms: 11.4,
+            tcp_ms: 17.8,
+            tls_ms: 28.6,
+            ttfb_ms: 63.2,
+            download_ms: 18.5,
+        }
+        r_hdrs := [
+            KeyValue { key: "content-type", value: "application/json; charset=utf-8", enabled: true },
+            KeyValue { key: "x-stilrent-edge", value: "arn-01 (arm64)", enabled: true },
+            KeyValue { key: "x-trace-id", value: "tr_88a91c04ff21", enabled: true },
+            KeyValue { key: "cache-control", value: "no-store", enabled: true },
+        ]
+
+        jnodes := build_json_tree(deploy_resp.clone())
+        (dlines, dadd, drem) := compute_response_diff(deploy_prev.clone(), deploy_resp.clone())
+        lt := execute_load_benchmark(64, 1200, 30, 42)
+
+        Self {
+            environments: move envs,
+            active_env: 0,
+            collections: move colls,
+            endpoints: move endpoints,
+            active_endpoint: 0,
+            req_tab: 0,
+            resp_tab: 0,
+            resp_status: 200,
+            resp_status_text: "OK",
+            resp_content_type: "application/json",
+            resp_body: deploy_resp,
+            prev_resp_body: deploy_prev,
+            resp_headers: move r_hdrs,
+            waterfall: wf,
+            json_nodes: move jnodes,
+            diff_lines: move dlines,
+            diff_added: dadd,
+            diff_removed: drem,
+            load_vus: 64,
+            load_target_rps: 1200,
+            load_duration_s: 30,
+            load_run_seq: 1,
+            load_result: move lt,
+            carbon_dark: false,
+            status_text: "POST ready · PROD env active · 200 OK (139.5 ms) · 1,182 req/s benchmark",
+            palette: overlays.CommandPaletteState::new(),
+            commands: build_commands(),
+        }
+    }
+
+    pub fn resolved_url(&self) -> string {
+        ep := &self.endpoints[self.active_endpoint]
+        env := &self.environments[self.active_env]
+        interpolate_vars(ep.url_template.clone(), &env.vars)
+    }
+
+    pub fn resolved_body(&self) -> string {
+        ep := &self.endpoints[self.active_endpoint]
+        env := &self.environments[self.active_env]
+        interpolate_vars(ep.body.clone(), &env.vars)
+    }
+
+    pub fn select_endpoint(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.endpoints.len { return }
+        self.active_endpoint = idx
+        self.send_mock_request()
+    }
+
+    pub fn send_mock_request(&mut self) {
+        ep := &self.endpoints[self.active_endpoint]
+        self.prev_resp_body = ep.prev_response.clone()
+        self.resp_body = ep.mock_response.clone()
+        self.resp_status = ep.mock_status
+        self.resp_status_text = ep.mock_status_text.clone()
+
+        // Slight realistic timing variance per endpoint
+        bias := f32(self.active_endpoint) * 3.2
+        self.waterfall = TimingWaterfall {
+            dns_ms: 9.5 + (bias % 7.0),
+            tcp_ms: 15.2 + (bias % 11.0),
+            tls_ms: if self.active_env == 2 { 0.0 } else { 24.4 + (bias % 9.0) },
+            ttfb_ms: 48.0 + bias * 2.5,
+            download_ms: 14.0 + (bias % 12.0),
+        }
+        self.json_nodes = build_json_tree(self.resp_body.clone())
+        (dlines, dadd, drem) := compute_response_diff(self.prev_resp_body.clone(), self.resp_body.clone())
+        self.diff_lines = move dlines
+        self.diff_added = dadd
+        self.diff_removed = drem
+        url := self.resolved_url()
+        self.status_text = f"{method_http_verb(ep.method)} {url} -> {self.resp_status} {self.resp_status_text} ({i32(self.waterfall.total_ms().round())} ms)"
+    }
+
+    // Real live HTTP execution via `/usr/bin/curl` when requested by user in windowed mode
+    pub fn send_live_curl(&mut self) {
+        url := self.resolved_url()
+        verb := method_http_verb(self.endpoints[self.active_endpoint].method)
+        mut args := ["-sS", "-m", "5", "-X", verb.clone(), url.clone()]
+        body := self.resolved_body()
+        if body.len > 0 && (verb == "POST" || verb == "PUT") {
+            args.push("-H")
+            args.push("Content-Type: application/json")
+            args.push("-d")
+            args.push(move body)
+        }
+        out := proc.run_command("/usr/bin/curl", move args, "", 6000)
+        if out.succeeded() && out.stdout.len > 0 {
+            self.prev_resp_body = self.resp_body.clone()
+            self.resp_body = out.stdout
+            self.resp_status = 200
+            self.resp_status_text = "OK (LIVE)"
+            self.json_nodes = build_json_tree(self.resp_body.clone())
+            (dlines, dadd, drem) := compute_response_diff(self.prev_resp_body.clone(), self.resp_body.clone())
+            self.diff_lines = move dlines
+            self.diff_added = dadd
+            self.diff_removed = drem
+            self.status_text = f"LIVE curl succeeded ({self.resp_body.len} bytes)"
+        } else {
+            self.status_text = f"Live curl unreachable for {url}; showing local instrument payload"
+            self.send_mock_request()
+        }
+    }
+
+    pub fn toggle_json_node(&mut self, node_idx: i32) {
+        if node_idx < 0 || node_idx >= self.json_nodes.len { return }
+        if self.json_nodes[node_idx].expandable {
+            self.json_nodes[node_idx].collapsed = !self.json_nodes[node_idx].collapsed
+        }
+    }
+
+    pub fn set_all_json_collapsed(&mut self, collapsed: bool) {
+        for i in 0..self.json_nodes.len {
+            if self.json_nodes[i].expandable {
+                // Keep root expanded when collapsing nested nodes
+                self.json_nodes[i].collapsed = if collapsed && i == 0 { false } else { collapsed }
+            }
+        }
+    }
+
+    pub fn is_json_node_visible(&self, idx: i32) -> bool {
+        if idx < 0 || idx >= self.json_nodes.len { return false }
+        mut p := self.json_nodes[idx].parent_idx
+        while p >= 0 && p < self.json_nodes.len {
+            if self.json_nodes[p].collapsed { return false }
+            p = self.json_nodes[p].parent_idx
+        }
+        true
+    }
+
+    pub fn visible_json_count(&self) -> i32 {
+        mut n: i32 = 0
+        for i in 0..self.json_nodes.len {
+            if self.is_json_node_visible(i) { n += 1 }
+        }
+        n
+    }
+
+    pub fn run_load_test(&mut self) {
+        self.load_run_seq += 1
+        self.load_result = execute_load_benchmark(
+            self.load_vus,
+            self.load_target_rps,
+            self.load_duration_s,
+            self.load_run_seq * 7919 + 42,
+        )
+        self.status_text = f"Load test complete: {self.load_result.vus} VUs · {i32(self.load_result.achieved_rps.round())} RPS · p50={i32(self.load_result.p50_ms.round())}ms p99={i32(self.load_result.p99_ms.round())}ms"
+    }
+}

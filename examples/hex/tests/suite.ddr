@@ -1,0 +1,232 @@
+// Headless verification suite for Hex (100M-Row Binary Hex Editor, Struct Inspector & Mach-O Analyzer).
+// Tests:
+//   1. 100M-row VirtualGrid2D virtualization (1.60 GB) & instant jump to 0x5F5E1000
+//   2. Real ARM64 Mach-O 64-bit parser (both 100M Mach-O image AND real `/Users/mikpe/.local/bin/dunder` binary) + PNG chunk parser
+//   3. Little-Endian / Big-Endian Data Inspector decoding, byte edit + UndoStack undo/redo, Hex & ASCII search, binary diff, Shannon entropy
+//   4. Full interactive HeadlessApp UI flow (struct click jump, LE/BE toggle, Diff Mode, 100M jump, byte patch + undo, Cmd+K palette,
+//      layout invariants, and 2880x1800 2x Retina PNG snapshot)
+
+capability filesystem
+
+import stilrent.core.input as input
+import stilrent.runtime.headless as headless
+import stilrent.runtime.node as ui
+import ..src.app as hex_app
+import ..src.buffer as buf
+import ..src.parser as parser
+
+fn dispatch_all(app: &mut hex_app.HexApp, events: &[]ui.UiEvent) {
+    for i in 0..events.len {
+        app.handle_event(&events[i])
+    }
+}
+
+@test
+fn test_100m_row_virtualization_and_jump_offset() {
+    mut app := hex_app.HexApp::new_100m_macho()
+    assert(app.buffer.row_count() == buf.VIRTUAL_100M_ROWS, "must expose 100,000,000 virtual rows")
+    assert(app.buffer.size_bytes == buf.VIRTUAL_100M_BYTES, "must expose 1.60 GB virtual address space")
+
+    // Verify O(visible) range at row 0
+    v0 := app.grid.visible_range()
+    assert(v0.visible_row_count() > 20 && v0.visible_row_count() < 60, "visible_range must stay O(visible)")
+
+    // Jump to far 100M-row offset 0x5F5E0FF0 (clamped from 0x5F5E1000 = 1,600,000,000)
+    app.jump_to_offset(0x5F5E1000, 16)
+    assert(app.cursor_offset == buf.VIRTUAL_100M_BYTES - 1, "jump to 0x5F5E1000 clamps cleanly to final byte")
+    v_far := app.grid.visible_range()
+    assert(v_far.row_start >= 99_999_900, f"expected far visible row >= 99,999,900, got {v_far.row_start}")
+    assert(v_far.visible_row_count() > 10 && v_far.visible_row_count() < 60, "far visible_range must stay O(visible)")
+
+    // Edit a byte near the 1.6GB boundary and verify sparse dirty overlay works in O(1)
+    far_off: i64 = 0x5F5E0FF0
+    orig := app.buffer.byte_at(far_off)
+    patched := orig.bit_xor(u8(0xAA))
+    app.buffer.edit_byte(far_off, patched)
+    assert(app.buffer.byte_at(far_off) == patched, "sparse edit at 0x5F5E0FF0 must stick")
+    assert(app.buffer.is_dirty(far_off), "edited far offset must be marked dirty")
+}
+
+@test
+fn test_macho_and_png_structural_parsers() {
+    // 1. Synthesized ARM64 Mach-O 64-bit
+    b_macho := buf.HexBuffer::from_virtual_100m_macho()
+    st := parser.auto_parse_structures(&b_macho)
+    assert(st.format_name == "ARM64 Mach-O 64-bit", f"expected ARM64 Mach-O 64-bit, got {st.format_name}")
+    assert(st.regions.len >= 14, f"expected >= 14 Mach-O struct regions, got {st.regions.len}")
+    assert(b_macho.read_u32(0, .Little) == u32(0xFEEDFACF), "MH_MAGIC_64 must match")
+    assert(b_macho.read_u32(4, .Little) == u32(0x0100000C), "CPU_TYPE_ARM64 must match")
+    assert(parser.overlay_color_for_offset(&st.regions, 0) == 0, "offset 0 should map to Header color 0")
+    assert(parser.overlay_color_for_offset(&st.regions, 0x300) == 2, "offset 0x300 should map to __TEXT color 2")
+    assert(parser.overlay_color_for_offset(&st.regions, 0xB00) == 3, "offset 0xB00 should map to CodeSig color 3")
+
+    // 2. Real local ARM64 Mach-O binary on disk (/Users/mikpe/.local/bin/dunder)
+    real_res := buf.HexBuffer::from_real_file("/Users/mikpe/.local/bin/dunder")
+    match real_res {
+        .Ok(real_b) => {
+            real_st := parser.auto_parse_structures(&real_b)
+            assert(real_st.format_name == "ARM64 Mach-O 64-bit", f"real dunder binary should parse as ARM64 Mach-O, got {real_st.format_name}")
+            assert(real_st.regions.len >= 10, "real dunder binary should have >= 10 parsed Mach-O structures")
+        },
+        .Err(e) => {
+            assert(false, f"failed to open real dunder Mach-O binary: {e}")
+        },
+    }
+
+    // 3. Embedded PNG chunk parser (IHDR / IDAT / IEND + CRC32)
+    b_png := buf.HexBuffer::from_embedded_png()
+    png_st := parser.auto_parse_structures(&b_png)
+    assert(png_st.format_name == "PNG Image", f"expected PNG Image, got {png_st.format_name}")
+    mut found_ihdr := false
+    mut found_idat := false
+    mut found_iend := false
+    for i in 0..png_st.regions.len {
+        nm := &png_st.regions[i].name
+        if nm == "Chunk IHDR" { found_ihdr = true }
+        if nm == "Chunk IDAT" { found_idat = true }
+        if nm == "Chunk IEND" { found_iend = true }
+    }
+    assert(found_ihdr && found_idat && found_iend, "PNG parser must decode IHDR, IDAT, and IEND chunks")
+}
+
+@test
+fn test_endian_inspector_edit_undo_search_diff_and_entropy() {
+    mut b := buf.HexBuffer::from_virtual_100m_macho()
+
+    // LE vs BE Data Inspector decoding at offset 0 (bytes: CF FA ED FE)
+    assert(b.read_u16(0, .Little) == u16(0xFACF), "LE u16 at 0 should be 0xFACF")
+    assert(b.read_u16(0, .Big) == u16(0xCFFA), "BE u16 at 0 should be 0xCFFA")
+    assert(b.read_u32(0, .Little) == u32(0xFEEDFACF), "LE u32 at 0 should be 0xFEEDFACF")
+    assert(b.read_u32(0, .Big) == u32(0xCFFAEDFE), "BE u32 at 0 should be 0xCFFAEDFE")
+
+    // Hex search ("CF FA ED FE") and ASCII search ("__TEXT")
+    match b.search_query("CF FA ED FE", 0) {
+        .Some((off, len)) => { assert(off == 0 && len == 4, "hex search should find MH_MAGIC_64 at 0") },
+        .None => { assert(false, "hex search failed to find MH_MAGIC_64") },
+    }
+    match b.search_query("__TEXT", 0) {
+        .Some((off, len)) => { assert(off > 0 && len == 6, "ASCII search should find __TEXT segment name") },
+        .None => { assert(false, "ASCII search failed to find __TEXT") },
+    }
+
+    // Binary Diff mode detects exact compare deltas
+    diff_cnt := b.count_diff_bytes()
+    assert(diff_cnt == 14, f"expected 14 diff bytes in compare buffer, got {diff_cnt}")
+
+    // Byte edit + Undo + Redo via UndoStack
+    orig := b.byte_at(16)
+    b.edit_byte(16, u8(0x42))
+    assert(b.byte_at(16) == u8(0x42) && b.dirty_count() == 1, "edit_byte should update byte and dirty_count")
+    assert(b.can_undo(), "undo must be available after edit")
+    _ := b.undo()
+    assert(b.byte_at(16) == orig && b.dirty_count() == 0, "undo must restore original byte & clear dirty")
+    assert(b.can_redo(), "redo must be available after undo")
+    _ := b.redo()
+    assert(b.byte_at(16) == u8(0x42) && b.dirty_count() == 1, "redo must re-apply edited byte")
+
+    // Shannon entropy: low on zero-padded gap (0x240..0x2FF) vs high on Code Signature crypto blob (0xB10..0xFFF)
+    h_zero := b.compute_block_entropy(0x250, 128)
+    h_sig := b.compute_block_entropy(0xB10, 256)
+    assert(h_zero < 0.2, f"zero-padded region entropy should be ~0.0, got {h_zero}")
+    assert(h_sig > 6.8, f"signature high-entropy region should be > 6.8 b/B, got {h_sig}")
+}
+
+@test
+fn test_headless_interactive_hex_and_retina_snapshot() {
+    mut app := hex_app.HexApp::new_100m_macho()
+    mut driver := match headless.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(d) => move d,
+        .Err(err) => { assert(false, f"HeadlessApp::new failed: {err}"); return },
+    }
+    defer driver.dispose()
+
+    driver.set_clear_color(app.theme().bg_base)
+
+    // 1. Initial render & layout invariants
+    t0 := app.build_ui()
+    assert(driver.render_frame(&t0).is_ok(), "initial render_frame must succeed")
+    assert(driver.assert_layout_invariants().is_ok(), "initial layout invariants must hold")
+
+    // 2. Click Big-Endian toggle and verify endianness flips
+    ev_be := match driver.click_id("btn-endian-be") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_be)
+    assert(app.endian == .Big, "clicking BE must switch to Big-Endian")
+
+    // 3. Toggle Binary Diff mode ON and verify clean render
+    ev_diff := match driver.click_id("btn-diff-mode") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_diff)
+    assert(app.diff_mode, "Diff mode should be active")
+    t_diff := app.build_ui()
+    assert(driver.render_frame(&t_diff).is_ok(), "render with Diff mode ON")
+    assert(driver.assert_layout_invariants().is_ok(), "Diff mode layout invariants")
+
+    // 4. Patch cursor byte (+1) then Undo via UI buttons
+    before_b := app.buffer.byte_at(app.cursor_offset)
+    ev_inc := match driver.click_id("btn-byte-inc") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_inc)
+    assert(app.buffer.byte_at(app.cursor_offset) != before_b, "byte patch +1 must mutate byte")
+    t_ed := app.build_ui()
+    assert(driver.render_frame(&t_ed).is_ok(), "render after byte patch")
+
+    ev_undo := match driver.click_id("btn-undo") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_undo)
+    assert(app.buffer.byte_at(app.cursor_offset) == before_b, "Undo button must restore byte")
+
+    // 5. Click "Go 0x5F5E1000" to jump to 100M-row end of file
+    ev_far := match driver.click_id("btn-jump-far") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_far)
+    assert(app.cursor_offset >= 0x5F5E0FF0, "100M jump must move cursor to 0x5F5E0FF0+")
+    t_far := app.build_ui()
+    assert(driver.render_frame(&t_far).is_ok(), "render at 100M-row offset")
+    assert(driver.assert_layout_invariants().is_ok(), "100M-row layout invariants")
+
+    // 6. Open Cmd+K Command Palette, filter, and close with Escape
+    ev_pal := match driver.click_id("btn-palette") {
+        .Ok(e) => move e,
+        .Err(err) => { assert(false, err); [] },
+    }
+    dispatch_all(&mut app, &ev_pal)
+    assert(app.palette_state.open, "Command Palette should open")
+    ev_q := driver.type_text("png")
+    dispatch_all(&mut app, &ev_q)
+    assert(app.palette_state.ranked_indices.len >= 1, "palette should match 'png'")
+    t_pal := app.build_ui()
+    assert(driver.render_frame(&t_pal).is_ok(), "render Command Palette modal")
+    ev_esc := driver.key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())
+    dispatch_all(&mut app, &ev_esc)
+    assert(!app.palette_state.open, "Escape should close Command Palette")
+
+    // 7. Export final flagship 1440x900 2x Retina PNG snapshot
+    mut clean_app := hex_app.HexApp::new_100m_macho()
+    driver.set_clear_color(clean_app.theme().bg_base)
+    final_tree := clean_app.build_ui()
+    assert(driver.render_frame(&final_tree).is_ok(), "final showcase render_frame")
+    assert(driver.assert_layout_invariants().is_ok(), "final showcase layout invariants")
+
+    snap_path := "/Users/mikpe/.gemini/antigravity/brain/48d519c2-8359-4b73-a4e3-fe1a149c7bae/scratch/hex_showcase.png"
+    (pw, ph) := match driver.snapshot_png(snap_path) {
+        .Ok(dims) => dims,
+        .Err(err) => { assert(false, f"snapshot_png failed: {err}"); (0, 0) },
+    }
+    assert(pw == 2880 && ph == 1800, f"expected 2880x1800 Retina PNG, got {pw}x{ph}")
+
+    (r1, g1, b1, a1) := driver.pixel_at(900, 300)  // Hex grid region
+    (r2, g2, b2, a2) := driver.pixel_at(2550, 1250) // Shannon entropy heatmap region
+    assert(a1 == u8(255) && a2 == u8(255), "rendered pixels must be opaque")
+    assert(i32(r1) + i32(g1) + i32(b1) > 10 && i32(r2) + i32(g2) + i32(b2) > 10, "rendered regions must not be black")
+}

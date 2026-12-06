@@ -1,0 +1,328 @@
+// Plan — GPU Gantt Roadmap Renderer (`canvas_hook`) + Sprint Burndown & Velocity Analytics Charts.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.theme as theme
+import .model as model
+import .state as st_app
+
+pub const GANTT_PAINT_HOOK_ID: u64 = 91001
+
+fn draw_arrow_tip(gpu: &mut sc.GpuScene, tip: geom.Vec2, col: color.Color) {
+    gpu.push_line(tip, geom.Vec2::new(tip.x - 5.5, tip.y - 3.5), 1.6, col, 1.0)
+    gpu.push_line(tip, geom.Vec2::new(tip.x - 5.5, tip.y + 3.5), 1.6, col, 1.0)
+}
+
+pub fn paint_gantt_canvas(
+    app: &st_app.PlanState,
+    th: &theme.Theme,
+    vp: geom.Rect,
+    gpu: &mut sc.GpuScene,
+) {
+    label_w := app.gantt_label_w()
+    hdr_h := app.gantt_header_h()
+    rh := app.gantt_row_h()
+    rows := app.gantt_visible_issue_indices()
+
+    // Layer 1: Surface, week columns, header band & horizontal row dividers
+    gpu.set_layer(1)
+    gpu.push_rect(vp, geom.CornerRadii::zero(), th.bg_surface, 0.0, color.Color::transparent(), 1.0)
+
+    // Header bar background
+    gpu.push_rect(
+        geom.Rect::new(vp.x, vp.y, vp.w, hdr_h),
+        geom.CornerRadii::zero(),
+        th.bg_elevated,
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+    gpu.push_line(
+        geom.Vec2::new(vp.x, vp.y + hdr_h),
+        geom.Vec2::new(vp.right(), vp.y + hdr_h),
+        1.0,
+        th.border_default,
+        1.0,
+    )
+
+    // Alternating Week 1..4 bands + day gridlines
+    for wi in 0..4 {
+        x0 := app.gantt_day_to_x(vp, f32(wi * 7))
+        x1 := app.gantt_day_to_x(vp, f32((wi + 1) * 7))
+        if wi % 2 == 1 {
+            band_c := if app.theme_dark { color.Color::rgba(1.0, 1.0, 1.0, 0.025) } else { color.Color::rgba(0.0, 0.0, 0.0, 0.022) }
+            gpu.push_rect(
+                geom.Rect::from_min_max(x0, vp.y + hdr_h, x1, vp.bottom()),
+                geom.CornerRadii::zero(),
+                band_c,
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+        gpu.push_line(geom.Vec2::new(x0, vp.y), geom.Vec2::new(x0, vp.bottom()), 1.0, th.border_subtle, 1.0)
+    }
+
+    // Gutter separator
+    gpu.push_line(
+        geom.Vec2::new(vp.x + label_w, vp.y),
+        geom.Vec2::new(vp.x + label_w, vp.bottom()),
+        1.0,
+        th.border_default,
+        1.0,
+    )
+
+    // Row striping & selection highlight
+    for ri in 0..rows.len {
+        ry := vp.y + hdr_h + f32(ri) * rh
+        if ry > vp.bottom() { break }
+        iss := &app.issues[rows[ri]]
+        is_act := iss.id == app.active_issue_id
+        if is_act {
+            gpu.push_rect(
+                geom.Rect::new(vp.x, ry, vp.w, rh),
+                geom.CornerRadii::zero(),
+                th.bg_selected,
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+        gpu.push_line(
+            geom.Vec2::new(vp.x, ry + rh),
+            geom.Vec2::new(vp.right(), ry + rh),
+            1.0,
+            th.border_subtle.with_alpha(0.6),
+            1.0,
+        )
+    }
+
+    // Layer 2: Horizontal Gantt Task Bars (critical-path vermilion outline, status fill, edge grips)
+    gpu.set_layer(2)
+    for ri in 0..rows.len {
+        ry := vp.y + hdr_h + f32(ri) * rh
+        if ry + rh > vp.bottom() + 4.0 { break }
+        iss := &app.issues[rows[ri]]
+        x0 := app.gantt_day_to_x(vp, iss.start_day)
+        x1 := app.gantt_day_to_x(vp, iss.end_day())
+        bw: f32 = if x1 - x0 < 14.0 { 14.0 } else { x1 - x0 }
+        bar_r := geom.Rect::new(x0, ry + 4.0, bw, rh - 8.0)
+
+        base_c := if iss.critical && iss.status != .Done {
+            color.Color::hex(0xe03e2d) // Bauhaus Vermilion critical path!
+        } else {
+            app.status_color(iss.status)
+        }
+        is_act := iss.id == app.active_issue_id
+        border_c := if is_act { th.text_primary } else if iss.critical { color.Color::hex(0xe03e2d) } else { base_c }
+        border_w: f32 = if is_act { 1.75 } else { 1.0 }
+
+        gpu.push_rect(bar_r, geom.CornerRadii::all((rh - 8.0) * 0.5), base_c.with_alpha(0.94), border_w, border_c, 1.0)
+
+        // Subtle left & right resize grip bars inside selected/critical bars
+        if bw > 28.0 {
+            grip_c := color.Color::rgba(1.0, 1.0, 1.0, 0.55)
+            gpu.push_line(geom.Vec2::new(x0 + 4.5, ry + 8.0), geom.Vec2::new(x0 + 4.5, ry + rh - 8.0), 1.2, grip_c, 1.0)
+            gpu.push_line(geom.Vec2::new(x0 + bw - 4.5, ry + 8.0), geom.Vec2::new(x0 + bw - 4.5, ry + rh - 8.0), 1.2, grip_c, 1.0)
+        }
+    }
+
+    // Layer 3: GPU CubicBezier Dependency Arrows connecting linked `blocks_id` tasks!
+    gpu.set_layer(3)
+    for ri in 0..rows.len {
+        src := &app.issues[rows[ri]]
+        if src.blocks_id == 0 { continue }
+        // Find destination row index among visible rows
+        mut dst_ri: i32 = -1
+        for rj in 0..rows.len {
+            if app.issues[rows[rj]].id == src.blocks_id {
+                dst_ri = rj
+                break
+            }
+        }
+        if dst_ri < 0 { continue }
+        dst := &app.issues[rows[dst_ri]]
+
+        y0 := vp.y + hdr_h + f32(ri) * rh + rh * 0.5
+        y1 := vp.y + hdr_h + f32(dst_ri) * rh + rh * 0.5
+        x0 := app.gantt_day_to_x(vp, src.end_day())
+        x1 := app.gantt_day_to_x(vp, dst.start_day)
+
+        p0 := geom.Vec2::new(x0 + 1.0, y0)
+        p3 := geom.Vec2::new(x1 - 2.0, y1)
+        curve_dx := if (p3.x - p0.x).abs() > 20.0 { (p3.x - p0.x).abs() * 0.55 } else { 22.0 }
+        p1 := geom.Vec2::new(p0.x + curve_dx, p0.y)
+        p2 := geom.Vec2::new(p3.x - curve_dx, p3.y)
+
+        dep_c := if src.critical && dst.critical {
+            color.Color::hex(0xe03e2d) // Critical path arrow in Vermilion!
+        } else {
+            color.Color::hex(0x2563eb).with_alpha(0.72)
+        }
+        gpu.push_bezier(p0, p1, p2, p3, 1.7, dep_c, 1.0)
+        gpu.push_circle(p0, 2.6, dep_c, 0.0, color.Color::transparent(), 1.0)
+        draw_arrow_tip(gpu, p3, dep_c)
+    }
+
+    // Layer 4: Vertical TODAY crimson line & live `snap_span` guide
+    gpu.set_layer(4)
+    tx := app.gantt_day_to_x(vp, app.today_day)
+    today_c := color.Color::hex(0xe03e2d)
+    gpu.push_line(geom.Vec2::new(tx, vp.y + hdr_h - 4.0), geom.Vec2::new(tx, vp.bottom()), 1.6, today_c, 0.92)
+    gpu.push_rect(
+        geom.Rect::new(tx - 21.0, vp.y + 5.0, 42.0, 17.0),
+        geom.CornerRadii::all(4.0),
+        today_c,
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+
+    if app.gantt_has_snap {
+        sx := app.gantt_day_to_x(vp, app.gantt_snap_day)
+        gpu.push_line(geom.Vec2::new(sx, vp.y + hdr_h), geom.Vec2::new(sx, vp.bottom()), 1.4, color.Color::hex(0xec4899), 0.95)
+    }
+}
+
+fn truncate_utf8(s: &string, max_bytes: i32) -> string {
+    if s.len <= max_bytes { return s.clone() }
+    mut end := max_bytes
+    while end > 0 && s[end].bit_and(u8(0xc0)) == u8(0x80) {
+        end -= 1
+    }
+    if end <= 0 { return "" }
+    s[0..end]
+}
+
+pub fn build_gantt_label_ops(app: &st_app.PlanState, th: &theme.Theme, vp: geom.Rect) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    ox := vp.x
+    hdr_h := app.gantt_header_h()
+    rh := app.gantt_row_h()
+    rows := app.gantt_visible_issue_indices()
+
+    // Gutter header
+    ops.push(.Text(geom.Vec2::new(10.0, 7.0), "ROADMAP TASK", 9.5, u32(4), th.text_muted))
+
+    // Week headers
+    wk_labels: [string; 4] = ["W1 · Dec 1", "W2 · Dec 8", "W3 · Dec 15", "W4 · Dec 22"]
+    for wi in 0..4 {
+        wx := app.gantt_day_to_x(vp, f32(wi * 7)) - ox + 6.0
+        ops.push(.Text(geom.Vec2::new(wx, 7.0), wk_labels[wi].clone(), 10.0, u32(4), th.text_secondary))
+    }
+
+    // TODAY pill text
+    tx := app.gantt_day_to_x(vp, app.today_day) - ox
+    ops.push(.Text(geom.Vec2::new(tx - 15.5, 7.5), "TODAY", 9.0, u32(4), color.Color::white()))
+
+    // Task labels in left gutter + duration labels on bars
+    for ri in 0..rows.len {
+        ry := hdr_h + f32(ri) * rh
+        if ry + rh > vp.h + 4.0 { break }
+        iss := &app.issues[rows[ri]]
+        key_col := if iss.critical { color.Color::hex(0xe03e2d) } else { th.text_muted }
+        ops.push(.Text(geom.Vec2::new(8.0, ry + 5.0), iss.key.clone(), 9.5, u32(4), key_col))
+        // Short truncated title in gutter
+        short_t := truncate_utf8(&iss.title, 15)
+        ops.push(.Text(geom.Vec2::new(56.0, ry + 5.0), short_t, 10.0, u32(0), th.text_primary))
+
+        // Inside-bar label if bar is wide enough
+        x0 := app.gantt_day_to_x(vp, iss.start_day) - ox
+        x1 := app.gantt_day_to_x(vp, iss.end_day()) - ox
+        if x1 - x0 >= 54.0 {
+            ops.push(.Text(geom.Vec2::new(x0 + 9.0, ry + 5.5), f"{iss.initials} · {iss.points}pt", 9.5, u32(4), color.Color::white()))
+        }
+    }
+    ops
+}
+
+// --- Sprint Analytics GPU Charts (Burndown Ideal vs Actual + 5-Sprint Velocity Bars) ---
+
+pub fn build_burndown_ops(app: &st_app.PlanState, th: &theme.Theme, w: f32, h: f32) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    tot := f32(app.total_points())
+    done := f32(app.completed_points())
+    rem_now := if tot - done > 0.0 { tot - done } else { 0.0 }
+
+    pad_l: f32 = 28.0
+    pad_r: f32 = 10.0
+    pad_t: f32 = 16.0
+    pad_b: f32 = 18.0
+    cw := if w - pad_l - pad_r > 20.0 { w - pad_l - pad_r } else { 20.0 }
+    ch := if h - pad_t - pad_b > 20.0 { h - pad_t - pad_b } else { 20.0 }
+
+    // Background gridlines
+    for gi in 0..3 {
+        gy := pad_t + ch * (f32(gi) / 2.0)
+        ops.push(.Line(geom.Vec2::new(pad_l, gy), geom.Vec2::new(pad_l + cw, gy), 1.0, th.border_subtle))
+    }
+    ops.push(.Text(geom.Vec2::new(2.0, pad_t - 4.0), f"{i32(tot)}", 9.0, u32(4), th.text_muted))
+    ops.push(.Text(geom.Vec2::new(8.0, pad_t + ch - 6.0), "0", 9.0, u32(4), th.text_muted))
+
+    // Ideal burndown line (muted slate)
+    ops.push(.Line(
+        geom.Vec2::new(pad_l, pad_t),
+        geom.Vec2::new(pad_l + cw, pad_t + ch),
+        1.25,
+        th.text_disabled,
+    ))
+
+    // Actual remaining story points curve (Day 0..Day 12)
+    fracs: [f32; 7] = [1.0, 0.94, 0.85, 0.78, 0.72, 0.65, rem_now / (if tot > 1.0 { tot } else { 1.0 })]
+    mut prev := geom.Vec2::new(pad_l, pad_t)
+    cobalt := color.Color::hex(0x2563eb)
+    vermilion := color.Color::hex(0xe03e2d)
+    for i in 1..7 {
+        px := pad_l + cw * (f32(i) / 10.0)
+        py := pad_t + ch * (1.0 - fracs[i])
+        cur := geom.Vec2::new(px, py)
+        ops.push(.Line(prev, cur, 2.2, cobalt))
+        ops.push(.FillCircle(cur, 2.8, if i == 6 { vermilion } else { cobalt }))
+        prev = cur
+    }
+
+    ops.push(.Text(geom.Vec2::new(pad_l, h - 13.0), "D1", 9.0, u32(4), th.text_muted))
+    ops.push(.Text(geom.Vec2::new(pad_l + cw * 0.55, h - 13.0), "Today", 9.0, u32(4), vermilion))
+    ops.push(.Text(geom.Vec2::new(pad_l + cw - 18.0, h - 13.0), "D14", 9.0, u32(4), th.text_muted))
+    ops
+}
+
+pub fn build_velocity_ops(app: &st_app.PlanState, th: &theme.Theme, w: f32, h: f32) -> []ui.CanvasOp {
+    mut ops: []ui.CanvasOp = []
+    cur_done := f32(app.completed_points())
+    planned: [f32; 5] = [78.0, 84.0, 92.0, 96.0, f32(app.total_points())]
+    done_v: [f32; 5] = [74.0, 81.0, 88.0, 94.0, cur_done]
+    sprints: [string; 5] = ["S20", "S21", "S22", "S23", "S24"]
+    max_v: f32 = 128.0
+
+    pad_l: f32 = 10.0
+    pad_b: f32 = 18.0
+    pad_t: f32 = 10.0
+    ch := if h - pad_t - pad_b > 16.0 { h - pad_t - pad_b } else { 16.0 }
+    col_w := (w - pad_l * 2.0) / 5.0
+
+    emerald := color.Color::hex(0x059669)
+    cobalt := color.Color::hex(0x2563eb)
+    for i in 0..5 {
+        bx := pad_l + f32(i) * col_w + 5.0
+        bw := col_w * 0.34
+        ph := (planned[i] / max_v) * ch
+        dh := (done_v[i] / max_v) * ch
+        // Planned bar
+        ops.push(.FillRoundedRect(
+            geom.Rect::new(bx, pad_t + ch - ph, bw, ph),
+            geom.CornerRadii::all(3.0),
+            th.border_default,
+        ))
+        // Completed bar
+        ops.push(.FillRoundedRect(
+            geom.Rect::new(bx + bw + 3.0, pad_t + ch - dh, bw, dh),
+            geom.CornerRadii::all(3.0),
+            if i == 4 { cobalt } else { emerald },
+        ))
+        ops.push(.Text(geom.Vec2::new(bx + 2.0, h - 13.0), sprints[i].clone(), 9.0, u32(4), th.text_muted))
+    }
+    ops
+}

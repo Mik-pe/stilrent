@@ -126,11 +126,103 @@ impl WindowedApp {
     pub fn set_clear_color(&mut self, c: color.Color) { self.clear_color = c; self.dirty = true }
     pub fn set_contexts(&mut self, move ctxs: []string) { self.contexts = move ctxs }
     pub fn request_redraw(&mut self) { self.dirty = true }
+    pub fn needs_redraw(&self) -> bool { self.dirty }
     pub fn quit(&mut self) { self.running = false }
     pub fn is_running(&self) -> bool { self.running && !self.window.is_closed() }
 
     pub fn elapsed_ms(&self) -> f64 {
         f64(clock.monotonic_ns() - self.start_ns) / 1_000_000.0
+    }
+
+    // Split event-pump + render API: lets apps run 100% `unsafe`-free with normal `while` loops
+    // without needing two simultaneous `&mut FnMut` closures capturing app state.
+    pub fn pump_events(&mut self, out: &mut []ui.UiEvent) -> Result<bool, string> {
+        out.clear()
+        if !self.is_running() || self.app.should_quit() {
+            self.running = false
+            return .Ok(false)
+        }
+
+        mut raw_events: []input.InputEvent = []
+        animating := self.surface.motion.is_active() || self.dirty
+        timeout := if animating { 0.004 } else { 0.25 }
+        self.app.wait_window_events(timeout, &mut self.window, &mut raw_events)
+
+        now_ms := self.elapsed_ms()
+        dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
+        self.last_frame_ms = now_ms
+
+        for i in 0..raw_events.len {
+            ev := &raw_events[i]
+            self.dirty = true
+            match ev {
+                .Close => {
+                    self.running = false
+                    return .Ok(false)
+                },
+                .Resize(w, h) => {
+                    out.push(.Resize(geom.Size::new(w, h), self.window.scale()))
+                },
+                .ScaleChange(s) => {
+                    out.push(.Resize(self.window.logical_size(), s))
+                },
+                .KeyDown(code, vk, _, mods, _) => {
+                    match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
+                        .Some(act) => {
+                            if act == "quit" {
+                                self.running = false
+                                return .Ok(false)
+                            }
+                            out.push(.Action(move act))
+                        },
+                        .None => {},
+                    }
+                },
+                _ => {},
+            }
+            self.interaction.process_input(ev, &mut self.surface, now_ms, out)
+        }
+
+        if self.surface.motion.step(now_ms) { self.dirty = true }
+        if self.surface.step_scroll_glide(dt_secs) { self.dirty = true }
+        out.push(.Tick(now_ms))
+        self.window.set_cursor(self.interaction.active_cursor())
+        .Ok(true)
+    }
+
+    pub fn render_tree(&mut self, root: &ui.Node) -> Result<(), string> {
+        mut hook := fn(id: u64, r: geom.Rect, s: &mut sc.GpuScene) { noop_window_hook(id, r, s) }
+        self.render_tree_with_hook(root, &mut hook)
+    }
+
+    pub fn render_tree_with_hook(
+        &mut self,
+        root: &ui.Node,
+        paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<(), string> {
+        if !self.dirty {
+            return .Ok
+        }
+        self.dirty = false
+        now_ms := self.last_frame_ms
+        self.pipeline.run_frame(
+            root,
+            self.window.width(),
+            self.window.height(),
+            self.window.scale(),
+            f32(now_ms * 0.001),
+            &mut self.surface,
+            &mut self.interaction,
+            &mut self.renderer,
+            &mut self.scene,
+            paint_hook,
+        )
+        drawable := self.window.next_drawable()
+        if !drawable.is_null() {
+            (pw, ph) := self.window.pixel_size()
+            self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
+        }
+        .Ok
     }
 
     // Wait for events (0% idle CPU when no animations active), dispatch UiEvents, and present Metal frame.

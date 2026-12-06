@@ -1,0 +1,137 @@
+// Flamma Profiler Headless Functional, 50k-Span Flamegraph, Importer, Live Mach Telemetry & Retina PNG Suite.
+
+capability filesystem
+
+import ..src.model as m
+import ..src.views as v
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.runtime.headless as hd
+
+@test
+fn test_50k_flamegraph_index_hittest_and_zoom() {
+    mut state := m.FlammaState::new()
+    assert(state.flame.span_count() == 50000)
+    assert(state.flame.depth_count() == 11)
+
+    // O(log N) hit-test on depth 1 (y = 25..50) around 80% x -> metal::encode_and_submit
+    rect := geom.Rect::new(0.0, 0.0, 1000.0, 300.0)
+    hit := state.flame.hit_test(rect, 25.0, 0.0, 800.0, 35.0)
+    match hit {
+        .Some(idx) => {
+            assert(state.flame.spans[idx].label == "stilrent::metal::encode_and_submit")
+            state.zoom_to_span(idx)
+            assert(state.zoom_stack.len == 2)
+            assert((state.flame.zoom_end_us - state.flame.zoom_start_us) < 5000.0)
+            // Heavy functions resynced with zoomed range
+            assert(state.heavy_funcs.len > 0)
+        },
+        .None => assert(false),
+    }
+
+    // Breadcrumb & Reset Zoom
+    state.reset_zoom()
+    assert(state.zoom_stack.len == 1)
+    assert((state.flame.zoom_end_us - state.flame.zoom_start_us - 16660.0).abs() < 1.0)
+}
+
+@test
+fn test_search_highlight_and_differential_mode() {
+    mut state := m.FlammaState::new()
+    state.set_search("metal")
+    assert(state.search_match_count > 1000)
+
+    state.set_search("nonexistent_symbol_xyz")
+    assert(state.search_match_count == 0)
+
+    state.set_search("")
+    assert(state.search_match_count == 0)
+
+    assert(!state.diff_mode)
+    v.execute_command(&mut state, m.ID_TOGGLE_DIFF)
+    assert(state.diff_mode)
+}
+
+@test
+fn test_folded_stack_and_chrome_trace_json_importers() {
+    folded := "main;layout;flexbox 420\nmain;metal;sdf_draw 880\nmain;audio;fft 150\n"
+    fg1 := m.parse_folded_stacks(folded)
+    assert(fg1.span_count() == 9)
+    assert(fg1.depth_count() == 3)
+    assert((fg1.total_end_us - 1450.0).abs() < 0.01)
+
+    chrome_json := "{\"traceEvents\":[{\"name\":\"frame\",\"ts\":0,\"dur\":1000,\"ph\":\"X\"},{\"name\":\"layout\",\"ts\":100,\"dur\":300,\"ph\":\"X\"},{\"name\":\"metal\",\"ts\":450,\"dur\":500,\"ph\":\"X\"}]}"
+    match m.parse_chrome_trace_json(chrome_json) {
+        .Ok(fg2) => {
+            assert(fg2.span_count() == 3)
+            assert(fg2.depth_count() == 2)
+        },
+        .Err(_) => assert(false),
+    }
+}
+
+@test
+fn test_live_macos_telemetry_and_heavy_functions_sort() {
+    mut state := m.FlammaState::new()
+    assert(state.cpu.logical_cores >= 1)
+    assert(state.memory.total_bytes > 0)
+    assert(state.memory.used_bytes > 0)
+    assert(state.processes.len > 0)
+
+    state.refresh_telemetry()
+    assert(state.cpu_history.len >= 36)
+    assert(state.heavy_funcs.len >= 10)
+
+    // Verify Bottom-Up default sort is descending by self_us
+    assert(state.heavy_funcs[0].self_us >= state.heavy_funcs[1].self_us)
+    // Switch to Top-Down & verify sorted by total_us
+    v.execute_command(&mut state, m.ID_CALLTREE_MODE + 1)
+    assert(!state.bottom_up)
+    assert(state.heavy_funcs[0].total_us >= state.heavy_funcs[1].total_us)
+}
+
+@test
+fn test_headless_flamma_interactions_and_retina_snapshot() {
+    mut app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(h) => h,
+        .Err(_) => { assert(false); return },
+    }
+    defer { app.dispose() }
+    app.set_clear_color(color.Color::hex(0x0E1015))
+
+    mut state := m.FlammaState::new()
+
+    // Full 2880x1800 2x Retina render & layout invariants check
+    root0 := v.build_app_tree(&state)
+    assert(app.render_frame(&root0) == .Ok)
+    assert(app.assert_layout_invariants() == .Ok)
+
+    snap_path := "/Users/mikpe/.gemini/antigravity/brain/a7ea6a9f-bd30-45c3-88c0-978fff4d03f6/scratch/flamma_profiler_snapshot.png"
+    match app.snapshot_png(snap_path) {
+        .Ok((pw, ph)) => assert(pw == 2880 && ph == 1800),
+        .Err(_) => assert(false),
+    }
+
+    // Interactive click tests: Zoom Selected Span, Reset Zoom, Command Palette
+    match app.click_id("btn_zoom_span") {
+        .Ok(evs) => { for i in 0..evs.len { v.handle_event(&mut state, &evs[i]) } },
+        .Err(_) => assert(false),
+    }
+    assert(state.zoom_stack.len == 2)
+
+    match app.click_id("btn_reset_zoom") {
+        .Ok(evs) => { for i in 0..evs.len { v.handle_event(&mut state, &evs[i]) } },
+        .Err(_) => assert(false),
+    }
+    assert(state.zoom_stack.len == 1)
+
+    match app.click_id("btn_cmd_palette") {
+        .Ok(evs) => { for i in 0..evs.len { v.handle_event(&mut state, &evs[i]) } },
+        .Err(_) => assert(false),
+    }
+    assert(state.palette.open)
+
+    root1 := v.build_app_tree(&state)
+    assert(app.render_frame(&root1) == .Ok)
+    assert(app.assert_layout_invariants() == .Ok)
+}

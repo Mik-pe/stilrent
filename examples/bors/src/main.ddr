@@ -1,0 +1,159 @@
+// Börs — Flagship Bloomberg/TradingView-Class 50,000-Candle Financial Trading Workstation.
+// Written 100% in pure Dunder using Stilrent (zero `unsafe`).
+//
+// Dual Mode:
+//   Default: launches a native 120Hz ProMotion macOS Metal window (WindowedApp).
+//   --headless-snapshot <path.png> [--ticker STIL/USD|NVDA|BTC/USD|...] [--theme dark|light]:
+//       renders a crisp 1440x900 2x Retina (2880x1800 px) PNG offscreen via Metal!
+
+capability filesystem, stdio
+
+import stilrent.core.geom as geom
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import stilrent.runtime.windowed as win
+import stilrent.scene.scene as sc
+import std.sys as sys
+import .app as app
+
+fn run_headless_snapshot(out_path: string, ticker: string, dark_mode: bool) -> i32 {
+    mut bors := app.BorsApp::new(dark_mode)
+    bors.set_viewport(1440.0, 900.0)
+    if ticker.len > 0 {
+        _ := bors.select_ticker_by_symbol(ticker)
+    }
+
+    mut hd_app := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(h) => h,
+        .Err(e) => {
+            _ := sys.eprint(f"bors: headless init failed: {e}")
+            return 1
+        },
+    }
+    defer { hd_app.dispose() }
+    hd_app.set_clear_color(bors.clear_color())
+
+    for _ in 0..2 {
+        root := bors.build_ui()
+        mut hook := fn[&mut bors](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+            bors.paint_hook(pid, rect, s)
+        }
+        match hd_app.render_frame_with_hook(&root, &mut hook) {
+            .Ok(_) => {},
+            .Err(e) => {
+                _ := sys.eprint(f"bors: render_frame failed: {e}")
+                return 1
+            },
+        }
+    }
+
+    match hd_app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => {
+            _ := sys.eprint(f"bors: layout invariant failed: {e}")
+            return 1
+        },
+    }
+
+    match hd_app.snapshot_png(out_path.clone()) {
+        .Ok((pw, ph)) => {
+            t := hd_app.last_timings()
+            _ := sys.eprint(f"bors: wrote {out_path} ({pw}x{ph} px, {t.instance_count} GPU instances, {t.node_count} nodes)")
+            0
+        },
+        .Err(e) => {
+            _ := sys.eprint(f"bors: snapshot_png failed: {e}")
+            1
+        },
+    }
+}
+
+fn run_windowed(ticker: string, dark_mode: bool) -> i32 {
+    mut bors := app.BorsApp::new(dark_mode)
+    if ticker.len > 0 {
+        _ := bors.select_ticker_by_symbol(ticker)
+    }
+
+    mut cfg := win.WindowedConfig::default("Börs — 50k-Candle Trading Workstation", 1440.0, 900.0)
+    cfg.clear_color = bors.clear_color()
+
+    mut wapp := match win.WindowedApp::new(&cfg) {
+        .Ok(w) => w,
+        .Err(e) => {
+            _ := sys.eprint(f"bors: WindowedApp::new failed: {e}")
+            return 1
+        },
+    }
+    defer { wapp.dispose() }
+
+    bors.set_viewport(wapp.window.width(), wapp.window.height())
+    mut events: []ui.UiEvent = []
+
+    while wapp.is_running() {
+        cont := match wapp.pump_events(&mut events) {
+            .Ok(c) => c,
+            .Err(e) => {
+                _ := sys.eprint(f"bors: pump_events error: {e}")
+                return 1
+            },
+        }
+        if !cont { break }
+
+        for i in 0..events.len {
+            bors.handle_event(&events[i])
+        }
+        if bors.consume_redraw() {
+            wapp.request_redraw()
+        }
+        wapp.set_clear_color(bors.clear_color())
+
+        if wapp.dirty {
+            bors.set_viewport(wapp.window.width(), wapp.window.height())
+            root := bors.build_ui()
+            mut hook := fn[&mut bors](pid: u64, rect: geom.Rect, s: &mut sc.GpuScene) {
+                bors.paint_hook(pid, rect, s)
+            }
+            match wapp.render_tree_with_hook(&root, &mut hook) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    _ := sys.eprint(f"bors: render error: {e}")
+                    return 1
+                },
+            }
+        }
+    }
+    0
+}
+
+fn main() -> i32 {
+    argc := sys.arg_count()
+    mut snapshot_path := ""
+    mut ticker := ""
+    mut dark_mode := true
+
+    mut i: i32 = 1
+    while i < argc {
+        arg := sys.arg(i)
+        if arg == "--headless-snapshot" && i + 1 < argc {
+            snapshot_path = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if arg == "--ticker" && i + 1 < argc {
+            ticker = sys.arg(i + 1)
+            i += 2
+            continue
+        }
+        if arg == "--theme" && i + 1 < argc {
+            dark_mode = sys.arg(i + 1) != "light"
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    if snapshot_path.len > 0 {
+        return run_headless_snapshot(snapshot_path, ticker, dark_mode)
+    }
+    run_windowed(ticker, dark_mode)
+}

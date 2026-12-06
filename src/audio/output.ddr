@@ -1,0 +1,505 @@
+// Lazy macOS AudioToolbox (`AudioQueue`) real-time stereo audio output wrapper.
+// Loaded purely on-demand via `std.dl.Library::open` (zero static AudioToolbox linkage)
+// so headless tests run deterministic DSP/FFT/VU meters with zero audio hardware touch,
+// while live windowed Klang DAW outputs real low-latency stereo audio on macOS.
+
+capability unsafe
+
+import .dsp as dsp
+import std.dl as dl
+import std.ffi as ffi
+import sys
+
+const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6c70636d
+const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 8
+const K_AUDIO_QUEUE_PARAM_VOLUME: u32 = 1
+const NUM_AQ_BUFFERS: i32 = 3
+const RING_CAP_FLOATS: u32 = 32768 // power of 2 (~341ms at 48kHz stereo)
+const RING_MASK: u32 = 32767
+
+@link("c")
+extern "C" {
+    @link_name("calloc")
+    fn c_calloc(count: usize, size: usize) -> *mut ffi.c_void
+    @link_name("free")
+    fn c_free(p: *mut ffi.c_void)
+}
+
+// Exact arm64-macos AudioStreamBasicDescription (40 bytes)
+@repr(C)
+pub struct AudioStreamBasicDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
+// Exact arm64-macos AudioQueueBuffer (56 bytes)
+@repr(C)
+pub struct AudioQueueBuffer {
+    audio_data_bytes_capacity: u32,
+    pad0: u32,
+    audio_data: *mut ffi.c_void,
+    audio_data_byte_size: u32,
+    pad1: u32,
+    user_data: *mut ffi.c_void,
+    packet_desc_capacity: u32,
+    pad2: u32,
+    packet_descs: *mut ffi.c_void,
+    packet_desc_count: u32,
+    pad3: u32,
+}
+
+pub type AudioQueueRef = *mut ffi.c_void
+pub type AudioQueueOutputCallback = extern "C" fn(
+    *mut ffi.c_void,
+    AudioQueueRef,
+    *mut AudioQueueBuffer,
+)
+
+type FnAQNewOutput = extern "C" fn(
+    *const AudioStreamBasicDescription,
+    AudioQueueOutputCallback,
+    *mut ffi.c_void,
+    *mut ffi.c_void,
+    *mut ffi.c_void,
+    u32,
+    *mut AudioQueueRef,
+) -> i32
+type FnAQAllocBuffer = extern "C" fn(AudioQueueRef, u32, *mut *mut AudioQueueBuffer) -> i32
+type FnAQEnqueueBuffer = extern "C" fn(AudioQueueRef, *mut AudioQueueBuffer, u32, *const ffi.c_void) -> i32
+type FnAQStart = extern "C" fn(AudioQueueRef, *const ffi.c_void) -> i32
+type FnAQPause = extern "C" fn(AudioQueueRef) -> i32
+type FnAQStop = extern "C" fn(AudioQueueRef, u8) -> i32
+type FnAQDispose = extern "C" fn(AudioQueueRef, u8) -> i32
+type FnAQSetParam = extern "C" fn(AudioQueueRef, u32, f32) -> i32
+
+// Heap-pinned lock-free SPSC ring state: 8 x i64 atomic slots so producer & CoreAudio
+// consumer threads NEVER clobber each other's fields (true atomic load/store per slot).
+const RING_SLOT_COUNT: usize = 8
+const SLOT_RING_ADDR: usize = 0      // immutable after init (*mut f32 address)
+const SLOT_WRITE_POS: usize = 1      // atomic i64: producer writes, consumer reads
+const SLOT_READ_POS: usize = 2       // atomic i64: consumer writes, producer reads
+const SLOT_FRAMES_PER_BUF: usize = 3 // immutable after init
+const SLOT_RUNNING: usize = 4        // atomic i64: 1 running, 0 stopping
+const SLOT_UNDERRUNS: usize = 5      // atomic i64: consumer writes, UI reads
+const SLOT_ENQUEUE_ADDR: usize = 6   // immutable after init (FnAQEnqueueBuffer addr)
+
+@thread_safe
+unsafe fn slot_load(slots: *mut i64, idx: usize) -> i64 {
+    sys.atomic_load_i64(ptr(slots.add(idx).addr()))
+}
+
+@thread_safe
+unsafe fn slot_store(slots: *mut i64, idx: usize, val: i64) {
+    sys.atomic_store_i64(ptr(slots.add(idx).addr()), val)
+}
+
+// CoreAudio real-time callback (zero heap allocation, zero locks, per-slot atomic SPSC)
+extern "C" fn aq_output_callback(
+    user_data: *mut ffi.c_void,
+    aq: AudioQueueRef,
+    buf: *mut AudioQueueBuffer,
+) {
+    if user_data.is_null() || buf.is_null() { return }
+    unsafe {
+        slots := user_data.cast<i64>()
+        if slot_load(slots, SLOT_RUNNING) == 0 { return }
+
+        ring_addr := usize(slot_load(slots, SLOT_RING_ADDR))
+        if ring_addr == 0 { return }
+        ring := ffi.from_addr_mut<f32>(ring_addr)
+
+        b := buf.read()
+        dst := b.audio_data.cast<f32>()
+        req_floats := u32(slot_load(slots, SLOT_FRAMES_PER_BUF)) * 2
+        cap_floats := b.audio_data_bytes_capacity / 4
+        n_floats := if req_floats <= cap_floats { req_floats } else { cap_floats }
+
+        wpos := slot_load(slots, SLOT_WRITE_POS)
+        mut rpos := slot_load(slots, SLOT_READ_POS)
+        avail := if wpos > rpos { wpos - rpos } else { 0 }
+        take := if avail < i64(n_floats) { u32(avail) } else { n_floats }
+
+        mut i: u32 = 0
+        while i < take {
+            idx := u32(rpos).bit_and(RING_MASK)
+            sample := ring.add(usize(idx)).read()
+            dst.add(usize(i)).write(sample)
+            rpos += 1
+            i += 1
+        }
+        if take < n_floats {
+            // Pad underrun tail with silence
+            while i < n_floats {
+                dst.add(usize(i)).write(0.0)
+                i += 1
+            }
+            slot_store(slots, SLOT_READ_POS, rpos)
+            u := slot_load(slots, SLOT_UNDERRUNS)
+            slot_store(slots, SLOT_UNDERRUNS, u + 1)
+        } else {
+            slot_store(slots, SLOT_READ_POS, rpos)
+        }
+
+        mut updated_buf := b
+        updated_buf.audio_data_byte_size = n_floats * 4
+        buf.write(updated_buf)
+
+        enq_addr := usize(slot_load(slots, SLOT_ENQUEUE_ADDR))
+        if enq_addr != 0 {
+            enq: FnAQEnqueueBuffer = ffi_fn(enq_addr)
+            _ := enq(aq, buf, 0, ffi.null<ffi.c_void>())
+        }
+    }
+}
+
+struct AudioToolboxFns {
+    new_output: FnAQNewOutput,
+    alloc_buffer: FnAQAllocBuffer,
+    enqueue_buffer: FnAQEnqueueBuffer,
+    enqueue_addr: usize,
+    start: FnAQStart,
+    pause: FnAQPause,
+    stop: FnAQStop,
+    dispose: FnAQDispose,
+    set_param: FnAQSetParam,
+}
+
+fn load_audiotoolbox() -> Result<(dl.Library, AudioToolboxFns), string> {
+    if !target_is("macos") {
+        return .Err("AudioQueue output is only supported on macOS")
+    }
+    unsafe {
+        lib := dl.Library::open("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")?
+        p_new := match lib.try_symbol("AudioQueueNewOutput") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueNewOutput"),
+        }
+        p_alloc := match lib.try_symbol("AudioQueueAllocateBuffer") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueAllocateBuffer"),
+        }
+        p_enq := match lib.try_symbol("AudioQueueEnqueueBuffer") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueEnqueueBuffer"),
+        }
+        p_start := match lib.try_symbol("AudioQueueStart") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueStart"),
+        }
+        p_pause := match lib.try_symbol("AudioQueuePause") {
+            .Some(p) => p, .None => return .Err("missing AudioQueuePause"),
+        }
+        p_stop := match lib.try_symbol("AudioQueueStop") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueStop"),
+        }
+        p_disp := match lib.try_symbol("AudioQueueDispose") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueDispose"),
+        }
+        p_param := match lib.try_symbol("AudioQueueSetParameter") {
+            .Some(p) => p, .None => return .Err("missing AudioQueueSetParameter"),
+        }
+        f_new: FnAQNewOutput = ffi_fn(p_new)
+        f_alloc: FnAQAllocBuffer = ffi_fn(p_alloc)
+        f_enq: FnAQEnqueueBuffer = ffi_fn(p_enq)
+        f_start: FnAQStart = ffi_fn(p_start)
+        f_pause: FnAQPause = ffi_fn(p_pause)
+        f_stop: FnAQStop = ffi_fn(p_stop)
+        f_disp: FnAQDispose = ffi_fn(p_disp)
+        f_param: FnAQSetParam = ffi_fn(p_param)
+        .Ok((move lib, AudioToolboxFns {
+            new_output: f_new,
+            alloc_buffer: f_alloc,
+            enqueue_buffer: f_enq,
+            enqueue_addr: usize(p_enq),
+            start: f_start,
+            pause: f_pause,
+            stop: f_stop,
+            dispose: f_disp,
+            set_param: f_param,
+        }))
+    }
+}
+
+@resource(dispose)
+pub struct AudioOutput {
+    lib: Option<dl.Library>,
+    fns: Option<AudioToolboxFns>,
+    queue: AudioQueueRef,
+    slots: *mut i64,
+    sample_rate: f32,
+    frames_per_buffer: i32,
+    started: bool,
+    headless: bool,
+    scratch: []f32,
+}
+
+fn push_ring_samples(slots: *mut i64, interleaved: &[]f32) -> i32 {
+    if slots.is_null() || interleaved.len == 0 {
+        return interleaved.len
+    }
+    unsafe {
+        ring_addr := usize(slot_load(slots, SLOT_RING_ADDR))
+        if ring_addr == 0 { return 0 }
+        ring := ffi.from_addr_mut<f32>(ring_addr)
+
+        mut wpos := slot_load(slots, SLOT_WRITE_POS)
+        rpos := slot_load(slots, SLOT_READ_POS)
+        used := if wpos > rpos { wpos - rpos } else { 0 }
+        cap := i64(RING_CAP_FLOATS)
+        free := if used >= cap { i64(0) } else { cap - used }
+        want := i64(interleaved.len)
+        n := if want < free { i32(want) } else { i32(free) }
+
+        for i in 0..n {
+            idx := u32(wpos).bit_and(RING_MASK)
+            ring.add(usize(idx)).write(interleaved[i])
+            wpos += 1
+        }
+        // Release store so CoreAudio consumer sees written samples before updated write_pos
+        slot_store(slots, SLOT_WRITE_POS, wpos)
+        n
+    }
+}
+
+impl AudioOutput {
+    // Headless null output: zero dlopen, zero audio hardware touch (for CI/tests/offline render)
+    pub fn headless(sample_rate: f32, frames_per_buffer: i32) -> Self {
+        sr := if sample_rate >= 8000.0 { sample_rate } else { 48000.0 }
+        fpb := if frames_per_buffer >= 64 { frames_per_buffer } else { 512 }
+        Self {
+            lib: .None,
+            fns: .None,
+            queue: ffi.null_mut<ffi.c_void>(),
+            slots: ffi.null_mut<i64>(),
+            sample_rate: sr,
+            frames_per_buffer: fpb,
+            started: false,
+            headless: true,
+            scratch: [],
+        }
+    }
+
+    // Lazily opens macOS AudioToolbox and allocates a stereo f32 AudioQueue
+    pub fn open(sample_rate: f32, frames_per_buffer: i32) -> Result<Self, string> {
+        sr := if sample_rate >= 8000.0 && sample_rate <= 192000.0 { sample_rate } else { 48000.0 }
+        fpb := if frames_per_buffer >= 128 && frames_per_buffer <= 4096 { frames_per_buffer } else { 512 }
+        (lib, fns) := load_audiotoolbox()?
+
+        asbd := AudioStreamBasicDescription {
+            sample_rate: f64(sr),
+            format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+            format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT.bit_or(K_AUDIO_FORMAT_FLAG_IS_PACKED),
+            bytes_per_packet: 8,
+            frames_per_packet: 1,
+            bytes_per_frame: 8,
+            channels_per_frame: 2,
+            bits_per_channel: 32,
+            reserved: 0,
+        }
+
+        unsafe {
+            ring_mem := c_calloc(usize(RING_CAP_FLOATS), size_of(f32)).cast<f32>()
+            slots_mem := c_calloc(RING_SLOT_COUNT, size_of(i64)).cast<i64>()
+            if ring_mem.is_null() || slots_mem.is_null() {
+                if !ring_mem.is_null() { c_free(ring_mem.cast<ffi.c_void>()) }
+                if !slots_mem.is_null() { c_free(slots_mem.cast<ffi.c_void>()) }
+                return .Err("failed to allocate audio ring buffer")
+            }
+            slot_store(slots_mem, SLOT_RING_ADDR, i64(ring_mem.addr()))
+            slot_store(slots_mem, SLOT_WRITE_POS, 0)
+            slot_store(slots_mem, SLOT_READ_POS, 0)
+            slot_store(slots_mem, SLOT_FRAMES_PER_BUF, i64(fpb))
+            slot_store(slots_mem, SLOT_RUNNING, 1)
+            slot_store(slots_mem, SLOT_UNDERRUNS, 0)
+            slot_store(slots_mem, SLOT_ENQUEUE_ADDR, i64(fns.enqueue_addr))
+
+            mut aq: AudioQueueRef = ffi.null_mut<ffi.c_void>()
+            f_new := fns.new_output
+            status := f_new(
+                addr_of(&asbd),
+                aq_output_callback,
+                slots_mem.cast<ffi.c_void>(),
+                ffi.null_mut<ffi.c_void>(),
+                ffi.null_mut<ffi.c_void>(),
+                0,
+                addr_of(&mut aq),
+            )
+            if status != 0 || aq.is_null() {
+                c_free(ring_mem.cast<ffi.c_void>())
+                c_free(slots_mem.cast<ffi.c_void>())
+                return .Err(f"AudioQueueNewOutput failed (OSStatus={status})")
+            }
+
+            // Allocate and prime 3 output buffers with initial silence
+            buf_bytes := u32(fpb * 2 * 4)
+            f_alloc := fns.alloc_buffer
+            f_enq := fns.enqueue_buffer
+            for _ in 0..NUM_AQ_BUFFERS {
+                mut abuf: *mut AudioQueueBuffer = ffi.null_mut<AudioQueueBuffer>()
+                st_a := f_alloc(aq, buf_bytes, addr_of(&mut abuf))
+                if st_a != 0 || abuf.is_null() {
+                    f_disp := fns.dispose
+                    _ := f_disp(aq, 1)
+                    c_free(ring_mem.cast<ffi.c_void>())
+                    c_free(slots_mem.cast<ffi.c_void>())
+                    return .Err(f"AudioQueueAllocateBuffer failed (OSStatus={st_a})")
+                }
+                b := abuf.read()
+                dst := b.audio_data.cast<f32>()
+                for k in 0..(fpb * 2) {
+                    dst.add(usize(k)).write(0.0)
+                }
+                mut b2 := b
+                b2.audio_data_byte_size = buf_bytes
+                abuf.write(b2)
+                _ := f_enq(aq, abuf, 0, ffi.null<ffi.c_void>())
+            }
+
+            .Ok(Self {
+                lib: .Some(move lib),
+                fns: .Some(fns),
+                queue: aq,
+                slots: slots_mem,
+                sample_rate: sr,
+                frames_per_buffer: fpb,
+                started: false,
+                headless: false,
+                scratch: [],
+            })
+        }
+    }
+
+    pub fn is_headless(&self) -> bool { self.headless }
+    pub fn is_started(&self) -> bool { self.started }
+    pub fn sample_rate(&self) -> f32 { self.sample_rate }
+
+    pub fn start(&mut self) -> Result<(), string> {
+        if self.headless {
+            self.started = true
+            return .Ok
+        }
+        if self.started || self.queue.is_null() { return .Ok }
+        match self.fns {
+            .Some(fns) => {
+                f_start := fns.start
+                unsafe {
+                    st := f_start(self.queue, ffi.null<ffi.c_void>())
+                    if st != 0 { return .Err(f"AudioQueueStart failed (OSStatus={st})") }
+                }
+                self.started = true
+                .Ok
+            },
+            .None => .Err("AudioToolbox not loaded"),
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if self.headless || !self.started || self.queue.is_null() {
+            self.started = false
+            return
+        }
+        match self.fns {
+            .Some(fns) => {
+                f_pause := fns.pause
+                unsafe { _ := f_pause(self.queue) }
+                self.started = false
+            },
+            .None => {},
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        if self.headless || self.queue.is_null() { return }
+        v: f32 = if volume < 0.0 { f32(0.0) } else if volume > 1.0 { f32(1.0) } else { volume }
+        match self.fns {
+            .Some(fns) => {
+                f_param := fns.set_param
+                unsafe { _ := f_param(self.queue, K_AUDIO_QUEUE_PARAM_VOLUME, v) }
+            },
+            .None => {},
+        }
+    }
+
+    pub fn queued_frames(&self) -> i32 {
+        if self.headless || self.slots.is_null() { return 0 }
+        unsafe {
+            w := slot_load(self.slots, SLOT_WRITE_POS)
+            r := slot_load(self.slots, SLOT_READ_POS)
+            if w > r { i32((w - r) / 2) } else { 0 }
+        }
+    }
+
+    pub fn underrun_count(&self) -> u32 {
+        if self.headless || self.slots.is_null() { return 0 }
+        unsafe { u32(slot_load(self.slots, SLOT_UNDERRUNS)) }
+    }
+
+    // Push interleaved stereo f32 samples into the lock-free ring buffer.
+    // Returns number of floats written.
+    pub fn push_samples(&mut self, interleaved: &[]f32) -> i32 {
+        if self.headless { return interleaved.len }
+        push_ring_samples(self.slots, &interleaved)
+    }
+
+    // Convenience pump for GUI frame loops: renders from `AudioEngine` until target frames are buffered
+    pub fn pump_engine(&mut self, engine: &mut dsp.AudioEngine, target_buffered_frames: i32) -> i32 {
+        target := if target_buffered_frames > self.frames_per_buffer {
+            target_buffered_frames
+        } else {
+            self.frames_per_buffer * 3
+        }
+        if self.headless {
+            engine.render_block(&mut self.scratch, self.frames_per_buffer)
+            return self.frames_per_buffer
+        }
+        mut rendered: i32 = 0
+        while self.queued_frames() < target {
+            engine.render_block(&mut self.scratch, self.frames_per_buffer)
+            _ := push_ring_samples(self.slots, &self.scratch)
+            rendered += self.frames_per_buffer
+            if rendered >= target * 2 { break }
+        }
+        rendered
+    }
+
+    pub fn close(&mut self) {
+        if !self.slots.is_null() {
+            unsafe {
+                slot_store(self.slots, SLOT_RUNNING, 0)
+            }
+        }
+        if !self.queue.is_null() {
+            match self.fns {
+                .Some(fns) => {
+                    f_stop := fns.stop
+                    f_disp := fns.dispose
+                    unsafe {
+                        _ := f_stop(self.queue, 1)
+                        _ := f_disp(self.queue, 1)
+                    }
+                },
+                .None => {},
+            }
+            self.queue = ffi.null_mut<ffi.c_void>()
+        }
+        if !self.slots.is_null() {
+            unsafe {
+                ring_addr := usize(slot_load(self.slots, SLOT_RING_ADDR))
+                if ring_addr != 0 {
+                    c_free(ffi.from_addr_mut<ffi.c_void>(ring_addr))
+                }
+                c_free(self.slots.cast<ffi.c_void>())
+            }
+            self.slots = ffi.null_mut<i64>()
+        }
+        self.started = false
+    }
+
+    fn dispose(&mut self) {
+        self.close()
+    }
+}

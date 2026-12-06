@@ -1,0 +1,1613 @@
+// Börs — Bloomberg/TradingView-Class 50,000-Candle Financial Trading Workstation.
+// Full workstation state, interactive pan/zoom/crosshair/drawings, Watchlist w/ GPU sparklines,
+// Level-2 Order Book + GPU Depth Chart + Time & Sales + Order Ticket, and Cmd+K Ticker/Command Palette.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.overlays as overlays
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.theme as theme
+import .chart_paint as cpaint
+import .drawings as draw
+import .market as mkt
+
+// --- Interaction IDs ---
+
+const ID_WATCHLIST_BASE: u64   = 1000
+const ID_TF_BASE: u64          = 1100
+const ID_STYLE_BASE: u64       = 1120
+const ID_IND_EMA20: u64        = 1130
+const ID_IND_EMA50: u64        = 1131
+const ID_IND_BB: u64           = 1132
+const ID_IND_VWAP: u64         = 1133
+const ID_IND_RSI: u64          = 1134
+const ID_IND_MACD: u64         = 1135
+const ID_TOOL_CROSSHAIR: u64   = 1140
+const ID_TOOL_TRENDLINE: u64   = 1141
+const ID_TOOL_FIB: u64         = 1142
+const ID_CLEAR_DRAWINGS: u64   = 1143
+const ID_ZOOM_IN: u64          = 1150
+const ID_ZOOM_OUT: u64         = 1151
+const ID_ZOOM_FIT: u64         = 1152
+const ID_PAN_LEFT: u64         = 1153
+const ID_PAN_RIGHT: u64        = 1154
+const ID_TOGGLE_THEME: u64     = 1160
+const ID_OPEN_PALETTE: u64     = 1161
+const ID_SIDE_BUY: u64         = 1170
+const ID_SIDE_SELL: u64        = 1171
+const ID_OTYPE_MARKET: u64     = 1172
+const ID_OTYPE_LIMIT: u64      = 1173
+const ID_QTY_DEC: u64          = 1174
+const ID_QTY_INC: u64          = 1175
+const ID_QTY_PRESET_BASE: u64  = 1180
+const ID_SUBMIT_ORDER: u64     = 1190
+const ID_PALETTE_DISMISS: u64  = 1200
+const ID_PALETTE_INPUT: u64    = 1201
+const ID_PALETTE_ITEM_BASE: u64 = 2000
+
+// Chart canvas paint hooks & interactions
+const PAINT_MAIN_CHART: u64    = 50_001
+const PAINT_RSI_PANE: u64      = 50_002
+const PAINT_MACD_PANE: u64     = 50_003
+const PAINT_DEPTH_CHART: u64   = 50_004
+const PAINT_SPARK_BASE: u64    = 51_000
+
+const DRAG_MAIN_CHART: u64     = 60_001
+const CLICK_MAIN_CHART: u64    = 60_002
+const SCROLL_MAIN_CHART: u64   = 60_003
+
+// Command Palette IDs
+const CMD_TICKER_BASE: u64     = 100
+const CMD_TF_BASE: u64         = 200
+const CMD_STYLE_CANDLE: u64    = 301
+const CMD_STYLE_HA: u64        = 302
+const CMD_STYLE_HOLLOW: u64    = 303
+const CMD_TOGGLE_EMA20: u64    = 310
+const CMD_TOGGLE_EMA50: u64    = 311
+const CMD_TOGGLE_BB: u64       = 312
+const CMD_TOGGLE_VWAP: u64     = 313
+const CMD_TOGGLE_RSI: u64      = 314
+const CMD_TOGGLE_MACD: u64     = 315
+const CMD_TOOL_TREND: u64      = 320
+const CMD_TOOL_FIB: u64        = 321
+const CMD_CLEAR_DRAW: u64      = 322
+const CMD_ZOOM_IN: u64         = 330
+const CMD_ZOOM_OUT: u64        = 331
+const CMD_TOGGLE_THEME: u64    = 340
+
+pub struct BorsApp {
+    tickers: []mkt.TickerInfo,
+    active_ticker: i32,
+    timeframe: mkt.Timeframe,
+    chart_style: mkt.ChartStyle,
+
+    raw_series: charts.CandlestickSeries,
+    ha_series: charts.CandlestickSeries,
+    indicators: mkt.IndicatorCache,
+    book: mkt.OrderBook,
+    tape: []mkt.TradePrint,
+    portfolio: mkt.Portfolio,
+
+    // Chart viewport (over 50,000 bars!)
+    start_bar: i32,
+    visible_count: i32,
+    last_main_rect: geom.Rect,
+    drag_start_bar: i32,
+    drag_start_x: f32,
+
+    // Indicator visibility
+    show_ema20: bool,
+    show_ema50: bool,
+    show_bb: bool,
+    show_vwap: bool,
+    show_rsi: bool,
+    show_macd: bool,
+
+    // Synchronized crosshair
+    crosshair_valid: bool,
+    crosshair_bar: i32,
+    crosshair_y: f32,
+
+    // Drawing tools
+    active_tool: draw.DrawingTool,
+    trendlines: []draw.TrendlineDrawing,
+    fibs: []draw.FibRetracement,
+    pending_draw_active: bool,
+    pending_bar0: i32,
+    pending_price0: f64,
+
+    // Order Entry ticket
+    order_side: mkt.OrderSide,
+    order_type: mkt.OrderType,
+    order_qty: i32,
+    order_status: string,
+
+    // Theme, layout & Command Palette
+    dark_mode: bool,
+    theme: theme.Theme,
+    viewport_w: f32,
+    viewport_h: f32,
+    palette: overlays.CommandPaletteState,
+    commands: []overlays.CommandItem,
+    last_scroll_y: f32,
+    needs_redraw: bool,
+}
+
+fn make_bors_theme(dark: bool) -> theme.Theme {
+    if dark {
+        mut th := theme.Theme::dark()
+        th.bg_base = color.Color::hex(0x0b0e14)
+        th.bg_surface = color.Color::hex(0x111621)
+        th.bg_elevated = color.Color::hex(0x171d2b)
+        th.bg_overlay = color.Color::hexa(0x121826f0)
+        th.bg_hover = color.Color::hex(0x1f2738)
+        th.bg_active = color.Color::hex(0x283247)
+        th.bg_selected = color.Color::hexa(0x38bdf82e)
+        th.border_subtle = color.Color::hexa(0xe2e8f014)
+        th.border_default = color.Color::hexa(0xe2e8f022)
+        th.border_strong = color.Color::hexa(0x38bdf850)
+        th.border_focus = color.Color::hex(0x38bdf8)
+        th.accent = color.Color::hex(0x38bdf8)
+        th.accent_hover = color.Color::hex(0x7dd3fc)
+        th.success = color.Color::hex(0x22c55e)
+        th.danger = color.Color::hex(0xef4444)
+        th.warning = color.Color::hex(0xf59e0b)
+        return th
+    }
+    mut th := theme.Theme::light()
+    th.bg_base = color.Color::hex(0xf1f5f9)
+    th.bg_surface = color.Color::hex(0xffffff)
+    th.bg_elevated = color.Color::hex(0xf8fafc)
+    th.accent = color.Color::hex(0x0284c7)
+    th.accent_hover = color.Color::hex(0x0369a1)
+    th
+}
+
+fn build_bors_commands(tickers: &[]mkt.TickerInfo) -> []overlays.CommandItem {
+    mut cmds: []overlays.CommandItem = []
+    for i in 0..tickers.len {
+        t := &tickers[i]
+        cmds.push(overlays.CommandItem::new(
+            CMD_TICKER_BASE + u64(i),
+            f"{t.symbol} — {t.name} ({t.sector})",
+            "Ticker",
+            "",
+        ))
+    }
+    tfs: [(mkt.Timeframe, string); 6] = [
+        (.M1, "1m"), (.M5, "5m"), (.M15, "15m"), (.H1, "1H"), (.H4, "4H"), (.D1, "1D"),
+    ]
+    for i in 0..6 {
+        cmds.push(overlays.CommandItem::new(CMD_TF_BASE + u64(i), f"Timeframe: {tfs[i].1}", "Chart", ""))
+    }
+    cmds.push(overlays.CommandItem::new(CMD_STYLE_CANDLE, "Chart Style: Candlestick", "Style", ""))
+    cmds.push(overlays.CommandItem::new(CMD_STYLE_HA, "Chart Style: Heikin-Ashi", "Style", ""))
+    cmds.push(overlays.CommandItem::new(CMD_STYLE_HOLLOW, "Chart Style: Hollow Candles", "Style", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_EMA20, "Toggle EMA(20)", "Indicator", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_EMA50, "Toggle EMA(50)", "Indicator", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_BB, "Toggle Bollinger Bands (20,2)", "Indicator", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_VWAP, "Toggle VWAP", "Indicator", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_RSI, "Toggle RSI(14) Sub-Pane", "Indicator", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_MACD, "Toggle MACD(12,26,9) Sub-Pane", "Indicator", ""))
+    cmds.push(overlays.CommandItem::new(CMD_TOOL_TREND, "Drawing Tool: Trendline", "Draw", "T"))
+    cmds.push(overlays.CommandItem::new(CMD_TOOL_FIB, "Drawing Tool: Fibonacci Retracement", "Draw", "F"))
+    cmds.push(overlays.CommandItem::new(CMD_CLEAR_DRAW, "Clear All Chart Drawings", "Draw", ""))
+    cmds.push(overlays.CommandItem::new(CMD_ZOOM_IN, "Zoom In Candles", "View", "+"))
+    cmds.push(overlays.CommandItem::new(CMD_ZOOM_OUT, "Zoom Out Candles", "View", "-"))
+    cmds.push(overlays.CommandItem::new(CMD_TOGGLE_THEME, "Toggle Dark / Light Theme", "Theme", ""))
+    cmds
+}
+
+fn pop_last_utf8(s: string) -> string {
+    if s.len == 0 { return "" }
+    mut end := s.len - 1
+    while end > 0 && s[end].bit_and(0xc0) == 0x80 {
+        end -= 1
+    }
+    if end <= 0 { return "" }
+    s[0..end]
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn tf_from_index(i: i32) -> mkt.Timeframe {
+    if i == 0 { return .M1 }
+    if i == 1 { return .M5 }
+    if i == 2 { return .M15 }
+    if i == 3 { return .H1 }
+    if i == 4 { return .H4 }
+    .D1
+}
+
+fn tf_to_index(tf: mkt.Timeframe) -> i32 {
+    match tf {
+        .M1 => 0,
+        .M5 => 1,
+        .M15 => 2,
+        .H1 => 3,
+        .H4 => 4,
+        .D1 => 5,
+    }
+}
+
+impl BorsApp {
+    pub fn new(dark_mode: bool) -> Self {
+        mut tickers := mkt.create_default_tickers()
+        raw := mkt.generate_50k_series(&tickers[0], .M15)
+        ha := raw.to_heikin_ashi()
+        ind := mkt.compute_indicators(&raw)
+
+        // Sync live ticker 0 quote to last generated bar
+        n := raw.bars.len
+        last_b := raw.bars[n - 1]
+        prev_b := raw.bars[if n > 96 { n - 96 } else { 0 }]
+        tickers[0].last_price = last_b.close
+        tickers[0].change_pct = ((last_b.close - prev_b.close) / prev_b.close) * 100.0
+        (vis_lo, vis_hi) := raw.visible_price_range(n - 120, 120)
+        tickers[0].day_low = vis_lo
+        tickers[0].day_high = vis_hi
+
+        book := mkt.generate_order_book(last_b.close, tickers[0].seed)
+        tape := mkt.generate_trade_tape(last_b.close, tickers[0].seed)
+        portfolio := mkt.Portfolio::default_demo(tickers[0].symbol.clone(), last_b.close)
+        cmds := build_bors_commands(&tickers)
+
+        mut app := Self {
+            tickers: move tickers,
+            active_ticker: 0,
+            timeframe: .M15,
+            chart_style: .Candlestick,
+            raw_series: move raw,
+            ha_series: move ha,
+            indicators: move ind,
+            book: move book,
+            tape: move tape,
+            portfolio: move portfolio,
+            start_bar: n - 110,
+            visible_count: 110,
+            last_main_rect: geom.Rect::new(240.0, 74.0, 840.0, 460.0),
+            drag_start_bar: n - 110,
+            drag_start_x: 0.0,
+            show_ema20: true,
+            show_ema50: true,
+            show_bb: true,
+            show_vwap: true,
+            show_rsi: true,
+            show_macd: true,
+            crosshair_valid: true,
+            crosshair_bar: n - 24,
+            crosshair_y: -1.0,
+            active_tool: .Crosshair,
+            trendlines: [],
+            fibs: [],
+            pending_draw_active: false,
+            pending_bar0: 0,
+            pending_price0: 0.0,
+            order_side: .Buy,
+            order_type: .Limit,
+            order_qty: 25,
+            order_status: "Ready",
+            dark_mode: dark_mode,
+            theme: make_bors_theme(dark_mode),
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            palette: overlays.CommandPaletteState::new(),
+            commands: move cmds,
+            last_scroll_y: 0.0,
+            needs_redraw: true,
+        }
+        app.seed_default_drawings()
+        app
+    }
+
+    fn seed_default_drawings(&mut self) {
+        self.trendlines.clear()
+        self.fibs.clear()
+        n := self.raw_series.bars.len
+        if n < 120 { return }
+
+        // Find swing low & swing high in the visible window to place realistic Trendline + Fib Retracement!
+        s := n - 105
+        mut low_idx := s + 10
+        mut low_p := self.raw_series.bars[low_idx].low
+        for i in (s + 5)..(s + 52) {
+            if self.raw_series.bars[i].low < low_p {
+                low_p = self.raw_series.bars[i].low
+                low_idx = i
+            }
+        }
+        mut high_idx := s + 65
+        mut high_p := self.raw_series.bars[high_idx].high
+        for i in (s + 45)..(n - 6) {
+            if self.raw_series.bars[i].high > high_p {
+                high_p = self.raw_series.bars[i].high
+                high_idx = i
+            }
+        }
+
+        // Trendline supporting the rally
+        t_end := n - 10
+        t_end_p := self.raw_series.bars[t_end].low * 0.997
+        self.trendlines.push(draw.TrendlineDrawing {
+            bar0: low_idx,
+            price0: low_p,
+            bar1: t_end,
+            price1: t_end_p,
+        })
+
+        // Fibonacci Retracement spanning swing low -> swing high
+        f_start := if low_idx < high_idx { low_idx } else { s + 18 }
+        f_end := if high_idx > f_start + 12 { high_idx } else { n - 14 }
+        self.fibs.push(draw.FibRetracement {
+            bar0: f_start,
+            price0: low_p,
+            bar1: f_end,
+            price1: high_p,
+        })
+    }
+
+    pub fn active_series(&self) -> &charts.CandlestickSeries {
+        if self.chart_style == .HeikinAshi {
+            return &self.ha_series
+        }
+        &self.raw_series
+    }
+
+    pub fn clear_color(&self) -> color.Color { self.theme.bg_base }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        if w > 0.0 { self.viewport_w = w }
+        if h > 0.0 { self.viewport_h = h }
+    }
+
+    pub fn consume_redraw(&mut self) -> bool {
+        r := self.needs_redraw
+        self.needs_redraw = false
+        r
+    }
+
+    pub fn select_ticker(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tickers.len { return }
+        self.active_ticker = idx
+        self.rebuild_active_series()
+    }
+
+    pub fn select_ticker_by_symbol(&mut self, sym: string) -> bool {
+        for i in 0..self.tickers.len {
+            if self.tickers[i].symbol == sym {
+                self.select_ticker(i)
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn set_timeframe(&mut self, tf: mkt.Timeframe) {
+        if self.timeframe == tf { return }
+        self.timeframe = tf
+        self.rebuild_active_series()
+    }
+
+    fn rebuild_active_series(&mut self) {
+        raw := mkt.generate_50k_series(&self.tickers[self.active_ticker], self.timeframe)
+        ha := raw.to_heikin_ashi()
+        ind := mkt.compute_indicators(&raw)
+        n := raw.bars.len
+        last_b := raw.bars[n - 1]
+        prev_b := raw.bars[if n > 96 { n - 96 } else { 0 }]
+        self.tickers[self.active_ticker].last_price = last_b.close
+        self.tickers[self.active_ticker].change_pct = ((last_b.close - prev_b.close) / prev_b.close) * 100.0
+        (vis_lo, vis_hi) := raw.visible_price_range(n - 120, 120)
+        self.tickers[self.active_ticker].day_low = vis_lo
+        self.tickers[self.active_ticker].day_high = vis_hi
+
+        self.book = mkt.generate_order_book(last_b.close, self.tickers[self.active_ticker].seed)
+        self.tape = mkt.generate_trade_tape(last_b.close, self.tickers[self.active_ticker].seed)
+        self.raw_series = move raw
+        self.ha_series = move ha
+        self.indicators = move ind
+        self.visible_count = 110
+        self.start_bar = n - self.visible_count
+        self.crosshair_bar = n - 24
+        self.crosshair_valid = true
+        self.pending_draw_active = false
+        self.seed_default_drawings()
+        self.needs_redraw = true
+    }
+
+    pub fn zoom_bars(&mut self, factor: f64) {
+        n := self.raw_series.bars.len
+        if n <= 0 { return }
+        old_vis := self.visible_count
+        right_edge := self.start_bar + old_vis
+        mut next_vis := i32((f64(old_vis) * factor).round_ties_even())
+        if next_vis < 20 { next_vis = 20 }
+        if next_vis > 2500 { next_vis = 2500 }
+        if next_vis > n { next_vis = n }
+        self.visible_count = next_vis
+        self.start_bar = clamp_i32(right_edge - next_vis, 0, n - next_vis)
+        self.crosshair_bar = clamp_i32(self.crosshair_bar, self.start_bar, self.start_bar + self.visible_count - 1)
+        self.needs_redraw = true
+    }
+
+    pub fn pan_bars(&mut self, delta_bars: i32) {
+        n := self.raw_series.bars.len
+        if n <= 0 { return }
+        self.start_bar = clamp_i32(self.start_bar + delta_bars, 0, n - self.visible_count)
+        self.crosshair_bar = clamp_i32(self.crosshair_bar, self.start_bar, self.start_bar + self.visible_count - 1)
+        self.needs_redraw = true
+    }
+
+    pub fn zoom_fit_recent(&mut self) {
+        n := self.raw_series.bars.len
+        self.visible_count = 110
+        self.start_bar = if n > 110 { n - 110 } else { 0 }
+        self.crosshair_bar = n - 24
+        self.needs_redraw = true
+    }
+
+    pub fn update_crosshair_from_pos(&mut self, pos: geom.Vec2) -> charts.CrosshairReadout {
+        ro := self.active_series().crosshair_at(self.last_main_rect, self.start_bar, self.visible_count, pos)
+        if ro.valid {
+            self.crosshair_valid = true
+            self.crosshair_bar = ro.bar_index
+            self.crosshair_y = ro.cursor_y
+            self.needs_redraw = true
+        }
+        ro
+    }
+
+    pub fn place_drawing_point(&mut self, bar_idx: i32, price: f64) {
+        if self.active_tool == .Crosshair { return }
+        if !self.pending_draw_active {
+            self.pending_draw_active = true
+            self.pending_bar0 = bar_idx
+            self.pending_price0 = price
+            self.order_status = "Click 2nd anchor point..."
+            self.needs_redraw = true
+            return
+        }
+        if self.active_tool == .Trendline {
+            self.trendlines.push(draw.TrendlineDrawing {
+                bar0: self.pending_bar0,
+                price0: self.pending_price0,
+                bar1: bar_idx,
+                price1: price,
+            })
+            self.order_status = f"Placed Trendline #{self.trendlines.len}"
+        } else if self.active_tool == .Fibonacci {
+            self.fibs.push(draw.FibRetracement {
+                bar0: self.pending_bar0,
+                price0: self.pending_price0,
+                bar1: bar_idx,
+                price1: price,
+            })
+            self.order_status = f"Placed Fibonacci #{self.fibs.len}"
+        }
+        self.pending_draw_active = false
+        self.needs_redraw = true
+    }
+
+    pub fn submit_order(&mut self) {
+        t := &self.tickers[self.active_ticker]
+        fill_p := match self.order_side {
+            .Buy => if self.book.asks.len > 0 { self.book.asks[0].price } else { t.last_price },
+            .Sell => if self.book.bids.len > 0 { self.book.bids[0].price } else { t.last_price },
+        }
+        qty_f := f64(self.order_qty)
+        self.portfolio.apply_fill(t.symbol.clone(), self.order_side, qty_f, fill_p)
+
+        // Prepend live trade print onto Time & Sales tape
+        mut rebuilt: []mkt.TradePrint = []
+        rebuilt.push(mkt.TradePrint {
+            time_str: "14:33:01",
+            price: fill_p,
+            size: qty_f,
+            is_buy: self.order_side == .Buy,
+        })
+        keep := if self.tape.len > 13 { 13 } else { self.tape.len }
+        for i in 0..keep {
+            rebuilt.push(mkt.TradePrint {
+                time_str: self.tape[i].time_str.clone(),
+                price: self.tape[i].price,
+                size: self.tape[i].size,
+                is_buy: self.tape[i].is_buy,
+            })
+        }
+        self.tape = move rebuilt
+        side_str := if self.order_side == .Buy { "BOUGHT" } else { "SOLD" }
+        self.order_status = f"{side_str} {self.order_qty} {t.symbol} @ {mkt.format_fixed(fill_p, t.decimals)}"
+        self.needs_redraw = true
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.dark_mode = !self.dark_mode
+        self.theme = make_bors_theme(self.dark_mode)
+        self.needs_redraw = true
+    }
+
+    pub fn execute_command(&mut self, cmd_id: u64) {
+        self.palette.open = false
+        if cmd_id >= CMD_TICKER_BASE && cmd_id < CMD_TF_BASE {
+            self.select_ticker(i32(cmd_id - CMD_TICKER_BASE))
+        } else if cmd_id >= CMD_TF_BASE && cmd_id < CMD_STYLE_CANDLE {
+            self.set_timeframe(tf_from_index(i32(cmd_id - CMD_TF_BASE)))
+        } else if cmd_id == CMD_STYLE_CANDLE { self.chart_style = .Candlestick }
+        else if cmd_id == CMD_STYLE_HA { self.chart_style = .HeikinAshi }
+        else if cmd_id == CMD_STYLE_HOLLOW { self.chart_style = .Hollow }
+        else if cmd_id == CMD_TOGGLE_EMA20 { self.show_ema20 = !self.show_ema20 }
+        else if cmd_id == CMD_TOGGLE_EMA50 { self.show_ema50 = !self.show_ema50 }
+        else if cmd_id == CMD_TOGGLE_BB { self.show_bb = !self.show_bb }
+        else if cmd_id == CMD_TOGGLE_VWAP { self.show_vwap = !self.show_vwap }
+        else if cmd_id == CMD_TOGGLE_RSI { self.show_rsi = !self.show_rsi }
+        else if cmd_id == CMD_TOGGLE_MACD { self.show_macd = !self.show_macd }
+        else if cmd_id == CMD_TOOL_TREND { self.active_tool = .Trendline; self.pending_draw_active = false }
+        else if cmd_id == CMD_TOOL_FIB { self.active_tool = .Fibonacci; self.pending_draw_active = false }
+        else if cmd_id == CMD_CLEAR_DRAW { self.trendlines.clear(); self.fibs.clear(); self.pending_draw_active = false }
+        else if cmd_id == CMD_ZOOM_IN { self.zoom_bars(0.75) }
+        else if cmd_id == CMD_ZOOM_OUT { self.zoom_bars(1.35) }
+        else if cmd_id == CMD_TOGGLE_THEME { self.toggle_theme() }
+        self.needs_redraw = true
+    }
+
+    // --- Event Routing ---
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) {
+        match ev {
+            .Resize(sz, _scale) => {
+                self.set_viewport(sz.w, sz.h)
+                self.needs_redraw = true
+            },
+            .Action(act) => {
+                if act == "command_palette" {
+                    self.palette.toggle(&self.commands)
+                    self.needs_redraw = true
+                }
+            },
+            .Click(cid, _btn, _clicks) => {
+                self.handle_click(cid)
+            },
+            .DragStart(did, pos) => {
+                if did == DRAG_MAIN_CHART {
+                    if self.active_tool == .Crosshair {
+                        self.drag_start_bar = self.start_bar
+                        self.drag_start_x = pos.x
+                    } else {
+                        ro := self.update_crosshair_from_pos(pos)
+                        if ro.valid {
+                            self.place_drawing_point(ro.bar_index, ro.price)
+                        }
+                    }
+                }
+            },
+            .DragMove(did, pos, _delta) => {
+                if did == DRAG_MAIN_CHART {
+                    if self.active_tool == .Crosshair {
+                        dx := pos.x - self.drag_start_x
+                        slot_w := if self.visible_count > 0 && self.last_main_rect.w > 10.0 {
+                            self.last_main_rect.w / f32(self.visible_count)
+                        } else {
+                            8.0
+                        }
+                        bar_shift := i32((-dx / slot_w).round_ties_even())
+                        n := self.raw_series.bars.len
+                        self.start_bar = clamp_i32(self.drag_start_bar + bar_shift, 0, n - self.visible_count)
+                        _ := self.update_crosshair_from_pos(pos)
+                        self.needs_redraw = true
+                    } else {
+                        _ := self.update_crosshair_from_pos(pos)
+                    }
+                }
+            },
+            .DragEnd(did, pos) => {
+                if did == DRAG_MAIN_CHART && self.active_tool != .Crosshair && self.pending_draw_active {
+                    ro := self.update_crosshair_from_pos(pos)
+                    if ro.valid {
+                        self.place_drawing_point(ro.bar_index, ro.price)
+                    }
+                }
+            },
+            .Scroll(sid, new_off) => {
+                if sid == SCROLL_MAIN_CHART {
+                    dy := new_off.y - self.last_scroll_y
+                    self.last_scroll_y = new_off.y
+                    if dy > 0.5 { self.zoom_bars(1.18) }
+                    else if dy < -0.5 { self.zoom_bars(0.84) }
+                }
+            },
+            .Key(code, _vk, _mods) => {
+                if self.palette.open {
+                    match code {
+                        .Escape => { self.palette.open = false; self.needs_redraw = true },
+                        .Up => { self.palette.move_up(); self.needs_redraw = true },
+                        .Down => { self.palette.move_down(); self.needs_redraw = true },
+                        .Return => {
+                            match self.palette.selected_command_id(&self.commands) {
+                                .Some(cid) => { self.execute_command(cid) },
+                                .None => { self.palette.open = false },
+                            }
+                            self.needs_redraw = true
+                        },
+                        .Backspace => {
+                            q := pop_last_utf8(self.palette.query.clone())
+                            self.palette.set_query(q, &self.commands)
+                            self.needs_redraw = true
+                        },
+                        _ => {},
+                    }
+                } else {
+                    match code {
+                        .Left => { self.pan_bars(-10) },
+                        .Right => { self.pan_bars(10) },
+                        .Up => { self.zoom_bars(0.82) },
+                        .Down => { self.zoom_bars(1.22) },
+                        .Escape => { self.active_tool = .Crosshair; self.pending_draw_active = false; self.needs_redraw = true },
+                        _ => {},
+                    }
+                }
+            },
+            .Text(txt) => {
+                if self.palette.open {
+                    q := self.palette.query.clone() + txt
+                    self.palette.set_query(q, &self.commands)
+                    self.needs_redraw = true
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn handle_click(&mut self, cid: u64) {
+        if cid >= ID_WATCHLIST_BASE && cid < ID_TF_BASE {
+            self.select_ticker(i32(cid - ID_WATCHLIST_BASE))
+        } else if cid >= ID_TF_BASE && cid < ID_STYLE_BASE {
+            self.set_timeframe(tf_from_index(i32(cid - ID_TF_BASE)))
+        } else if cid == ID_STYLE_BASE { self.chart_style = .Candlestick; self.needs_redraw = true }
+        else if cid == ID_STYLE_BASE + 1 { self.chart_style = .HeikinAshi; self.needs_redraw = true }
+        else if cid == ID_STYLE_BASE + 2 { self.chart_style = .Hollow; self.needs_redraw = true }
+        else if cid == ID_IND_EMA20 { self.show_ema20 = !self.show_ema20; self.needs_redraw = true }
+        else if cid == ID_IND_EMA50 { self.show_ema50 = !self.show_ema50; self.needs_redraw = true }
+        else if cid == ID_IND_BB { self.show_bb = !self.show_bb; self.needs_redraw = true }
+        else if cid == ID_IND_VWAP { self.show_vwap = !self.show_vwap; self.needs_redraw = true }
+        else if cid == ID_IND_RSI { self.show_rsi = !self.show_rsi; self.needs_redraw = true }
+        else if cid == ID_IND_MACD { self.show_macd = !self.show_macd; self.needs_redraw = true }
+        else if cid == ID_TOOL_CROSSHAIR { self.active_tool = .Crosshair; self.pending_draw_active = false; self.needs_redraw = true }
+        else if cid == ID_TOOL_TRENDLINE { self.active_tool = .Trendline; self.pending_draw_active = false; self.needs_redraw = true }
+        else if cid == ID_TOOL_FIB { self.active_tool = .Fibonacci; self.pending_draw_active = false; self.needs_redraw = true }
+        else if cid == ID_CLEAR_DRAWINGS { self.trendlines.clear(); self.fibs.clear(); self.pending_draw_active = false; self.needs_redraw = true }
+        else if cid == ID_ZOOM_IN { self.zoom_bars(0.75) }
+        else if cid == ID_ZOOM_OUT { self.zoom_bars(1.35) }
+        else if cid == ID_ZOOM_FIT { self.zoom_fit_recent() }
+        else if cid == ID_PAN_LEFT { self.pan_bars(-25) }
+        else if cid == ID_PAN_RIGHT { self.pan_bars(25) }
+        else if cid == ID_TOGGLE_THEME { self.toggle_theme() }
+        else if cid == ID_OPEN_PALETTE { self.palette.toggle(&self.commands); self.needs_redraw = true }
+        else if cid == ID_SIDE_BUY { self.order_side = .Buy; self.needs_redraw = true }
+        else if cid == ID_SIDE_SELL { self.order_side = .Sell; self.needs_redraw = true }
+        else if cid == ID_OTYPE_MARKET { self.order_type = .Market; self.needs_redraw = true }
+        else if cid == ID_OTYPE_LIMIT { self.order_type = .Limit; self.needs_redraw = true }
+        else if cid == ID_QTY_DEC { if self.order_qty > 5 { self.order_qty -= 5 }; self.needs_redraw = true }
+        else if cid == ID_QTY_INC { self.order_qty += 5; self.needs_redraw = true }
+        else if cid >= ID_QTY_PRESET_BASE && cid < ID_SUBMIT_ORDER {
+            presets: [i32; 4] = [10, 25, 50, 100]
+            pi := i32(cid - ID_QTY_PRESET_BASE)
+            if pi >= 0 && pi < 4 {
+                self.order_qty = presets[pi]
+                self.needs_redraw = true
+            }
+        }
+        else if cid == ID_SUBMIT_ORDER { self.submit_order() }
+        else if cid == ID_PALETTE_DISMISS { self.palette.open = false; self.needs_redraw = true }
+        else if cid >= ID_PALETTE_ITEM_BASE {
+            self.execute_command(cid - ID_PALETTE_ITEM_BASE)
+        }
+    }
+
+    // --- Direct GpuScene Paint Hook ---
+
+    pub fn paint_hook(&mut self, paint_id: u64, rect: geom.Rect, gpu_scene: &mut sc.GpuScene) {
+        opts := cpaint.ChartRenderOpts {
+            style: self.chart_style,
+            show_ema20: self.show_ema20,
+            show_ema50: self.show_ema50,
+            show_bb: self.show_bb,
+            show_vwap: self.show_vwap,
+            start_bar: self.start_bar,
+            visible_count: self.visible_count,
+            crosshair_bar: self.crosshair_bar,
+            crosshair_y: self.crosshair_y,
+            crosshair_valid: self.crosshair_valid,
+            dark_mode: self.dark_mode,
+        }
+
+        if paint_id == PAINT_MAIN_CHART {
+            self.last_main_rect = rect
+            series := self.active_series()
+            cpaint.paint_main_chart(gpu_scene, rect, series, &self.indicators, &self.trendlines, &self.fibs, &opts, &self.theme)
+            return
+        }
+        if paint_id == PAINT_RSI_PANE {
+            cpaint.paint_rsi_pane(gpu_scene, rect, &self.indicators.rsi14, &opts, &self.theme)
+            return
+        }
+        if paint_id == PAINT_MACD_PANE {
+            cpaint.paint_macd_pane(gpu_scene, rect, &self.indicators.macd_line, &self.indicators.macd_signal, &self.indicators.macd_hist, &opts, &self.theme)
+            return
+        }
+        if paint_id == PAINT_DEPTH_CHART {
+            cpaint.paint_depth_chart(gpu_scene, rect, &self.book, self.dark_mode)
+            return
+        }
+        if paint_id >= PAINT_SPARK_BASE {
+            ti := i32(paint_id - PAINT_SPARK_BASE)
+            if ti >= 0 && ti < self.tickers.len {
+                col := if self.tickers[ti].change_pct >= 0.0 { self.theme.success } else { self.theme.danger }
+                inner := geom.Rect::new(rect.x + 2.0, rect.y + 3.0, rect.w - 4.0, rect.h - 6.0)
+                charts.emit_sparkline(gpu_scene, &self.tickers[ti].sparkline, inner, 1.4, col)
+            }
+        }
+    }
+
+    // --- Declarative UI Tree ---
+
+    pub fn build_ui(&self) -> ui.Node {
+        th := &self.theme
+        topbar := self.build_topbar()
+        watchlist := self.build_watchlist_sidebar()
+        center := self.build_center_charts()
+        right_dock := self.build_right_dock()
+        statusbar := self.build_statusbar()
+
+        body_h := if self.viewport_h > 70.0 { self.viewport_h - 44.0 - 26.0 } else { 600.0 }
+
+        mut root := ui.col()
+            .size(self.viewport_w, self.viewport_h)
+            .bg(th.bg_base)
+            .clip_content()
+            .key("bors_root")
+            .child(move topbar)
+            .child(
+                ui.row()
+                    .w(self.viewport_w)
+                    .h(body_h)
+                    .bg(th.bg_base)
+                    .clip_content()
+                    .child(move watchlist)
+                    .child(move center)
+                    .child(move right_dock)
+            )
+            .child(move statusbar)
+
+        if self.palette.open {
+            pal := overlays.command_palette(
+                th,
+                &self.palette,
+                &self.commands,
+                ID_PALETTE_INPUT,
+                ID_PALETTE_DISMISS,
+                ID_PALETTE_ITEM_BASE,
+            )
+            root.push_child(move pal)
+        }
+
+        root
+    }
+
+    fn build_topbar(&self) -> ui.Node {
+        th := &self.theme
+        t := &self.tickers[self.active_ticker]
+        is_up := t.change_pct >= 0.0
+        chg_col := if is_up { th.success } else { th.danger }
+        chg_tone := if is_up { ctrl.BadgeTone.Success } else { ctrl.BadgeTone.Danger }
+
+        // Timeframe pills
+        mut tf_row := ui.row().gap(2.0).items(.Center).p(2.0).rounded(6.0).bg(th.bg_base).border(1.0, th.border_subtle)
+        tf_labels: [string; 6] = ["1m", "5m", "15m", "1H", "4H", "1D"]
+        act_tf := tf_to_index(self.timeframe)
+        for i in 0..6 {
+            sel := i == act_tf
+            tf_row.push_child(
+                ui.div()
+                    .px_py(7.0, 3.0)
+                    .rounded(4.0)
+                    .bg(if sel { th.accent } else { color.Color::transparent() })
+                    .hover_bg(if sel { th.accent } else { th.bg_hover })
+                    .cursor(.Pointer)
+                    .on_click(ID_TF_BASE + u64(i))
+                    .child(ui.text(tf_labels[i].clone()).font_size(11.0).mono().bold().text_color(if sel { th.text_on_accent } else { th.text_secondary }).no_wrap())
+            )
+        }
+
+        // Chart style pills
+        mut style_row := ui.row().gap(2.0).items(.Center).p(2.0).rounded(6.0).bg(th.bg_base).border(1.0, th.border_subtle)
+        st_labels: [string; 3] = ["Candle", "H-Ashi", "Hollow"]
+        act_st := match self.chart_style { .Candlestick => 0, .HeikinAshi => 1, .Hollow => 2 }
+        for i in 0..3 {
+            sel := i == act_st
+            style_row.push_child(
+                ui.div()
+                    .px_py(7.0, 3.0)
+                    .rounded(4.0)
+                    .bg(if sel { th.bg_elevated } else { color.Color::transparent() })
+                    .border(1.0, if sel { th.accent.with_alpha(0.6) } else { color.Color::transparent() })
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_STYLE_BASE + u64(i))
+                    .child(ui.text(st_labels[i].clone()).font_size(11.0).bold().text_color(if sel { th.text_primary } else { th.text_muted }).no_wrap())
+            )
+        }
+
+        // Indicator toggles
+        ind_row := ui.row()
+            .gap(4.0)
+            .items(.Center)
+            .child(ind_pill(th, "EMA20", self.show_ema20, color.Color::hex(0xf59e0b), ID_IND_EMA20))
+            .child(ind_pill(th, "EMA50", self.show_ema50, color.Color::hex(0x38bdf8), ID_IND_EMA50))
+            .child(ind_pill(th, "BB", self.show_bb, color.Color::hex(0x818cf8), ID_IND_BB))
+            .child(ind_pill(th, "VWAP", self.show_vwap, color.Color::hex(0xc084fc), ID_IND_VWAP))
+            .child(ind_pill(th, "RSI", self.show_rsi, color.Color::hex(0xc084fc), ID_IND_RSI))
+            .child(ind_pill(th, "MACD", self.show_macd, color.Color::hex(0x22c55e), ID_IND_MACD))
+
+        // Drawing tool pills
+        draw_row := ui.row()
+            .gap(3.0)
+            .items(.Center)
+            .child(tool_pill(th, "+", self.active_tool == .Crosshair, ID_TOOL_CROSSHAIR, "bors_tool_cross"))
+            .child(tool_pill(th, "Trend", self.active_tool == .Trendline, ID_TOOL_TRENDLINE, "bors_tool_trend"))
+            .child(tool_pill(th, "Fib", self.active_tool == .Fibonacci, ID_TOOL_FIB, "bors_tool_fib"))
+
+        ui.row()
+            .w(self.viewport_w)
+            .h(44.0)
+            .px_py(12.0, 0.0)
+            .gap(10.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .key("bors_topbar")
+            .child(
+                ui.row()
+                    .px_py(8.0, 4.0)
+                    .gap(5.0)
+                    .items(.Center)
+                    .rounded(6.0)
+                    .bg(th.accent.with_alpha(0.16))
+                    .border(1.0, th.accent.with_alpha(0.45))
+                    .child(ui.text("BÖRS").font_size(11.5).bold().text_color(th.accent).no_wrap())
+            )
+            .child(
+                ui.row()
+                    .gap(8.0)
+                    .items(.Center)
+                    .child(ui.text(t.symbol.clone()).font_size(14.0).bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(14.0).mono().bold().text_color(chg_col).no_wrap())
+                    .child(ctrl.badge(th, mkt.format_signed_pct(t.change_pct), chg_tone))
+            )
+            .child(ui.div().w(1.0).h(18.0).bg(th.border_subtle))
+            .child(move tf_row)
+            .child(move style_row)
+            .child(move ind_row)
+            .child(move draw_row)
+            .child(ui.spacer())
+            .child(
+                ui.div()
+                    .px_py(8.0, 4.0)
+                    .rounded(5.0)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_default)
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_TOGGLE_THEME)
+                    .key("bors_btn_theme")
+                    .child(ui.text(if self.dark_mode { "Dark" } else { "Light" }).font_size(11.0).bold().text_color(th.text_secondary).no_wrap())
+            )
+            .child(
+                ui.div()
+                    .px_py(8.0, 4.0)
+                    .rounded(5.0)
+                    .bg(th.accent.with_alpha(0.16))
+                    .border(1.0, th.accent.with_alpha(0.45))
+                    .hover_bg(th.accent.with_alpha(0.28))
+                    .cursor(.Pointer)
+                    .on_click(ID_OPEN_PALETTE)
+                    .key("bors_btn_palette")
+                    .child(ui.text("⌘K").font_size(11.0).mono().bold().text_color(th.accent).no_wrap())
+            )
+    }
+
+    fn build_watchlist_sidebar(&self) -> ui.Node {
+        th := &self.theme
+        mut list := ui.col().flex_1().w_pct(100.0).p(6.0).gap(3.0).clip_content()
+
+        for i in 0..self.tickers.len {
+            t := &self.tickers[i]
+            sel := i == self.active_ticker
+            up := t.change_pct >= 0.0
+            chg_c := if up { th.success } else { th.danger }
+            row := ui.row()
+                .w_pct(100.0)
+                .h(46.0)
+                .px_py(8.0, 4.0)
+                .gap(6.0)
+                .items(.Center)
+                .rounded(6.0)
+                .bg(if sel { th.bg_selected } else { color.Color::transparent() })
+                .border(1.0, if sel { th.accent.with_alpha(0.55) } else { color.Color::transparent() })
+                .hover_bg(if sel { th.bg_selected } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_click(ID_WATCHLIST_BASE + u64(i))
+                .key(f"bors_wl_{i}")
+                .child(
+                    ui.col()
+                        .w(78.0)
+                        .gap(1.0)
+                        .child(ui.text(t.symbol.clone()).font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.text(t.name.clone()).font_size(9.5).text_color(th.text_muted).ellipsis().no_wrap())
+                )
+                .child(
+                    ui.canvas_hook(PAINT_SPARK_BASE + u64(i))
+                        .w(54.0)
+                        .h(26.0)
+                )
+                .child(
+                    ui.col()
+                        .flex_1()
+                        .items(.End)
+                        .gap(1.0)
+                        .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+                        .child(ui.text(mkt.format_signed_pct(t.change_pct)).font_size(10.0).mono().bold().text_color(chg_c).no_wrap())
+                )
+            list.push_child(move row)
+        }
+
+        // Bottom Portfolio & Active Position Summary Card
+        act_t := &self.tickers[self.active_ticker]
+        mut pos_qty := 0.0
+        mut pos_entry := act_t.last_price
+        mut has_pos := false
+        match self.portfolio.position_for(&act_t.symbol) {
+            .Some(p) => {
+                has_pos = true
+                pos_qty = p.qty
+                pos_entry = p.avg_entry
+            },
+            .None => {},
+        }
+        unreal_pnl := if has_pos { (act_t.last_price - pos_entry) * pos_qty } else { 0.0 }
+        pnl_pct := if has_pos && pos_entry > 0.0 { ((act_t.last_price - pos_entry) / pos_entry) * 100.0 } else { 0.0 }
+        pnl_col := if unreal_pnl >= 0.0 { th.success } else { th.danger }
+        total_eq := self.portfolio.cash + pos_qty * act_t.last_price
+
+        port_card := ui.col()
+            .w_pct(100.0)
+            .p(10.0)
+            .gap(6.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .child(ui.text("PORTFOLIO").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ctrl.badge(th, "PAPER", .Accent))
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .child(ui.text("Equity").font_size(11.0).text_color(th.text_secondary).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text("$" + mkt.format_fixed(total_eq, 2)).font_size(12.0).mono().bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .child(ui.text("Cash").font_size(11.0).text_color(th.text_secondary).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text("$" + mkt.format_fixed(self.portfolio.cash, 2)).font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+            )
+            .child(ui.div().w_pct(100.0).h(1.0).bg(th.border_subtle))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .child(ui.text(if has_pos { f"{act_t.symbol} ({mkt.format_fixed(pos_qty, 0)})" } else { "No Position" }).font_size(11.0).bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text(if has_pos { (if unreal_pnl >= 0.0 { "+$" } else { "-$" }) + mkt.format_fixed(unreal_pnl.abs(), 2) } else { "$0.00" }).font_size(11.0).mono().bold().text_color(pnl_col).no_wrap())
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .child(ui.text(if has_pos { "Avg " + mkt.format_fixed(pos_entry, act_t.decimals) } else { "Flat" }).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text(mkt.format_signed_pct(pnl_pct)).font_size(10.0).mono().text_color(pnl_col).no_wrap())
+            )
+
+        ui.col()
+            .w(232.0)
+            .h_pct(100.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .clip_content()
+            .key("bors_watchlist")
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(28.0)
+                    .px_py(10.0, 0.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("WATCHLIST").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text("8 Assets").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+            )
+            .child(move list)
+            .child(move port_card)
+    }
+
+    fn build_center_charts(&self) -> ui.Node {
+        th := &self.theme
+        t := &self.tickers[self.active_ticker]
+        series := self.active_series()
+        n := series.bars.len
+        bar_i := clamp_i32(self.crosshair_bar, 0, n - 1)
+        b := series.bars[bar_i]
+        is_bull := b.close >= b.open
+        bar_col := if is_bull { th.success } else { th.danger }
+
+        // Synchronized OHLCV + Indicator HUD strip above Main Chart
+        ema20_v := if bar_i < self.indicators.ema20.len { self.indicators.ema20[bar_i] } else { b.close }
+        ema50_v := if bar_i < self.indicators.ema50.len { self.indicators.ema50[bar_i] } else { b.close }
+        vwap_v := if bar_i < self.indicators.vwap.len { self.indicators.vwap[bar_i] } else { b.close }
+        rsi_v := if bar_i < self.indicators.rsi14.len { self.indicators.rsi14[bar_i] } else { 50.0 }
+        macd_v := if bar_i < self.indicators.macd_line.len { self.indicators.macd_line[bar_i] } else { 0.0 }
+
+        hud_bar := ui.row()
+            .w_pct(100.0)
+            .h(28.0)
+            .px_py(10.0, 0.0)
+            .gap(10.0)
+            .items(.Center)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .key("bors_crosshair_hud")
+            .child(ui.text(f"#{bar_i + 1}").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+            .child(ui.text("O " + mkt.format_fixed(b.open, t.decimals)).font_size(11.0).mono().text_color(bar_col).no_wrap())
+            .child(ui.text("H " + mkt.format_fixed(b.high, t.decimals)).font_size(11.0).mono().text_color(bar_col).no_wrap())
+            .child(ui.text("L " + mkt.format_fixed(b.low, t.decimals)).font_size(11.0).mono().text_color(bar_col).no_wrap())
+            .child(ui.text("C " + mkt.format_fixed(b.close, t.decimals)).font_size(11.0).mono().bold().text_color(bar_col).no_wrap())
+            .child(ui.text("Vol " + mkt.format_compact_vol(b.volume)).font_size(10.5).mono().text_color(th.text_secondary).no_wrap())
+            .child(ui.div().w(1.0).h(12.0).bg(th.border_subtle))
+            .child(ui.text("EMA20 " + mkt.format_fixed(ema20_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0xf59e0b)).no_wrap())
+            .child(ui.text("EMA50 " + mkt.format_fixed(ema50_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0x38bdf8)).no_wrap())
+            .child(ui.text("VWAP " + mkt.format_fixed(vwap_v, t.decimals)).font_size(10.5).mono().text_color(color.Color::hex(0xc084fc)).no_wrap())
+            .child(ui.spacer())
+            .child(ui.text(f"Trend:{self.trendlines.len} Fib:{self.fibs.len}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+
+        // Compute visible price range for crisp right-hand Price Axis ticks
+        (min_p, max_p) := series.visible_price_range(self.start_bar, self.visible_count)
+        mut best_tick := 0
+        mut best_dist := 1e18
+        for pi in 0..6 {
+            pv := max_p - (f64(pi) / 5.0) * (max_p - min_p)
+            d := (pv - t.last_price).abs()
+            if d < best_dist {
+                best_dist = d
+                best_tick = pi
+            }
+        }
+        mut price_axis := ui.col()
+            .w(68.0)
+            .h_pct(100.0)
+            .px_py(6.0, 8.0)
+            .justify(.SpaceBetween)
+            .items(.End)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+        for pi in 0..6 {
+            frac := f64(pi) / 5.0
+            pv := max_p - frac * (max_p - min_p)
+            if pi == best_tick {
+                price_axis.push_child(
+                    ui.div()
+                        .px_py(4.0, 2.0)
+                        .rounded(4.0)
+                        .bg(if t.change_pct >= 0.0 { th.success } else { th.danger })
+                        .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(10.0).mono().bold().text_color(color.Color::white()).no_wrap())
+                )
+            } else {
+                price_axis.push_child(
+                    ui.text(mkt.format_fixed(pv, t.decimals)).font_size(10.0).mono().text_color(th.text_muted).no_wrap()
+                )
+            }
+        }
+
+        main_chart_row := ui.row()
+            .flex_1()
+            .w_pct(100.0)
+            .bg(th.bg_base)
+            .clip_content()
+            .child(
+                ui.canvas_hook(PAINT_MAIN_CHART)
+                    .flex_1()
+                    .h_pct(100.0)
+                    .bg(th.bg_base)
+                    .cursor(.Crosshair)
+                    .on_drag(DRAG_MAIN_CHART)
+                    .on_click(CLICK_MAIN_CHART)
+                    .on_scroll(SCROLL_MAIN_CHART)
+                    .key("bors_main_chart")
+            )
+            .child(move price_axis)
+
+        mut stack := ui.col()
+            .flex_1()
+            .h_pct(100.0)
+            .bg(th.bg_base)
+            .clip_content()
+            .child(move hud_bar)
+            .child(move main_chart_row)
+
+        // RSI(14) Synchronized Sub-Pane
+        if self.show_rsi {
+            rsi_row := ui.col()
+                .w_pct(100.0)
+                .h(92.0)
+                .border(1.0, th.border_subtle)
+                .bg(th.bg_base)
+                .clip_content()
+                .child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .h(20.0)
+                        .px_py(10.0, 0.0)
+                        .gap(8.0)
+                        .items(.Center)
+                        .bg(th.bg_surface)
+                        .child(ui.text("RSI(14)").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                        .child(ui.text(mkt.format_fixed(rsi_v, 2)).font_size(10.5).mono().bold().text_color(color.Color::hex(0xc084fc)).no_wrap())
+                        .child(ui.text(if rsi_v >= 70.0 { "OVERBOUGHT" } else if rsi_v <= 30.0 { "OVERSOLD" } else { "NEUTRAL" }).font_size(9.5).bold().text_color(if rsi_v >= 70.0 { th.danger } else if rsi_v <= 30.0 { th.success } else { th.text_muted }).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .flex_1()
+                        .w_pct(100.0)
+                        .child(ui.canvas_hook(PAINT_RSI_PANE).flex_1().h_pct(100.0).key("bors_rsi_pane"))
+                        .child(
+                            ui.col()
+                                .w(68.0)
+                                .h_pct(100.0)
+                                .px_py(6.0, 4.0)
+                                .justify(.SpaceBetween)
+                                .items(.End)
+                                .bg(th.bg_surface)
+                                .border(1.0, th.border_subtle)
+                                .child(ui.text("70.0").font_size(9.5).mono().text_color(th.danger.with_alpha(0.8)).no_wrap())
+                                .child(ui.text("50.0").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+                                .child(ui.text("30.0").font_size(9.5).mono().text_color(th.success.with_alpha(0.8)).no_wrap())
+                        )
+                )
+            stack.push_child(move rsi_row)
+        }
+
+        // MACD(12, 26, 9) Synchronized Sub-Pane
+        if self.show_macd {
+            sig_v := if bar_i < self.indicators.macd_signal.len { self.indicators.macd_signal[bar_i] } else { 0.0 }
+            hist_v := if bar_i < self.indicators.macd_hist.len { self.indicators.macd_hist[bar_i] } else { 0.0 }
+            macd_row := ui.col()
+                .w_pct(100.0)
+                .h(96.0)
+                .border(1.0, th.border_subtle)
+                .bg(th.bg_base)
+                .clip_content()
+                .child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .h(20.0)
+                        .px_py(10.0, 0.0)
+                        .gap(10.0)
+                        .items(.Center)
+                        .bg(th.bg_surface)
+                        .child(ui.text("MACD(12,26,9)").font_size(10.0).bold().text_color(th.text_muted).no_wrap())
+                        .child(ui.text("MACD " + mkt.format_fixed(macd_v, 2)).font_size(10.0).mono().text_color(color.Color::hex(0x38bdf8)).no_wrap())
+                        .child(ui.text("Sig " + mkt.format_fixed(sig_v, 2)).font_size(10.0).mono().text_color(color.Color::hex(0xf59e0b)).no_wrap())
+                        .child(ui.text("Hist " + mkt.format_fixed(hist_v, 2)).font_size(10.0).mono().text_color(if hist_v >= 0.0 { th.success } else { th.danger }).no_wrap())
+                )
+                .child(
+                    ui.row()
+                        .flex_1()
+                        .w_pct(100.0)
+                        .child(ui.canvas_hook(PAINT_MACD_PANE).flex_1().h_pct(100.0).key("bors_macd_pane"))
+                        .child(
+                            ui.col()
+                                .w(68.0)
+                                .h_pct(100.0)
+                                .px_py(6.0, 4.0)
+                                .justify(.SpaceBetween)
+                                .items(.End)
+                                .bg(th.bg_surface)
+                                .border(1.0, th.border_subtle)
+                                .child(ui.text("+").font_size(9.5).mono().text_color(th.success.with_alpha(0.8)).no_wrap())
+                                .child(ui.text("0.00").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+                                .child(ui.text("-").font_size(9.5).mono().text_color(th.danger.with_alpha(0.8)).no_wrap())
+                        )
+                )
+            stack.push_child(move macd_row)
+        }
+
+        // Bottom Time Axis & Pan/Zoom Strip
+        end_bar := clamp_i32(self.start_bar + self.visible_count, 1, n)
+        time_bar := ui.row()
+            .w_pct(100.0)
+            .h(26.0)
+            .px_py(10.0, 0.0)
+            .gap(8.0)
+            .items(.Center)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(ui.text(f"Bars {self.start_bar + 1}..{end_bar} / {n}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+            .child(ui.spacer())
+            .child(mini_btn(th, "<", ID_PAN_LEFT))
+            .child(mini_btn(th, ">", ID_PAN_RIGHT))
+            .child(mini_btn(th, "-", ID_ZOOM_OUT))
+            .child(mini_btn(th, "+", ID_ZOOM_IN))
+            .child(mini_btn(th, "Fit", ID_ZOOM_FIT))
+            .child(mini_btn(th, "Clear", ID_CLEAR_DRAWINGS))
+        stack.push_child(move time_bar)
+
+        stack
+    }
+
+    fn build_right_dock(&self) -> ui.Node {
+        th := &self.theme
+        t := &self.tickers[self.active_ticker]
+
+        // 1. Level-2 Order Book (5 Asks + Spread + 5 Bids with depth bars)
+        mut book_col := ui.col().w_pct(100.0).px_py(8.0, 4.0).gap(2.0)
+        book_col.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(2.0, 2.0)
+                .child(ui.text("Price").font_size(9.5).bold().text_color(th.text_muted).w(82.0).no_wrap())
+                .child(ui.text("Size").font_size(9.5).bold().text_color(th.text_muted).flex_1().no_wrap())
+                .child(ui.text("Total").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+        )
+
+        // Top 5 Asks (displayed highest -> lowest so best ask sits right above spread!)
+        ask_cnt := if self.book.asks.len > 5 { 5 } else { self.book.asks.len }
+        mut ai := ask_cnt - 1
+        while ai >= 0 {
+            row := &self.book.asks[ai]
+            frac := if self.book.max_cum > 0.0 { f32(row.cum_size / self.book.max_cum) } else { 0.1 }
+            bar_w := 4.0 + frac * 250.0
+            book_col.push_child(
+                ui.div()
+                    .w_pct(100.0)
+                    .h(18.0)
+                    .clip_content()
+                    .child(
+                        ui.div()
+                            .absolute()
+                            .inset_px(0.0, 0.0, 0.0, 266.0 - bar_w)
+                            .w(bar_w)
+                            .h(18.0)
+                            .bg(th.danger.with_alpha(0.14))
+                    )
+                    .child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .h(18.0)
+                            .px_py(2.0, 0.0)
+                            .items(.Center)
+                            .child(ui.text(mkt.format_fixed(row.price, t.decimals)).font_size(10.5).mono().bold().text_color(th.danger).w(82.0).no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.size, 1)).font_size(10.5).mono().text_color(th.text_secondary).flex_1().no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.cum_size, 0)).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                    )
+            )
+            ai -= 1
+        }
+
+        // Mid-Price & Spread Banner
+        book_col.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .h(24.0)
+                .px_py(6.0, 0.0)
+                .items(.Center)
+                .rounded(4.0)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_subtle)
+                .child(ui.text(mkt.format_fixed(self.book.mid_price, t.decimals)).font_size(12.0).mono().bold().text_color(th.text_primary).no_wrap())
+                .child(ui.spacer())
+                .child(ui.text(f"Spr {mkt.format_fixed(self.book.spread, t.decimals)} ({mkt.format_fixed(self.book.spread_bps, 1)} bps)").font_size(9.5).mono().text_color(th.text_muted).no_wrap())
+        )
+
+        // Top 5 Bids (best bid right below spread)
+        bid_cnt := if self.book.bids.len > 5 { 5 } else { self.book.bids.len }
+        for bi in 0..bid_cnt {
+            row := &self.book.bids[bi]
+            frac := if self.book.max_cum > 0.0 { f32(row.cum_size / self.book.max_cum) } else { 0.1 }
+            bar_w := 4.0 + frac * 250.0
+            book_col.push_child(
+                ui.div()
+                    .w_pct(100.0)
+                    .h(18.0)
+                    .clip_content()
+                    .child(
+                        ui.div()
+                            .absolute()
+                            .inset_px(0.0, 0.0, 0.0, 266.0 - bar_w)
+                            .w(bar_w)
+                            .h(18.0)
+                            .bg(th.success.with_alpha(0.14))
+                    )
+                    .child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .h(18.0)
+                            .px_py(2.0, 0.0)
+                            .items(.Center)
+                            .child(ui.text(mkt.format_fixed(row.price, t.decimals)).font_size(10.5).mono().bold().text_color(th.success).w(82.0).no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.size, 1)).font_size(10.5).mono().text_color(th.text_secondary).flex_1().no_wrap())
+                            .child(ui.text(mkt.format_fixed(row.cum_size, 0)).font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+                    )
+            )
+        }
+
+        // 2. GPU Depth Chart (`charts.emit_depth_chart`)
+        depth_box := ui.col()
+            .w_pct(100.0)
+            .h(92.0)
+            .border(1.0, th.border_subtle)
+            .bg(th.bg_base)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(20.0)
+                    .px_py(8.0, 0.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .child(ui.text("MARKET DEPTH").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text("Bids vs Asks").font_size(9.5).text_color(th.text_muted).no_wrap())
+            )
+            .child(ui.canvas_hook(PAINT_DEPTH_CHART).flex_1().w_pct(100.0).key("bors_depth_chart"))
+
+        // 3. Time & Sales Trade Tape
+        mut tape_col := ui.col().flex_1().w_pct(100.0).px_py(8.0, 4.0).gap(2.0).clip_content()
+        tape_shown := if self.tape.len > 8 { 8 } else { self.tape.len }
+        for ti in 0..tape_shown {
+            tr := &self.tape[ti]
+            tc := if tr.is_buy { th.success } else { th.danger }
+            tape_col.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(17.0)
+                    .items(.Center)
+                    .child(ui.text(tr.time_str.clone()).font_size(10.0).mono().text_color(th.text_muted).w(72.0).no_wrap())
+                    .child(ui.text(mkt.format_fixed(tr.price, t.decimals)).font_size(10.5).mono().bold().text_color(tc).flex_1().no_wrap())
+                    .child(ui.text(mkt.format_fixed(tr.size, 1)).font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+            )
+        }
+
+        // 4. Order Entry Ticket (Buy/Sell, Market/Limit, Qty presets, Submit)
+        is_buy := self.order_side == .Buy
+        est_total := f64(self.order_qty) * t.last_price
+        mut qty_presets := ui.row().w_pct(100.0).gap(4.0)
+        qvals: [i32; 4] = [10, 25, 50, 100]
+        for qi in 0..4 {
+            sel := self.order_qty == qvals[qi]
+            qty_presets.push_child(
+                ui.row()
+                    .flex_1()
+                    .h(22.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .rounded(4.0)
+                    .bg(if sel { th.bg_selected } else { th.bg_base })
+                    .border(1.0, if sel { th.accent } else { th.border_subtle })
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(ID_QTY_PRESET_BASE + u64(qi))
+                    .child(ui.text(f"{qvals[qi]}").font_size(10.0).mono().bold().text_color(if sel { th.accent } else { th.text_secondary }).no_wrap())
+            )
+        }
+
+        ticket := ui.col()
+            .w_pct(100.0)
+            .p(10.0)
+            .gap(7.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .key("bors_order_ticket")
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .gap(4.0)
+                    .child(
+                        ui.row()
+                            .flex_1()
+                            .h(26.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(5.0)
+                            .bg(if is_buy { th.success } else { th.bg_base })
+                            .border(1.0, if is_buy { th.success } else { th.border_subtle })
+                            .cursor(.Pointer)
+                            .on_click(ID_SIDE_BUY)
+                            .child(ui.text("BUY").font_size(11.0).bold().text_color(if is_buy { color.Color::white() } else { th.text_secondary }).no_wrap())
+                    )
+                    .child(
+                        ui.row()
+                            .flex_1()
+                            .h(26.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(5.0)
+                            .bg(if !is_buy { th.danger } else { th.bg_base })
+                            .border(1.0, if !is_buy { th.danger } else { th.border_subtle })
+                            .cursor(.Pointer)
+                            .on_click(ID_SIDE_SELL)
+                            .child(ui.text("SELL").font_size(11.0).bold().text_color(if !is_buy { color.Color::white() } else { th.text_secondary }).no_wrap())
+                    )
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .child(tool_pill(th, "Limit", self.order_type == .Limit, ID_OTYPE_LIMIT, "bors_otype_limit"))
+                    .child(tool_pill(th, "Market", self.order_type == .Market, ID_OTYPE_MARKET, "bors_otype_mkt"))
+                    .child(ui.spacer())
+                    .child(ui.text(mkt.format_fixed(t.last_price, t.decimals)).font_size(11.0).mono().bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .gap(6.0)
+                    .child(ui.text("Qty").font_size(10.5).text_color(th.text_secondary).no_wrap())
+                    .child(ui.spacer())
+                    .child(mini_btn(th, "-", ID_QTY_DEC))
+                    .child(ui.text(f"{self.order_qty}").font_size(12.0).mono().bold().text_color(th.text_primary).no_wrap())
+                    .child(mini_btn(th, "+", ID_QTY_INC))
+            )
+            .child(move qty_presets)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .child(ui.text("Est. Total").font_size(10.5).text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text("$" + mkt.format_fixed(est_total, 2)).font_size(11.5).mono().bold().text_color(th.text_primary).no_wrap())
+            )
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(30.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .rounded(6.0)
+                    .squircle(4.0)
+                    .bg(if is_buy { th.success } else { th.danger })
+                    .hover_bg(if is_buy { th.success.lighten(0.08) } else { th.danger.lighten(0.08) })
+                    .cursor(.Pointer)
+                    .on_click(ID_SUBMIT_ORDER)
+                    .key("bors_btn_submit")
+                    .child(ui.text(if is_buy { f"Buy {self.order_qty} {t.symbol}" } else { f"Sell {self.order_qty} {t.symbol}" }).font_size(11.5).bold().text_color(color.Color::white()).no_wrap())
+            )
+
+        ui.col()
+            .w(284.0)
+            .h_pct(100.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .clip_content()
+            .key("bors_right_dock")
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(28.0)
+                    .px_py(10.0, 0.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("ORDER BOOK (L2)").font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+                    .child(ui.spacer())
+                    .child(ui.text(t.symbol.clone()).font_size(10.0).mono().bold().text_color(th.accent).no_wrap())
+            )
+            .child(move book_col)
+            .child(move depth_box)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(22.0)
+                    .px_py(10.0, 0.0)
+                    .items(.Center)
+                    .bg(th.bg_elevated)
+                    .border(1.0, th.border_subtle)
+                    .child(ui.text("TIME & SALES").font_size(9.5).bold().text_color(th.text_muted).no_wrap())
+            )
+            .child(move tape_col)
+            .child(move ticket)
+    }
+
+    fn build_statusbar(&self) -> ui.Node {
+        th := &self.theme
+        t := &self.tickers[self.active_ticker]
+        ui.row()
+            .w(self.viewport_w)
+            .h(26.0)
+            .px_py(12.0, 0.0)
+            .gap(12.0)
+            .items(.Center)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .key("bors_statusbar")
+            .child(
+                ui.row()
+                    .gap(5.0)
+                    .items(.Center)
+                    .child(ui.div().size(6.0, 6.0).rounded(3.0).bg(th.success))
+                    .child(ui.text("LIVE MARKET").font_size(10.0).bold().text_color(th.success).no_wrap())
+            )
+            .child(ui.text(f"{self.raw_series.bars.len} candles · {mkt.timeframe_label(self.timeframe)} · {mkt.chart_style_label(self.chart_style)}").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+            .child(ui.text(self.order_status.clone()).font_size(10.0).mono().text_color(th.accent).no_wrap())
+            .child(ui.spacer())
+            .child(ui.text(f"Orders: {self.portfolio.order_count}").font_size(10.0).mono().text_color(th.text_muted).no_wrap())
+            .child(ui.text(f"Spread: {mkt.format_fixed(self.book.spread_bps, 1)} bps").font_size(10.0).mono().text_color(th.text_secondary).no_wrap())
+            .child(ui.text(f"{t.symbol} · Metal 120Hz").font_size(10.0).mono().bold().text_color(th.accent).no_wrap())
+    }
+}
+
+fn ind_pill(th: &theme.Theme, label: string, active: bool, col: color.Color, click_id: u64) -> ui.Node {
+    ui.row()
+        .px_py(6.0, 3.0)
+        .gap(4.0)
+        .items(.Center)
+        .rounded(4.0)
+        .bg(if active { col.with_alpha(0.16) } else { color.Color::transparent() })
+        .border(1.0, if active { col.with_alpha(0.45) } else { th.border_subtle })
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.div().size(5.0, 5.0).rounded(3.0).bg(if active { col } else { th.text_muted.with_alpha(0.4) }))
+        .child(ui.text(label).font_size(10.5).bold().text_color(if active { col } else { th.text_muted }).no_wrap())
+}
+
+fn tool_pill(th: &theme.Theme, label: string, active: bool, click_id: u64, key_name: string) -> ui.Node {
+    ui.div()
+        .px_py(7.0, 3.0)
+        .rounded(4.0)
+        .bg(if active { th.bg_selected } else { th.bg_base })
+        .border(1.0, if active { th.accent } else { th.border_subtle })
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .key(key_name)
+        .child(ui.text(label).font_size(10.5).bold().text_color(if active { th.accent } else { th.text_secondary }).no_wrap())
+}
+
+fn mini_btn(th: &theme.Theme, label: string, click_id: u64) -> ui.Node {
+    ui.div()
+        .px_py(7.0, 2.0)
+        .rounded(4.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_subtle)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(10.5).mono().bold().text_color(th.text_secondary).no_wrap())
+}

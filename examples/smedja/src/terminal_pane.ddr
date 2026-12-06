@@ -1,0 +1,238 @@
+// Smedja IDE — Live PTY Terminal Controller + GPU CellGrid Glyph Table.
+// Connects `stilrent.pro.terminal.PtySession` + `TerminalState` to GPU `CellGrid` rendering.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.metal.renderer as mren
+import stilrent.pro.terminal as term
+import stilrent.runtime.node as ui
+import stilrent.scene.scene as sc
+import stilrent.style.theme as theme
+
+pub struct SmedjaTerminal {
+    state: term.TerminalState,
+    pty: Option<term.PtySession>,
+    glyph_table: []term.TermGlyphBox,
+    cell_w: f32,
+    cell_h: f32,
+    font_size: f32,
+    baked_scale: f32,
+    focused: bool,
+    cwd: string,
+}
+
+impl SmedjaTerminal {
+    pub fn new(cwd: string) -> Self {
+        mut st := term.TerminalState::new_with_scrollback(110, 12, 10_000)
+        // Rich initial ANSI session output (pure ASCII for 100% crisp 128-entry GPU CellGrid)
+        st.feed_str("\x1b[1;38;2;96;165;250msmedja\x1b[0m \x1b[38;2;124;135;153min\x1b[0m \x1b[1;38;2;74;222;128m~/dev/stilrent\x1b[0m \x1b[38;2;192;132;252m(main)\x1b[0m\r\n")
+        st.feed_str("\x1b[38;2;148;163;184m$ dunder check --timings\x1b[0m\r\n")
+        st.feed_str("  \x1b[1;38;2;34;197;94m[OK]\x1b[0m Checked \x1b[1;38;2;241;245;249m91 modules\x1b[0m (4,339 types, 3,229 fns) in \x1b[38;2;56;189;248m66.2ms\x1b[0m -- 0 errors, 0 warnings\r\n")
+        st.feed_str("\x1b[38;2;148;163;184m$ dunder test\x1b[0m\r\n")
+        st.feed_str("  \x1b[1;38;2;34;197;94mPASS\x1b[0m stilrent::suite  \x1b[38;2;74;222;128m9 passed, 0 failed\x1b[0m (Metal SDF + Glass + CoreText + PTY)\r\n")
+        st.feed_str("\x1b[1;38;2;96;165;250m>\x1b[0m ")
+
+        Self {
+            state: move st,
+            pty: .None,
+            glyph_table: [],
+            cell_w: 7.4,
+            cell_h: 16.0,
+            font_size: 12.0,
+            baked_scale: 0.0,
+            focused: false,
+            cwd: cwd.clone(),
+        }
+    }
+
+    pub fn spawn_live_shell(&mut self) -> bool {
+        cols := u16(if self.state.cols() > 20 { self.state.cols() } else { 100 })
+        rows := u16(if self.state.rows() > 4 { self.state.rows() } else { 12 })
+        match term.PtySession::spawn_shell(self.cwd.clone(), cols, rows) {
+            .Ok(session) => {
+                self.pty = .Some(move session)
+                self.state.feed_str("\r\n\x1b[38;2;124;135;153m[Live macOS PTY connected: /bin/zsh]\x1b[0m\r\n")
+                true
+            },
+            .Err(err) => {
+                self.state.feed_str(f"\r\n\x1b[38;2;239;68;68m[PTY unavailable: {err}]\x1b[0m\r\n")
+                false
+            },
+        }
+    }
+
+    pub fn close_pty(&mut self) {
+        match &mut self.pty {
+            .Some(p) => { p.close() },
+            .None => {},
+        }
+        self.pty = .None
+    }
+
+    pub fn apply_theme(&mut self, th: &theme.Theme) {
+        // Keep terminal high-contrast crisp dark charcoal in all themes (classic pro IDE terminal)
+        term_fg := color.Color::hex(0xe2e8f0)
+        term_bg := color.Color::hex(0x12141a)
+        self.state.set_default_colors(term_fg, term_bg, th.bg_selected)
+    }
+
+    // Bake ASCII 0..128 monospace glyph UV + cell-local rects into MetalRenderer's GlyphAtlas
+    pub fn ensure_glyph_table(&mut self, renderer: &mut mren.MetalRenderer, scale: f32) {
+        s := if scale > 0.0 { scale } else { 2.0 }
+        if self.glyph_table.len >= 128 && (self.baked_scale - s).abs() < 0.01 {
+            return
+        }
+        metrics := renderer.font_metrics(4, self.font_size)
+        adv := renderer.measure_text(4, self.font_size, "M")
+        self.cell_w = if adv > 4.0 { adv.ceil() } else { 7.5 }
+        lh := (metrics.ascent + metrics.descent + metrics.leading).ceil()
+        self.cell_h = if lh > 12.0 { lh + 2.0 } else { 16.0 }
+
+        inv_scale := 1.0 / s
+        self.glyph_table.clear()
+        self.glyph_table.reserve(128)
+        for cp in 0..128 {
+            if cp <= 32 {
+                self.glyph_table.push(term.TermGlyphBox::empty())
+            } else {
+                g := renderer.atlas.get_or_rasterize(&mut renderer.fonts, 4, self.font_size, s, u32(cp))
+                if g.valid {
+                    off_x := g.bearing_x_px * inv_scale
+                    off_y := metrics.ascent + 1.0 - g.bearing_y_px * inv_scale
+                    gw := f32(g.width_px) * inv_scale
+                    gh := f32(g.height_px) * inv_scale
+                    self.glyph_table.push(term.TermGlyphBox {
+                        uv_rect: [g.u0, g.v0, g.u1, g.v1],
+                        glyph_rect: [off_x, off_y, gw, gh],
+                    })
+                } else {
+                    self.glyph_table.push(term.TermGlyphBox::empty())
+                }
+            }
+        }
+        self.baked_scale = s
+    }
+
+    pub fn poll_pty(&mut self) -> bool {
+        mut changed := false
+        match &mut self.pty {
+            .Some(p) => {
+                mut buf: []u8 = []
+                match p.read_nonblocking(&mut buf, 16384) {
+                    .Ok(n) => {
+                        if n > 0 {
+                            self.state.feed(&buf)
+                            changed = true
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                resp := self.state.take_pending_responses()
+                if resp.len > 0 {
+                    _ := p.write_bytes(&resp)
+                }
+                _ := p.poll_exit()
+            },
+            .None => {},
+        }
+        changed
+    }
+
+    pub fn send_text(&mut self, text: string) {
+        match &mut self.pty {
+            .Some(p) => {
+                _ := p.write_str(text)
+            },
+            .None => {
+                self.state.feed_str(text)
+            },
+        }
+    }
+
+    pub fn send_key(&mut self, code: input.KeyCode, mods: input.Modifiers) {
+        encoded := self.state.encode_key(code, mods, "")
+        if encoded.len == 0 { return }
+        match &mut self.pty {
+            .Some(p) => {
+                _ := p.write_bytes(&encoded)
+            },
+            .None => {
+                if code == .Return {
+                    self.state.feed_str("\r\n\x1b[1;38;2;96;165;250m❯\x1b[0m ")
+                }
+            },
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.state.feed_str("\x1b[2J\x1b[H\x1b[1;38;2;96;165;250m>\x1b[0m ")
+    }
+
+    pub fn sync_grid_size(&mut self, width: f32, height: f32) {
+        pad_w := if width > 16.0 { width - 16.0 } else { 80.0 }
+        pad_h := if height > 12.0 { height - 12.0 } else { 48.0 }
+        cols := i32((pad_w / self.cell_w).floor())
+        rows := i32((pad_h / self.cell_h).floor())
+        c := if cols < 20 { 20 } else if cols > 240 { 240 } else { cols }
+        r := if rows < 3 { 3 } else if rows > 60 { 60 } else { rows }
+        if c != self.state.cols() || r != self.state.rows() {
+            self.state.resize(c, r)
+            match &mut self.pty {
+                .Some(p) => { _ := p.resize(u16(c), u16(r)) },
+                .None => {},
+            }
+        }
+    }
+
+    // Emit GPU 1-draw-call CellGrid into GpuScene from a canvas paint hook
+    pub fn emit_gpu_cell_grid(&mut self, rect: geom.Rect, gpu_scene: &mut sc.GpuScene) {
+        if self.glyph_table.len < 128 { return }
+        self.sync_grid_size(rect.w, rect.h)
+        origin := geom.Vec2::new(rect.x + 8.0, rect.y + 6.0)
+        gpu_scene.push_clip(rect, 0.0)
+        self.state.emit_cell_grid_table(gpu_scene, origin, self.cell_w, self.cell_h, &self.glyph_table)
+        gpu_scene.pop_clip()
+    }
+
+    // Declarative GPU CellGrid ui.Node (zero paint-hook plumbing needed!)
+    pub fn build_cell_grid_node(&mut self, width: f32, height: f32, focus_id: u64) -> ui.Node {
+        self.sync_grid_size(width, height)
+        cols := self.state.cols()
+        rows := self.state.rows()
+        // Populate TermState's scratch_cells via emit_cell_grid_table into a tiny temporary GpuScene
+        mut tmp := sc.GpuScene::new(width, height, 2.0)
+        self.state.emit_cell_grid_table(&mut tmp, geom.Vec2::zero(), self.cell_w, self.cell_h, &self.glyph_table)
+        entries := tmp.cells.clone()
+        ui.div()
+            .key("smedja_terminal_canvas")
+            .flex_1()
+            .w_pct(100.0)
+            .px_py(8.0, 6.0)
+            .bg(color.Color::hex(0x12141a))
+            .cursor(.IBeam)
+            .on_click(focus_id)
+            .focusable(focus_id, 0)
+            .clip_content()
+            .child(
+                ui.cell_grid(u32(cols), u32(rows), self.cell_w, self.cell_h, move entries)
+                    .size(f32(cols) * self.cell_w, f32(rows) * self.cell_h)
+            )
+    }
+
+    // Canvas fallback when a Liquid Glass modal is open above the terminal (so glass blurs terminal cleanly)
+    pub fn build_canvas_fallback(&self, th: &theme.Theme, width: f32, height: f32) -> ui.Node {
+        mut ops: []ui.CanvasOp = []
+        ops.push(.FillRect(geom.Rect::new(0.0, 0.0, width, height), th.bg_base))
+        rows := self.state.rows()
+        for r in 0..rows {
+            y := 6.0 + f32(r) * self.cell_h
+            if y > height { break }
+            line := self.state.row_text(r)
+            if line.len > 0 {
+                ops.push(.Text(geom.Vec2::new(8.0, y), line, self.font_size, 4, th.text_secondary))
+            }
+        }
+        ui.canvas(move ops).flex_1().w_pct(100.0).clip_content()
+    }
+}
