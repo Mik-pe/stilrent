@@ -1,0 +1,358 @@
+// Stilrent Phase-1 Core Foundation Unit Test Suite
+// Covers: core (id, geom, color, input, clock, undo, png), reactive (signals, springs, bezier, motion),
+// style (Style, StyleExtras, Theme), and scene (GPU alignment, culling, clipping, extras packing, Canvas).
+
+import ..src.core.clock as clock
+import ..src.core.color as color
+import ..src.core.geom as geom
+import ..src.core.id as id
+import ..src.core.input as input
+import ..src.core.png as png
+import ..src.core.undo as undo
+import ..src.reactive.signal as signal
+import ..src.reactive.spring as spring
+import ..src.scene.canvas as canvas
+import ..src.scene.scene as scene
+import ..src.scene.types as stypes
+import ..src.style.style as st
+import ..src.style.theme as theme
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+@test fn core_ids_and_fnv_hashing() {
+    n0 := id.NodeId::new(7)
+    inv := id.NodeId::invalid()
+    assert(n0.is_valid() && n0.index() == 7)
+    assert(!inv.is_valid())
+    assert(n0 == id.NodeId::from_i32(7))
+
+    h1 := id.hash_string("stilrent")
+    h2 := id.hash_str("stilrent".as_str())
+    h3 := id.hash_string("stilrent!")
+    assert(h1 == h2)
+    assert(h1 != h3)
+    assert(id.hash_combine(h1, h3) != id.hash_combine(h3, h1))
+}
+
+@test fn core_geometry_rect_and_transform() {
+    a := geom.Rect::new(10.0, 20.0, 100.0, 50.0)
+    b := geom.Rect::new(60.0, 40.0, 80.0, 60.0)
+    assert(a.contains(geom.Vec2::new(10.0, 20.0)))
+    assert(!a.contains(geom.Vec2::new(110.0, 20.0)))
+    assert(a.intersects(b))
+
+    inter := a.intersect(b)
+    assert(near(inter.x, 60.0, 1e-4) && near(inter.y, 40.0, 1e-4))
+    assert(near(inter.w, 50.0, 1e-4) && near(inter.h, 30.0, 1e-4))
+
+    u := a.union_rect(b)
+    assert(near(u.x, 10.0, 1e-4) && near(u.y, 20.0, 1e-4))
+    assert(near(u.right(), 140.0, 1e-4) && near(u.bottom(), 100.0, 1e-4))
+
+    inset := a.inset(geom.Edges::xy(10.0, 5.0))
+    assert(near(inset.x, 20.0, 1e-4) && near(inset.y, 25.0, 1e-4))
+    assert(near(inset.w, 80.0, 1e-4) && near(inset.h, 40.0, 1e-4))
+
+    // Retina 2x pixel snapping
+    snapped := geom.Rect::new(10.26, 20.74, 50.1, 30.2).snap_pixel(2.0)
+    assert(near(snapped.x, 10.5, 1e-4) && near(snapped.y, 20.5, 1e-4))
+
+    // Transform2D composition + inverse round-trip
+    t := geom.Transform2D::translation(100.0, -40.0)
+        .mul(geom.Transform2D::rotation(0.75))
+        .mul(geom.Transform2D::scale(2.0, 1.5))
+    inv := t.inverse().unwrap()
+    p := geom.Vec2::new(12.5, -7.25)
+    p2 := inv.apply_point(t.apply_point(p))
+    assert(near(p2.x, p.x, 1e-3) && near(p2.y, p.y, 1e-3))
+}
+
+@test fn core_color_hex_oklch_and_packing() {
+    coral := color.Color::hex(0xff6b4a)
+    assert(near(coral.r, 1.0, 1e-3))
+    assert(near(coral.g, f32(0x6b) / 255.0, 1e-3))
+    assert(near(coral.b, f32(0x4a) / 255.0, 1e-3))
+    assert(near(coral.a, 1.0, 1e-5))
+
+    // BGRA8 packing: B in low byte, A in high byte
+    bgra := coral.to_u32_bgra()
+    assert(bgra.bit_and(u32(0xff)) == u32(0x4a))
+    assert(bgra.shr(8).bit_and(u32(0xff)) == u32(0x6b))
+    assert(bgra.shr(16).bit_and(u32(0xff)) == u32(0xff))
+    assert(bgra.shr(24).bit_and(u32(0xff)) == u32(0xff))
+
+    // Premultiply & lerp
+    semi := color.Color::rgba(0.8, 0.4, 0.2, 0.5).premultiply()
+    assert(near(semi.r, 0.4, 1e-5) && near(semi.g, 0.2, 1e-5) && near(semi.a, 0.5, 1e-5))
+    mid := color.Color::black().lerp(color.Color::white(), 0.5)
+    assert(near(mid.r, 0.5, 1e-5) && near(mid.g, 0.5, 1e-5) && near(mid.b, 0.5, 1e-5))
+
+    // OKLCH white (L=1, C=0) and black (L=0, C=0) and vivid hue
+    ok_white := color.Color::oklch(1.0, 0.0, 0.0, 1.0)
+    assert(near(ok_white.r, 1.0, 1e-2) && near(ok_white.g, 1.0, 1e-2) && near(ok_white.b, 1.0, 1e-2))
+    ok_black := color.Color::oklch(0.0, 0.0, 0.0, 1.0)
+    assert(near(ok_black.r, 0.0, 1e-2) && near(ok_black.g, 0.0, 1e-2) && near(ok_black.b, 0.0, 1e-2))
+    ok_blue := color.Color::oklch(0.65, 0.18, 250.0, 1.0)
+    assert(ok_blue.b > ok_blue.r && ok_blue.b > 0.7)
+}
+
+@test fn core_input_clock_and_undo() {
+    m := input.Modifiers::none().with_cmd().with_shift()
+    assert(m.cmd() && m.shift() && !m.ctrl() && !m.alt())
+    assert(input.keycode_from_mac_vk(input.KEY_ESCAPE) == .Escape)
+    assert(input.keycode_from_mac_vk(input.KEY_LEFT) == .Left)
+    assert(input.keycode_from_mac_vk(input.KEY_F5) == .F(5))
+
+    mut clk := clock.VirtualClock::zero()
+    clk.advance_ms(16.5)
+    assert(clk.now_ns() == 16_500_000)
+    assert(clock.monotonic_ns() >= 0)
+
+    mut stack := undo.UndoStack<string>::new(4)
+    stack.push_coalesced("hello", u64(1), 100, 300)
+    // Same group within 300ms window coalesces (keeps original "hello" snapshot)
+    stack.push_coalesced("hello ", u64(1), 250, 300)
+    assert(stack.undo_len() == 1)
+    // Beyond window starts new undo entry
+    stack.push_coalesced("hello world", u64(1), 700, 300)
+    assert(stack.undo_len() == 2)
+
+    prev1 := stack.undo("hello world!").unwrap()
+    assert(prev1 == "hello world")
+    prev2 := stack.undo(move prev1).unwrap()
+    assert(prev2 == "hello")
+    assert(!stack.can_undo())
+    assert(stack.can_redo())
+
+    redone := stack.redo(move prev2).unwrap()
+    assert(redone == "hello world")
+}
+
+@test fn core_png_crc_adler_and_roundtrip() {
+    // Standard CRC-32 test vector: "123456789" -> 0xCBF43926
+    vec_crc := "123456789".bytes()
+    assert(png.crc32(&vec_crc, 0, vec_crc.len) == u32(0xcbf43926))
+
+    // Standard Adler-32 test vector: "Wikipedia" -> 0x11E60398
+    vec_adler := "Wikipedia".bytes()
+    assert(png.adler32(&vec_adler) == u32(0x11e60398))
+
+    // Encode 4x3 RGBA pattern and decode back verifying byte-exact pixels
+    w := 4
+    h := 3
+    mut rgba: []u8 = []
+    for y in 0..h {
+        for x in 0..w {
+            rgba.push(u8(x * 60 + 10))
+            rgba.push(u8(y * 80 + 20))
+            rgba.push(u8((x + y) * 30))
+            rgba.push(u8(255))
+        }
+    }
+    encoded := png.encode_rgba(w, h, &rgba).unwrap()
+    assert(encoded.len > 64)
+    decoded := png.decode_png(&encoded).unwrap()
+    assert(decoded.width == w && decoded.height == h)
+    assert(decoded.rgba.len == rgba.len)
+    for i in 0..rgba.len {
+        assert(decoded.rgba[i] == rgba[i])
+    }
+
+    // Encode BGRA (Metal format) and verify R/B channel swap on decode
+    mut bgra: []u8 = []
+    // 1x1 pixel: B=0x33, G=0x66, R=0x99, A=0xff
+    bgra.push(u8(0x33))
+    bgra.push(u8(0x66))
+    bgra.push(u8(0x99))
+    bgra.push(u8(0xff))
+    enc_bgra := png.encode_bgra(1, 1, &bgra).unwrap()
+    dec_bgra := png.decode_png(&enc_bgra).unwrap()
+    assert(dec_bgra.rgba[0] == u8(0x99))
+    assert(dec_bgra.rgba[1] == u8(0x66))
+    assert(dec_bgra.rgba[2] == u8(0x33))
+    assert(dec_bgra.rgba[3] == u8(0xff))
+
+    // Corrupt a byte in IDAT and confirm CRC check rejects it
+    mut corrupted := encoded.clone()
+    corrupted[corrupted.len - 20] = corrupted[corrupted.len - 20].bit_xor(u8(0xff))
+    assert(png.decode_png(&corrupted).is_err())
+}
+
+@test fn reactive_signals_and_graph() {
+    mut store := signal.SignalStore<i32>::new()
+    s0 := store.create(10)
+    s1 := store.create(20)
+    store.subscribe(s0, u32(100))
+    store.subscribe(s0, u32(101))
+    store.subscribe(s1, u32(101))
+
+    assert(store.get_cloned(s0) == 10)
+    store.begin_batch()
+    store.set(s0, 42)
+    store.set(s1, 99)
+    // Deduplicated subscriber list returned on end_batch
+    notified := store.end_batch()
+    assert(notified.len == 2)
+    assert(notified[0] == u32(100) && notified[1] == u32(101))
+    assert(store.get_cloned(s0) == 42)
+    assert(store.version(s0) == u64(2))
+
+    // Transitive ReactiveGraph propagation
+    mut g := signal.ReactiveGraph::new()
+    n_root := g.alloc_node()
+    n_mid := g.alloc_node()
+    n_leaf := g.alloc_node()
+    g.add_edge(n_root, n_mid)
+    g.add_edge(n_mid, n_leaf)
+    g.mark_dirty(n_root)
+    assert(g.is_dirty(n_root) && g.is_dirty(n_mid) && g.is_dirty(n_leaf))
+    dirty := g.drain_dirty()
+    assert(dirty.len == 3)
+    assert(!g.is_dirty(n_leaf))
+}
+
+@test fn reactive_springs_bezier_and_motion_bank() {
+    // Underdamped, critically damped, and overdamped analytic convergence
+    mut s_under := spring.Spring::new(0.0, spring.SpringConfig::bouncy())
+    mut s_crit := spring.Spring::new(0.0, spring.SpringConfig::new(400.0, 40.0, 1.0)) // zeta = 1.0
+    mut s_over := spring.Spring::new(0.0, spring.SpringConfig::new(100.0, 30.0, 1.0)) // zeta = 1.5
+    s_under.set_target(100.0)
+    s_crit.set_target(100.0)
+    s_over.set_target(100.0)
+
+    mut saw_overshoot := false
+    for _ in 0..240 {
+        vu := s_under.advance(1.0 / 60.0)
+        if vu > 100.0 { saw_overshoot = true }
+        _ := s_crit.advance(1.0 / 60.0)
+        _ := s_over.advance(1.0 / 60.0)
+    }
+    assert(saw_overshoot)
+    assert(s_under.is_settled() && near(s_under.value(), 100.0, 1e-2))
+    assert(s_crit.is_settled() && near(s_crit.value(), 100.0, 1e-2))
+    assert(s_over.is_settled() && near(s_over.value(), 100.0, 1e-2))
+
+    // Velocity-preserving mid-flight retargeting
+    mut sp := spring.Spring::new(0.0, spring.SpringConfig::snappy())
+    sp.set_target(100.0)
+    _ := sp.advance(0.05)
+    vel_before := sp.velocity()
+    assert(vel_before > 100.0)
+    sp.set_target(20.0)
+    assert(near(sp.velocity(), vel_before, 1e-4))
+    assert(!sp.is_settled())
+
+    // CubicBezier endpoints & monotonicity
+    curve := spring.CubicBezier::ease_in_out()
+    assert(near(curve.sample(0.0), 0.0, 1e-5))
+    assert(near(curve.sample(0.5), 0.5, 1e-2))
+    assert(near(curve.sample(1.0), 1.0, 1e-5))
+    assert(curve.sample(0.25) < curve.sample(0.5) && curve.sample(0.5) < curve.sample(0.75))
+
+    // MotionBank driven by VirtualClock
+    mut clk := clock.VirtualClock::zero()
+    mut bank := spring.MotionBank::new()
+    key := id.hash_string("panel.opacity")
+    _ := bank.animate_timed(key, 0.0, 200.0, spring.CubicBezier::linear(), clk.now_ms())
+    _ := bank.animate_timed(key, 1.0, 200.0, spring.CubicBezier::linear(), clk.now_ms())
+    clk.advance_ms(100.0)
+    still_going := bank.step(clk.now_ms())
+    assert(still_going)
+    v_mid := bank.animate_timed(key, 1.0, 200.0, spring.CubicBezier::linear(), clk.now_ms())
+    assert(near(v_mid, 0.5, 1e-2))
+    clk.advance_ms(150.0)
+    assert(!bank.step(clk.now_ms()))
+}
+
+@test fn style_builders_and_themes() {
+    s := st.Style::default()
+        .flex_col()
+        .gap(12.0)
+        .p(16.0)
+        .w(320.0)
+        .h_pct(50.0)
+        .rounded(10.0)
+        .with_squircle(4.5)
+        .bg_color(color.Color::hex(0x181b21))
+        .add_grid_col(.Px(200.0))
+        .add_grid_col(.Fr(1.0))
+
+    assert(s.flex_direction == .Column)
+    assert(near(s.row_gap, 12.0, 1e-5) && near(s.padding.left, 16.0, 1e-5))
+    assert(near(s.width.resolve(1000.0).unwrap(), 320.0, 1e-4))
+    assert(near(s.height.resolve(600.0).unwrap(), 300.0, 1e-4))
+    assert(s.grid_col_count == 2)
+
+    dark := theme.Theme::dark()
+    light := theme.Theme::light()
+    hc := theme.Theme::high_contrast()
+    assert(dark.mode == .Dark && light.mode == .Light && hc.mode == .HighContrast)
+    assert(dark.bg_base.r < 0.2 && light.bg_base.r > 0.9)
+}
+
+@test fn scene_gpu_alignment_culling_extras_and_canvas() {
+    // Verify exact 16-byte Metal alignment & struct sizes
+    assert(size_of(stypes.SdfInstance) == usize(144))
+    assert(align_of(stypes.SdfInstance) == usize(16))
+    assert(size_of(stypes.SceneUniforms) == usize(32))
+    assert(align_of(stypes.SceneUniforms) == usize(16))
+    assert(size_of(stypes.CellGridEntry) == usize(48))
+    assert(align_of(stypes.CellGridEntry) == usize(16))
+    assert(size_of(stypes.CellGridUniforms) == usize(48))
+
+    mut sc := scene.GpuScene::new(800.0, 600.0, 2.0)
+
+    // Viewport culling: offscreen rect must be dropped
+    sc.push_rect(geom.Rect::new(900.0, 10.0, 50.0, 50.0), geom.CornerRadii::zero(), color.Color::white(), 0.0, color.Color::transparent(), 1.0)
+    assert(sc.instance_count() == 0)
+
+    // Styled rect with linear gradient (2 stops -> 1 + 4 = 5 float4s) + drop shadow (2 float4s) + glass (3 float4s) = 10 float4s
+    mut ex := st.StyleExtras::default()
+    ex.gradient = .Linear(st.LinearGradient::two(90.0, color.Color::hex(0xff6b4a), color.Color::hex(0x6366f1)))
+    ex.drop_shadow = st.DropShadow::new(0.0, 8.0, 16.0, 0.0, color.Color::rgba(0.0, 0.0, 0.0, 0.4))
+    ex.glass = st.Glass::frosted(12.0, color.Color::rgba(1.0, 1.0, 1.0, 0.15))
+
+    sc.set_layer(10)
+    sc.push_rect_styled(
+        geom.Rect::new(40.0, 40.0, 200.0, 120.0),
+        geom.CornerRadii::all(16.0),
+        4.0,
+        color.Color::white(),
+        1.0,
+        color.Color::white(),
+        1.0,
+        &ex,
+    )
+    assert(sc.instance_count() == 1)
+    assert(sc.has_glass())
+    assert(sc.instances[0].kind == stypes.SDF_KIND_GLASS_RECT)
+    assert(sc.instances[0].extra_offset == u32(0))
+    assert(sc.instances[0].extra_count == u32(10))
+    assert(sc.extra_f4_count() == 10)
+    expected_flags := stypes.SDF_FLAG_LINEAR_GRADIENT
+        .bit_or(stypes.SDF_FLAG_DROP_SHADOW)
+        .bit_or(stypes.SDF_FLAG_GLASS)
+    assert(sc.instances[0].flags == expected_flags)
+
+    // Emit lower z-layer item AFTER higher z-layer item, then sort_by_layer
+    sc.set_layer(2)
+    c := canvas.Canvas::with_camera(20.0, 10.0, 2.0)
+    c.cubic_bezier(
+        &mut sc,
+        geom.Vec2::new(0.0, 0.0),
+        geom.Vec2::new(30.0, 0.0),
+        geom.Vec2::new(30.0, 40.0),
+        geom.Vec2::new(60.0, 40.0),
+        2.0,
+        color.Color::hex(0x38bdf8),
+    )
+    assert(sc.instance_count() == 2)
+    sc.sort_by_layer()
+    assert(sc.instances[0].z_layer == 2 && sc.instances[0].kind == stypes.SDF_KIND_CUBIC_BEZIER)
+    assert(sc.instances[1].z_layer == 10 && sc.instances[1].kind == stypes.SDF_KIND_GLASS_RECT)
+    // Verify Canvas camera transformed p0 (0,0) -> (20,10) and p3 (60,40) -> (140,90)
+    assert(near(sc.instances[0].radii[0], 20.0, 1e-4) && near(sc.instances[0].radii[1], 10.0, 1e-4))
+    assert(near(sc.instances[0].uv_or_aux[2], 140.0, 1e-4) && near(sc.instances[0].uv_or_aux[3], 90.0, 1e-4))
+}

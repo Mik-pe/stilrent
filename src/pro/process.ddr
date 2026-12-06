@@ -1,0 +1,727 @@
+// Subprocess & macOS System Telemetry Helpers (100% pure Dunder).
+// - Sync & non-blocking async subprocess runners (Git, `dunder check`/`test`, etc.)
+// - Real macOS system telemetry sampler via Mach `host_statistics` / `host_statistics64`
+//   and BSD `sysctlbyname` + `/bin/ps` process list parser for Flamma.
+
+capability unsafe, process
+
+import std.bytes as bytes
+import std.ffi as ffi
+import std.process as proc
+import std.sys as sys
+
+// --- macOS Mach / BSD Telemetry FFI ---
+
+const KERN_SUCCESS: i32 = 0
+const HOST_CPU_LOAD_INFO: i32 = 3
+const HOST_CPU_LOAD_INFO_COUNT: u32 = 4
+const HOST_VM_INFO64: i32 = 4
+const HOST_VM_INFO64_COUNT: u32 = 104
+
+// Exact arm64-macos `struct loadavg` (24 bytes: ldavg[3] at 0, pad at 12, fscale at 16)
+@repr(C)
+struct MacLoadAvg {
+    ldavg0: u32,
+    ldavg1: u32,
+    ldavg2: u32,
+    pad: u32,
+    fscale: i64,
+}
+
+// 416-byte 8-byte-aligned buffer matching `vm_statistics64_data_t` (104 x u32)
+@repr(C, align(8))
+struct VmStat64Buf {
+    words: [u32; 104],
+}
+
+@link("c")
+extern "C" {
+    @link_name("mach_host_self")
+    fn c_mach_host_self() -> u32
+    @link_name("host_statistics")
+    fn c_host_statistics(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32
+    @link_name("host_statistics64")
+    fn c_host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32
+    @link_name("sysctlbyname")
+    fn c_sysctlbyname(
+        name: *const ffi.c_char,
+        oldp: *mut ffi.c_void,
+        oldlenp: *mut usize,
+        newp: *const ffi.c_void,
+        newlen: usize,
+    ) -> i32
+}
+
+// --- Subprocess Execution (Sync & Async) ---
+
+pub struct ProcessOutput {
+    ok: bool,
+    exit_code: i32,
+    signal: i32,
+    timed_out: bool,
+    error_code: i32,
+    stdout: string,
+    stderr: string,
+}
+
+impl ProcessOutput {
+    pub fn succeeded(&self) -> bool {
+        self.ok && !self.timed_out && self.signal == 0 && self.exit_code == 0
+    }
+}
+
+fn convert_output(out: proc.Output) -> ProcessOutput {
+    stdout_s := out.stdout_text()
+    stderr_s := out.stderr_text()
+    ProcessOutput {
+        ok: out.ok,
+        exit_code: out.code,
+        signal: out.signal,
+        timed_out: out.timed_out,
+        error_code: out.error,
+        stdout: stdout_s,
+        stderr: stderr_s,
+    }
+}
+
+pub fn run_command(program: string, args: []string, cwd: string, timeout_ms: i64) -> ProcessOutput {
+    mut cmd := proc.Command::new(program.clone(), args.clone())
+    if cwd.len > 0 {
+        cmd.set_cwd(cwd.clone())
+    }
+    if timeout_ms > 0 {
+        cmd.set_timeout(timeout_ms)
+    }
+    convert_output(cmd.exec())
+}
+
+pub fn run_command_full(
+    program: string,
+    args: []string,
+    cwd: string,
+    env_keys: []string,
+    env_vals: []string,
+    stdin_text: string,
+    timeout_ms: i64,
+) -> ProcessOutput {
+    mut cmd := proc.Command::new(program.clone(), args.clone())
+    if cwd.len > 0 {
+        cmd.set_cwd(cwd.clone())
+    }
+    n := if env_keys.len < env_vals.len { env_keys.len } else { env_vals.len }
+    for i in 0..n {
+        cmd.set_env(env_keys[i].clone(), env_vals[i].clone())
+    }
+    if stdin_text.len > 0 {
+        cmd.set_stdin_text(stdin_text.clone())
+    }
+    if timeout_ms > 0 {
+        cmd.set_timeout(timeout_ms)
+    }
+    convert_output(cmd.exec())
+}
+
+pub fn run_shell(shell_cmd: string, cwd: string, timeout_ms: i64) -> ProcessOutput {
+    run_command("/bin/sh", ["-c", shell_cmd.clone()], cwd, timeout_ms)
+}
+
+pub fn run_git(args: []string, repo_dir: string) -> ProcessOutput {
+    run_command("/usr/bin/git", args, repo_dir, 15000)
+}
+
+pub fn run_dunder(args: []string, project_dir: string, timeout_ms: i64) -> ProcessOutput {
+    run_command("dunder", args, project_dir, timeout_ms)
+}
+
+// Non-blocking async subprocess wrapper for GUI event loops (incremental stdout/stderr streaming)
+@resource(dispose)
+pub struct AsyncProcess {
+    child: proc.Child,
+    active: bool,
+    done: bool,
+    exit_code: i32,
+    signal: i32,
+    stdout_buf: []u8,
+    stderr_buf: []u8,
+}
+
+impl AsyncProcess {
+    pub fn spawn(program: string, args: []string, cwd: string) -> Result<Self, string> {
+        mut cmd := proc.Command::new(program.clone(), args.clone())
+        if cwd.len > 0 {
+            cmd.set_cwd(cwd.clone())
+        }
+        cmd.set_stdio(.Pipe, .Pipe, .Pipe)
+        child := match cmd.spawn() {
+            .Ok(c) => c,
+            .Err(e) => return .Err(f"failed to spawn {program}: {e}"),
+        }
+        .Ok(Self {
+            child: move child,
+            active: true,
+            done: false,
+            exit_code: 0,
+            signal: 0,
+            stdout_buf: [],
+            stderr_buf: [],
+        })
+    }
+
+    pub fn pid(&self) -> i32 {
+        if !self.active { return -1 }
+        self.child.pid()
+    }
+
+    pub fn is_done(&self) -> bool { self.done }
+    pub fn exit_code(&self) -> i32 { self.exit_code }
+    pub fn signal(&self) -> i32 { self.signal }
+
+    pub fn write_stdin(&mut self, text: string) -> bool {
+        if !self.active || self.done { return false }
+        mut data: []u8 = []
+        bytes.append_utf8(&mut data, text)
+        self.child.write_stdin(&data).ok
+    }
+
+    pub fn close_stdin(&mut self) {
+        if self.active {
+            self.child.close_stdin()
+        }
+    }
+
+    // Drain available stdout/stderr without blocking and check exit status.
+    // Returns true once the child process has exited.
+    pub fn poll(&mut self) -> bool {
+        if !self.active { return true }
+        if !self.done {
+            // Drain up to 64KB per poll from stdout & stderr with 0ms timeout
+            _ := self.child.read_stdout(&mut self.stdout_buf, 65536, 0)
+            _ := self.child.read_stderr(&mut self.stderr_buf, 65536, 0)
+            wr := self.child.try_wait()
+            if wr.exited {
+                // Final drain of remaining buffered pipe data
+                for _ in 0..8 {
+                    r1 := self.child.read_stdout(&mut self.stdout_buf, 65536, 0)
+                    r2 := self.child.read_stderr(&mut self.stderr_buf, 65536, 0)
+                    n1 := match r1 { .Ok(n) => n, .Err(_) => 0 }
+                    n2 := match r2 { .Ok(n) => n, .Err(_) => 0 }
+                    if n1 <= 0 && n2 <= 0 { break }
+                }
+                self.done = true
+                self.exit_code = wr.code
+                self.signal = wr.signal
+                self.child.close_pipes()
+            }
+        }
+        self.done
+    }
+
+    pub fn stdout_text(&self) -> string {
+        match bytes.decode(&self.stdout_buf) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    }
+
+    pub fn stderr_text(&self) -> string {
+        match bytes.decode(&self.stderr_buf) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    }
+
+    pub fn output(&self) -> ProcessOutput {
+        ProcessOutput {
+            ok: self.done,
+            exit_code: self.exit_code,
+            signal: self.signal,
+            timed_out: false,
+            error_code: 0,
+            stdout: self.stdout_text(),
+            stderr: self.stderr_text(),
+        }
+    }
+
+    pub fn terminate(&mut self) {
+        if self.active && !self.done {
+            _ := self.child.terminate()
+        }
+    }
+
+    pub fn kill(&mut self) {
+        if self.active && !self.done {
+            _ := self.child.kill()
+        }
+    }
+
+    fn dispose(&mut self) {
+        if self.active {
+            if !self.done {
+                _ := self.child.terminate()
+                _ := self.child.try_wait()
+            }
+            self.child.close_pipes()
+            self.active = false
+        }
+    }
+}
+
+// --- Real macOS System Telemetry Sampler ---
+
+pub struct CpuSample {
+    user_ticks: u64,
+    system_ticks: u64,
+    idle_ticks: u64,
+    nice_ticks: u64,
+    usage_pct: f32,
+    user_pct: f32,
+    system_pct: f32,
+    load_1m: f32,
+    load_5m: f32,
+    load_15m: f32,
+    logical_cores: i32,
+    physical_cores: i32,
+}
+
+pub struct MemorySample {
+    total_bytes: u64,
+    used_bytes: u64,
+    free_bytes: u64,
+    active_bytes: u64,
+    inactive_bytes: u64,
+    wired_bytes: u64,
+    compressed_bytes: u64,
+    cached_bytes: u64,
+    page_size: u64,
+    usage_pct: f32,
+}
+
+pub struct ProcessInfo {
+    pid: i32,
+    ppid: i32,
+    cpu_pct: f32,
+    mem_pct: f32,
+    rss_kb: u64,
+    state: string,
+    user: string,
+    command: string,
+}
+
+pub struct SystemSnapshot {
+    timestamp_ms: i64,
+    cpu: CpuSample,
+    memory: MemorySample,
+    processes: []ProcessInfo,
+}
+
+fn sysctl_i32(name: *const ffi.c_char, fallback: i32) -> i32 {
+    mut val: i32 = 0
+    mut len: usize = size_of(i32)
+    unsafe {
+        r := c_sysctlbyname(
+            name,
+            addr_of(&mut val).cast<ffi.c_void>(),
+            addr_of(&mut len),
+            ffi.null<ffi.c_void>(),
+            0,
+        )
+        if r == 0 { return val }
+    }
+    fallback
+}
+
+fn sysctl_u64(name: *const ffi.c_char, fallback: u64) -> u64 {
+    mut val: u64 = 0
+    mut len: usize = size_of(u64)
+    unsafe {
+        r := c_sysctlbyname(
+            name,
+            addr_of(&mut val).cast<ffi.c_void>(),
+            addr_of(&mut len),
+            ffi.null<ffi.c_void>(),
+            0,
+        )
+        if r == 0 { return val }
+    }
+    fallback
+}
+
+fn sysctl_loadavg() -> (f32, f32, f32) {
+    mut la := MacLoadAvg { ldavg0: 0, ldavg1: 0, ldavg2: 0, pad: 0, fscale: 2048 }
+    mut len: usize = size_of(MacLoadAvg)
+    unsafe {
+        r := c_sysctlbyname(
+            c"vm.loadavg".as_ptr(),
+            addr_of(&mut la).cast<ffi.c_void>(),
+            addr_of(&mut len),
+            ffi.null<ffi.c_void>(),
+            0,
+        )
+        if r == 0 && la.fscale > 0 {
+            s := f64(la.fscale)
+            return (f32(f64(la.ldavg0) / s), f32(f64(la.ldavg1) / s), f32(f64(la.ldavg2) / s))
+        }
+    }
+    (0.0, 0.0, 0.0)
+}
+
+fn parse_i32_token(s: string) -> i32 {
+    mut neg := false
+    mut i: i32 = 0
+    if s.len == 0 { return 0 }
+    if s[0] == b'-' { neg = true; i = 1 }
+    mut v: i64 = 0
+    while i < s.len {
+        b := s[i]
+        if b >= b'0' && b <= b'9' {
+            v = v * 10 + i64(b - b'0')
+        } else {
+            break
+        }
+        i += 1
+    }
+    if neg { i32(-v) } else { i32(v) }
+}
+
+fn parse_u64_token(s: string) -> u64 {
+    mut v: u64 = 0
+    for i in 0..s.len {
+        b := s[i]
+        if b >= b'0' && b <= b'9' {
+            v = v * 10 + u64(b - b'0')
+        } else {
+            break
+        }
+    }
+    v
+}
+
+fn parse_f32_token(s: string) -> f32 {
+    mut whole: f64 = 0.0
+    mut frac: f64 = 0.0
+    mut scale: f64 = 1.0
+    mut in_frac := false
+    for i in 0..s.len {
+        b := s[i]
+        if b == b'.' || b == b',' {
+            in_frac = true
+        } else if b >= b'0' && b <= b'9' {
+            d := f64(b - b'0')
+            if in_frac {
+                scale *= 10.0
+                frac += d / scale
+            } else {
+                whole = whole * 10.0 + d
+            }
+        }
+    }
+    f32(whole + frac)
+}
+
+fn parse_ps_line(line: string) -> Option<ProcessInfo> {
+    // Format: pid ppid pcpu pmem rss state user comm (comm may contain spaces)
+    n := line.len
+    mut pos: i32 = 0
+    mut fields: []string = []
+
+    // Extract first 7 whitespace-delimited columns
+    for _ in 0..7 {
+        while pos < n && (line[pos] == b' ' || line[pos] == b'\t') {
+            pos += 1
+        }
+        if pos >= n { return .None }
+        start := pos
+        while pos < n && line[pos] != b' ' && line[pos] != b'\t' {
+            pos += 1
+        }
+        fields.push(line[start..pos])
+    }
+    // Skip spaces before command
+    while pos < n && (line[pos] == b' ' || line[pos] == b'\t') {
+        pos += 1
+    }
+    if pos >= n { return .None }
+    mut end := n
+    while end > pos && (line[end - 1] == b' ' || line[end - 1] == b'\r') {
+        end -= 1
+    }
+    cmd := line[pos..end]
+    pid := parse_i32_token(fields[0])
+    if pid <= 0 { return .None }
+
+    .Some(ProcessInfo {
+        pid: pid,
+        ppid: parse_i32_token(fields[1]),
+        cpu_pct: parse_f32_token(fields[2]),
+        mem_pct: parse_f32_token(fields[3]),
+        rss_kb: parse_u64_token(fields[4]),
+        state: fields[5].clone(),
+        user: fields[6].clone(),
+        command: cmd,
+    })
+}
+
+pub struct TelemetrySampler {
+    has_prev_cpu: bool,
+    prev_user: u64,
+    prev_system: u64,
+    prev_idle: u64,
+    prev_nice: u64,
+    logical_cores: i32,
+    physical_cores: i32,
+    total_mem_bytes: u64,
+    page_size: u64,
+}
+
+impl TelemetrySampler {
+    pub fn new() -> Self {
+        lcores := sysctl_i32(c"hw.ncpu".as_ptr(), proc.host_cpus())
+        pcores := sysctl_i32(c"hw.physicalcpu".as_ptr(), lcores)
+        mem := sysctl_u64(c"hw.memsize".as_ptr(), 0)
+        ps := u64(sysctl_i32(c"hw.pagesize".as_ptr(), 16384))
+        Self {
+            has_prev_cpu: false,
+            prev_user: 0,
+            prev_system: 0,
+            prev_idle: 0,
+            prev_nice: 0,
+            logical_cores: lcores,
+            physical_cores: pcores,
+            total_mem_bytes: mem,
+            page_size: if ps > 0 { ps } else { 16384 },
+        }
+    }
+
+    pub fn sample_cpu(&mut self) -> CpuSample {
+        mut ticks: [u32; 4] = [0; 4]
+        mut count: u32 = HOST_CPU_LOAD_INFO_COUNT
+        mut kr: i32 = -1
+        unsafe {
+            host := c_mach_host_self()
+            kr = c_host_statistics(
+                host,
+                HOST_CPU_LOAD_INFO,
+                addr_of(&mut ticks[0]),
+                addr_of(&mut count),
+            )
+        }
+
+        u_t := if kr == KERN_SUCCESS { u64(ticks[0]) } else { u64(0) }
+        s_t := if kr == KERN_SUCCESS { u64(ticks[1]) } else { u64(0) }
+        i_t := if kr == KERN_SUCCESS { u64(ticks[2]) } else { u64(0) }
+        n_t := if kr == KERN_SUCCESS { u64(ticks[3]) } else { u64(0) }
+
+        mut usage_pct: f32 = 0.0
+        mut user_pct: f32 = 0.0
+        mut system_pct: f32 = 0.0
+
+        if self.has_prev_cpu {
+            du := if u_t >= self.prev_user { u_t - self.prev_user } else { 0 }
+            ds := if s_t >= self.prev_system { s_t - self.prev_system } else { 0 }
+            di := if i_t >= self.prev_idle { i_t - self.prev_idle } else { 0 }
+            dn := if n_t >= self.prev_nice { n_t - self.prev_nice } else { 0 }
+            dt := du + ds + di + dn
+            if dt > 0 {
+                user_pct = f32(f64(du + dn) * 100.0 / f64(dt))
+                system_pct = f32(f64(ds) * 100.0 / f64(dt))
+                usage_pct = user_pct + system_pct
+            }
+        } else {
+            tot := u_t + s_t + i_t + n_t
+            if tot > 0 {
+                user_pct = f32(f64(u_t + n_t) * 100.0 / f64(tot))
+                system_pct = f32(f64(s_t) * 100.0 / f64(tot))
+                usage_pct = user_pct + system_pct
+            }
+        }
+
+        self.has_prev_cpu = true
+        self.prev_user = u_t
+        self.prev_system = s_t
+        self.prev_idle = i_t
+        self.prev_nice = n_t
+
+        (l1, l5, l15) := sysctl_loadavg()
+        CpuSample {
+            user_ticks: u_t,
+            system_ticks: s_t,
+            idle_ticks: i_t,
+            nice_ticks: n_t,
+            usage_pct: usage_pct,
+            user_pct: user_pct,
+            system_pct: system_pct,
+            load_1m: l1,
+            load_5m: l5,
+            load_15m: l15,
+            logical_cores: self.logical_cores,
+            physical_cores: self.physical_cores,
+        }
+    }
+
+    pub fn sample_memory(&self) -> MemorySample {
+        mut vm := VmStat64Buf { words: [0; 104] }
+        mut count: u32 = HOST_VM_INFO64_COUNT
+        mut kr: i32 = -1
+        unsafe {
+            host := c_mach_host_self()
+            kr = c_host_statistics64(
+                host,
+                HOST_VM_INFO64,
+                addr_of(&mut vm.words[0]),
+                addr_of(&mut count),
+            )
+        }
+        ps := self.page_size
+        if kr != KERN_SUCCESS {
+            return MemorySample {
+                total_bytes: self.total_mem_bytes,
+                used_bytes: 0,
+                free_bytes: 0,
+                active_bytes: 0,
+                inactive_bytes: 0,
+                wired_bytes: 0,
+                compressed_bytes: 0,
+                cached_bytes: 0,
+                page_size: ps,
+                usage_pct: 0.0,
+            }
+        }
+
+        // Exact arm64-macos vm_statistics64_data_t word offsets:
+        // 0: free_count, 1: active_count, 2: inactive_count, 3: wire_count,
+        // 22: purgeable_count, 23: speculative_count, 32: compressor_page_count, 34: external_page_count
+        free_b := u64(vm.words[0]) * ps
+        active_b := u64(vm.words[1]) * ps
+        inactive_b := u64(vm.words[2]) * ps
+        wired_b := u64(vm.words[3]) * ps
+        purge_b := u64(vm.words[22]) * ps
+        comp_b := u64(vm.words[32]) * ps
+        ext_b := u64(vm.words[34]) * ps
+
+        // Activity Monitor style: App/Active + Wired + Compressed (minus purgeable file cache)
+        cached_b := purge_b + ext_b
+        used_raw := active_b + wired_b + comp_b
+        used_b := if used_raw > self.total_mem_bytes && self.total_mem_bytes > 0 {
+            self.total_mem_bytes
+        } else {
+            used_raw
+        }
+        pct := if self.total_mem_bytes > 0 {
+            f32(f64(used_b) * 100.0 / f64(self.total_mem_bytes))
+        } else {
+            0.0
+        }
+
+        MemorySample {
+            total_bytes: self.total_mem_bytes,
+            used_bytes: used_b,
+            free_bytes: free_b,
+            active_bytes: active_b,
+            inactive_bytes: inactive_b,
+            wired_bytes: wired_b,
+            compressed_bytes: comp_b,
+            cached_bytes: cached_b,
+            page_size: ps,
+            usage_pct: pct,
+        }
+    }
+
+    pub fn sample_processes(&self, limit: i32) -> []ProcessInfo {
+        mut procs: []ProcessInfo = []
+        max_n := if limit > 0 { limit } else { 128 }
+        out := run_command(
+            "/bin/ps",
+            ["-axo", "pid=,ppid=,pcpu=,pmem=,rss=,state=,user=,comm=", "-r"],
+            "",
+            5000,
+        )
+        if !out.succeeded() {
+            return procs
+        }
+        text := out.stdout
+        mut line_start: i32 = 0
+        for i in 0..text.len {
+            if text[i] == b'\n' {
+                if i > line_start {
+                    match parse_ps_line(text[line_start..i]) {
+                        .Some(info) => {
+                            procs.push(move info)
+                            if procs.len >= max_n { return procs }
+                        },
+                        .None => {},
+                    }
+                }
+                line_start = i + 1
+            }
+        }
+        if line_start < text.len && procs.len < max_n {
+            match parse_ps_line(text[line_start..text.len]) {
+                .Some(info) => procs.push(move info),
+                .None => {},
+            }
+        }
+        procs
+    }
+
+    pub fn sample_all(&mut self, max_procs: i32) -> SystemSnapshot {
+        cpu := self.sample_cpu()
+        mem := self.sample_memory()
+        procs := self.sample_processes(max_procs)
+        SystemSnapshot {
+            timestamp_ms: sys.now_ms(),
+            cpu: cpu,
+            memory: mem,
+            processes: move procs,
+        }
+    }
+}
+
+// --- Unit Tests ---
+
+@test
+fn test_sync_and_async_subprocess() {
+    out := run_command("/bin/echo", ["stilrent-pro-ok"], "", 5000)
+    assert(out.succeeded())
+    assert(out.stdout.len >= 15)
+
+    sh := run_shell("printf hello_world", "", 5000)
+    assert(sh.succeeded())
+    assert(sh.stdout == "hello_world")
+
+    mut ap := match AsyncProcess::spawn("/bin/sh", ["-c", "echo async_line; echo err_line 1>&2"], "") {
+        .Ok(p) => p,
+        .Err(_) => { assert(false); return },
+    }
+    assert(ap.pid() > 0)
+    mut tries: i32 = 0
+    while !ap.poll() && tries < 200 {
+        sys.sleep_ms(5)
+        tries += 1
+    }
+    assert(ap.is_done())
+    assert(ap.exit_code() == 0)
+    assert(ap.stdout_text().len > 0)
+    assert(ap.stderr_text().len > 0)
+}
+
+@test
+fn test_macos_telemetry_sampler() {
+    mut sampler := TelemetrySampler::new()
+    cpu1 := sampler.sample_cpu()
+    assert(cpu1.logical_cores >= 1)
+    assert(cpu1.user_ticks + cpu1.system_ticks + cpu1.idle_ticks > 0)
+
+    sys.sleep_ms(10)
+    cpu2 := sampler.sample_cpu()
+    assert(cpu2.usage_pct >= 0.0 && cpu2.usage_pct <= 100.1)
+
+    mem := sampler.sample_memory()
+    assert(mem.total_bytes > 0)
+    assert(mem.page_size >= 4096)
+    assert(mem.used_bytes > 0)
+
+    procs := sampler.sample_processes(10)
+    assert(procs.len > 0)
+    assert(procs[0].pid > 0)
+    assert(procs[0].command.len > 0)
+}

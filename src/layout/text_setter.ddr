@@ -1,0 +1,915 @@
+// Paragraph & Rich Text Layout Engine (`TextSetter`):
+// Pluggable `TextMeasurer`, UTF-8 safe word & break-word wrapping, single/multi-line ellipsis,
+// styled `TextRun` spans, caret rect lookup, hit-testing, and multi-line selection rectangles.
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.id as id
+
+@derive(Eq, Hash, Display)
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+@derive(Eq, Hash, Display)
+pub enum TextWrap {
+    NoWrap,
+    Word,
+    BreakWord,
+}
+
+@derive(Eq, Hash, Display)
+pub enum TextOverflow {
+    Clip,
+    Ellipsis,
+}
+
+// Font description aligned with `metal.coretext` family IDs (0=UI Regular, 1=Bold, 4=Mono, etc.)
+pub struct FontSpec {
+    font_id: id.FontId,
+    size: f32,
+    weight: u16,
+    italic: bool,
+    letter_spacing: f32,
+}
+
+impl FontSpec {
+    pub fn new(font_id: id.FontId, size: f32) -> Self {
+        Self {
+            font_id: font_id,
+            size: size,
+            weight: 400,
+            italic: false,
+            letter_spacing: 0.0,
+        }
+    }
+
+    pub fn ui(size: f32) -> Self {
+        Self::new(id.FontId::new(0), size)
+    }
+
+    pub fn ui_bold(size: f32) -> Self {
+        Self { font_id: id.FontId::new(1), size: size, weight: 700, italic: false, letter_spacing: 0.0 }
+    }
+
+    pub fn mono(size: f32) -> Self {
+        Self::new(id.FontId::new(4), size)
+    }
+}
+
+pub struct TextFontMetrics {
+    ascent: f32,
+    descent: f32,
+    line_height: f32,
+}
+
+impl TextFontMetrics {
+    pub fn default_for_size(size: f32) -> Self {
+        Self {
+            ascent: size * 0.8,
+            descent: size * 0.2,
+            line_height: size * 1.25,
+        }
+    }
+}
+
+// Pluggable Copy TextMeasurer (uses ctx + fn pointers so both stateless deterministic measurers
+// and stateful CoreText FontSystems plug in with zero heap allocations).
+pub struct TextMeasurer {
+    ctx: usize,
+    measure_fn: fn(usize, &str, FontSpec) -> f32,
+    metrics_fn: fn(usize, FontSpec) -> TextFontMetrics,
+}
+
+// --- UTF-8 helpers ---
+
+pub fn utf8_char_len(first_byte: u8) -> i32 {
+    if first_byte < 0x80 { return 1 }
+    if first_byte.bit_and(0xe0) == 0xc0 { return 2 }
+    if first_byte.bit_and(0xf0) == 0xe0 { return 3 }
+    if first_byte.bit_and(0xf8) == 0xf0 { return 4 }
+    1
+}
+
+pub fn is_utf8_cont(b: u8) -> bool {
+    b.bit_and(0xc0) == 0x80
+}
+
+pub fn clamp_char_boundary(bytes: &[]u8, offset: i32) -> i32 {
+    if offset <= 0 { return 0 }
+    if offset >= bytes.len { return bytes.len }
+    mut pos := offset
+    while pos > 0 && is_utf8_cont(bytes[pos]) {
+        pos -= 1
+    }
+    pos
+}
+
+pub fn next_char_boundary(bytes: &[]u8, offset: i32) -> i32 {
+    if offset >= bytes.len { return bytes.len }
+    pos := clamp_char_boundary(bytes, offset)
+    step := utf8_char_len(bytes[pos])
+    next := pos + step
+    if next > bytes.len { bytes.len } else { next }
+}
+
+pub fn prev_char_boundary(bytes: &[]u8, offset: i32) -> i32 {
+    if offset <= 0 { return 0 }
+    mut pos := if offset > bytes.len { bytes.len } else { offset }
+    pos -= 1
+    while pos > 0 && is_utf8_cont(bytes[pos]) {
+        pos -= 1
+    }
+    pos
+}
+
+pub fn count_codepoints(s: &str) -> i32 {
+    bytes := s.as_bytes()
+    mut count: i32 = 0
+    mut i: i32 = 0
+    while i < bytes.len {
+        i = next_char_boundary(bytes, i)
+        count += 1
+    }
+    count
+}
+
+// --- Built-in deterministic measurers (for fast tests, headless checks, fallback) ---
+
+fn mono_measure_impl(_ctx: usize, text: &str, font: FontSpec) -> f32 {
+    n := count_codepoints(text)
+    if n <= 0 { return 0.0 }
+    adv := font.size * 0.6
+    f32(n) * adv + f32(n - 1) * font.letter_spacing
+}
+
+fn proportional_char_factor(b: u8) -> f32 {
+    // Realistic proportional width table for ASCII; multi-byte defaults to 0.58
+    if b == 32 { return 0.28 } // space
+    if b == 105 || b == 108 || b == 73 || b == 106 || b == 33 || b == 46 || b == 44 || b == 58 || b == 59 || b == 124 || b == 39 {
+        return 0.28 // i l I j ! . , : ; | '
+    }
+    if b == 102 || b == 114 || b == 116 || b == 40 || b == 41 || b == 91 || b == 93 || b == 45 || b == 47 {
+        return 0.38 // f r t ( ) [ ] - /
+    }
+    if b == 109 || b == 119 || b == 77 || b == 87 {
+        return 0.85 // m w M W
+    }
+    if b >= 65 && b <= 90 {
+        return 0.66 // A..Z
+    }
+    if b >= 48 && b <= 57 {
+        return 0.56 // 0..9
+    }
+    0.54
+}
+
+fn proportional_measure_impl(_ctx: usize, text: &str, font: FontSpec) -> f32 {
+    bytes := text.as_bytes()
+    if bytes.len == 0 { return 0.0 }
+    bold_scale := if font.weight >= 600 { 1.05 } else { 1.0 }
+    mut w: f32 = 0.0
+    mut i: i32 = 0
+    mut count: i32 = 0
+    while i < bytes.len {
+        b := bytes[i]
+        factor := if b < 128 { proportional_char_factor(b) } else { 0.58 }
+        w += font.size * factor * bold_scale
+        i = next_char_boundary(bytes, i)
+        count += 1
+    }
+    if count > 1 {
+        w += f32(count - 1) * font.letter_spacing
+    }
+    w
+}
+
+fn default_metrics_impl(_ctx: usize, font: FontSpec) -> TextFontMetrics {
+    TextFontMetrics::default_for_size(font.size)
+}
+
+impl TextMeasurer {
+    pub fn custom(
+        ctx: usize,
+        measure_fn: fn(usize, &str, FontSpec) -> f32,
+        metrics_fn: fn(usize, FontSpec) -> TextFontMetrics,
+    ) -> Self {
+        Self { ctx: ctx, measure_fn: measure_fn, metrics_fn: metrics_fn }
+    }
+
+    pub fn monospace() -> Self {
+        Self { ctx: 0, measure_fn: mono_measure_impl, metrics_fn: default_metrics_impl }
+    }
+
+    pub fn proportional() -> Self {
+        Self { ctx: 0, measure_fn: proportional_measure_impl, metrics_fn: default_metrics_impl }
+    }
+
+    pub fn measure(&self, text: &str, font: FontSpec) -> f32 {
+        f := self.measure_fn
+        f(self.ctx, text, font)
+    }
+
+    pub fn metrics(&self, font: FontSpec) -> TextFontMetrics {
+        f := self.metrics_fn
+        f(self.ctx, font)
+    }
+}
+
+// --- Rich Text Runs & Options ---
+
+pub struct TextRun {
+    start: i32, // byte offset inclusive
+    end: i32,   // byte offset exclusive
+    font: FontSpec,
+    has_font: bool,
+    color: color.Color,
+    has_color: bool,
+    underline: bool,
+    has_bg: bool,
+    bg_color: color.Color,
+}
+
+impl TextRun {
+    pub fn styled(start: i32, end: i32, c: color.Color) -> Self {
+        Self {
+            start: start,
+            end: end,
+            font: FontSpec::ui(14.0),
+            has_font: false,
+            color: c,
+            has_color: true,
+            underline: false,
+            has_bg: false,
+            bg_color: color.Color::transparent(),
+        }
+    }
+
+    pub fn with_font(self, font: FontSpec) -> Self {
+        mut r := self
+        r.font = font
+        r.has_font = true
+        r
+    }
+
+    pub fn with_underline(self) -> Self {
+        mut r := self
+        r.underline = true
+        r
+    }
+
+    pub fn with_bg(self, bg: color.Color) -> Self {
+        mut r := self
+        r.has_bg = true
+        r.bg_color = bg
+        r
+    }
+}
+
+pub struct ParagraphOptions {
+    max_width: f32,       // <= 0.0 means unconstrained
+    max_lines: i32,       // <= 0 means unlimited
+    align: TextAlign,
+    wrap: TextWrap,
+    overflow: TextOverflow,
+    line_height_mult: f32, // <= 0.0 uses font metrics default
+    base_font: FontSpec,
+    base_color: color.Color,
+}
+
+impl ParagraphOptions {
+    pub fn default(font: FontSpec, text_color: color.Color) -> Self {
+        Self {
+            max_width: 0.0,
+            max_lines: 0,
+            align: .Left,
+            wrap: .Word,
+            overflow: .Clip,
+            line_height_mult: 0.0,
+            base_font: font,
+            base_color: text_color,
+        }
+    }
+
+    pub fn with_max_width(self, w: f32) -> Self {
+        mut o := self
+        o.max_width = w
+        o
+    }
+
+    pub fn with_max_lines(self, n: i32) -> Self {
+        mut o := self
+        o.max_lines = n
+        o
+    }
+
+    pub fn with_align(self, a: TextAlign) -> Self {
+        mut o := self
+        o.align = a
+        o
+    }
+
+    pub fn with_wrap(self, w: TextWrap) -> Self {
+        mut o := self
+        o.wrap = w
+        o
+    }
+
+    pub fn with_overflow(self, ov: TextOverflow) -> Self {
+        mut o := self
+        o.overflow = ov
+        o
+    }
+
+    pub fn with_line_height(self, mult: f32) -> Self {
+        mut o := self
+        o.line_height_mult = mult
+        o
+    }
+}
+
+// --- Laid-out Paragraph Output ---
+
+pub struct PlacedRun {
+    start: i32,
+    end: i32,
+    x: f32,
+    y: f32,
+    baseline: f32,
+    width: f32,
+    height: f32,
+    font: FontSpec,
+    color: color.Color,
+    underline: bool,
+    has_bg: bool,
+    bg_color: color.Color,
+    is_ellipsis: bool,
+}
+
+pub struct LayoutLine {
+    start: i32,
+    end: i32,
+    x: f32,
+    y: f32,
+    baseline: f32,
+    width: f32,
+    height: f32,
+    run_start: i32,
+    run_end: i32,
+    truncated: bool,
+}
+
+pub struct Paragraph {
+    text: string,
+    size: geom.Size,
+    box_width: f32,
+    align: TextAlign,
+    base_font: FontSpec,
+    base_metrics: TextFontMetrics,
+    lines: []LayoutLine,
+    runs: []PlacedRun,
+}
+
+struct StyleSegment {
+    start: i32,
+    end: i32,
+    font: FontSpec,
+    color: color.Color,
+    underline: bool,
+    has_bg: bool,
+    bg_color: color.Color,
+}
+
+fn resolve_style_at(byte_pos: i32, opts: &ParagraphOptions, spans: &[]TextRun) -> StyleSegment {
+    mut font := opts.base_font
+    mut col := opts.base_color
+    mut underline := false
+    mut has_bg := false
+    mut bg := color.Color::transparent()
+    for i in 0..spans.len {
+        sp := &spans[i]
+        if byte_pos >= sp.start && byte_pos < sp.end {
+            if sp.has_font { font = sp.font }
+            if sp.has_color { col = sp.color }
+            if sp.underline { underline = true }
+            if sp.has_bg {
+                has_bg = true
+                bg = sp.bg_color
+            }
+        }
+    }
+    StyleSegment {
+        start: byte_pos,
+        end: byte_pos,
+        font: font,
+        color: col,
+        underline: underline,
+        has_bg: has_bg,
+        bg_color: bg,
+    }
+}
+
+// Split [range_start, range_end) into contiguous uniformly styled segments according to `spans`.
+fn build_segments(range_start: i32, range_end: i32, opts: &ParagraphOptions, spans: &[]TextRun) -> []StyleSegment {
+    mut out: []StyleSegment = []
+    if range_start >= range_end { return out }
+    if spans.len == 0 {
+        out.push(StyleSegment {
+            start: range_start,
+            end: range_end,
+            font: opts.base_font,
+            color: opts.base_color,
+            underline: false,
+            has_bg: false,
+            bg_color: color.Color::transparent(),
+        })
+        return out
+    }
+
+    // Collect sorted unique boundary points within [range_start, range_end]
+    mut pts: []i32 = []
+    pts.push(range_start)
+    pts.push(range_end)
+    for i in 0..spans.len {
+        s := spans[i].start
+        e := spans[i].end
+        if s > range_start && s < range_end { pts.push(s) }
+        if e > range_start && e < range_end { pts.push(e) }
+    }
+    // Insertion sort (small span count per line)
+    for i in 1..pts.len {
+        key := pts[i]
+        mut j := i - 1
+        while j >= 0 && pts[j] > key {
+            pts[j + 1] = pts[j]
+            j -= 1
+        }
+        pts[j + 1] = key
+    }
+
+    for i in 0..(pts.len - 1) {
+        a := pts[i]
+        b := pts[i + 1]
+        if a >= b { continue }
+        mut seg := resolve_style_at(a, opts, spans)
+        seg.start = a
+        seg.end = b
+        out.push(seg)
+    }
+    out
+}
+
+fn measure_range(text: &str, start: i32, end: i32, opts: &ParagraphOptions, spans: &[]TextRun, measurer: TextMeasurer) -> f32 {
+    if start >= end { return 0.0 }
+    if spans.len == 0 {
+        return measurer.measure(&text[start..end], opts.base_font)
+    }
+    segs := build_segments(start, end, opts, spans)
+    mut total: f32 = 0.0
+    for i in 0..segs.len {
+        seg := &segs[i]
+        total += measurer.measure(&text[seg.start..seg.end], seg.font)
+    }
+    total
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32 || b == 9 // ' ' or '\t'
+}
+
+// Find largest char boundary <= end whose measured width from start fits <= limit.
+fn fit_prefix(
+    text: &str,
+    bytes: &[]u8,
+    start: i32,
+    end: i32,
+    limit: f32,
+    opts: &ParagraphOptions,
+    spans: &[]TextRun,
+    measurer: TextMeasurer,
+    force_at_least_one: bool,
+) -> i32 {
+    if start >= end { return start }
+    mut pos := start
+    mut last_fit := start
+    while pos < end {
+        next := next_char_boundary(bytes, pos)
+        w := measure_range(text, start, next, opts, spans, measurer)
+        if w <= limit + 0.05 {
+            last_fit = next
+            pos = next
+        } else {
+            break
+        }
+    }
+    if force_at_least_one && last_fit == start && start < end {
+        return next_char_boundary(bytes, start)
+    }
+    last_fit
+}
+
+struct RawLine {
+    start: i32,
+    end: i32,
+    truncated: bool,
+}
+
+pub struct TextSetter {
+    measurer: TextMeasurer,
+}
+
+impl TextSetter {
+    pub fn new(measurer: TextMeasurer) -> Self {
+        Self { measurer: measurer }
+    }
+
+    pub fn layout(&self, text: string, opts: ParagraphOptions) -> Paragraph {
+        empty_runs: []TextRun = []
+        self.layout_runs(text, &empty_runs, opts)
+    }
+
+    pub fn layout_runs(&self, text: string, spans: &[]TextRun, opts: ParagraphOptions) -> Paragraph {
+        s := text.as_str()
+        bytes := s.as_bytes()
+        base_m := self.measurer.metrics(opts.base_font)
+        line_h := if opts.line_height_mult > 0.0 {
+            opts.base_font.size * opts.line_height_mult
+        } else {
+            base_m.line_height
+        }
+        has_width_limit := opts.max_width > 0.0
+        wrap_limit := opts.max_width
+
+        mut raw_lines: []RawLine = []
+
+        // Split into hard paragraphs by '\n'
+        mut p_start: i32 = 0
+        mut p_idx: i32 = 0
+        while p_idx <= bytes.len {
+            if p_idx == bytes.len || bytes[p_idx] == 10 {
+                // Trim optional '\r' before '\n'
+                mut p_end := p_idx
+                if p_end > p_start && bytes[p_end - 1] == 13 {
+                    p_end -= 1
+                }
+
+                if p_start == p_end {
+                    raw_lines.push(RawLine { start: p_start, end: p_end, truncated: false })
+                } else if !has_width_limit || opts.wrap == .NoWrap {
+                    raw_lines.push(RawLine { start: p_start, end: p_end, truncated: false })
+                } else {
+                    // Wrap hard paragraph [p_start, p_end)
+                    mut cur := p_start
+                    while cur < p_end {
+                        full_w := measure_range(s, cur, p_end, &opts, spans, self.measurer)
+                        if full_w <= wrap_limit + 0.05 {
+                            raw_lines.push(RawLine { start: cur, end: p_end, truncated: false })
+                            cur = p_end
+                            break
+                        }
+
+                        // Find word break opportunity that fits within wrap_limit
+                        mut last_good_end: i32 = -1
+                        mut next_line_start: i32 = cur
+                        mut scan := cur
+                        while scan < p_end {
+                            // Advance over non-space word
+                            mut word_end := scan
+                            while word_end < p_end && !is_space_byte(bytes[word_end]) {
+                                word_end = next_char_boundary(bytes, word_end)
+                            }
+                            w := measure_range(s, cur, word_end, &opts, spans, self.measurer)
+                            if w <= wrap_limit + 0.05 {
+                                last_good_end = word_end
+                                // Skip whitespace after this word for next line
+                                mut after_ws := word_end
+                                while after_ws < p_end && is_space_byte(bytes[after_ws]) {
+                                    after_ws += 1
+                                }
+                                next_line_start = after_ws
+                                scan = after_ws
+                            } else {
+                                break
+                            }
+                        }
+
+                        if last_good_end > cur {
+                            raw_lines.push(RawLine { start: cur, end: last_good_end, truncated: false })
+                            cur = next_line_start
+                        } else {
+                            // Single word wider than wrap_limit
+                            if opts.wrap == .BreakWord || opts.wrap == .Word {
+                                cut := fit_prefix(s, bytes, cur, p_end, wrap_limit, &opts, spans, self.measurer, true)
+                                raw_lines.push(RawLine { start: cur, end: cut, truncated: false })
+                                cur = cut
+                                while cur < p_end && is_space_byte(bytes[cur]) {
+                                    cur += 1
+                                }
+                            } else {
+                                raw_lines.push(RawLine { start: cur, end: p_end, truncated: false })
+                                cur = p_end
+                            }
+                        }
+                    }
+                }
+                p_start = p_idx + 1
+            }
+            p_idx += 1
+        }
+
+        // Handle max_lines clamp & ellipsis truncation
+        mut overflowed_lines := false
+        if opts.max_lines > 0 && raw_lines.len > opts.max_lines {
+            overflowed_lines = true
+            while raw_lines.len > opts.max_lines {
+                _ := raw_lines.pop()
+            }
+        }
+
+        // Also check single-line / NoWrap ellipsis overflow
+        ellipsis_w := self.measurer.measure("...", opts.base_font)
+        if opts.overflow == .Ellipsis && has_width_limit && raw_lines.len > 0 {
+            last_i := raw_lines.len - 1
+            last_w := measure_range(s, raw_lines[last_i].start, raw_lines[last_i].end, &opts, spans, self.measurer)
+            if overflowed_lines || last_w > wrap_limit + 0.05 {
+                avail := wrap_limit - ellipsis_w
+                cut := if avail > 0.0 {
+                    fit_prefix(s, bytes, raw_lines[last_i].start, raw_lines[last_i].end, avail, &opts, spans, self.measurer, false)
+                } else {
+                    raw_lines[last_i].start
+                }
+                // Trim trailing spaces before ellipsis
+                mut trimmed := cut
+                while trimmed > raw_lines[last_i].start && is_space_byte(bytes[trimmed - 1]) {
+                    trimmed -= 1
+                }
+                raw_lines[last_i].end = trimmed
+                raw_lines[last_i].truncated = true
+            }
+        }
+
+        // Build placed runs and compute line widths & total paragraph bounds
+        mut lines_out: []LayoutLine = []
+        mut runs_out: []PlacedRun = []
+        mut max_line_w: f32 = 0.0
+        mut cur_y: f32 = 0.0
+
+        for i in 0..raw_lines.len {
+            rl := raw_lines[i]
+            segs := build_segments(rl.start, rl.end, &opts, spans)
+            run_start := runs_out.len
+            mut line_w: f32 = 0.0
+            mut max_ascent := base_m.ascent
+            mut max_h := line_h
+
+            for j in 0..segs.len {
+                seg := &segs[j]
+                sm := self.measurer.metrics(seg.font)
+                sh := if opts.line_height_mult > 0.0 {
+                    seg.font.size * opts.line_height_mult
+                } else {
+                    sm.line_height
+                }
+                if sm.ascent > max_ascent { max_ascent = sm.ascent }
+                if sh > max_h { max_h = sh }
+                sw := self.measurer.measure(&s[seg.start..seg.end], seg.font)
+                runs_out.push(PlacedRun {
+                    start: seg.start,
+                    end: seg.end,
+                    x: line_w,
+                    y: cur_y,
+                    baseline: cur_y + max_ascent,
+                    width: sw,
+                    height: sh,
+                    font: seg.font,
+                    color: seg.color,
+                    underline: seg.underline,
+                    has_bg: seg.has_bg,
+                    bg_color: seg.bg_color,
+                    is_ellipsis: false,
+                })
+                line_w += sw
+            }
+
+            if rl.truncated {
+                runs_out.push(PlacedRun {
+                    start: rl.end,
+                    end: rl.end,
+                    x: line_w,
+                    y: cur_y,
+                    baseline: cur_y + max_ascent,
+                    width: ellipsis_w,
+                    height: max_h,
+                    font: opts.base_font,
+                    color: opts.base_color,
+                    underline: false,
+                    has_bg: false,
+                    bg_color: color.Color::transparent(),
+                    is_ellipsis: true,
+                })
+                line_w += ellipsis_w
+            }
+
+            run_end := runs_out.len
+            // Harmonize baseline & height across runs on this line
+            for r in run_start..run_end {
+                runs_out[r].baseline = cur_y + max_ascent
+                runs_out[r].height = max_h
+            }
+
+            if line_w > max_line_w { max_line_w = line_w }
+            lines_out.push(LayoutLine {
+                start: rl.start,
+                end: rl.end,
+                x: 0.0,
+                y: cur_y,
+                baseline: cur_y + max_ascent,
+                width: line_w,
+                height: max_h,
+                run_start: run_start,
+                run_end: run_end,
+                truncated: rl.truncated,
+            })
+            cur_y += max_h
+        }
+
+        // Apply horizontal alignment within box_width
+        box_w := if has_width_limit { opts.max_width } else { max_line_w }
+        align_factor := match opts.align {
+            .Left => 0.0,
+            .Center => 0.5,
+            .Right => 1.0,
+        }
+        if align_factor > 0.0 {
+            for i in 0..lines_out.len {
+                slack := box_w - lines_out[i].width
+                if slack > 0.0 {
+                    dx := slack * align_factor
+                    lines_out[i].x = dx
+                    for r in lines_out[i].run_start..lines_out[i].run_end {
+                        runs_out[r].x += dx
+                    }
+                }
+            }
+        }
+
+        Paragraph {
+            text: text.clone(),
+            size: geom.Size::new(max_line_w, cur_y),
+            box_width: box_w,
+            align: opts.align,
+            base_font: opts.base_font,
+            base_metrics: base_m,
+            lines: move lines_out,
+            runs: move runs_out,
+        }
+    }
+}
+
+impl Paragraph {
+    pub fn line_count(&self) -> i32 { self.lines.len }
+    pub fn run_count(&self) -> i32 { self.runs.len }
+
+    pub fn first_baseline(&self) -> f32 {
+        if self.lines.len > 0 { return self.lines[0].baseline }
+        self.base_metrics.ascent
+    }
+
+    // Exact caret rectangle (x, y, caret_width, line_height) for a UTF-8 byte offset.
+    pub fn caret_rect(&self, byte_offset: i32, caret_width: f32, measurer: TextMeasurer) -> geom.Rect {
+        s := self.text.as_str()
+        bytes := s.as_bytes()
+        offset := clamp_char_boundary(bytes, byte_offset)
+
+        if self.lines.len == 0 {
+            return geom.Rect::new(0.0, 0.0, caret_width, self.base_metrics.line_height)
+        }
+
+        // Find the line owning `offset`
+        mut target_line: i32 = self.lines.len - 1
+        for i in 0..self.lines.len {
+            ln := &self.lines[i]
+            if offset >= ln.start && offset <= ln.end {
+                target_line = i
+                break
+            }
+            if offset < ln.start {
+                target_line = if i > 0 { i - 1 } else { 0 }
+                break
+            }
+        }
+
+        ln := &self.lines[target_line]
+        x := self.x_for_offset_on_line(target_line, offset, measurer)
+        geom.Rect::new(x, ln.y, caret_width, ln.height)
+    }
+
+    fn x_for_offset_on_line(&self, line_idx: i32, byte_offset: i32, measurer: TextMeasurer) -> f32 {
+        s := self.text.as_str()
+        ln := &self.lines[line_idx]
+        if byte_offset <= ln.start { return ln.x }
+        if byte_offset >= ln.end { return ln.x + ln.width }
+
+        for r in ln.run_start..ln.run_end {
+            run := &self.runs[r]
+            if run.is_ellipsis { continue }
+            if byte_offset <= run.start {
+                return run.x
+            }
+            if byte_offset <= run.end {
+                dx := measurer.measure(&s[run.start..byte_offset], run.font)
+                return run.x + dx
+            }
+        }
+        ln.x + ln.width
+    }
+
+    // Hit-test local paragraph coordinates (px, py) -> nearest UTF-8 byte offset.
+    pub fn hit_test(&self, px: f32, py: f32, measurer: TextMeasurer) -> i32 {
+        if self.lines.len == 0 { return 0 }
+
+        // Select line by vertical coordinate
+        mut line_idx: i32 = self.lines.len - 1
+        if py < self.lines[0].y {
+            line_idx = 0
+        } else {
+            for i in 0..self.lines.len {
+                ln := &self.lines[i]
+                if py >= ln.y && py < ln.y + ln.height {
+                    line_idx = i
+                    break
+                }
+            }
+        }
+
+        ln := &self.lines[line_idx]
+        if px <= ln.x { return ln.start }
+        if px >= ln.x + ln.width { return ln.end }
+
+        s := self.text.as_str()
+        bytes := s.as_bytes()
+
+        // Walk runs on that line to find nearest glyph boundary
+        for r in ln.run_start..ln.run_end {
+            run := &self.runs[r]
+            if run.is_ellipsis { continue }
+            if px <= run.x { return run.start }
+            if px <= run.x + run.width {
+                mut cur := run.start
+                mut prev_x := run.x
+                while cur < run.end {
+                    next := next_char_boundary(bytes, cur)
+                    next_x := run.x + measurer.measure(&s[run.start..next], run.font)
+                    mid := (prev_x + next_x) * 0.5
+                    if px < mid {
+                        return cur
+                    }
+                    prev_x = next_x
+                    cur = next
+                }
+                return run.end
+            }
+        }
+        ln.end
+    }
+
+    // Generate per-line selection rectangles covering [start_byte, end_byte).
+    pub fn selection_rects(&self, start_byte: i32, end_byte: i32, measurer: TextMeasurer) -> []geom.Rect {
+        mut rects: []geom.Rect = []
+        s := self.text.as_str()
+        bytes := s.as_bytes()
+        mut a := clamp_char_boundary(bytes, start_byte)
+        mut b := clamp_char_boundary(bytes, end_byte)
+        if a == b || self.lines.len == 0 { return rects }
+        if a > b {
+            tmp := a
+            a = b
+            b = tmp
+        }
+
+        for i in 0..self.lines.len {
+            ln := &self.lines[i]
+            // Skip lines completely outside [a, b]
+            if b <= ln.start && i > 0 { break }
+            if a > ln.end { continue }
+
+            seg_a := if a > ln.start { a } else { ln.start }
+            seg_b := if b < ln.end { b } else { ln.end }
+
+            if seg_a < seg_b {
+                x0 := self.x_for_offset_on_line(i, seg_a, measurer)
+                x1 := self.x_for_offset_on_line(i, seg_b, measurer)
+                w := if x1 > x0 { x1 - x0 } else { 0.0 }
+                if w > 0.0 {
+                    rects.push(geom.Rect::new(x0, ln.y, w, ln.height))
+                }
+            } else if a <= ln.start && b > ln.end {
+                // Empty line inside multi-line selection: show narrow newline highlight
+                rects.push(geom.Rect::new(ln.x, ln.y, self.base_font.size * 0.35, ln.height))
+            }
+        }
+        rects
+    }
+}

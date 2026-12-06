@@ -1,0 +1,358 @@
+// 100% pure-Dunder PNG encoder (RGBA8 / BGRA8 -> valid PNG with CRC32 + Adler32 + zlib stored blocks)
+// and PNG decoder (validating PNG signature, IHDR, CRC32, Adler32, stored zlib blocks, and filters 0..4).
+
+capability filesystem
+
+import std.bytes as bytes
+import sys
+
+pub struct PngImage {
+    width: i32,
+    height: i32,
+    rgba: []u8,
+}
+
+fn crc32_update(crc_in: u32, data: &[]u8, start: i32, count: i32) -> u32 {
+    mut c := crc_in
+    for i in 0..count {
+        c = c.bit_xor(u32(data[start + i]))
+        for _ in 0..8 {
+            if c.bit_and(u32(1)) != u32(0) {
+                c = c.shr(1).bit_xor(u32(0xedb88320))
+            } else {
+                c = c.shr(1)
+            }
+        }
+    }
+    c
+}
+
+pub fn crc32(data: &[]u8, start: i32, count: i32) -> u32 {
+    crc32_update(u32(0xffffffff), &data, start, count).bit_xor(u32(0xffffffff))
+}
+
+pub fn adler32(data: &[]u8) -> u32 {
+    mut s1: u32 = 1
+    mut s2: u32 = 0
+    for i in 0..data.len {
+        s1 = (s1 + u32(data[i])) % u32(65521)
+        s2 = (s2 + s1) % u32(65521)
+    }
+    s2.shl(16).bit_or(s1)
+}
+
+fn push_u32_be(out: &mut []u8, v: u32) {
+    out.push(u8(v.shr(24).bit_and(u32(0xff))))
+    out.push(u8(v.shr(16).bit_and(u32(0xff))))
+    out.push(u8(v.shr(8).bit_and(u32(0xff))))
+    out.push(u8(v.bit_and(u32(0xff))))
+}
+
+fn read_u32_be(data: &[]u8, off: i32) -> u32 {
+    u32(data[off]).shl(24)
+        .bit_or(u32(data[off + 1]).shl(16))
+        .bit_or(u32(data[off + 2]).shl(8))
+        .bit_or(u32(data[off + 3]))
+}
+
+fn append_chunk(out: &mut []u8, t0: u8, t1: u8, t2: u8, t3: u8, payload: &[]u8) {
+    push_u32_be(&mut out, u32(payload.len))
+    type_start := out.len
+    out.push(t0)
+    out.push(t1)
+    out.push(t2)
+    out.push(t3)
+    bytes.extend(&mut out, &payload)
+    c := crc32(&out, type_start, 4 + payload.len)
+    push_u32_be(&mut out, c)
+}
+
+fn encode_zlib_stored(raw: &[]u8) -> []u8 {
+    mut z: []u8 = []
+    // Estimate: 2B header + 5B per 65535B block + raw.len + 4B adler
+    blocks := (raw.len / 65535) + 1
+    z.reserve(raw.len + blocks * 5 + 16)
+    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits so (0x78*256+0x01)%31 == 0)
+    z.push(u8(0x78))
+    z.push(u8(0x01))
+    mut pos := 0
+    if raw.len == 0 {
+        z.push(u8(0x01)) // BFINAL=1, BTYPE=00
+        z.push(u8(0x00))
+        z.push(u8(0x00))
+        z.push(u8(0xff))
+        z.push(u8(0xff))
+    } else {
+        while pos < raw.len {
+            rem := raw.len - pos
+            chunk := if rem > 65535 { 65535 } else { rem }
+            is_last := pos + chunk >= raw.len
+            z.push(if is_last { u8(0x01) } else { u8(0x00) })
+            nlen := u32(chunk).bit_xor(u32(0xffff))
+            z.push(u8(u32(chunk).bit_and(u32(0xff))))
+            z.push(u8(u32(chunk).shr(8).bit_and(u32(0xff))))
+            z.push(u8(nlen.bit_and(u32(0xff))))
+            z.push(u8(nlen.shr(8).bit_and(u32(0xff))))
+            bytes.extend_range(&mut z, &raw, pos, pos + chunk)
+            pos += chunk
+        }
+    }
+    push_u32_be(&mut z, adler32(&raw))
+    z
+}
+
+fn encode_pixels_internal(width: i32, height: i32, pixels: &[]u8, swap_br: bool) -> Result<[]u8, string> {
+    if width <= 0 || height <= 0 {
+        return .Err("png dimensions must be positive")
+    }
+    row_bytes := width * 4
+    expected := row_bytes * height
+    if pixels.len < expected {
+        return .Err(f"png pixel buffer too small: need {expected}, got {pixels.len}")
+    }
+
+    // Build filtered scanlines (filter byte 0 = None per row)
+    mut raw: []u8 = []
+    raw.reserve(height * (1 + row_bytes))
+    for y in 0..height {
+        raw.push(u8(0))
+        base := y * row_bytes
+        if !swap_br {
+            bytes.extend_range(&mut raw, &pixels, base, base + row_bytes)
+        } else {
+            mut x := 0
+            while x < row_bytes {
+                b := pixels[base + x]
+                g := pixels[base + x + 1]
+                r := pixels[base + x + 2]
+                a := pixels[base + x + 3]
+                raw.push(r)
+                raw.push(g)
+                raw.push(b)
+                raw.push(a)
+                x += 4
+            }
+        }
+    }
+
+    idat := encode_zlib_stored(&raw)
+    mut png: []u8 = []
+    png.reserve(64 + idat.len)
+    // PNG 8-byte signature
+    png.push(u8(137))
+    png.push(u8(80))
+    png.push(u8(78))
+    png.push(u8(71))
+    png.push(u8(13))
+    png.push(u8(10))
+    png.push(u8(26))
+    png.push(u8(10))
+
+    // IHDR (13 bytes): width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filter=0, interlace=0
+    mut ihdr: []u8 = []
+    ihdr.reserve(13)
+    push_u32_be(&mut ihdr, u32(width))
+    push_u32_be(&mut ihdr, u32(height))
+    ihdr.push(u8(8))
+    ihdr.push(u8(6))
+    ihdr.push(u8(0))
+    ihdr.push(u8(0))
+    ihdr.push(u8(0))
+    append_chunk(&mut png, u8(73), u8(72), u8(68), u8(82), &ihdr)
+
+    // IDAT
+    append_chunk(&mut png, u8(73), u8(68), u8(65), u8(84), &idat)
+
+    // IEND
+    empty: []u8 = []
+    append_chunk(&mut png, u8(73), u8(69), u8(78), u8(68), &empty)
+    .Ok(move png)
+}
+
+pub fn encode_rgba(width: i32, height: i32, rgba: &[]u8) -> Result<[]u8, string> {
+    encode_pixels_internal(width, height, &rgba, false)
+}
+
+pub fn encode_bgra(width: i32, height: i32, bgra: &[]u8) -> Result<[]u8, string> {
+    encode_pixels_internal(width, height, &bgra, true)
+}
+
+@requires(filesystem)
+pub fn write_rgba_file(path: string, width: i32, height: i32, rgba: &[]u8) -> Result<(), string> {
+    data := encode_rgba(width, height, &rgba)?
+    match sys.write_bytes(path, &data) {
+        .Ok => .Ok,
+        .Err(e) => .Err(e.message()),
+    }
+}
+
+@requires(filesystem)
+pub fn write_bgra_file(path: string, width: i32, height: i32, bgra: &[]u8) -> Result<(), string> {
+    data := encode_bgra(width, height, &bgra)?
+    match sys.write_bytes(path, &data) {
+        .Ok => .Ok,
+        .Err(e) => .Err(e.message()),
+    }
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    p := a + b - c
+    pa := (p - a).abs()
+    pb := (p - b).abs()
+    pc := (p - c).abs()
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    c
+}
+
+fn decode_zlib_stored(z: &[]u8) -> Result<[]u8, string> {
+    if z.len < 6 { return .Err("zlib stream too short") }
+    cmf := u32(z[0])
+    flg := u32(z[1])
+    if (cmf * u32(256) + flg) % u32(31) != u32(0) {
+        return .Err("invalid zlib header checksum")
+    }
+    if cmf.bit_and(u32(0x0f)) != u32(8) {
+        return .Err("unsupported zlib compression method")
+    }
+    mut pos := 2
+    if flg.bit_and(u32(0x20)) != u32(0) {
+        pos += 4
+    }
+    end := z.len - 4
+    mut out: []u8 = []
+    mut done := false
+    while !done {
+        if pos >= end { return .Err("unexpected EOF in zlib stream") }
+        hdr := z[pos]
+        pos += 1
+        bfinal := hdr.bit_and(u8(1)) != u8(0)
+        btype := hdr.shr(1).bit_and(u8(3))
+        if btype != u8(0) {
+            return .Err("decode_png only supports stored DEFLATE blocks (use zlib package for compressed PNGs)")
+        }
+        if pos + 4 > end { return .Err("truncated stored block header") }
+        blen := i32(u32(z[pos]).bit_or(u32(z[pos + 1]).shl(8)))
+        nlen := u32(z[pos + 2]).bit_or(u32(z[pos + 3]).shl(8))
+        pos += 4
+        if u32(blen).bit_xor(u32(0xffff)) != nlen {
+            return .Err("stored block NLEN mismatch")
+        }
+        if pos + blen > end { return .Err("truncated stored block payload") }
+        bytes.extend_range(&mut out, &z, pos, pos + blen)
+        pos += blen
+        if bfinal { done = true }
+    }
+    expected_adler := read_u32_be(&z, end)
+    actual_adler := adler32(&out)
+    if expected_adler != actual_adler {
+        return .Err("zlib Adler-32 mismatch")
+    }
+    .Ok(move out)
+}
+
+// Decodes an 8-bit RGBA/RGB/Grayscale PNG using stored DEFLATE blocks (validates signature, CRCs, Adler32, filters).
+pub fn decode_png(data: &[]u8) -> Result<PngImage, string> {
+    if data.len < 33 { return .Err("png too short") }
+    if data[0] != u8(137) || data[1] != u8(80) || data[2] != u8(78) || data[3] != u8(71) ||
+        data[4] != u8(13) || data[5] != u8(10) || data[6] != u8(26) || data[7] != u8(10) {
+        return .Err("invalid png signature")
+    }
+    mut pos := 8
+    mut width := 0
+    mut height := 0
+    mut bit_depth := 0
+    mut color_type := 0
+    mut has_ihdr := false
+    mut idat: []u8 = []
+
+    while pos + 12 <= data.len {
+        clen := i32(read_u32_be(&data, pos))
+        if clen < 0 || pos + 12 + clen > data.len {
+            return .Err("truncated png chunk")
+        }
+        t0 := data[pos + 4]
+        t1 := data[pos + 5]
+        t2 := data[pos + 6]
+        t3 := data[pos + 7]
+        expected_crc := read_u32_be(&data, pos + 8 + clen)
+        actual_crc := crc32(&data, pos + 4, 4 + clen)
+        if expected_crc != actual_crc {
+            return .Err("png chunk CRC-32 mismatch")
+        }
+        payload_off := pos + 8
+        if t0 == u8(73) && t1 == u8(72) && t2 == u8(68) && t3 == u8(82) {
+            if clen != 13 { return .Err("invalid IHDR length") }
+            width = i32(read_u32_be(&data, payload_off))
+            height = i32(read_u32_be(&data, payload_off + 4))
+            bit_depth = i32(data[payload_off + 8])
+            color_type = i32(data[payload_off + 9])
+            if data[payload_off + 12] != u8(0) { return .Err("interlaced PNG unsupported") }
+            has_ihdr = true
+        } else if t0 == u8(73) && t1 == u8(68) && t2 == u8(65) && t3 == u8(84) {
+            bytes.extend_range(&mut idat, &data, payload_off, payload_off + clen)
+        } else if t0 == u8(73) && t1 == u8(69) && t2 == u8(78) && t3 == u8(68) {
+            break
+        }
+        pos += 12 + clen
+    }
+
+    if !has_ihdr || width <= 0 || height <= 0 { return .Err("missing or invalid IHDR") }
+    if bit_depth != 8 { return .Err("only 8-bit PNG supported") }
+    bpp := if color_type == 6 { 4 } else if color_type == 2 { 3 } else if color_type == 0 { 1 } else {
+        return .Err("unsupported PNG color type")
+    }
+
+    raw := decode_zlib_stored(&idat)?
+    stride := width * bpp
+    if raw.len < height * (1 + stride) {
+        return .Err("decompressed PNG scanlines too short")
+    }
+
+    mut prev: []u8 = []
+    bytes.pad(&mut prev, stride)
+    mut cur: []u8 = []
+    bytes.pad(&mut cur, stride)
+    mut rgba: []u8 = []
+    rgba.reserve(width * height * 4)
+
+    for y in 0..height {
+        row_off := y * (1 + stride)
+        flt := i32(raw[row_off])
+        for x in 0..stride {
+            xv := i32(raw[row_off + 1 + x])
+            a := if x >= bpp { i32(cur[x - bpp]) } else { 0 }
+            b := i32(prev[x])
+            c := if x >= bpp { i32(prev[x - bpp]) } else { 0 }
+            val := if flt == 0 { xv }
+                else if flt == 1 { (xv + a) % 256 }
+                else if flt == 2 { (xv + b) % 256 }
+                else if flt == 3 { (xv + (a + b) / 2) % 256 }
+                else if flt == 4 { (xv + paeth(a, b, c)) % 256 }
+                else { return .Err("invalid PNG filter type") }
+            cur[x] = u8(val)
+        }
+        for px in 0..width {
+            if bpp == 4 {
+                rgba.push(cur[px * 4])
+                rgba.push(cur[px * 4 + 1])
+                rgba.push(cur[px * 4 + 2])
+                rgba.push(cur[px * 4 + 3])
+            } else if bpp == 3 {
+                rgba.push(cur[px * 3])
+                rgba.push(cur[px * 3 + 1])
+                rgba.push(cur[px * 3 + 2])
+                rgba.push(u8(255))
+            } else {
+                g := cur[px]
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(g)
+                rgba.push(u8(255))
+            }
+        }
+        for x in 0..stride { prev[x] = cur[x] }
+    }
+
+    .Ok(PngImage { width: width, height: height, rgba: move rgba })
+}

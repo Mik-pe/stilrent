@@ -1,0 +1,368 @@
+// Native macOS NSOpenPanel, NSSavePanel, and popup NSMenu context menu helpers.
+// Requires AppKit to have been lazily loaded via MacApp / MacFrameworks.
+
+capability unsafe
+
+import ..core.geom as geom
+import ..objc as objc
+import std.ffi as ffi
+
+const NS_MODAL_RESPONSE_OK: isize = 1
+
+// ---------------------------------------------------------------------------
+// File Pickers (NSOpenPanel / NSSavePanel)
+// ---------------------------------------------------------------------------
+
+pub struct OpenDialogOptions {
+    title: string,
+    prompt: string,
+    directory: string,
+    can_choose_files: bool,
+    can_choose_directories: bool,
+    allows_multiple_selection: bool,
+    allowed_extensions: []string,
+}
+
+impl OpenDialogOptions {
+    pub fn files() -> Self {
+        Self {
+            title: "",
+            prompt: "",
+            directory: "",
+            can_choose_files: true,
+            can_choose_directories: false,
+            allows_multiple_selection: false,
+            allowed_extensions: [],
+        }
+    }
+
+    pub fn directories() -> Self {
+        Self {
+            title: "",
+            prompt: "",
+            directory: "",
+            can_choose_files: false,
+            can_choose_directories: true,
+            allows_multiple_selection: false,
+            allowed_extensions: [],
+        }
+    }
+}
+
+pub struct SaveDialogOptions {
+    title: string,
+    prompt: string,
+    directory: string,
+    default_name: string,
+    can_create_directories: bool,
+    allowed_extensions: []string,
+}
+
+impl SaveDialogOptions {
+    pub fn default(default_name: string) -> Self {
+        Self {
+            title: "",
+            prompt: "",
+            directory: "",
+            default_name: default_name.clone(),
+            can_create_directories: true,
+            allowed_extensions: [],
+        }
+    }
+}
+
+unsafe fn make_ns_string_array(items: &[]string) -> objc.Id {
+    arr := objc.msg_ptr(objc.cls(c"NSMutableArray"), objc.sel(c"array"))
+    if arr.is_null() { return arr }
+    for i in 0..items.len {
+        ns := objc.nsstring(items[i].clone())
+        objc.msg_set_ptr(arr, objc.sel(c"addObject:"), ns)
+        objc.release(ns)
+    }
+    arr
+}
+
+unsafe fn set_panel_directory(panel: objc.Id, dir: string) {
+    if dir.len == 0 { return }
+    ns_dir := objc.nsstring(dir)
+    defer { objc.release(ns_dir) }
+    url := objc.msg_ptr_ptr(objc.cls(c"NSURL"), objc.sel(c"fileURLWithPath:"), ns_dir)
+    if !url.is_null() {
+        objc.msg_set_ptr(panel, objc.sel(c"setDirectoryURL:"), url)
+    }
+}
+
+// Presents a native macOS NSOpenPanel and returns selected POSIX paths (empty if cancelled).
+pub fn open_file_dialog(opts: &OpenDialogOptions) -> []string {
+    mut results: []string = []
+    if !target_is("macos") { return results }
+    unsafe {
+        pool := objc.pool_push()
+        defer { objc.pool_pop(pool) }
+
+        panel_cls := objc.cls(c"NSOpenPanel")
+        if panel_cls.is_null() { return results }
+        panel := objc.msg_ptr(panel_cls, objc.sel(c"openPanel"))
+        if panel.is_null() { return results }
+
+        if opts.title.len > 0 {
+            t := objc.nsstring(opts.title.clone())
+            objc.msg_set_ptr(panel, objc.sel(c"setTitle:"), t)
+            objc.release(t)
+        }
+        if opts.prompt.len > 0 {
+            p := objc.nsstring(opts.prompt.clone())
+            objc.msg_set_ptr(panel, objc.sel(c"setPrompt:"), p)
+            objc.release(p)
+        }
+        set_panel_directory(panel, opts.directory.clone())
+
+        objc.msg_set_bool(panel, objc.sel(c"setCanChooseFiles:"), if opts.can_choose_files { 1 } else { 0 })
+        objc.msg_set_bool(panel, objc.sel(c"setCanChooseDirectories:"), if opts.can_choose_directories { 1 } else { 0 })
+        objc.msg_set_bool(panel, objc.sel(c"setAllowsMultipleSelection:"), if opts.allows_multiple_selection { 1 } else { 0 })
+
+        if opts.allowed_extensions.len > 0 {
+            ext_arr := make_ns_string_array(&opts.allowed_extensions)
+            if !ext_arr.is_null() {
+                objc.msg_set_ptr(panel, objc.sel(c"setAllowedFileTypes:"), ext_arr)
+            }
+        }
+
+        resp := objc.msg_get_isize(panel, objc.sel(c"runModal"))
+        if resp == NS_MODAL_RESPONSE_OK {
+            urls := objc.msg_ptr(panel, objc.sel(c"URLs"))
+            if !urls.is_null() {
+                count := objc.msg_get_usize(urls, objc.sel(c"count"))
+                mut i: usize = 0
+                while i < count {
+                    url := objc.msg_ptr_usize(urls, objc.sel(c"objectAtIndex:"), i)
+                    if !url.is_null() {
+                        path_ns := objc.msg_ptr(url, objc.sel(c"path"))
+                        if !path_ns.is_null() {
+                            results.push(objc.nsstring_to_string(path_ns))
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    results
+}
+
+// Presents a native macOS NSSavePanel and returns the chosen POSIX path (None if cancelled).
+pub fn save_file_dialog(opts: &SaveDialogOptions) -> Option<string> {
+    if !target_is("macos") { return .None }
+    unsafe {
+        pool := objc.pool_push()
+        defer { objc.pool_pop(pool) }
+
+        panel_cls := objc.cls(c"NSSavePanel")
+        if panel_cls.is_null() { return .None }
+        panel := objc.msg_ptr(panel_cls, objc.sel(c"savePanel"))
+        if panel.is_null() { return .None }
+
+        if opts.title.len > 0 {
+            t := objc.nsstring(opts.title.clone())
+            objc.msg_set_ptr(panel, objc.sel(c"setTitle:"), t)
+            objc.release(t)
+        }
+        if opts.prompt.len > 0 {
+            p := objc.nsstring(opts.prompt.clone())
+            objc.msg_set_ptr(panel, objc.sel(c"setPrompt:"), p)
+            objc.release(p)
+        }
+        if opts.default_name.len > 0 {
+            name := objc.nsstring(opts.default_name.clone())
+            objc.msg_set_ptr(panel, objc.sel(c"setNameFieldStringValue:"), name)
+            objc.release(name)
+        }
+        set_panel_directory(panel, opts.directory.clone())
+        objc.msg_set_bool(panel, objc.sel(c"setCanCreateDirectories:"), if opts.can_create_directories { 1 } else { 0 })
+
+        if opts.allowed_extensions.len > 0 {
+            ext_arr := make_ns_string_array(&opts.allowed_extensions)
+            if !ext_arr.is_null() {
+                objc.msg_set_ptr(panel, objc.sel(c"setAllowedFileTypes:"), ext_arr)
+            }
+        }
+
+        resp := objc.msg_get_isize(panel, objc.sel(c"runModal"))
+        if resp == NS_MODAL_RESPONSE_OK {
+            url := objc.msg_ptr(panel, objc.sel(c"URL"))
+            if !url.is_null() {
+                path_ns := objc.msg_ptr(url, objc.sel(c"path"))
+                if !path_ns.is_null() {
+                    return .Some(objc.nsstring_to_string(path_ns))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Native Popup Context Menu (NSMenu)
+// ---------------------------------------------------------------------------
+
+pub enum MenuItemKind {
+    Action(i32, string, string, bool, bool), // id, title, shortcut, enabled, checked
+    Separator,
+    Submenu(string, []MenuItem),
+}
+
+pub struct MenuItem {
+    kind: MenuItemKind,
+}
+
+impl MenuItem {
+    pub fn action(id: i32, title: string) -> Self {
+        Self { kind: .Action(id, title.clone(), "", true, false) }
+    }
+
+    pub fn action_full(id: i32, title: string, shortcut: string, enabled: bool, checked: bool) -> Self {
+        Self { kind: .Action(id, title.clone(), shortcut.clone(), enabled, checked) }
+    }
+
+    pub fn separator() -> Self {
+        Self { kind: .Separator }
+    }
+
+    pub fn submenu(title: string, move items: []MenuItem) -> Self {
+        Self { kind: .Submenu(title.clone(), move items) }
+    }
+}
+
+@repr(C)
+struct MenuSelectionState {
+    has_selection: u32,
+    selected_id: i32,
+}
+
+extern "C" fn on_menu_item_clicked(self_obj: objc.Id, _sel: objc.Sel, sender: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() || sender.is_null() { return }
+        st := st_raw.cast<MenuSelectionState>()
+        tag := objc.msg_get_isize(sender, objc.sel(c"tag"))
+        st.write(MenuSelectionState { has_selection: 1, selected_id: i32(tag) })
+    }
+}
+
+unsafe fn ensure_menu_target_class() -> objc.Class {
+    existing := objc.objc_lookUpClass(c"StilrentMenuTarget".as_ptr())
+    if !existing.is_null() { return existing }
+    super_cls := objc.cls(c"NSObject")
+    if super_cls.is_null() { return ffi.null_mut<ffi.c_void>() }
+    cls := objc.objc_allocateClassPair(super_cls, c"StilrentMenuTarget".as_ptr(), 0)
+    if cls.is_null() { return cls }
+    _ := objc.class_addIvar(cls, c"_state_ptr".as_ptr(), size_of(usize), 3, c"^v".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"onMenuItem:"), on_menu_item_clicked, c"v@:@".as_ptr())
+    objc.objc_registerClassPair(cls)
+    cls
+}
+
+unsafe fn populate_ns_menu(menu: objc.Id, items: &[]MenuItem, target: objc.Id) {
+    objc.msg_set_bool(menu, objc.sel(c"setAutoenablesItems:"), 0)
+    for i in 0..items.len {
+        match &items[i].kind {
+            .Separator => {
+                sep := objc.msg_ptr(objc.cls(c"NSMenuItem"), objc.sel(c"separatorItem"))
+                if !sep.is_null() {
+                    objc.msg_set_ptr(menu, objc.sel(c"addItem:"), sep)
+                }
+            },
+            .Action(item_id, title, shortcut, enabled, checked) => {
+                ns_title := objc.nsstring(title.clone())
+                ns_key := objc.nsstring(shortcut.clone())
+                mi := objc.msg_ptr_ptr_sel_ptr(
+                    objc.alloc(c"NSMenuItem"),
+                    objc.sel(c"initWithTitle:action:keyEquivalent:"),
+                    ns_title,
+                    objc.sel(c"onMenuItem:"),
+                    ns_key,
+                )
+                objc.release(ns_title)
+                objc.release(ns_key)
+                if !mi.is_null() {
+                    objc.msg_set_ptr(mi, objc.sel(c"setTarget:"), target)
+                    objc.msg_set_isize(mi, objc.sel(c"setTag:"), isize(item_id))
+                    objc.msg_set_bool(mi, objc.sel(c"setEnabled:"), if enabled { 1 } else { 0 })
+                    objc.msg_set_isize(mi, objc.sel(c"setState:"), if checked { 1 } else { 0 })
+                    objc.msg_set_ptr(menu, objc.sel(c"addItem:"), mi)
+                    objc.release(mi)
+                }
+            },
+            .Submenu(title, children) => {
+                ns_title := objc.nsstring(title.clone())
+                ns_empty := objc.nsstring_cstr(c"")
+                mi := objc.msg_ptr_ptr_sel_ptr(
+                    objc.alloc(c"NSMenuItem"),
+                    objc.sel(c"initWithTitle:action:keyEquivalent:"),
+                    ns_title,
+                    ffi.null_mut<ffi.c_void>(),
+                    ns_empty,
+                )
+                sub := objc.msg_ptr_ptr(objc.alloc(c"NSMenu"), objc.sel(c"initWithTitle:"), ns_title)
+                objc.release(ns_title)
+                if !mi.is_null() && !sub.is_null() {
+                    populate_ns_menu(sub, children, target)
+                    objc.msg_set_ptr(mi, objc.sel(c"setSubmenu:"), sub)
+                    objc.msg_set_ptr(menu, objc.sel(c"addItem:"), mi)
+                }
+                objc.release(sub)
+                objc.release(mi)
+            },
+        }
+    }
+}
+
+// Displays a native macOS popup context menu anchored at top-left logical coordinates
+// inside `view` (height in logical points). Returns Some(action_id) if clicked, None if dismissed.
+pub unsafe fn popup_context_menu_raw(
+    view: objc.Id,
+    pos_top_left: geom.Vec2,
+    view_height: f32,
+    items: &[]MenuItem,
+) -> Option<i32> {
+    if !target_is("macos") || view.is_null() || items.len == 0 {
+        return .None
+    }
+    pool := objc.pool_push()
+    defer { objc.pool_pop(pool) }
+
+    target_cls := ensure_menu_target_class()
+    if target_cls.is_null() { return .None }
+    target := objc.msg_ptr(target_cls, objc.sel(c"new"))
+    if target.is_null() { return .None }
+    defer { objc.release(target) }
+
+    mut state := MenuSelectionState { has_selection: 0, selected_id: 0 }
+    _ := objc.set_ivar_ptr(target, c"_state_ptr", addr_of(&mut state).cast<ffi.c_void>())
+
+    ns_empty := objc.nsstring_cstr(c"")
+    menu := objc.msg_ptr_ptr(objc.alloc(c"NSMenu"), objc.sel(c"initWithTitle:"), ns_empty)
+    if menu.is_null() { return .None }
+    defer { objc.release(menu) }
+
+    populate_ns_menu(menu, items, target)
+
+    // Convert top-left logical coords to AppKit bottom-left view coords.
+    pt := objc.CGPoint {
+        x: f64(pos_top_left.x),
+        y: f64(view_height - pos_top_left.y),
+    }
+    _ := objc.msg_popup_menu(
+        menu,
+        objc.sel(c"popUpMenuPositioningItem:atLocation:inView:"),
+        ffi.null_mut<ffi.c_void>(),
+        pt,
+        view,
+    )
+    _ := objc.set_ivar_ptr(target, c"_state_ptr", ffi.null_mut<ffi.c_void>())
+
+    if state.has_selection != 0 {
+        return .Some(state.selected_id)
+    }
+    .None
+}

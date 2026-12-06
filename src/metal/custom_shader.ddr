@@ -1,0 +1,211 @@
+capability unsafe
+
+import ..objc as objc
+import .ffi as mffi
+import std.ffi as ffi
+
+// Uniform block passed at buffer(0) to custom fullscreen / TextureTarget fragment shaders (ShaderLab, Rymd, etc.)
+@repr(C, align(16))
+pub struct CustomShaderUniforms {
+    resolution_x: f32,
+    resolution_y: f32,
+    time_s: f32,
+    delta_s: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    mouse_down: f32,
+    frame_index: f32,
+    params0: [f32; 4],
+    params1: [f32; 4],
+    params2: [f32; 4],
+    params3: [f32; 4],
+}
+
+const FULLSCREEN_VS_HEADER: string = r#"""
+#include <metal_stdlib>
+using namespace metal;
+
+struct CustomShaderUniforms {
+    float2 resolution;
+    float time_s;
+    float delta_s;
+    float2 mouse;
+    float mouse_down;
+    float frame_index;
+    float4 params0;
+    float4 params1;
+    float4 params2;
+    float4 params3;
+};
+
+struct CustomVSOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex CustomVSOut stilrent_custom_vs(uint vid [[vertex_id]]) {
+    float2 pos[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    CustomVSOut out;
+    out.position = float4(pos[vid], 0.0, 1.0);
+    out.uv = pos[vid] * 0.5 + 0.5;
+    out.uv.y = 1.0 - out.uv.y;
+    return out;
+}
+"""#
+
+// Hot-compilable custom Metal fragment shader rendering into an owned RGBA8/BGRA8 offscreen texture
+// that can be registered in ImageCache as a TextureTarget and composited anywhere in a Stilrent UI.
+pub struct CustomShaderPipeline {
+    device: objc.Id,
+    pso: objc.Id,
+    target_tex: objc.Id,
+    width: i32,
+    height: i32,
+    pixel_format: usize,
+    last_error: string,
+}
+
+impl CustomShaderPipeline {
+    pub fn new(device: objc.Id, pixel_format: usize) -> Self {
+        Self {
+            device: unsafe { objc.retain(device) },
+            pso: ffi.null_mut<ffi.c_void>(),
+            target_tex: ffi.null_mut<ffi.c_void>(),
+            width: 0,
+            height: 0,
+            pixel_format: pixel_format,
+            last_error: "",
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            objc.release(self.pso)
+            objc.release(self.target_tex)
+            objc.release(self.device)
+        }
+        self.pso = ffi.null_mut<ffi.c_void>()
+        self.target_tex = ffi.null_mut<ffi.c_void>()
+        self.device = ffi.null_mut<ffi.c_void>()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.pso.is_null()
+    }
+
+    pub fn texture(&self) -> objc.Id {
+        self.target_tex
+    }
+
+    pub fn error(&self) -> string {
+        self.last_error.clone()
+    }
+
+    // Compile a user fragment function named `fragment_main` (takes `CustomVSOut in [[stage_in]], constant CustomShaderUniforms& u [[buffer(0)]]`).
+    // If compilation fails, preserves the previous working PSO and returns Err(diagnostics).
+    pub fn compile_fragment(&mut self, fragment_source: string) -> Result<(), string> {
+        full_src := FULLSCREEN_VS_HEADER + "\n" + fragment_source
+        self.compile_full_msl(full_src, "stilrent_custom_vs", "fragment_main")
+    }
+
+    // Compile a full MSL source with custom vertex and fragment entry points.
+    pub fn compile_full_msl(&mut self, msl_source: string, vs_name: string, fs_name: string) -> Result<(), string> {
+        if self.device.is_null() {
+            self.last_error = "Metal device is null"
+            return .Err(self.last_error.clone())
+        }
+        unsafe {
+            lib := match mffi.compile_library(self.device, msl_source) {
+                .Ok(l) => l,
+                .Err(e) => {
+                    self.last_error = e.clone()
+                    return .Err(e)
+                },
+            }
+            defer { objc.release(lib) }
+
+            new_pso := match mffi.new_render_pipeline(
+                self.device,
+                lib,
+                vs_name,
+                fs_name,
+                self.pixel_format,
+                false,
+            ) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    self.last_error = e.clone()
+                    return .Err(e)
+                },
+            }
+            objc.release(self.pso)
+            self.pso = new_pso
+            self.last_error = ""
+            .Ok(())
+        }
+    }
+
+    pub fn ensure_target(&mut self, width: i32, height: i32) -> objc.Id {
+        w := if width < 1 { 1 } else { width }
+        h := if height < 1 { 1 } else { height }
+        if !self.target_tex.is_null() && self.width == w && self.height == h {
+            return self.target_tex
+        }
+        unsafe {
+            tex := mffi.new_texture_2d(
+                self.device,
+                self.pixel_format,
+                w,
+                h,
+                mffi.MTL_TEXTURE_USAGE_RENDER_TARGET.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_READ),
+                mffi.MTL_STORAGE_MODE_SHARED,
+            )
+            if !tex.is_null() {
+                objc.release(self.target_tex)
+                self.target_tex = tex
+                self.width = w
+                self.height = h
+            }
+            self.target_tex
+        }
+    }
+
+    // Encode a render pass into this pipeline's offscreen texture using the caller's command buffer.
+    pub fn encode(&mut self, cmd_buf: objc.Id, width: i32, height: i32, uniforms: CustomShaderUniforms) -> bool {
+        if self.pso.is_null() || cmd_buf.is_null() {
+            return false
+        }
+        tex := self.ensure_target(width, height)
+        if tex.is_null() { return false }
+        unsafe {
+            rpd := objc.msg_ptr(objc.cls(c"MTLRenderPassDescriptor"), objc.sel(c"renderPassDescriptor"))
+            atts := objc.msg_ptr(rpd, objc.sel(c"colorAttachments"))
+            c0 := objc.msg_ptr_usize(atts, objc.sel(c"objectAtIndexedSubscript:"), 0)
+            objc.msg_set_ptr(c0, objc.sel(c"setTexture:"), tex)
+            objc.msg_set_usize(c0, objc.sel(c"setLoadAction:"), mffi.MTL_LOAD_ACTION_CLEAR)
+            objc.msg_set_usize(c0, objc.sel(c"setStoreAction:"), mffi.MTL_STORE_ACTION_STORE)
+            mffi.msg_set_clear_color(c0, objc.sel(c"setClearColor:"), mffi.MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 })
+
+            enc := objc.msg_ptr_ptr(cmd_buf, objc.sel(c"renderCommandEncoderWithDescriptor:"), rpd)
+            if enc.is_null() { return false }
+            objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.pso)
+            mffi.msg_set_viewport(enc, objc.sel(c"setViewport:"), mffi.MTLViewport {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                width: f64(self.width),
+                height: f64(self.height),
+                znear: 0.0,
+                zfar: 1.0,
+            })
+            u := uniforms
+            mffi.msg_bind_bytes(enc, objc.sel(c"setFragmentBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(CustomShaderUniforms), 0)
+            mffi.msg_draw_primitives(enc, objc.sel(c"drawPrimitives:vertexStart:vertexCount:"), mffi.MTL_PRIMITIVE_TYPE_TRIANGLE, 0, 3)
+            objc.msg_void(enc, objc.sel(c"endEncoding"))
+            true
+        }
+    }
+}

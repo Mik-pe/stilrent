@@ -1,0 +1,576 @@
+// Multi-cursor & selection engine for Stilrent CodeEditor.
+
+import .buffer as buf
+import std.text as text
+
+@derive(Eq, Display)
+pub struct Cursor {
+    anchor: i32,
+    head: i32,
+    preferred_col: i32,
+}
+
+impl Cursor {
+    pub fn collapsed(pos: i32) -> Self {
+        Self { anchor: pos, head: pos, preferred_col: -1 }
+    }
+
+    pub fn selection(anchor: i32, head: i32) -> Self {
+        Self { anchor: anchor, head: head, preferred_col: -1 }
+    }
+
+    pub fn start(&self) -> i32 {
+        if self.anchor < self.head { self.anchor } else { self.head }
+    }
+
+    pub fn end(&self) -> i32 {
+        if self.anchor > self.head { self.anchor } else { self.head }
+    }
+
+    pub fn is_empty(&self) -> bool { self.anchor == self.head }
+    pub fn len(&self) -> i32 { (self.head - self.anchor).abs() }
+    pub fn is_reversed(&self) -> bool { self.head < self.anchor }
+}
+
+pub struct CursorSet {
+    cursors: []Cursor,
+    primary: i32,
+}
+
+fn spaces_str(n: i32) -> string {
+    mut out := ""
+    for _ in 0..n { out = out + " " }
+    out
+}
+
+impl CursorSet {
+    pub fn new(pos: i32) -> Self {
+        Self {
+            cursors: [Cursor::collapsed(pos)],
+            primary: 0,
+        }
+    }
+
+    pub fn len(&self) -> i32 { self.cursors.len }
+
+    pub fn primary_cursor(&self) -> Cursor {
+        if self.cursors.len == 0 { return Cursor::collapsed(0) }
+        idx := if self.primary >= 0 && self.primary < self.cursors.len { self.primary } else { 0 }
+        self.cursors[idx]
+    }
+
+    pub fn set_single(&mut self, anchor: i32, head: i32) {
+        self.cursors.clear()
+        self.cursors.push(Cursor::selection(anchor, head))
+        self.primary = 0
+    }
+
+    pub fn clear_secondary(&mut self) {
+        p := self.primary_cursor()
+        self.cursors.clear()
+        self.cursors.push(p)
+        self.primary = 0
+    }
+
+    pub fn add_cursor(&mut self, anchor: i32, head: i32) {
+        self.cursors.push(Cursor::selection(anchor, head))
+        self.primary = self.cursors.len - 1
+        self.normalize()
+    }
+
+    // Sort by start offset and merge overlapping or identical cursors while tracking primary.
+    pub fn normalize(&mut self) {
+        if self.cursors.len <= 1 {
+            self.primary = 0
+            return
+        }
+        p_head := self.primary_cursor().head
+        // Insertion sort by (start, end)
+        for i in 1..self.cursors.len {
+            cur := self.cursors[i]
+            mut j := i - 1
+            while j >= 0 && (self.cursors[j].start() > cur.start() ||
+                (self.cursors[j].start() == cur.start() && self.cursors[j].end() > cur.end())) {
+                self.cursors[j + 1] = self.cursors[j]
+                j -= 1
+            }
+            self.cursors[j + 1] = cur
+        }
+        mut merged: []Cursor = []
+        merged.reserve(self.cursors.len)
+        for i in 0..self.cursors.len {
+            c := self.cursors[i]
+            if merged.len == 0 {
+                merged.push(c)
+            } else {
+                last_i := merged.len - 1
+                prev := merged[last_i]
+                overlaps := if prev.is_empty() && c.is_empty() {
+                    prev.head == c.head
+                } else {
+                    c.start() < prev.end() || (c.start() == prev.end() && (prev.is_empty() || c.is_empty()))
+                }
+                if overlaps {
+                    ns := if prev.start() < c.start() { prev.start() } else { c.start() }
+                    ne := if prev.end() > c.end() { prev.end() } else { c.end() }
+                    if prev.is_reversed() {
+                        merged[last_i] = Cursor { anchor: ne, head: ns, preferred_col: -1 }
+                    } else {
+                        merged[last_i] = Cursor { anchor: ns, head: ne, preferred_col: -1 }
+                    }
+                } else {
+                    merged.push(c)
+                }
+            }
+        }
+        self.cursors = move merged
+        self.primary = 0
+        for i in 0..self.cursors.len {
+            if self.cursors[i].head == p_head {
+                self.primary = i
+                break
+            }
+        }
+    }
+
+    pub fn move_left(&mut self, b: &buf.TextBuffer, extend: bool, by_word: bool) {
+        for i in 0..self.cursors.len {
+            c := self.cursors[i]
+            if !extend && !c.is_empty() {
+                s := c.start()
+                self.cursors[i] = Cursor::collapsed(s)
+            } else {
+                next := if by_word { b.prev_word_boundary(c.head) } else { b.prev_char_boundary(c.head) }
+                self.cursors[i].head = next
+                if !extend { self.cursors[i].anchor = next }
+                self.cursors[i].preferred_col = -1
+            }
+        }
+        self.normalize()
+    }
+
+    pub fn move_right(&mut self, b: &buf.TextBuffer, extend: bool, by_word: bool) {
+        for i in 0..self.cursors.len {
+            c := self.cursors[i]
+            if !extend && !c.is_empty() {
+                e := c.end()
+                self.cursors[i] = Cursor::collapsed(e)
+            } else {
+                next := if by_word { b.next_word_boundary(c.head) } else { b.next_char_boundary(c.head) }
+                self.cursors[i].head = next
+                if !extend { self.cursors[i].anchor = next }
+                self.cursors[i].preferred_col = -1
+            }
+        }
+        self.normalize()
+    }
+
+    pub fn move_vertical(&mut self, b: &buf.TextBuffer, delta_lines: i32, extend: bool) {
+        for i in 0..self.cursors.len {
+            (line, col) := b.byte_to_line_col(self.cursors[i].head)
+            pref := if self.cursors[i].preferred_col >= 0 { self.cursors[i].preferred_col } else { col }
+            next := b.line_col_to_byte(line + delta_lines, pref)
+            self.cursors[i].head = next
+            if !extend { self.cursors[i].anchor = next }
+            self.cursors[i].preferred_col = pref
+        }
+        self.normalize()
+    }
+
+    pub fn move_line_start(&mut self, b: &buf.TextBuffer, extend: bool) {
+        for i in 0..self.cursors.len {
+            (line, _) := b.byte_to_line_col(self.cursors[i].head)
+            ls := b.line_start_byte(line)
+            le := b.line_end_byte(line)
+            // Smart home: jump to first non-whitespace, or col 0 if already there
+            mut first_non_ws := ls
+            while first_non_ws < le && (b.byte_at(first_non_ws) == u8(32) || b.byte_at(first_non_ws) == u8(9)) {
+                first_non_ws += 1
+            }
+            target := if self.cursors[i].head == first_non_ws { ls } else { first_non_ws }
+            self.cursors[i].head = target
+            if !extend { self.cursors[i].anchor = target }
+            self.cursors[i].preferred_col = -1
+        }
+        self.normalize()
+    }
+
+    pub fn move_line_end(&mut self, b: &buf.TextBuffer, extend: bool) {
+        for i in 0..self.cursors.len {
+            (line, _) := b.byte_to_line_col(self.cursors[i].head)
+            target := b.line_end_byte(line)
+            self.cursors[i].head = target
+            if !extend { self.cursors[i].anchor = target }
+            self.cursors[i].preferred_col = -1
+        }
+        self.normalize()
+    }
+
+    pub fn select_all(&mut self, b: &buf.TextBuffer) {
+        self.set_single(0, b.len())
+    }
+
+    pub fn select_word_at(&mut self, b: &buf.TextBuffer, pos: i32) {
+        (s, e) := b.word_bounds_at(pos)
+        self.set_single(s, e)
+    }
+
+    pub fn select_line_at(&mut self, b: &buf.TextBuffer, pos: i32) {
+        (line, _) := b.byte_to_line_col(pos)
+        s := b.line_start_byte(line)
+        e := if line + 1 < b.line_count() { b.line_start_byte(line + 1) } else { b.len() }
+        self.set_single(s, e)
+    }
+
+    pub fn add_cursor_vertical(&mut self, b: &buf.TextBuffer, delta: i32) {
+        p := self.primary_cursor()
+        (line, col) := b.byte_to_line_col(p.head)
+        target_line := line + delta
+        if target_line < 0 || target_line >= b.line_count() { return }
+        pref := if p.preferred_col >= 0 { p.preferred_col } else { col }
+        pos := b.line_col_to_byte(target_line, pref)
+        self.cursors.push(Cursor { anchor: pos, head: pos, preferred_col: pref })
+        self.primary = self.cursors.len - 1
+        self.normalize()
+    }
+
+    // Box / column selection across [start_line..=end_line]
+    pub fn set_column_selection(
+        &mut self,
+        b: &buf.TextBuffer,
+        start_line: i32,
+        start_col: i32,
+        end_line: i32,
+        end_col: i32,
+    ) {
+        lo_l := if start_line < end_line { start_line } else { end_line }
+        hi_l := if start_line > end_line { start_line } else { end_line }
+        self.cursors.clear()
+        for l in lo_l..=hi_l {
+            if l < 0 || l >= b.line_count() { continue }
+            a := b.line_col_to_byte(l, start_col)
+            h := b.line_col_to_byte(l, end_col)
+            self.cursors.push(Cursor::selection(a, h))
+        }
+        if self.cursors.len == 0 {
+            self.cursors.push(Cursor::collapsed(0))
+        }
+        self.primary = self.cursors.len - 1
+        self.normalize()
+    }
+
+    // Cmd+D: select word under primary cursor, or add cursor at next matching occurrence
+    pub fn select_next_occurrence(&mut self, b: &buf.TextBuffer) -> bool {
+        p := self.primary_cursor()
+        if p.is_empty() {
+            (s, e) := b.word_bounds_at(p.head)
+            if e > s {
+                self.cursors[self.primary] = Cursor::selection(s, e)
+                self.normalize()
+                return true
+            }
+            return false
+        }
+        needle := b.slice(p.start(), p.end())
+        if needle.len == 0 { return false }
+        full := b.to_string()
+        search_from := p.end()
+        mut found := -1
+        if search_from < full.len {
+            tail := &full[search_from..full.len]
+            match text.find(tail.str(), needle.clone()) {
+                .Some(off) => { found = search_from + off },
+                .None => {},
+            }
+        }
+        // Wrap around to start of document
+        if found < 0 {
+            match text.find(full, needle.clone()) {
+                .Some(off) => {
+                    if off != p.start() { found = off }
+                },
+                .None => {},
+            }
+        }
+        if found < 0 { return false }
+        // Avoid adding duplicate cursor at same position
+        for i in 0..self.cursors.len {
+            if self.cursors[i].start() == found && self.cursors[i].end() == found + needle.len {
+                return false
+            }
+        }
+        self.add_cursor(found, found + needle.len)
+        true
+    }
+
+    // --- Multi-cursor transactional edits (applied reverse-order so offsets stay exact) ---
+
+    pub fn insert_text(&mut self, b: &mut buf.TextBuffer, ins: string, now_ms: i64) {
+        self.normalize()
+        multi := self.cursors.len > 1
+        if multi { b.begin_transaction() }
+        // Compute deltas forward after applying in reverse
+        mut starts: []i32 = []
+        mut deltas: []i32 = []
+        for i in 0..self.cursors.len {
+            starts.push(self.cursors[i].start())
+            deltas.push(ins.len - self.cursors[i].len())
+        }
+        mut i := self.cursors.len - 1
+        while i >= 0 {
+            c := self.cursors[i]
+            if c.is_empty() {
+                b.insert(c.head, ins.clone(), now_ms)
+            } else {
+                b.replace_range(c.start(), c.end(), ins.clone(), now_ms)
+            }
+            i -= 1
+        }
+        if multi { b.commit_transaction(now_ms) }
+        mut shift := 0
+        for j in 0..self.cursors.len {
+            new_pos := starts[j] + shift + ins.len
+            self.cursors[j] = Cursor::collapsed(new_pos)
+            shift += deltas[j]
+        }
+        self.normalize()
+    }
+
+    pub fn backspace(&mut self, b: &mut buf.TextBuffer, by_word: bool, now_ms: i64) {
+        self.normalize()
+        multi := self.cursors.len > 1
+        if multi { b.begin_transaction() }
+        mut del_starts: []i32 = []
+        mut del_lens: []i32 = []
+        for i in 0..self.cursors.len {
+            c := self.cursors[i]
+            if !c.is_empty() {
+                del_starts.push(c.start())
+                del_lens.push(c.len())
+            } else {
+                prev := if by_word { b.prev_word_boundary(c.head) } else { b.prev_char_boundary(c.head) }
+                del_starts.push(prev)
+                del_lens.push(c.head - prev)
+            }
+        }
+        mut i := self.cursors.len - 1
+        while i >= 0 {
+            if del_lens[i] > 0 {
+                b.delete(del_starts[i], del_starts[i] + del_lens[i], now_ms)
+            }
+            i -= 1
+        }
+        if multi { b.commit_transaction(now_ms) }
+        mut shift := 0
+        for j in 0..self.cursors.len {
+            new_pos := del_starts[j] - shift
+            self.cursors[j] = Cursor::collapsed(b.clamp_pos(new_pos))
+            shift += del_lens[j]
+        }
+        self.normalize()
+    }
+
+    pub fn delete_forward(&mut self, b: &mut buf.TextBuffer, by_word: bool, now_ms: i64) {
+        self.normalize()
+        multi := self.cursors.len > 1
+        if multi { b.begin_transaction() }
+        mut del_starts: []i32 = []
+        mut del_lens: []i32 = []
+        for i in 0..self.cursors.len {
+            c := self.cursors[i]
+            if !c.is_empty() {
+                del_starts.push(c.start())
+                del_lens.push(c.len())
+            } else {
+                next := if by_word { b.next_word_boundary(c.head) } else { b.next_char_boundary(c.head) }
+                del_starts.push(c.head)
+                del_lens.push(next - c.head)
+            }
+        }
+        mut i := self.cursors.len - 1
+        while i >= 0 {
+            if del_lens[i] > 0 {
+                b.delete(del_starts[i], del_starts[i] + del_lens[i], now_ms)
+            }
+            i -= 1
+        }
+        if multi { b.commit_transaction(now_ms) }
+        mut shift := 0
+        for j in 0..self.cursors.len {
+            new_pos := del_starts[j] - shift
+            self.cursors[j] = Cursor::collapsed(b.clamp_pos(new_pos))
+            shift += del_lens[j]
+        }
+        self.normalize()
+    }
+
+    fn selected_unique_lines(&self, b: &buf.TextBuffer) -> []i32 {
+        mut lines: []i32 = []
+        for i in 0..self.cursors.len {
+            c := self.cursors[i]
+            (l0, _) := b.byte_to_line_col(c.start())
+            (l1, c1) := b.byte_to_line_col(c.end())
+            end_l := if !c.is_empty() && c1 == 0 && l1 > l0 { l1 - 1 } else { l1 }
+            for l in l0..=end_l {
+                mut exists := false
+                for k in 0..lines.len {
+                    if lines[k] == l { exists = true; break }
+                }
+                if !exists { lines.push(l) }
+            }
+        }
+        // Sort ascending
+        for i in 1..lines.len {
+            v := lines[i]
+            mut j := i - 1
+            while j >= 0 && lines[j] > v {
+                lines[j + 1] = lines[j]
+                j -= 1
+            }
+            lines[j + 1] = v
+        }
+        lines
+    }
+
+    fn shift_cursors_for_edit(&mut self, edit_pos: i32, delta: i32, max_len: i32) {
+        for ci in 0..self.cursors.len {
+            if self.cursors[ci].anchor >= edit_pos {
+                mut a := self.cursors[ci].anchor + delta
+                if a < edit_pos { a = edit_pos }
+                if a < 0 { a = 0 } else if a > max_len { a = max_len }
+                self.cursors[ci].anchor = a
+            }
+            if self.cursors[ci].head >= edit_pos {
+                mut h := self.cursors[ci].head + delta
+                if h < edit_pos { h = edit_pos }
+                if h < 0 { h = 0 } else if h > max_len { h = max_len }
+                self.cursors[ci].head = h
+            }
+        }
+    }
+
+    pub fn indent_lines(&mut self, b: &mut buf.TextBuffer, tab_width: i32, now_ms: i64) {
+        tw := if tab_width > 0 { tab_width } else { 4 }
+        pad := spaces_str(tw)
+        lines := self.selected_unique_lines(&b)
+        if lines.len == 0 { return }
+        b.begin_transaction()
+        mut i := lines.len - 1
+        while i >= 0 {
+            ls := b.line_start_byte(lines[i])
+            b.insert(ls, pad.clone(), now_ms)
+            self.shift_cursors_for_edit(ls, tw, b.len())
+            i -= 1
+        }
+        b.commit_transaction(now_ms)
+    }
+
+    pub fn dedent_lines(&mut self, b: &mut buf.TextBuffer, tab_width: i32, now_ms: i64) {
+        tw := if tab_width > 0 { tab_width } else { 4 }
+        lines := self.selected_unique_lines(&b)
+        if lines.len == 0 { return }
+        b.begin_transaction()
+        mut i := lines.len - 1
+        while i >= 0 {
+            ls := b.line_start_byte(lines[i])
+            le := b.line_end_byte(lines[i])
+            mut rem := 0
+            if ls < le && b.byte_at(ls) == u8(9) {
+                rem = 1
+            } else {
+                while rem < tw && ls + rem < le && b.byte_at(ls + rem) == u8(32) {
+                    rem += 1
+                }
+            }
+            if rem > 0 {
+                b.delete(ls, ls + rem, now_ms)
+                self.shift_cursors_for_edit(ls, -rem, b.len())
+            }
+            i -= 1
+        }
+        b.commit_transaction(now_ms)
+    }
+
+    pub fn toggle_line_comment(&mut self, b: &mut buf.TextBuffer, prefix: string, now_ms: i64) {
+        if prefix.len == 0 { return }
+        lines := self.selected_unique_lines(&b)
+        if lines.len == 0 { return }
+        // Check whether all non-empty lines already start with prefix
+        mut all_commented := true
+        for i in 0..lines.len {
+            lt := text.trim(b.line_text(lines[i]))
+            if lt.len == 0 { continue }
+            if !text.starts_with(lt, prefix.clone()) {
+                all_commented = false
+                break
+            }
+        }
+        b.begin_transaction()
+        mut i := lines.len - 1
+        while i >= 0 {
+            ls := b.line_start_byte(lines[i])
+            le := b.line_end_byte(lines[i])
+            mut ws := ls
+            while ws < le && (b.byte_at(ws) == u8(32) || b.byte_at(ws) == u8(9)) { ws += 1 }
+            if ws < le {
+                if all_commented {
+                    mut del_n := prefix.len
+                    if ws + del_n < le && b.byte_at(ws + del_n) == u8(32) { del_n += 1 }
+                    b.delete(ws, ws + del_n, now_ms)
+                    self.shift_cursors_for_edit(ws, -del_n, b.len())
+                } else {
+                    ins := prefix.clone() + " "
+                    ins_len := ins.len
+                    b.insert(ws, move ins, now_ms)
+                    self.shift_cursors_for_edit(ws, ins_len, b.len())
+                }
+            }
+            i -= 1
+        }
+        b.commit_transaction(now_ms)
+    }
+
+    pub fn duplicate_lines(&mut self, b: &mut buf.TextBuffer, now_ms: i64) {
+        p := self.primary_cursor()
+        (l0, _) := b.byte_to_line_col(p.start())
+        (l1, _) := b.byte_to_line_col(p.end())
+        s := b.line_start_byte(l0)
+        e := b.line_end_byte(l1)
+        block := b.slice(s, e)
+        b.insert(e, "\n" + block, now_ms)
+        shift := block.len + 1
+        self.set_single(p.anchor + shift, p.head + shift)
+    }
+
+    pub fn move_lines_up(&mut self, b: &mut buf.TextBuffer, now_ms: i64) {
+        p := self.primary_cursor()
+        (l0, c0) := b.byte_to_line_col(p.start())
+        (l1, _) := b.byte_to_line_col(p.end())
+        if l0 <= 0 { return }
+        above_s := b.line_start_byte(l0 - 1)
+        above_e := b.line_end_byte(l0 - 1)
+        above_txt := b.slice(above_s, above_e)
+        block_s := b.line_start_byte(l0)
+        block_e := b.line_end_byte(l1)
+        block_txt := b.slice(block_s, block_e)
+        b.replace_range(above_s, block_e, block_txt + "\n" + above_txt, now_ms)
+        new_pos := b.line_col_to_byte(l0 - 1, c0)
+        self.set_single(new_pos, new_pos)
+    }
+
+    pub fn move_lines_down(&mut self, b: &mut buf.TextBuffer, now_ms: i64) {
+        p := self.primary_cursor()
+        (l0, c0) := b.byte_to_line_col(p.start())
+        (l1, _) := b.byte_to_line_col(p.end())
+        if l1 + 1 >= b.line_count() { return }
+        block_s := b.line_start_byte(l0)
+        block_e := b.line_end_byte(l1)
+        block_txt := b.slice(block_s, block_e)
+        below_s := b.line_start_byte(l1 + 1)
+        below_e := b.line_end_byte(l1 + 1)
+        below_txt := b.slice(below_s, below_e)
+        b.replace_range(block_s, below_e, below_txt + "\n" + block_txt, now_ms)
+        new_pos := b.line_col_to_byte(l0 + 1, c0)
+        self.set_single(new_pos, new_pos)
+    }
+}

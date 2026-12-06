@@ -1,0 +1,323 @@
+// Lazy macOS framework loader (AppKit, QuartzCore, CoreVideo) via std.dl.
+// Zero static linkage to AppKit/QuartzCore/CoreVideo so headless tests and
+// offscreen Metal renders NEVER load AppKit or contact WindowServer.
+
+capability unsafe
+
+import ..objc as objc
+import std.dl as dl
+import std.ffi as ffi
+import sys
+
+// libSystem.B.dylib exports libdispatch + calloc/free (safe in headless mode).
+@link("c")
+extern "C" {
+    @link_name("_dispatch_main_q")
+    pub static DISPATCH_MAIN_Q: ffi.c_void
+
+    @thread_safe
+    pub fn dispatch_async_f(
+        queue: *const ffi.c_void,
+        context: *mut ffi.c_void,
+        work: extern "C" fn(*mut ffi.c_void),
+    )
+
+    @thread_safe
+    pub fn calloc(count: usize, size: usize) -> *mut ffi.c_void
+
+    @thread_safe
+    pub fn free(p: *mut ffi.c_void)
+}
+
+@thread_safe
+pub unsafe fn dispatch_main_queue() -> *const ffi.c_void {
+    addr_of(&DISPATCH_MAIN_Q)
+}
+
+// CoreVideo ABI structs (C header <CoreVideo/CVBase.h>)
+@repr(C)
+pub struct CVSMPTETime {
+    subframes: i16,
+    subframe_divisor: i16,
+    counter: u32,
+    kind: u32,
+    flags: u32,
+    hours: i16,
+    minutes: i16,
+    seconds: i16,
+    frames: i16,
+}
+
+@repr(C)
+pub struct CVTimeStamp {
+    version: u32,
+    video_time_scale: i32,
+    video_time: i64,
+    host_time: u64,
+    rate_scalar: f64,
+    video_refresh_period: i64,
+    smpte_time: CVSMPTETime,
+    flags: u64,
+    reserved: u64,
+}
+
+@repr(C)
+pub struct CVTime {
+    time_value: i64,
+    time_scale: i32,
+    flags: i32,
+}
+
+pub type CVDisplayLinkRef = *mut ffi.c_void
+pub type CVDisplayLinkOutputCallback = extern "C" fn(
+    CVDisplayLinkRef,
+    *const CVTimeStamp,
+    *const CVTimeStamp,
+    u64,
+    *mut u64,
+    *mut ffi.c_void,
+) -> i32
+
+pub type FnCVCreateActive = extern "C" fn(*mut CVDisplayLinkRef) -> i32
+pub type FnCVCreateForDisplay = extern "C" fn(u32, *mut CVDisplayLinkRef) -> i32
+pub type FnCVSetCallback = extern "C" fn(CVDisplayLinkRef, CVDisplayLinkOutputCallback, *mut ffi.c_void) -> i32
+pub type FnCVLinkAction = extern "C" fn(CVDisplayLinkRef) -> i32
+pub type FnCVLinkRelease = extern "C" fn(CVDisplayLinkRef)
+pub type FnCVSetDisplay = extern "C" fn(CVDisplayLinkRef, u32) -> i32
+pub type FnCVIsRunning = extern "C" fn(CVDisplayLinkRef) -> u8
+pub type FnCVRefreshPeriod = extern "C" fn(CVDisplayLinkRef) -> CVTime
+pub type FnCACurrentMediaTime = extern "C" fn() -> f64
+
+// Lazily resolved CoreVideo + QuartzCore function pointers & AppKit globals.
+pub struct CoreVideoFns {
+    available: bool,
+    create_active: Option<FnCVCreateActive>,
+    create_for_display: Option<FnCVCreateForDisplay>,
+    set_callback: Option<FnCVSetCallback>,
+    start: Option<FnCVLinkAction>,
+    stop: Option<FnCVLinkAction>,
+    release: Option<FnCVLinkRelease>,
+    set_display: Option<FnCVSetDisplay>,
+    is_running: Option<FnCVIsRunning>,
+    refresh_period: Option<FnCVRefreshPeriod>,
+}
+
+impl CoreVideoFns {
+    pub fn empty() -> Self {
+        Self {
+            available: false,
+            create_active: .None,
+            create_for_display: .None,
+            set_callback: .None,
+            start: .None,
+            stop: .None,
+            release: .None,
+            set_display: .None,
+            is_running: .None,
+            refresh_period: .None,
+        }
+    }
+}
+
+pub struct AppKitGlobals {
+    pasteboard_type_string: objc.Id,
+    pasteboard_type_file_url: objc.Id,
+    appearance_dark_aqua: objc.Id,
+    appearance_aqua: objc.Id,
+}
+
+impl AppKitGlobals {
+    pub fn empty() -> Self {
+        Self {
+            pasteboard_type_string: ffi.null_mut<ffi.c_void>(),
+            pasteboard_type_file_url: ffi.null_mut<ffi.c_void>(),
+            appearance_dark_aqua: ffi.null_mut<ffi.c_void>(),
+            appearance_aqua: ffi.null_mut<ffi.c_void>(),
+        }
+    }
+}
+
+unsafe fn read_exported_id(lib: &dl.Library, sym_name: string) -> objc.Id {
+    match lib.try_symbol(sym_name) {
+        .Some(raw) => {
+            p := ffi.from_ptr<objc.Id>(raw)
+            if p.is_null() { ffi.null_mut<ffi.c_void>() } else { p.read() }
+        },
+        .None => ffi.null_mut<ffi.c_void>(),
+    }
+}
+
+// Holds lazily opened framework handles alive for the lifetime of MacApp.
+// Disposing MacFrameworks closes the dlopen refcounts cleanly.
+@resource(dispose)
+pub struct MacFrameworks {
+    appkit: dl.Library,
+    quartzcore: dl.Library,
+    corevideo: Option<dl.Library>,
+    ca_current_media_time: Option<FnCACurrentMediaTime>,
+    cv: CoreVideoFns,
+    globals: AppKitGlobals,
+}
+
+impl MacFrameworks {
+    pub fn load() -> Result<Self, string> {
+        if !target_is("macos") {
+            return .Err("Stilrent macOS host layer requires macOS")
+        }
+        unsafe {
+            appkit := dl.Library::open("/System/Library/Frameworks/AppKit.framework/AppKit")?
+            quartz := dl.Library::open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")?
+
+            mut ca_time: Option<FnCACurrentMediaTime> = .None
+            match quartz.try_symbol("CACurrentMediaTime") {
+                .Some(p) => {
+                    f: FnCACurrentMediaTime = ffi_fn(p)
+                    ca_time = .Some(f)
+                },
+                .None => {},
+            }
+
+            globals := AppKitGlobals {
+                pasteboard_type_string: read_exported_id(&appkit, "NSPasteboardTypeString"),
+                pasteboard_type_file_url: read_exported_id(&appkit, "NSPasteboardTypeFileURL"),
+                appearance_dark_aqua: read_exported_id(&appkit, "NSAppearanceNameDarkAqua"),
+                appearance_aqua: read_exported_id(&appkit, "NSAppearanceNameAqua"),
+            }
+
+            mut cv_fns := CoreVideoFns::empty()
+            mut cv_lib: Option<dl.Library> = .None
+            match dl.Library::open("/System/Library/Frameworks/CoreVideo.framework/CoreVideo") {
+                .Ok(lib) => {
+                    match lib.try_symbol("CVDisplayLinkCreateWithActiveCGDisplays") {
+                        .Some(p) => {
+                            f: FnCVCreateActive = ffi_fn(p)
+                            cv_fns.create_active = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkCreateWithCGDisplay") {
+                        .Some(p) => {
+                            f: FnCVCreateForDisplay = ffi_fn(p)
+                            cv_fns.create_for_display = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkSetOutputCallback") {
+                        .Some(p) => {
+                            f: FnCVSetCallback = ffi_fn(p)
+                            cv_fns.set_callback = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkStart") {
+                        .Some(p) => {
+                            f: FnCVLinkAction = ffi_fn(p)
+                            cv_fns.start = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkStop") {
+                        .Some(p) => {
+                            f: FnCVLinkAction = ffi_fn(p)
+                            cv_fns.stop = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkRelease") {
+                        .Some(p) => {
+                            f: FnCVLinkRelease = ffi_fn(p)
+                            cv_fns.release = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkSetCurrentCGDisplay") {
+                        .Some(p) => {
+                            f: FnCVSetDisplay = ffi_fn(p)
+                            cv_fns.set_display = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkIsRunning") {
+                        .Some(p) => {
+                            f: FnCVIsRunning = ffi_fn(p)
+                            cv_fns.is_running = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    match lib.try_symbol("CVDisplayLinkGetNominalOutputVideoRefreshPeriod") {
+                        .Some(p) => {
+                            f: FnCVRefreshPeriod = ffi_fn(p)
+                            cv_fns.refresh_period = .Some(f)
+                        },
+                        .None => {},
+                    }
+                    cv_fns.available = true
+                    cv_lib = .Some(move lib)
+                },
+                .Err(_) => {},
+            }
+
+            .Ok(Self {
+                appkit: move appkit,
+                quartzcore: move quartz,
+                corevideo: move cv_lib,
+                ca_current_media_time: ca_time,
+                cv: cv_fns,
+                globals: globals,
+            })
+        }
+    }
+
+    pub fn current_media_time(&self) -> f64 {
+        match self.ca_current_media_time {
+            .Some(f) => unsafe { f() },
+            .None => 0.0,
+        }
+    }
+
+    pub fn cv_fns(&self) -> CoreVideoFns {
+        self.cv
+    }
+
+    pub fn globals(&self) -> AppKitGlobals {
+        self.globals
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.appkit.is_open() && self.quartzcore.is_open()
+    }
+
+    fn dispose(&mut self) {
+        // Libraries dispose automatically via @resource(dispose).
+        self.cv = CoreVideoFns::empty()
+        self.globals = AppKitGlobals::empty()
+    }
+}
+
+// Helper for atomic operations on raw i64 pointers (matches std.sync usage)
+@thread_safe
+pub unsafe fn atomic_cas_i64(addr_ptr: *mut i64, expected: i64, desired: i64) -> i64 {
+    sys.atomic_cas_i64(ptr(addr_ptr.addr()), expected, desired)
+}
+
+@thread_safe
+pub unsafe fn atomic_load_i64(addr_ptr: *mut i64) -> i64 {
+    sys.atomic_load_i64(ptr(addr_ptr.addr()))
+}
+
+@thread_safe
+pub unsafe fn atomic_store_i64(addr_ptr: *mut i64, val: i64) {
+    sys.atomic_store_i64(ptr(addr_ptr.addr()), val)
+}
+
+@thread_safe
+pub unsafe fn atomic_fetch_add_i64(addr_ptr: *mut i64, delta: i64) -> i64 {
+    while true {
+        cur := sys.atomic_load_i64(ptr(addr_ptr.addr()))
+        next := cur.wrapping_add(delta)
+        if sys.atomic_cas_i64(ptr(addr_ptr.addr()), cur, next) == cur {
+            return cur
+        }
+    }
+    0
+}

@@ -1,0 +1,637 @@
+// GpuScene builder: clip stack, viewport culling, z-layering, flat float4 extras, and SDF emitters.
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.id as id
+import ..style.style as st
+import .types as ty
+import std.math as math
+
+struct ClipEntry {
+    rect: geom.Rect,
+    radius: f32,
+}
+
+pub struct GpuScene {
+    viewport_w: f32,
+    viewport_h: f32,
+    scale_factor: f32,
+    time_secs: f32,
+    current_layer: i32,
+    has_glass_flag: bool,
+    clip_stack: []ClipEntry,
+    instances: []ty.SdfInstance,
+    extras: []f32, // always a multiple of 4 floats (float4-aligned)
+    cell_grids: []ty.CellGridDraw,
+    cells: []ty.CellGridEntry,
+}
+
+fn angle_cos_sin(deg: f32) -> (f32, f32) {
+    rad := f64(deg) * (math.PI / 180.0)
+    (f32(math.cos(rad)), f32(math.sin(rad)))
+}
+
+fn pattern_kind_code(k: st.SurfacePatternKind) -> f32 {
+    match k {
+        .None => 0.0,
+        .BayerDither => 1.0,
+        .Dots => 2.0,
+        .Grid => 3.0,
+    }
+}
+
+impl GpuScene {
+    pub fn new(viewport_w: f32, viewport_h: f32, scale_factor: f32) -> Self {
+        s := if scale_factor > 0.0 { scale_factor } else { 1.0 }
+        mut scene := Self {
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            scale_factor: s,
+            time_secs: 0.0,
+            current_layer: 0,
+            has_glass_flag: false,
+            clip_stack: [],
+            instances: [],
+            extras: [],
+            cell_grids: [],
+            cells: [],
+        }
+        scene.clip_stack.push(ClipEntry {
+            rect: geom.Rect::new(0.0, 0.0, viewport_w, viewport_h),
+            radius: 0.0,
+        })
+        scene
+    }
+
+    pub fn clear(&mut self, viewport_w: f32, viewport_h: f32, scale_factor: f32, time_secs: f32) {
+        self.viewport_w = viewport_w
+        self.viewport_h = viewport_h
+        self.scale_factor = if scale_factor > 0.0 { scale_factor } else { 1.0 }
+        self.time_secs = time_secs
+        self.current_layer = 0
+        self.has_glass_flag = false
+        self.clip_stack.clear()
+        self.clip_stack.push(ClipEntry {
+            rect: geom.Rect::new(0.0, 0.0, viewport_w, viewport_h),
+            radius: 0.0,
+        })
+        self.instances.clear()
+        self.extras.clear()
+        self.cell_grids.clear()
+        self.cells.clear()
+    }
+
+    pub fn uniforms(&self, backdrop_w: f32, backdrop_h: f32) -> ty.SceneUniforms {
+        ty.SceneUniforms {
+            viewport_w: self.viewport_w,
+            viewport_h: self.viewport_h,
+            scale_factor: self.scale_factor,
+            time_secs: self.time_secs,
+            backdrop_w: backdrop_w,
+            backdrop_h: backdrop_h,
+            flags: if self.has_glass_flag { u32(1) } else { u32(0) },
+            pad: 0,
+        }
+    }
+
+    pub fn has_glass(&self) -> bool { self.has_glass_flag }
+    pub fn instance_count(&self) -> i32 { self.instances.len }
+    pub fn extra_f4_count(&self) -> i32 { self.extras.len / 4 }
+    pub fn set_layer(&mut self, layer: i32) { self.current_layer = layer }
+    pub fn current_layer(&self) -> i32 { self.current_layer }
+
+    pub fn current_clip(&self) -> (geom.Rect, f32) {
+        top := self.clip_stack[self.clip_stack.len - 1]
+        (top.rect, top.radius)
+    }
+
+    pub fn push_clip(&mut self, rect: geom.Rect, radius: f32) {
+        top := self.clip_stack[self.clip_stack.len - 1]
+        clipped := top.rect.intersect(rect)
+        self.clip_stack.push(ClipEntry { rect: clipped, radius: radius })
+    }
+
+    pub fn pop_clip(&mut self) {
+        if self.clip_stack.len > 1 {
+            _ := self.clip_stack.pop()
+        }
+    }
+
+    fn is_culled(&self, rect: geom.Rect) -> bool {
+        if rect.is_empty() { return true }
+        top := self.clip_stack[self.clip_stack.len - 1]
+        !rect.intersects(top.rect)
+    }
+
+    pub fn push_extra_f4(&mut self, x: f32, y: f32, z: f32, w: f32) -> u32 {
+        off := u32(self.extras.len / 4)
+        self.extras.push(x)
+        self.extras.push(y)
+        self.extras.push(z)
+        self.extras.push(w)
+        off
+    }
+
+    fn push_raw_instance(&mut self, inst: ty.SdfInstance) {
+        self.instances.push(inst)
+    }
+
+    pub fn push_rect(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        fill: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || self.is_culled(rect) { return }
+        if fill.is_transparent() && (border_width <= 0.0 || border_color.is_transparent()) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: fill.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [border_width, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_ROUNDED_RECT,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_squircle(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        squircle_exp: f32,
+        fill: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: fill.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [border_width, clip_r, squircle_exp, opacity],
+            kind: ty.SDF_KIND_SQUIRCLE,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_rect_styled(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        squircle_exp: f32,
+        fill: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        opacity: f32,
+        extras: &st.StyleExtras,
+    ) {
+        if opacity <= 0.0 { return }
+        // Expand cull bounds if drop shadow extends outside rect
+        cull_rect := if extras.drop_shadow.enabled {
+            pad := extras.drop_shadow.blur_radius * 2.5 + extras.drop_shadow.spread.abs() +
+                extras.drop_shadow.offset_x.abs() + extras.drop_shadow.offset_y.abs()
+            rect.expand(pad)
+        } else {
+            rect
+        }
+        if self.is_culled(cull_rect) { return }
+
+        (clip, clip_r) := self.current_clip()
+        extra_start := u32(self.extras.len / 4)
+        mut flags: u32 = ty.SDF_FLAG_NONE
+
+        // Bit 0 / 1: Fill Gradient
+        match extras.gradient {
+            .None => {},
+            .Linear(lg) => {
+                if lg.stop_count >= 2 {
+                    flags = flags.bit_or(ty.SDF_FLAG_LINEAR_GRADIENT)
+                    (ca, sa) := angle_cos_sin(lg.angle_deg)
+                    _ := self.push_extra_f4(ca, sa, f32(lg.stop_count), 0.0)
+                    for i in 0..lg.stop_count {
+                        s := lg.stops[i]
+                        _ := self.push_extra_f4(s.color.r, s.color.g, s.color.b, s.color.a)
+                        _ := self.push_extra_f4(s.offset, 0.0, 0.0, 0.0)
+                    }
+                }
+            },
+            .Radial(rg) => {
+                if rg.stop_count >= 2 {
+                    flags = flags.bit_or(ty.SDF_FLAG_RADIAL_GRADIENT)
+                    _ := self.push_extra_f4(rg.center_x, rg.center_y, rg.radius, f32(rg.stop_count))
+                    for i in 0..rg.stop_count {
+                        s := rg.stops[i]
+                        _ := self.push_extra_f4(s.color.r, s.color.g, s.color.b, s.color.a)
+                        _ := self.push_extra_f4(s.offset, 0.0, 0.0, 0.0)
+                    }
+                }
+            },
+        }
+
+        // Bit 2: Border Gradient
+        if extras.border_gradient.enabled {
+            flags = flags.bit_or(ty.SDF_FLAG_BORDER_GRADIENT)
+            (ca, sa) := angle_cos_sin(extras.border_gradient.angle_deg)
+            _ := self.push_extra_f4(ca, sa, 0.0, 0.0)
+            sc := extras.border_gradient.start
+            ec := extras.border_gradient.end
+            _ := self.push_extra_f4(sc.r, sc.g, sc.b, sc.a)
+            _ := self.push_extra_f4(ec.r, ec.g, ec.b, ec.a)
+        }
+
+        // Bit 3: Drop Shadow
+        if extras.drop_shadow.enabled {
+            flags = flags.bit_or(ty.SDF_FLAG_DROP_SHADOW)
+            ds := extras.drop_shadow
+            _ := self.push_extra_f4(ds.offset_x, ds.offset_y, ds.blur_radius, ds.spread)
+            _ := self.push_extra_f4(ds.color.r, ds.color.g, ds.color.b, ds.color.a)
+        }
+
+        // Bit 4: Inner Shadow
+        if extras.inner_shadow.enabled {
+            flags = flags.bit_or(ty.SDF_FLAG_INNER_SHADOW)
+            ins := extras.inner_shadow
+            _ := self.push_extra_f4(ins.offset_x, ins.offset_y, ins.blur_radius, 0.0)
+            _ := self.push_extra_f4(ins.color.r, ins.color.g, ins.color.b, ins.color.a)
+        }
+
+        // Bit 5: Glass
+        mut kind := if squircle_exp > 2.01 { ty.SDF_KIND_SQUIRCLE } else { ty.SDF_KIND_ROUNDED_RECT }
+        if extras.glass.enabled {
+            flags = flags.bit_or(ty.SDF_FLAG_GLASS)
+            self.has_glass_flag = true
+            kind = ty.SDF_KIND_GLASS_RECT
+            g := extras.glass
+            _ := self.push_extra_f4(g.blur_sigma, g.saturation, g.refraction, g.dispersion)
+            _ := self.push_extra_f4(g.tint.r, g.tint.g, g.tint.b, g.tint.a)
+            _ := self.push_extra_f4(g.rim.r, g.rim.g, g.rim.b, g.rim.a)
+        }
+
+        // Bit 6: Pattern
+        if extras.pattern.kind != .None && extras.pattern.intensity > 0.0 {
+            flags = flags.bit_or(ty.SDF_FLAG_PATTERN)
+            p := extras.pattern
+            _ := self.push_extra_f4(pattern_kind_code(p.kind), p.scale, p.intensity, 0.0)
+            _ := self.push_extra_f4(p.color.r, p.color.g, p.color.b, p.color.a)
+        }
+
+        // Bit 7: Edge Fade
+        if extras.edge_fade.is_active() {
+            flags = flags.bit_or(ty.SDF_FLAG_EDGE_FADE)
+            ef := extras.edge_fade
+            _ := self.push_extra_f4(ef.top, ef.right, ef.bottom, ef.left)
+        }
+
+        extra_count := u32(self.extras.len / 4) - extra_start
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: fill.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [border_width, clip_r, squircle_exp, opacity],
+            kind: kind,
+            flags: flags,
+            extra_offset: extra_start,
+            extra_count: extra_count,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_drop_shadow(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        shadow: st.DropShadow,
+    ) {
+        if !shadow.enabled || shadow.color.is_transparent() { return }
+        pad := shadow.blur_radius * 2.5 + shadow.spread.abs() + shadow.offset_x.abs() + shadow.offset_y.abs()
+        if self.is_culled(rect.expand(pad)) { return }
+        (clip, clip_r) := self.current_clip()
+        off := self.push_extra_f4(shadow.offset_x, shadow.offset_y, shadow.blur_radius, shadow.spread)
+        _ := self.push_extra_f4(shadow.color.r, shadow.color.g, shadow.color.b, shadow.color.a)
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: shadow.color.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [shadow.offset_x, shadow.offset_y, shadow.blur_radius, shadow.spread],
+            params: [0.0, clip_r, 2.0, 1.0],
+            kind: ty.SDF_KIND_DROP_SHADOW,
+            flags: ty.SDF_FLAG_DROP_SHADOW,
+            extra_offset: off,
+            extra_count: 2,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_circle(
+        &mut self,
+        center: geom.Vec2,
+        radius: f32,
+        fill: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        opacity: f32,
+    ) {
+        if radius <= 0.0 || opacity <= 0.0 { return }
+        rect := geom.Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0)
+        if self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: [radius, radius, radius, radius],
+            fill_color: fill.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [border_width, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_CIRCLE,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_line(
+        &mut self,
+        p0: geom.Vec2,
+        p1: geom.Vec2,
+        stroke_width: f32,
+        stroke_color: color.Color,
+        opacity: f32,
+    ) {
+        if stroke_width <= 0.0 || opacity <= 0.0 || stroke_color.is_transparent() { return }
+        pad := stroke_width * 0.5 + 2.0
+        min_p := p0.min(p1)
+        max_p := p0.max(p1)
+        bounds := geom.Rect::from_min_max(min_p.x - pad, min_p.y - pad, max_p.x + pad, max_p.y + pad)
+        if self.is_culled(bounds) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: bounds.to_array(),
+            radii: [p0.x, p0.y, p1.x, p1.y],
+            fill_color: stroke_color.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [stroke_width, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_LINE,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_bezier(
+        &mut self,
+        p0: geom.Vec2,
+        p1: geom.Vec2,
+        p2: geom.Vec2,
+        p3: geom.Vec2,
+        stroke_width: f32,
+        stroke_color: color.Color,
+        opacity: f32,
+    ) {
+        if stroke_width <= 0.0 || opacity <= 0.0 || stroke_color.is_transparent() { return }
+        pad := stroke_width * 0.5 + 2.0
+        min_p := p0.min(p1).min(p2).min(p3)
+        max_p := p0.max(p1).max(p2).max(p3)
+        bounds := geom.Rect::from_min_max(min_p.x - pad, min_p.y - pad, max_p.x + pad, max_p.y + pad)
+        if self.is_culled(bounds) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: bounds.to_array(),
+            radii: [p0.x, p0.y, p1.x, p1.y],
+            fill_color: stroke_color.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [p2.x, p2.y, p3.x, p3.y],
+            params: [stroke_width, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_CUBIC_BEZIER,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_glyph(
+        &mut self,
+        rect: geom.Rect,
+        uv_rect: [f32; 4],
+        tint: color.Color,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || tint.is_transparent() || self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: [0.0, 0.0, 0.0, 0.0],
+            fill_color: tint.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: uv_rect,
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_GLYPH_QUAD,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_image(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        uv_rect: [f32; 4],
+        tex_id: id.TextureId,
+        tint: color.Color,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || !tex_id.is_valid() || self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: tint.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: uv_rect,
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_IMAGE_QUAD,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: tex_id.raw,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_texture_target(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        tex_id: id.TextureId,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || !tex_id.is_valid() || self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: [1.0, 1.0, 1.0, 1.0],
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 1.0, 1.0],
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_TEXTURE_TARGET,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: tex_id.raw,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_glass(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        squircle_exp: f32,
+        glass: st.Glass,
+        border_width: f32,
+        border_color: color.Color,
+        opacity: f32,
+    ) {
+        if !glass.enabled || opacity <= 0.0 || self.is_culled(rect) { return }
+        self.has_glass_flag = true
+        (clip, clip_r) := self.current_clip()
+        off := self.push_extra_f4(glass.blur_sigma, glass.saturation, glass.refraction, glass.dispersion)
+        _ := self.push_extra_f4(glass.tint.r, glass.tint.g, glass.tint.b, glass.tint.a)
+        _ := self.push_extra_f4(glass.rim.r, glass.rim.g, glass.rim.b, glass.rim.a)
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: glass.tint.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [border_width, clip_r, squircle_exp, opacity],
+            kind: ty.SDF_KIND_GLASS_RECT,
+            flags: ty.SDF_FLAG_GLASS,
+            extra_offset: off,
+            extra_count: 3,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            pad0: 0,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_cell_grid(
+        &mut self,
+        origin: geom.Vec2,
+        cell_w: f32,
+        cell_h: f32,
+        cols: u32,
+        rows: u32,
+        entries: &[]ty.CellGridEntry,
+    ) {
+        if cols == 0 || rows == 0 || entries.len == 0 { return }
+        grid_rect := geom.Rect::new(origin.x, origin.y, f32(cols) * cell_w, f32(rows) * cell_h)
+        if self.is_culled(grid_rect) { return }
+        (clip, _) := self.current_clip()
+        first := self.cells.len
+        for i in 0..entries.len {
+            self.cells.push(entries[i])
+        }
+        self.cell_grids.push(ty.CellGridDraw {
+            origin_x: origin.x,
+            origin_y: origin.y,
+            cell_w: cell_w,
+            cell_h: cell_h,
+            cols: cols,
+            rows: rows,
+            clip_rect: clip.to_array(),
+            z_layer: self.current_layer,
+            first_cell: first,
+            cell_count: entries.len,
+        })
+    }
+
+    // Stable insertion-friendly z-layer sort (fast O(n) when layers are already ordered)
+    pub fn sort_by_layer(&mut self) {
+        n := self.instances.len
+        if n <= 1 { return }
+        mut sorted := true
+        for i in 1..n {
+            if self.instances[i].z_layer < self.instances[i - 1].z_layer {
+                sorted = false
+                break
+            }
+        }
+        if sorted { return }
+        // Stable insertion sort preserves exact paint order within each z_layer
+        for i in 1..n {
+            cur := self.instances[i]
+            mut j := i - 1
+            while j >= 0 && self.instances[j].z_layer > cur.z_layer {
+                self.instances[j + 1] = self.instances[j]
+                j -= 1
+            }
+            self.instances[j + 1] = cur
+        }
+    }
+}

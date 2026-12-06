@@ -1,0 +1,235 @@
+// Arena-indexed fine-grained reactive signals and dependency graph for Stilrent.
+
+@derive(Eq, Hash, Display)
+pub struct Signal<T> {
+    id: u32,
+}
+
+impl Signal<T> {
+    pub fn from_raw(id: u32) -> Self { Self { id: id } }
+    pub fn raw(&self) -> u32 { self.id }
+    pub fn index(&self) -> i32 { i32(self.id) }
+}
+
+pub struct SignalStore<T: Clone + Storable> {
+    values: []T,
+    versions: []u64,
+    dirty: []bool,
+    subscribers: [][]u32,
+    global_version: u64,
+    batch_depth: i32,
+    pending_subs: []u32,
+}
+
+impl SignalStore<T> where T: Clone + Storable {
+    pub fn new() -> Self {
+        Self {
+            values: [],
+            versions: [],
+            dirty: [],
+            subscribers: [],
+            global_version: 0,
+            batch_depth: 0,
+            pending_subs: [],
+        }
+    }
+
+    pub fn len(&self) -> i32 { self.values.len }
+    pub fn global_version(&self) -> u64 { self.global_version }
+
+    pub fn create(&mut self, move initial: T) -> Signal<T> {
+        id := u32(self.values.len)
+        self.values.push(move initial)
+        self.versions.push(1)
+        self.dirty.push(false)
+        empty_subs: []u32 = []
+        self.subscribers.push(move empty_subs)
+        Signal<T> { id: id }
+    }
+
+    pub fn get(&self, sig: Signal<T>) -> &T from self {
+        &self.values[i32(sig.id)]
+    }
+
+    pub fn get_cloned(&self, sig: Signal<T>) -> T {
+        self.values[i32(sig.id)].clone()
+    }
+
+    pub fn version(&self, sig: Signal<T>) -> u64 {
+        self.versions[i32(sig.id)]
+    }
+
+    pub fn is_dirty(&self, sig: Signal<T>) -> bool {
+        self.dirty[i32(sig.id)]
+    }
+
+    pub fn clear_dirty(&mut self, sig: Signal<T>) {
+        self.dirty[i32(sig.id)] = false
+    }
+
+    pub fn clear_all_dirty(&mut self) {
+        for i in 0..self.dirty.len {
+            self.dirty[i] = false
+        }
+    }
+
+    pub fn subscribe(&mut self, sig: Signal<T>, dependent_id: u32) {
+        idx := i32(sig.id)
+        for i in 0..self.subscribers[idx].len {
+            if self.subscribers[idx][i] == dependent_id { return }
+        }
+        self.subscribers[idx].push(dependent_id)
+    }
+
+    fn queue_subscribers(&mut self, idx: i32) {
+        subs := &self.subscribers[idx]
+        for i in 0..subs.len {
+            dep := subs[i]
+            mut exists := false
+            for j in 0..self.pending_subs.len {
+                if self.pending_subs[j] == dep {
+                    exists = true
+                    break
+                }
+            }
+            if !exists {
+                self.pending_subs.push(dep)
+            }
+        }
+    }
+
+    pub fn set(&mut self, sig: Signal<T>, move value: T) {
+        idx := i32(sig.id)
+        self.values[idx] = move value
+        self.versions[idx] += 1
+        self.global_version += 1
+        self.dirty[idx] = true
+        self.queue_subscribers(idx)
+    }
+
+    pub fn update(&mut self, sig: Signal<T>, f: &mut FnMut(&mut T)) {
+        idx := i32(sig.id)
+        f(&mut self.values[idx])
+        self.versions[idx] += 1
+        self.global_version += 1
+        self.dirty[idx] = true
+        self.queue_subscribers(idx)
+    }
+
+    pub fn begin_batch(&mut self) {
+        self.batch_depth += 1
+    }
+
+    pub fn end_batch(&mut self) -> []u32 {
+        if self.batch_depth > 0 {
+            self.batch_depth -= 1
+        }
+        if self.batch_depth > 0 {
+            empty: []u32 = []
+            return empty
+        }
+        self.drain_notified()
+    }
+
+    pub fn drain_notified(&mut self) -> []u32 {
+        mut out: []u32 = []
+        out.reserve(self.pending_subs.len)
+        for i in 0..self.pending_subs.len {
+            out.push(self.pending_subs[i])
+        }
+        self.pending_subs.clear()
+        out
+    }
+}
+
+// Type-erased dependency & invalidation graph connecting heterogeneous signals, computed nodes, and views.
+pub struct ReactiveGraph {
+    deps: [][]u32,   // source_id -> list of dependent node_ids
+    dirty: []bool,
+    dirty_queue: []u32,
+    epoch: u64,
+    batch_depth: i32,
+}
+
+impl ReactiveGraph {
+    pub fn new() -> Self {
+        Self {
+            deps: [],
+            dirty: [],
+            dirty_queue: [],
+            epoch: 0,
+            batch_depth: 0,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 { self.epoch }
+
+    pub fn alloc_node(&mut self) -> u32 {
+        id := u32(self.deps.len)
+        empty: []u32 = []
+        self.deps.push(move empty)
+        self.dirty.push(false)
+        id
+    }
+
+    pub fn add_edge(&mut self, source: u32, dependent: u32) {
+        s := i32(source)
+        if s < 0 || s >= self.deps.len { return }
+        for i in 0..self.deps[s].len {
+            if self.deps[s][i] == dependent { return }
+        }
+        self.deps[s].push(dependent)
+    }
+
+    pub fn mark_dirty(&mut self, source: u32) {
+        s := i32(source)
+        if s < 0 || s >= self.deps.len { return }
+        self.epoch += 1
+        // BFS propagation across dependents (safe against cycles via dirty flags)
+        mut stack: []u32 = []
+        stack.push(source)
+        while stack.len > 0 {
+            cur := stack.pop()
+            ci := i32(cur)
+            if ci < 0 || ci >= self.dirty.len { continue }
+            if !self.dirty[ci] {
+                self.dirty[ci] = true
+                self.dirty_queue.push(cur)
+                for i in 0..self.deps[ci].len {
+                    stack.push(self.deps[ci][i])
+                }
+            }
+        }
+    }
+
+    pub fn is_dirty(&self, node: u32) -> bool {
+        i := i32(node)
+        if i < 0 || i >= self.dirty.len { return false }
+        self.dirty[i]
+    }
+
+    pub fn begin_batch(&mut self) {
+        self.batch_depth += 1
+    }
+
+    pub fn end_batch(&mut self) -> []u32 {
+        if self.batch_depth > 0 { self.batch_depth -= 1 }
+        if self.batch_depth > 0 {
+            empty: []u32 = []
+            return empty
+        }
+        self.drain_dirty()
+    }
+
+    pub fn drain_dirty(&mut self) -> []u32 {
+        mut out: []u32 = []
+        out.reserve(self.dirty_queue.len)
+        for i in 0..self.dirty_queue.len {
+            id := self.dirty_queue[i]
+            self.dirty[i32(id)] = false
+            out.push(id)
+        }
+        self.dirty_queue.clear()
+        out
+    }
+}

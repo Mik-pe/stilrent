@@ -1,0 +1,358 @@
+// Analytic velocity-preserving Spring physics, CubicBezier easing, and MotionTrack / MotionBank.
+
+import std.math as math
+
+pub struct SpringConfig {
+    stiffness: f64,
+    damping: f64,
+    mass: f64,
+    rest_delta: f64,
+    rest_speed: f64,
+}
+
+impl SpringConfig {
+    pub fn new(stiffness: f64, damping: f64, mass: f64) -> Self {
+        Self {
+            stiffness: stiffness,
+            damping: damping,
+            mass: if mass > 0.0 { mass } else { 1.0 },
+            rest_delta: 0.001,
+            rest_speed: 0.001,
+        }
+    }
+
+    pub fn snappy() -> Self { Self::new(380.0, 32.0, 1.0) }
+    pub fn smooth() -> Self { Self::new(220.0, 28.0, 1.0) }
+    pub fn bouncy() -> Self { Self::new(300.0, 16.0, 1.0) }
+    pub fn gentle() -> Self { Self::new(140.0, 22.0, 1.0) }
+    pub fn stiff() -> Self { Self::new(520.0, 42.0, 1.0) }
+}
+
+// Closed-form analytic damped harmonic oscillator (unconditionally stable for any dt).
+pub struct Spring {
+    value: f64,
+    velocity: f64,
+    target: f64,
+    config: SpringConfig,
+    settled: bool,
+}
+
+impl Spring {
+    pub fn new(initial: f32, config: SpringConfig) -> Self {
+        Self {
+            value: f64(initial),
+            velocity: 0.0,
+            target: f64(initial),
+            config: config,
+            settled: true,
+        }
+    }
+
+    pub fn value(&self) -> f32 { f32(self.value) }
+    pub fn velocity(&self) -> f32 { f32(self.velocity) }
+    pub fn target(&self) -> f32 { f32(self.target) }
+    pub fn is_settled(&self) -> bool { self.settled }
+
+    // Retargets while preserving current position and velocity seamlessly.
+    pub fn set_target(&mut self, target: f32) {
+        t := f64(target)
+        if (t - self.target).abs() <= 1e-9 { return }
+        self.target = t
+        if (self.value - self.target).abs() > self.config.rest_delta ||
+            self.velocity.abs() > self.config.rest_speed {
+            self.settled = false
+        }
+    }
+
+    pub fn snap(&mut self, value: f32) {
+        v := f64(value)
+        self.value = v
+        self.target = v
+        self.velocity = 0.0
+        self.settled = true
+    }
+
+    pub fn advance(&mut self, dt_secs: f64) -> f32 {
+        if self.settled || dt_secs <= 0.0 {
+            return f32(self.value)
+        }
+        m := if self.config.mass > 1e-6 { self.config.mass } else { 1.0 }
+        k := if self.config.stiffness > 1e-6 { self.config.stiffness } else { 1.0 }
+        c := if self.config.damping >= 0.0 { self.config.damping } else { 0.0 }
+
+        x0 := self.value - self.target
+        v0 := self.velocity
+        omega0 := (k / m).sqrt()
+        zeta := c / (2.0 * (k * m).sqrt())
+
+        mut x := 0.0
+        mut v := 0.0
+        if zeta < 1.0 - 1e-6 {
+            // Underdamped
+            omega_d := omega0 * (1.0 - zeta * zeta).sqrt()
+            decay := math.exp(-zeta * omega0 * dt_secs)
+            cos_t := math.cos(omega_d * dt_secs)
+            sin_t := math.sin(omega_d * dt_secs)
+            a := x0
+            b := (v0 + zeta * omega0 * x0) / omega_d
+            x = decay * (a * cos_t + b * sin_t)
+            v = decay * ((b * omega_d - a * zeta * omega0) * cos_t - (a * omega_d + b * zeta * omega0) * sin_t)
+        } else if zeta <= 1.0 + 1e-6 {
+            // Critically damped
+            decay := math.exp(-omega0 * dt_secs)
+            a := x0
+            b := v0 + omega0 * x0
+            x = decay * (a + b * dt_secs)
+            v = decay * (b - omega0 * (a + b * dt_secs))
+        } else {
+            // Overdamped
+            root := (zeta * zeta - 1.0).sqrt()
+            r1 := -omega0 * (zeta - root)
+            r2 := -omega0 * (zeta + root)
+            c2 := (v0 - r1 * x0) / (r2 - r1)
+            c1 := x0 - c2
+            e1 := math.exp(r1 * dt_secs)
+            e2 := math.exp(r2 * dt_secs)
+            x = c1 * e1 + c2 * e2
+            v = c1 * r1 * e1 + c2 * r2 * e2
+        }
+
+        if x.abs() <= self.config.rest_delta && v.abs() <= self.config.rest_speed {
+            self.value = self.target
+            self.velocity = 0.0
+            self.settled = true
+        } else {
+            self.value = self.target + x
+            self.velocity = v
+        }
+        f32(self.value)
+    }
+}
+
+// Cubic Bezier easing curve with endpoints (0,0) and (1,1).
+pub struct CubicBezier {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+impl CubicBezier {
+    pub fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
+        Self { x1: f64(x1), y1: f64(y1), x2: f64(x2), y2: f64(y2) }
+    }
+
+    pub fn linear() -> Self { Self::new(0.0, 0.0, 1.0, 1.0) }
+    pub fn ease() -> Self { Self::new(0.25, 0.1, 0.25, 1.0) }
+    pub fn ease_in() -> Self { Self::new(0.42, 0.0, 1.0, 1.0) }
+    pub fn ease_out() -> Self { Self::new(0.0, 0.0, 0.58, 1.0) }
+    pub fn ease_in_out() -> Self { Self::new(0.42, 0.0, 0.58, 1.0) }
+    pub fn apple_spring_out() -> Self { Self::new(0.16, 1.0, 0.3, 1.0) }
+
+    fn eval_x(&self, u: f64) -> f64 {
+        ax := 3.0 * self.x1 - 3.0 * self.x2 + 1.0
+        bx := 3.0 * self.x2 - 6.0 * self.x1
+        cx := 3.0 * self.x1
+        ((ax * u + bx) * u + cx) * u
+    }
+
+    fn eval_dx(&self, u: f64) -> f64 {
+        ax := 3.0 * self.x1 - 3.0 * self.x2 + 1.0
+        bx := 3.0 * self.x2 - 6.0 * self.x1
+        cx := 3.0 * self.x1
+        (3.0 * ax * u + 2.0 * bx) * u + cx
+    }
+
+    fn eval_y(&self, u: f64) -> f64 {
+        ay := 3.0 * self.y1 - 3.0 * self.y2 + 1.0
+        by := 3.0 * self.y2 - 6.0 * self.y1
+        cy := 3.0 * self.y1
+        ((ay * u + by) * u + cy) * u
+    }
+
+    pub fn sample(&self, t: f32) -> f32 {
+        if t <= 0.0 { return 0.0 }
+        if t >= 1.0 { return 1.0 }
+        target := f64(t)
+        // Newton-Raphson first
+        mut u := target
+        for _ in 0..6 {
+            err := self.eval_x(u) - target
+            if err.abs() < 1e-7 {
+                return f32(self.eval_y(u))
+            }
+            dx := self.eval_dx(u)
+            if dx.abs() < 1e-7 { break }
+            u = u - err / dx
+            if u < 0.0 { u = 0.0 } else if u > 1.0 { u = 1.0 }
+        }
+        // Bisection fallback for steep curves
+        mut lo := 0.0
+        mut hi := 1.0
+        u = target
+        for _ in 0..16 {
+            x := self.eval_x(u)
+            if (x - target).abs() < 1e-7 { break }
+            if x < target { lo = u } else { hi = u }
+            u = (lo + hi) * 0.5
+        }
+        f32(self.eval_y(u))
+    }
+}
+
+pub enum MotionMode {
+    SpringTrack(Spring),
+    TimedTrack(f32, f32, f64, f64, CubicBezier, f32, bool), // from, to, start_ms, duration_ms, curve, current, settled
+}
+
+pub struct MotionTrack {
+    key: u64,
+    mode: MotionMode,
+    last_ms: f64,
+}
+
+impl MotionTrack {
+    pub fn spring(key: u64, initial: f32, cfg: SpringConfig, now_ms: f64) -> Self {
+        Self {
+            key: key,
+            mode: .SpringTrack(Spring::new(initial, cfg)),
+            last_ms: now_ms,
+        }
+    }
+
+    pub fn timed(key: u64, initial: f32, now_ms: f64) -> Self {
+        Self {
+            key: key,
+            mode: .TimedTrack(initial, initial, now_ms, 0.0, CubicBezier::ease_out(), initial, true),
+            last_ms: now_ms,
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        match self.mode {
+            .SpringTrack(sp) => sp.value(),
+            .TimedTrack(_, _, _, _, _, cur, _) => cur,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        match self.mode {
+            .SpringTrack(sp) => sp.is_settled(),
+            .TimedTrack(_, _, _, _, _, _, done) => done,
+        }
+    }
+
+    pub fn retarget_spring(&mut self, target: f32, cfg: SpringConfig) {
+        match &mut self.mode {
+            .SpringTrack(sp) => {
+                sp.config = cfg
+                sp.set_target(target)
+            },
+            .TimedTrack(_, _, _, _, _, cur, _) => {
+                mut sp := Spring::new(cur, cfg)
+                sp.set_target(target)
+                self.mode = .SpringTrack(sp)
+            },
+        }
+    }
+
+    pub fn retarget_timed(&mut self, target: f32, duration_ms: f64, curve: CubicBezier, now_ms: f64) {
+        cur := self.value()
+        if (target - cur).abs() <= 1e-5 || duration_ms <= 0.0 {
+            self.mode = .TimedTrack(target, target, now_ms, 0.0, curve, target, true)
+            self.last_ms = now_ms
+            return
+        }
+        match self.mode {
+            .TimedTrack(_, to, _, _, _, _, _) if (to - target).abs() <= 1e-5 => { return },
+            _ => {},
+        }
+        self.mode = .TimedTrack(cur, target, now_ms, duration_ms, curve, cur, false)
+        self.last_ms = now_ms
+    }
+
+    pub fn advance(&mut self, now_ms: f64) -> f32 {
+        dt_ms := now_ms - self.last_ms
+        self.last_ms = now_ms
+        match &mut self.mode {
+            .SpringTrack(sp) => {
+                if dt_ms > 0.0 {
+                    // Clamp dt to 100ms max step to avoid jarring jumps after window sleep
+                    step := if dt_ms > 100.0 { 0.1 } else { dt_ms * 0.001 }
+                    return sp.advance(step)
+                }
+                sp.value()
+            },
+            .TimedTrack(from_v, to_v, start_ms, dur_ms, curve, cur, settled) => {
+                if settled { return cur }
+                elapsed := now_ms - start_ms
+                if dur_ms <= 0.0 || elapsed >= dur_ms {
+                    cur = to_v
+                    settled = true
+                    return cur
+                }
+                t := if elapsed <= 0.0 { f32(0.0) } else { f32(elapsed / dur_ms) }
+                eased := curve.sample(t)
+                cur = from_v + (to_v - from_v) * eased
+                cur
+            },
+        }
+    }
+}
+
+pub struct MotionBank {
+    tracks: []MotionTrack,
+}
+
+impl MotionBank {
+    pub fn new() -> Self { Self { tracks: [] } }
+
+    fn find_idx(&self, key: u64) -> i32 {
+        for i in 0..self.tracks.len {
+            if self.tracks[i].key == key { return i }
+        }
+        -1
+    }
+
+    pub fn animate_spring(&mut self, key: u64, target: f32, cfg: SpringConfig, now_ms: f64) -> f32 {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            self.tracks.push(MotionTrack::spring(key, target, cfg, now_ms))
+            return target
+        }
+        self.tracks[idx].retarget_spring(target, cfg)
+        self.tracks[idx].value()
+    }
+
+    pub fn animate_timed(&mut self, key: u64, target: f32, duration_ms: f64, curve: CubicBezier, now_ms: f64) -> f32 {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            self.tracks.push(MotionTrack::timed(key, target, now_ms))
+            return target
+        }
+        self.tracks[idx].retarget_timed(target, duration_ms, curve, now_ms)
+        self.tracks[idx].value()
+    }
+
+    // Advances all tracks to `now_ms`. Returns true if any track is still animating.
+    pub fn step(&mut self, now_ms: f64) -> bool {
+        mut active := false
+        for i in 0..self.tracks.len {
+            _ := self.tracks[i].advance(now_ms)
+            if !self.tracks[i].is_settled() {
+                active = true
+            }
+        }
+        active
+    }
+
+    pub fn is_active(&self) -> bool {
+        for i in 0..self.tracks.len {
+            if !self.tracks[i].is_settled() { return true }
+        }
+        false
+    }
+
+    pub fn len(&self) -> i32 { self.tracks.len }
+    pub fn clear(&mut self) { self.tracks.clear() }
+}

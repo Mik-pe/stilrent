@@ -1,0 +1,193 @@
+// Hierarchical KeyContext + Keymap supporting single shortcuts and multi-key chords (e.g. Cmd+K Cmd+S).
+
+import ..core.input as input
+
+@derive(Eq, Display)
+pub struct KeyStroke {
+    code: input.KeyCode,
+    vk: u16,
+    mods: input.Modifiers,
+}
+
+impl KeyStroke {
+    pub fn key(code: input.KeyCode, mods: input.Modifiers) -> Self {
+        Self { code: code, vk: u16(0xffff), mods: mods }
+    }
+
+    pub fn vk(raw_vk: u16, mods: input.Modifiers) -> Self {
+        Self { code: input.keycode_from_mac_vk(raw_vk), vk: raw_vk, mods: mods }
+    }
+
+    pub fn matches(&self, code: input.KeyCode, raw_vk: u16, mods: input.Modifiers) -> bool {
+        if self.mods != mods { return false }
+        if self.vk != u16(0xffff) { return self.vk == raw_vk }
+        self.code == code
+    }
+}
+
+pub struct KeyBinding {
+    context: string, // "" = global
+    first: KeyStroke,
+    second: Option<KeyStroke>,
+    action: string,
+}
+
+pub struct Keymap {
+    bindings: []KeyBinding,
+    pending_first: Option<KeyStroke>,
+    pending_since_ms: f64,
+    chord_timeout_ms: f64,
+}
+
+fn context_matches(binding_ctx: &string, active_contexts: &[]string) -> bool {
+    if binding_ctx.len == 0 { return true }
+    for i in 0..active_contexts.len {
+        if active_contexts[i] == binding_ctx { return true }
+    }
+    false
+}
+
+impl Keymap {
+    pub fn new() -> Self {
+        Self {
+            bindings: [],
+            pending_first: .None,
+            pending_since_ms: 0.0,
+            chord_timeout_ms: 1200.0,
+        }
+    }
+
+    pub fn with_defaults() -> Self {
+        mut km := Self::new()
+        cmd := input.Modifiers::none().with_cmd()
+        cmd_shift := cmd.with_shift()
+        km.bind("", KeyStroke::vk(input.KEY_K, cmd), "command_palette")
+        km.bind("", KeyStroke::vk(input.KEY_P, cmd_shift), "command_palette")
+        km.bind("", KeyStroke::vk(input.KEY_P, cmd), "quick_open")
+        km.bind("", KeyStroke::vk(input.KEY_Z, cmd), "undo")
+        km.bind("", KeyStroke::vk(input.KEY_Z, cmd_shift), "redo")
+        km.bind("", KeyStroke::vk(input.KEY_S, cmd), "save")
+        km.bind("", KeyStroke::vk(input.KEY_F, cmd), "find")
+        km.bind("", KeyStroke::vk(input.KEY_W, cmd), "close_tab")
+        km.bind("", KeyStroke::vk(input.KEY_Q, cmd), "quit")
+        km
+    }
+
+    pub fn bind(&mut self, context: string, stroke: KeyStroke, action: string) {
+        self.bindings.push(KeyBinding {
+            context: context.clone(),
+            first: stroke,
+            second: .None,
+            action: action.clone(),
+        })
+    }
+
+    pub fn bind_chord(&mut self, context: string, first: KeyStroke, second: KeyStroke, action: string) {
+        self.bindings.push(KeyBinding {
+            context: context.clone(),
+            first: first,
+            second: .Some(second),
+            action: action.clone(),
+        })
+    }
+
+    pub fn has_pending_chord(&self) -> bool {
+        self.pending_first.is_some()
+    }
+
+    pub fn cancel_chord(&mut self) {
+        self.pending_first = .None
+    }
+
+    // Dispatch a key event against active contexts (ordered most-specific first).
+    // Returns Some(action_name) when matched, or None (possibly arming a chord prefix).
+    pub fn dispatch(
+        &mut self,
+        contexts: &[]string,
+        code: input.KeyCode,
+        raw_vk: u16,
+        mods: input.Modifiers,
+        now_ms: f64,
+    ) -> Option<string> {
+        // Expire stale pending chord
+        if self.pending_first.is_some() && now_ms - self.pending_since_ms > self.chord_timeout_ms {
+            self.pending_first = .None
+        }
+
+        // 1. If a chord prefix is pending, try completing it first
+        match self.pending_first {
+            .Some(first_stroke) => {
+                self.pending_first = .None
+                if code == .Escape && mods.is_empty() {
+                    return .None
+                }
+                // Check specific contexts in priority order, then global ("")
+                for ci in 0..contexts.len {
+                    for bi in 0..self.bindings.len {
+                        b := &self.bindings[bi]
+                        if b.context != contexts[ci] { continue }
+                        match b.second {
+                            .Some(sec) => {
+                                if b.first == first_stroke && sec.matches(code, raw_vk, mods) {
+                                    return .Some(b.action.clone())
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                for bi in 0..self.bindings.len {
+                    b := &self.bindings[bi]
+                    if b.context.len != 0 { continue }
+                    match b.second {
+                        .Some(sec) => {
+                            if b.first == first_stroke && sec.matches(code, raw_vk, mods) {
+                                return .Some(b.action.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                return .None
+            },
+            .None => {},
+        }
+
+        // 2. Check if this stroke starts a chord in any active context
+        mut starts_chord := false
+        mut matched_prefix := KeyStroke::vk(raw_vk, mods)
+        for bi in 0..self.bindings.len {
+            b := &self.bindings[bi]
+            if b.second.is_some() && context_matches(&b.context, &contexts) &&
+                b.first.matches(code, raw_vk, mods) {
+                starts_chord = true
+                matched_prefix = b.first
+                break
+            }
+        }
+        if starts_chord {
+            self.pending_first = .Some(matched_prefix)
+            self.pending_since_ms = now_ms
+            return .None
+        }
+
+        // 3. Match single-stroke binding: specific contexts first, then global
+        for ci in 0..contexts.len {
+            for bi in 0..self.bindings.len {
+                b := &self.bindings[bi]
+                if b.second.is_none() && b.context == contexts[ci] &&
+                    b.first.matches(code, raw_vk, mods) {
+                    return .Some(b.action.clone())
+                }
+            }
+        }
+        for bi in 0..self.bindings.len {
+            b := &self.bindings[bi]
+            if b.second.is_none() && b.context.len == 0 &&
+                b.first.matches(code, raw_vk, mods) {
+                return .Some(b.action.clone())
+            }
+        }
+        .None
+    }
+}

@@ -1,0 +1,1033 @@
+// Complete Spreadsheet Formula Engine for Stilrent (Kalkylblad):
+// - Tokenizer + recursive-descent parser & evaluator (`=SUM(A1:A100)`, `AVG`, `MIN`, `MAX`, `COUNT`,
+//   `IF`, `VLOOKUP`, `ABS`, `ROUND`, `SQRT`, `POW`, `AND`, `OR`, `NOT`, `LEN`, `CONCAT`,
+//   arithmetic `+ - * / ^`, comparisons `= != <> < <= > >=`, strings, `$A$1` refs, `A1:D50` ranges)
+// - Forward/reverse dependency graph + Kahn topological incremental dirty-recalc + `#CYCLE!` detection
+
+import std.Map
+import std.bytes as sbytes
+import std.math as math
+
+pub const ERR_CYCLE: string = "#CYCLE!"
+pub const ERR_REF: string = "#REF!"
+pub const ERR_DIV0: string = "#DIV/0!"
+pub const ERR_VALUE: string = "#VALUE!"
+pub const ERR_NAME: string = "#NAME!"
+pub const ERR_NA: string = "#N/A"
+pub const ERR_SYNTAX: string = "#ERR!"
+
+pub struct CellAddr {
+    col: i32, // 0-based (A=0, B=1, ..., Z=25, AA=26)
+    row: i32, // 0-based (row 1 = 0)
+}
+
+pub fn cell_key(col: i32, row: i32) -> u64 {
+    u64(u32(row)).shl(32).bit_or(u64(u32(col)))
+}
+
+pub fn key_col(key: u64) -> i32 {
+    i32(u32(key.bit_and(u64(0xffffffff))))
+}
+
+pub fn key_row(key: u64) -> i32 {
+    i32(u32(key.shr(32)))
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn to_upper(b: u8) -> u8 {
+    if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+fn str_to_upper(s: &str) -> string {
+    bytes := s.as_bytes()
+    mut out: []u8 = []
+    for i in 0..bytes.len {
+        out.push(to_upper(bytes[i]))
+    }
+    match sbytes.decode(&out) {
+        .Ok(st) => st,
+        .Err(_) => "",
+    }
+}
+
+pub fn parse_cell_ref(s: &str) -> Option<CellAddr> {
+    bytes := s.as_bytes()
+    n := bytes.len
+    if n < 2 { return .None }
+    mut i: i32 = 0
+    if bytes[i] == 36 { i += 1 } // optional '$'
+    col_start := i
+    mut col: i32 = 0
+    while i < n && is_alpha(bytes[i]) {
+        col = col * 26 + i32(to_upper(bytes[i]) - 65) + 1
+        i += 1
+    }
+    if i == col_start || i >= n { return .None }
+    if bytes[i] == 36 { i += 1 } // optional '$'
+    row_start := i
+    mut row: i32 = 0
+    while i < n && is_digit(bytes[i]) {
+        row = row * 10 + i32(bytes[i] - 48)
+        i += 1
+    }
+    if i == row_start || i != n || row <= 0 { return .None }
+    .Some(CellAddr { col: col - 1, row: row - 1 })
+}
+
+pub fn format_cell_ref(col: i32, row: i32) -> string {
+    mut letters: []u8 = []
+    mut c := col + 1
+    while c > 0 {
+        rem := (c - 1) % 26
+        letters.push(u8(65 + rem))
+        c = (c - 1) / 26
+    }
+    // Reverse letters
+    mut rev: []u8 = []
+    mut i := letters.len - 1
+    while i >= 0 {
+        rev.push(letters[i])
+        i -= 1
+    }
+    col_str := match sbytes.decode(&rev) {
+        .Ok(st) => st,
+        .Err(_) => "A",
+    }
+    col_str + (row + 1).to_string()
+}
+
+pub enum CellValue {
+    Empty,
+    Number(f64),
+    Text(string),
+    Bool(bool),
+    Error(string),
+}
+
+impl CellValue {
+    pub fn clone_val(&self) -> CellValue {
+        match self {
+            .Empty => .Empty,
+            .Number(n) => .Number(n),
+            .Text(s) => .Text(s.clone()),
+            .Bool(b) => .Bool(b),
+            .Error(e) => .Error(e.clone()),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        match self { .Error(_) => true, _ => false }
+    }
+
+    pub fn as_number(&self) -> Option<f64> {
+        match self {
+            .Empty => .Some(0.0),
+            .Number(n) => .Some(n),
+            .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+            _ => .None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            .Empty => .Some(false),
+            .Bool(b) => .Some(b),
+            .Number(n) => .Some(n != 0.0),
+            _ => .None,
+        }
+    }
+
+    pub fn to_display(&self) -> string {
+        match self {
+            .Empty => "",
+            .Number(n) => n.to_string(),
+            .Text(s) => s.clone(),
+            .Bool(b) => if b { "TRUE" } else { "FALSE" },
+            .Error(e) => e.clone(),
+        }
+    }
+}
+
+// --- Number parsing ---
+
+fn parse_f64(s: &str) -> Option<f64> {
+    bytes := s.as_bytes()
+    n := bytes.len
+    if n == 0 { return .None }
+    mut i: i32 = 0
+    mut neg := false
+    if bytes[i] == 45 {
+        neg = true
+        i += 1
+    } else if bytes[i] == 43 {
+        i += 1
+    }
+    if i >= n { return .None }
+    mut int_part: f64 = 0.0
+    mut has_digits := false
+    while i < n && is_digit(bytes[i]) {
+        int_part = int_part * 10.0 + f64(bytes[i] - 48)
+        has_digits = true
+        i += 1
+    }
+    mut frac_part: f64 = 0.0
+    mut frac_div: f64 = 1.0
+    if i < n && bytes[i] == 46 {
+        i += 1
+        while i < n && is_digit(bytes[i]) {
+            frac_part = frac_part * 10.0 + f64(bytes[i] - 48)
+            frac_div *= 10.0
+            has_digits = true
+            i += 1
+        }
+    }
+    if !has_digits { return .None }
+    mut val := int_part + frac_part / frac_div
+    // Optional scientific exponent e/E
+    if i < n && (bytes[i] == 101 || bytes[i] == 69) {
+        i += 1
+        mut exp_neg := false
+        if i < n && bytes[i] == 45 {
+            exp_neg = true
+            i += 1
+        } else if i < n && bytes[i] == 43 {
+            i += 1
+        }
+        mut exp_v: i32 = 0
+        mut has_exp := false
+        while i < n && is_digit(bytes[i]) {
+            exp_v = exp_v * 10 + i32(bytes[i] - 48)
+            has_exp = true
+            i += 1
+        }
+        if !has_exp { return .None }
+        p := math.pow(10.0, f64(if exp_neg { -exp_v } else { exp_v }))
+        val *= p
+    }
+    if i != n { return .None }
+    .Some(if neg { -val } else { val })
+}
+
+// --- Tokenizer ---
+
+@derive(Eq, Hash, Display)
+enum TokKind {
+    Num,
+    Str,
+    Ident,
+    CellRef,
+    Colon,
+    Comma,
+    LParen,
+    RParen,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Eof,
+}
+
+struct Token {
+    kind: TokKind,
+    text: string,
+    num: f64,
+    col: i32,
+    row: i32,
+}
+
+fn tokenize_formula(src: &str) -> Result<[]Token, string> {
+    mut toks: []Token = []
+    bytes := src.as_bytes()
+    n := bytes.len
+    mut i: i32 = 0
+
+    while i < n {
+        b := bytes[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 34 { // string literal "..."
+            i += 1
+            start := i
+            while i < n && bytes[i] != 34 { i += 1 }
+            if i >= n { return .Err(ERR_SYNTAX) }
+            toks.push(Token { kind: .Str, text: src[start..i].to_string(), num: 0.0, col: 0, row: 0 })
+            i += 1
+            continue
+        }
+        if is_digit(b) || (b == 46 && i + 1 < n && is_digit(bytes[i + 1])) {
+            start := i
+            while i < n && (is_digit(bytes[i]) || bytes[i] == 46) { i += 1 }
+            if i < n && (bytes[i] == 101 || bytes[i] == 69) {
+                i += 1
+                if i < n && (bytes[i] == 43 || bytes[i] == 45) { i += 1 }
+                while i < n && is_digit(bytes[i]) { i += 1 }
+            }
+            num_str := &src[start..i]
+            match parse_f64(num_str) {
+                .Some(v) => toks.push(Token { kind: .Num, text: "", num: v, col: 0, row: 0 }),
+                .None => return .Err(ERR_SYNTAX),
+            }
+            continue
+        }
+        if is_alpha(b) || b == 36 || b == 95 { // ident or $A$1 cell ref
+            start := i
+            while i < n && (is_alpha(bytes[i]) || is_digit(bytes[i]) || bytes[i] == 36 || bytes[i] == 95) {
+                i += 1
+            }
+            word := &src[start..i]
+            // If followed immediately by '(', it's a function name even if shaped like cell ref
+            is_call := i < n && bytes[i] == 40
+            if !is_call {
+                match parse_cell_ref(word) {
+                    .Some(addr) => {
+                        toks.push(Token { kind: .CellRef, text: "", num: 0.0, col: addr.col, row: addr.row })
+                        continue
+                    }
+                    .None => {}
+                }
+            }
+            toks.push(Token { kind: .Ident, text: str_to_upper(word), num: 0.0, col: 0, row: 0 })
+            continue
+        }
+        if b == 58 { toks.push(Token { kind: .Colon, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 44 { toks.push(Token { kind: .Comma, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 40 { toks.push(Token { kind: .LParen, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 41 { toks.push(Token { kind: .RParen, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 43 { toks.push(Token { kind: .Plus, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 45 { toks.push(Token { kind: .Minus, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 42 { toks.push(Token { kind: .Star, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 47 { toks.push(Token { kind: .Slash, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 94 { toks.push(Token { kind: .Caret, text: "", num: 0.0, col: 0, row: 0 }); i += 1; continue }
+        if b == 61 { // '=' or '=='
+            if i + 1 < n && bytes[i + 1] == 61 { i += 2 } else { i += 1 }
+            toks.push(Token { kind: .Eq, text: "", num: 0.0, col: 0, row: 0 })
+            continue
+        }
+        if b == 33 && i + 1 < n && bytes[i + 1] == 61 { // '!='
+            toks.push(Token { kind: .Neq, text: "", num: 0.0, col: 0, row: 0 })
+            i += 2
+            continue
+        }
+        if b == 60 { // '<', '<=', '<>'
+            if i + 1 < n && bytes[i + 1] == 61 {
+                toks.push(Token { kind: .Lte, text: "", num: 0.0, col: 0, row: 0 })
+                i += 2
+            } else if i + 1 < n && bytes[i + 1] == 62 {
+                toks.push(Token { kind: .Neq, text: "", num: 0.0, col: 0, row: 0 })
+                i += 2
+            } else {
+                toks.push(Token { kind: .Lt, text: "", num: 0.0, col: 0, row: 0 })
+                i += 1
+            }
+            continue
+        }
+        if b == 62 { // '>', '>='
+            if i + 1 < n && bytes[i + 1] == 61 {
+                toks.push(Token { kind: .Gte, text: "", num: 0.0, col: 0, row: 0 })
+                i += 2
+            } else {
+                toks.push(Token { kind: .Gt, text: "", num: 0.0, col: 0, row: 0 })
+                i += 1
+            }
+            continue
+        }
+        return .Err(ERR_SYNTAX)
+    }
+
+    toks.push(Token { kind: .Eof, text: "", num: 0.0, col: 0, row: 0 })
+    .Ok(move toks)
+}
+
+fn push_unique_u64(arr: &mut []u64, v: u64) {
+    for i in 0..arr.len {
+        if arr[i] == v { return }
+    }
+    arr.push(v)
+}
+
+fn remove_u64(arr: &mut []u64, v: u64) {
+    for i in 0..arr.len {
+        if arr[i] == v {
+            _ := arr.remove(i)
+            return
+        }
+    }
+}
+
+fn extract_deps_from_tokens(toks: &[]Token) -> []u64 {
+    mut out: []u64 = []
+    mut i: i32 = 0
+    while i < toks.len {
+        if toks[i].kind == .CellRef {
+            c0 := toks[i].col
+            r0 := toks[i].row
+            if i + 2 < toks.len && toks[i + 1].kind == .Colon && toks[i + 2].kind == .CellRef {
+                c1 := toks[i + 2].col
+                r1 := toks[i + 2].row
+                min_c := if c0 < c1 { c0 } else { c1 }
+                max_c := if c0 > c1 { c0 } else { c1 }
+                min_r := if r0 < r1 { r0 } else { r1 }
+                max_r := if r0 > r1 { r0 } else { r1 }
+                // Guard against accidental multi-million cell range expansion in dependency graph
+                total := (max_c - min_c + 1) * (max_r - min_r + 1)
+                if total <= 200000 {
+                    for r in min_r..(max_r + 1) {
+                        for c in min_c..(max_c + 1) {
+                            push_unique_u64(&mut out, cell_key(c, r))
+                        }
+                    }
+                }
+                i += 3
+                continue
+            }
+            push_unique_u64(&mut out, cell_key(c0, r0))
+        }
+        i += 1
+    }
+    out
+}
+
+// --- Recursive-Descent Evaluator ---
+
+enum EvalArg {
+    Scalar(CellValue),
+    Range(i32, i32, i32, i32), // (min_c, min_r, max_c, max_r)
+}
+
+struct Parser {
+    toks: []Token,
+    pos: i32,
+}
+
+impl Parser {
+    fn peek(&self) -> TokKind {
+        if self.pos < self.toks.len { self.toks[self.pos].kind } else { .Eof }
+    }
+
+    fn eval_comparison(&mut self, sheet: &FormulaSheet) -> CellValue {
+        mut left := self.eval_additive(sheet)
+        if left.is_error() { return left }
+        while true {
+            k := self.peek()
+            if k != .Eq && k != .Neq && k != .Lt && k != .Lte && k != .Gt && k != .Gte {
+                break
+            }
+            self.pos += 1
+            right := self.eval_additive(sheet)
+            if right.is_error() { return right }
+            left = apply_comparison(k, &left, &right)
+        }
+        left
+    }
+
+    fn eval_additive(&mut self, sheet: &FormulaSheet) -> CellValue {
+        mut left := self.eval_multiplicative(sheet)
+        if left.is_error() { return left }
+        while true {
+            k := self.peek()
+            if k != .Plus && k != .Minus { break }
+            self.pos += 1
+            right := self.eval_multiplicative(sheet)
+            if right.is_error() { return right }
+            match (left.as_number(), right.as_number()) {
+                (.Some(a), .Some(b)) => {
+                    left = .Number(if k == .Plus { a + b } else { a - b })
+                }
+                _ => return .Error(ERR_VALUE),
+            }
+        }
+        left
+    }
+
+    fn eval_multiplicative(&mut self, sheet: &FormulaSheet) -> CellValue {
+        mut left := self.eval_power(sheet)
+        if left.is_error() { return left }
+        while true {
+            k := self.peek()
+            if k != .Star && k != .Slash { break }
+            self.pos += 1
+            right := self.eval_power(sheet)
+            if right.is_error() { return right }
+            match (left.as_number(), right.as_number()) {
+                (.Some(a), .Some(b)) => {
+                    if k == .Star {
+                        left = .Number(a * b)
+                    } else {
+                        if b == 0.0 { return .Error(ERR_DIV0) }
+                        left = .Number(a / b)
+                    }
+                }
+                _ => return .Error(ERR_VALUE),
+            }
+        }
+        left
+    }
+
+    fn eval_power(&mut self, sheet: &FormulaSheet) -> CellValue {
+        base := self.eval_unary(sheet)
+        if base.is_error() { return base }
+        if self.peek() == .Caret {
+            self.pos += 1
+            exp := self.eval_power(sheet)
+            if exp.is_error() { return exp }
+            match (base.as_number(), exp.as_number()) {
+                (.Some(a), .Some(b)) => return .Number(math.pow(a, b)),
+                _ => return .Error(ERR_VALUE),
+            }
+        }
+        base
+    }
+
+    fn eval_unary(&mut self, sheet: &FormulaSheet) -> CellValue {
+        k := self.peek()
+        if k == .Plus {
+            self.pos += 1
+            return self.eval_unary(sheet)
+        }
+        if k == .Minus {
+            self.pos += 1
+            v := self.eval_unary(sheet)
+            if v.is_error() { return v }
+            match v.as_number() {
+                .Some(n) => return .Number(-n),
+                .None => return .Error(ERR_VALUE),
+            }
+        }
+        self.eval_primary(sheet)
+    }
+
+    fn eval_primary(&mut self, sheet: &FormulaSheet) -> CellValue {
+        k := self.peek()
+        if k == .Num {
+            v := self.toks[self.pos].num
+            self.pos += 1
+            return .Number(v)
+        }
+        if k == .Str {
+            s := self.toks[self.pos].text.clone()
+            self.pos += 1
+            return .Text(s)
+        }
+        if k == .LParen {
+            self.pos += 1
+            v := self.eval_comparison(sheet)
+            if self.peek() != .RParen { return .Error(ERR_SYNTAX) }
+            self.pos += 1
+            return v
+        }
+        if k == .CellRef {
+            c := self.toks[self.pos].col
+            r := self.toks[self.pos].row
+            self.pos += 1
+            return sheet.get_value(c, r)
+        }
+        if k == .Ident {
+            name := self.toks[self.pos].text.clone()
+            self.pos += 1
+            if self.peek() == .LParen {
+                return self.eval_call(name.as_str(), sheet)
+            }
+            if name == "TRUE" { return .Bool(true) }
+            if name == "FALSE" { return .Bool(false) }
+            return .Error(ERR_NAME)
+        }
+        .Error(ERR_SYNTAX)
+    }
+
+    fn eval_call(&mut self, name: &str, sheet: &FormulaSheet) -> CellValue {
+        self.pos += 1 // consume '('
+        mut args: []EvalArg = []
+        if self.peek() != .RParen {
+            while true {
+                // Check for range `A1:B10`
+                if self.pos + 2 < self.toks.len &&
+                    self.toks[self.pos].kind == .CellRef &&
+                    self.toks[self.pos + 1].kind == .Colon &&
+                    self.toks[self.pos + 2].kind == .CellRef {
+                    c0 := self.toks[self.pos].col
+                    r0 := self.toks[self.pos].row
+                    c1 := self.toks[self.pos + 2].col
+                    r1 := self.toks[self.pos + 2].row
+                    min_c := if c0 < c1 { c0 } else { c1 }
+                    max_c := if c0 > c1 { c0 } else { c1 }
+                    min_r := if r0 < r1 { r0 } else { r1 }
+                    max_r := if r0 > r1 { r0 } else { r1 }
+                    args.push(EvalArg.Range(min_c, min_r, max_c, max_r))
+                    self.pos += 3
+                } else {
+                    v := self.eval_comparison(sheet)
+                    args.push(EvalArg.Scalar(move v))
+                }
+                if self.peek() == .Comma {
+                    self.pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        if self.peek() != .RParen { return .Error(ERR_SYNTAX) }
+        self.pos += 1 // consume ')'
+        eval_builtin_function(name, &args, sheet)
+    }
+}
+
+fn apply_comparison(op: TokKind, a: &CellValue, b: &CellValue) -> CellValue {
+    match a {
+        .Text(sa) => match b {
+            .Text(sb) => {
+                res := match op {
+                    .Eq => sa == sb,
+                    .Neq => sa != sb,
+                    _ => false,
+                }
+                return .Bool(res)
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    match (a.as_number(), b.as_number()) {
+        (.Some(x), .Some(y)) => {
+            res := match op {
+                .Eq => (x - y).abs() < 1e-12,
+                .Neq => (x - y).abs() >= 1e-12,
+                .Lt => x < y,
+                .Lte => x <= y,
+                .Gt => x > y,
+                .Gte => x >= y,
+                _ => false,
+            }
+            .Bool(res)
+        }
+        _ => .Error(ERR_VALUE),
+    }
+}
+
+fn collect_numbers(args: &[]EvalArg, sheet: &FormulaSheet) -> Result<[]f64, string> {
+    mut nums: []f64 = []
+    for i in 0..args.len {
+        match &args[i] {
+            .Scalar(v) => {
+                match v {
+                    .Error(e) => return .Err(e.clone()),
+                    .Number(n) => nums.push(n),
+                    .Bool(b) => nums.push(if b { 1.0 } else { 0.0 }),
+                    _ => {}
+                }
+            }
+            .Range(c0, r0, c1, r1) => {
+                for r in r0..(r1 + 1) {
+                    for c in c0..(c1 + 1) {
+                        cv := sheet.get_value(c, r)
+                        match cv {
+                            .Error(e) => return .Err(e),
+                            .Number(n) => nums.push(n),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(move nums)
+}
+
+fn first_scalar(args: &[]EvalArg, idx: i32) -> CellValue {
+    if idx < 0 || idx >= args.len { return .Error(ERR_VALUE) }
+    match &args[idx] {
+        .Scalar(v) => v.clone_val(),
+        .Range(_, _, _, _) => .Error(ERR_VALUE),
+    }
+}
+
+fn eval_builtin_function(name: &str, args: &[]EvalArg, sheet: &FormulaSheet) -> CellValue {
+    if name == "SUM" {
+        match collect_numbers(args, sheet) {
+            .Err(e) => return .Error(e),
+            .Ok(nums) => {
+                mut s: f64 = 0.0
+                for i in 0..nums.len { s += nums[i] }
+                return .Number(s)
+            }
+        }
+    }
+    if name == "AVG" || name == "AVERAGE" {
+        match collect_numbers(args, sheet) {
+            .Err(e) => return .Error(e),
+            .Ok(nums) => {
+                if nums.len == 0 { return .Error(ERR_DIV0) }
+                mut s: f64 = 0.0
+                for i in 0..nums.len { s += nums[i] }
+                return .Number(s / f64(nums.len))
+            }
+        }
+    }
+    if name == "MIN" {
+        match collect_numbers(args, sheet) {
+            .Err(e) => return .Error(e),
+            .Ok(nums) => {
+                if nums.len == 0 { return .Number(0.0) }
+                mut m := nums[0]
+                for i in 1..nums.len { if nums[i] < m { m = nums[i] } }
+                return .Number(m)
+            }
+        }
+    }
+    if name == "MAX" {
+        match collect_numbers(args, sheet) {
+            .Err(e) => return .Error(e),
+            .Ok(nums) => {
+                if nums.len == 0 { return .Number(0.0) }
+                mut m := nums[0]
+                for i in 1..nums.len { if nums[i] > m { m = nums[i] } }
+                return .Number(m)
+            }
+        }
+    }
+    if name == "COUNT" {
+        match collect_numbers(args, sheet) {
+            .Err(e) => return .Error(e),
+            .Ok(nums) => return .Number(f64(nums.len)),
+        }
+    }
+    if name == "IF" {
+        if args.len < 2 { return .Error(ERR_VALUE) }
+        cond := first_scalar(args, 0)
+        if cond.is_error() { return cond }
+        match cond.as_bool() {
+            .Some(true) => return first_scalar(args, 1),
+            .Some(false) => {
+                if args.len >= 3 { return first_scalar(args, 2) }
+                return .Bool(false)
+            }
+            .None => return .Error(ERR_VALUE),
+        }
+    }
+    if name == "ABS" {
+        v := first_scalar(args, 0)
+        if v.is_error() { return v }
+        match v.as_number() { .Some(n) => return .Number(n.abs()), .None => return .Error(ERR_VALUE) }
+    }
+    if name == "SQRT" {
+        v := first_scalar(args, 0)
+        if v.is_error() { return v }
+        match v.as_number() {
+            .Some(n) => {
+                if n < 0.0 { return .Error(ERR_VALUE) }
+                return .Number(n.sqrt())
+            }
+            .None => return .Error(ERR_VALUE),
+        }
+    }
+    if name == "POW" {
+        a := first_scalar(args, 0)
+        b := first_scalar(args, 1)
+        if a.is_error() { return a }
+        if b.is_error() { return b }
+        match (a.as_number(), b.as_number()) {
+            (.Some(x), .Some(y)) => return .Number(math.pow(x, y)),
+            _ => return .Error(ERR_VALUE),
+        }
+    }
+    if name == "ROUND" {
+        a := first_scalar(args, 0)
+        if a.is_error() { return a }
+        digits := if args.len >= 2 {
+            match first_scalar(args, 1).as_number() { .Some(d) => d, .None => return .Error(ERR_VALUE) }
+        } else { 0.0 }
+        match a.as_number() {
+            .Some(x) => {
+                factor := math.pow(10.0, digits)
+                return .Number((x * factor).round() / factor)
+            }
+            .None => return .Error(ERR_VALUE),
+        }
+    }
+    if name == "VLOOKUP" {
+        // VLOOKUP(lookup_val, range, col_index_1based [, exact_match])
+        if args.len < 3 { return .Error(ERR_VALUE) }
+        needle := first_scalar(args, 0)
+        if needle.is_error() { return needle }
+        col_idx_v := first_scalar(args, 2)
+        if col_idx_v.is_error() { return col_idx_v }
+        col_idx := match col_idx_v.as_number() { .Some(n) => i32(n), .None => return .Error(ERR_VALUE) }
+        if col_idx < 1 { return .Error(ERR_VALUE) }
+        match &args[1] {
+            .Range(c0, r0, c1, r1) => {
+                target_col := c0 + col_idx - 1
+                if target_col > c1 { return .Error(ERR_REF) }
+                for r in r0..(r1 + 1) {
+                    key_v := sheet.get_value(c0, r)
+                    eq := apply_comparison(.Eq, &key_v, &needle)
+                    match eq {
+                        .Bool(true) => return sheet.get_value(target_col, r),
+                        _ => {}
+                    }
+                }
+                return .Error(ERR_NA)
+            }
+            .Scalar(_) => return .Error(ERR_VALUE),
+        }
+    }
+    if name == "AND" {
+        mut res := true
+        for i in 0..args.len {
+            v := first_scalar(args, i)
+            if v.is_error() { return v }
+            match v.as_bool() { .Some(b) => { if !b { res = false } }, .None => return .Error(ERR_VALUE) }
+        }
+        return .Bool(res)
+    }
+    if name == "OR" {
+        mut res := false
+        for i in 0..args.len {
+            v := first_scalar(args, i)
+            if v.is_error() { return v }
+            match v.as_bool() { .Some(b) => { if b { res = true } }, .None => return .Error(ERR_VALUE) }
+        }
+        return .Bool(res)
+    }
+    if name == "NOT" {
+        v := first_scalar(args, 0)
+        if v.is_error() { return v }
+        match v.as_bool() { .Some(b) => return .Bool(!b), .None => return .Error(ERR_VALUE) }
+    }
+    if name == "LEN" {
+        v := first_scalar(args, 0)
+        if v.is_error() { return v }
+        return .Number(f64(v.to_display().len))
+    }
+    if name == "CONCAT" {
+        mut out := ""
+        for i in 0..args.len {
+            v := first_scalar(args, i)
+            if v.is_error() { return v }
+            out = out + v.to_display()
+        }
+        return .Text(out)
+    }
+    .Error(ERR_NAME)
+}
+
+// --- FormulaSheet with Incremental Dependency DAG & Cycle Detection ---
+
+pub struct FormulaSheet {
+    raw: Map<u64, string>,
+    values: Map<u64, CellValue>,
+    deps: Map<u64, []u64>,       // cell -> cells it reads from
+    dependents: Map<u64, []u64>, // cell -> cells that read from it
+}
+
+impl FormulaSheet {
+    pub fn new() -> Self {
+        Self {
+            raw: Map::new(),
+            values: Map::new(),
+            deps: Map::new(),
+            dependents: Map::new(),
+        }
+    }
+
+    pub fn get_raw(&self, col: i32, row: i32) -> string {
+        k := cell_key(col, row)
+        match self.raw.get(&k) {
+            .Some(s) => s.clone(),
+            .None => "",
+        }
+    }
+
+    pub fn get_value(&self, col: i32, row: i32) -> CellValue {
+        k := cell_key(col, row)
+        match self.values.get(&k) {
+            .Some(v) => v.clone_val(),
+            .None => .Empty,
+        }
+    }
+
+    pub fn set_cell(&mut self, col: i32, row: i32, input: string) -> i32 {
+        k := cell_key(col, row)
+
+        // 1. Detach old dependencies
+        mut old_deps: []u64 = []
+        match self.deps.get(&k) {
+            .Some(arr) => {
+                for i in 0..arr.len { old_deps.push(arr[i]) }
+            }
+            .None => {}
+        }
+        for i in 0..old_deps.len {
+            dk := old_deps[i]
+            match self.dependents.get_mut_ref(&dk) {
+                .Some(rev) => remove_u64(rev, k),
+                .None => {}
+            }
+        }
+        _ := self.deps.remove(&k)
+
+        // 2. Store raw input & extract new dependencies if formula
+        if input.len == 0 {
+            _ := self.raw.remove(&k)
+        } else {
+            self.raw.put(k, input.clone())
+        }
+
+        mut new_deps: []u64 = []
+        if input.len > 0 && input.as_str().as_bytes()[0] == 61 { // starts with '='
+            match tokenize_formula(&input.as_str()[1..input.len]) {
+                .Ok(toks) => { new_deps = extract_deps_from_tokens(&toks) }
+                .Err(_) => {}
+            }
+        }
+        if new_deps.len > 0 {
+            for i in 0..new_deps.len {
+                dk := new_deps[i]
+                match self.dependents.get_mut_ref(&dk) {
+                    .Some(rev) => push_unique_u64(rev, k),
+                    .None => {
+                        mut rev: []u64 = []
+                        rev.push(k)
+                        self.dependents.put(dk, move rev)
+                    }
+                }
+            }
+            self.deps.put(k, move new_deps)
+        }
+
+        // 3. Collect minimal dirty closure via BFS over `dependents`
+        mut affected: []u64 = []
+        mut in_affected: Map<u64, i32> = Map::new()
+        affected.push(k)
+        in_affected.put(k, 0)
+        mut q_head: i32 = 0
+        while q_head < affected.len {
+            cur := affected[q_head]
+            q_head += 1
+            match self.dependents.get(&cur) {
+                .Some(revs) => {
+                    for i in 0..revs.len {
+                        nxt := revs[i]
+                        if in_affected.get(&nxt).is_none() {
+                            idx := affected.len
+                            affected.push(nxt)
+                            in_affected.put(nxt, idx)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        // 4. Kahn topological sort over `affected` subgraph (simultaneously detects ALL cycles!)
+        mut indeg: []i32 = []
+        for _i in 0..affected.len { indeg.push(0) }
+        for i in 0..affected.len {
+            ak := affected[i]
+            match self.deps.get(&ak) {
+                .Some(ds) => {
+                    for j in 0..ds.len {
+                        if in_affected.get(&ds[j]).is_some() {
+                            indeg[i] += 1
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        mut ready: []i32 = []
+        for i in 0..affected.len {
+            if indeg[i] == 0 { ready.push(i) }
+        }
+
+        mut order: []i32 = []
+        mut r_head: i32 = 0
+        while r_head < ready.len {
+            u_idx := ready[r_head]
+            r_head += 1
+            order.push(u_idx)
+            uk := affected[u_idx]
+            match self.dependents.get(&uk) {
+                .Some(revs) => {
+                    for j in 0..revs.len {
+                        match in_affected.get(&revs[j]) {
+                            .Some(v_idx) => {
+                                indeg[v_idx] -= 1
+                                if indeg[v_idx] == 0 {
+                                    ready.push(v_idx)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        // 5. Evaluate non-cyclic cells in exact topological order
+        for i in 0..order.len {
+            ak := affected[order[i]]
+            val := self.eval_single_cell(ak)
+            match val {
+                .Empty => { _ := self.values.remove(&ak) }
+                _ => { self.values.put(ak, move val) }
+            }
+        }
+
+        // 6. Any cell still with indeg > 0 is in or downstream of a cycle -> #CYCLE!
+        for i in 0..affected.len {
+            if indeg[i] > 0 {
+                self.values.put(affected[i], .Error(ERR_CYCLE))
+            }
+        }
+
+        affected.len
+    }
+
+    fn eval_single_cell(&self, key: u64) -> CellValue {
+        raw := match self.raw.get(&key) {
+            .Some(s) => s.clone(),
+            .None => return .Empty,
+        }
+        if raw.len == 0 { return .Empty }
+        rs := raw.as_str()
+        if rs.as_bytes()[0] == 61 { // '=' formula
+            match tokenize_formula(&rs[1..rs.len]) {
+                .Err(e) => return .Error(e),
+                .Ok(toks) => {
+                    mut p := Parser { toks: move toks, pos: 0 }
+                    v := p.eval_comparison(self)
+                    if !v.is_error() && p.peek() != .Eof {
+                        return .Error(ERR_SYNTAX)
+                    }
+                    return v
+                }
+            }
+        }
+        // Plain scalar literal: try number, then bool, else text
+        match parse_f64(rs) {
+            .Some(n) => return .Number(n),
+            .None => {}
+        }
+        up := str_to_upper(rs)
+        if up == "TRUE" { return .Bool(true) }
+        if up == "FALSE" { return .Bool(false) }
+        .Text(raw)
+    }
+}

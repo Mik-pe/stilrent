@@ -1,0 +1,532 @@
+// Full CSS Flexbox layout solver for Stilrent (`LayoutTree`).
+// Supports Row/Column/RowReverse/ColumnReverse, FlexWrap, iterative flex_grow/flex_shrink with
+// min/max freezing, flex_basis, row/col gap, Justify (6 modes), Align/AlignSelf (incl. Baseline),
+// padding/margin/border, aspect_ratio, and Overflow::Scroll content-size tracking.
+
+import ..core.geom as geom
+import ..core.id as id
+import ..style.style as st
+import .arena as arena
+
+fn is_row_dir(dir: st.FlexDirection) -> bool {
+    match dir {
+        .Row => true,
+        .RowReverse => true,
+        .Column => false,
+        .ColumnReverse => false,
+    }
+}
+
+fn is_reverse_dir(dir: st.FlexDirection) -> bool {
+    match dir {
+        .RowReverse => true,
+        .ColumnReverse => true,
+        .Row => false,
+        .Column => false,
+    }
+}
+
+fn resolve_align_self(self_align: st.AlignSelf, parent_align: st.Align) -> st.Align {
+    match self_align {
+        .Auto => parent_align,
+        .Start => .Start,
+        .Center => .Center,
+        .End => .End,
+        .Stretch => .Stretch,
+        .Baseline => .Baseline,
+    }
+}
+
+struct FlexItem {
+    node_id: id.NodeId,
+    flex_grow: f32,
+    flex_shrink: f32,
+    base_main: f32,
+    min_main: f32,
+    max_main: f32,
+    main_size: f32,
+    cross_size: f32,
+    min_cross: f32,
+    max_cross: f32,
+    cross_is_auto: bool,
+    align: st.Align,
+    margin_main_start: f32,
+    margin_main_end: f32,
+    margin_cross_start: f32,
+    margin_cross_end: f32,
+    aspect_ratio: f32,
+    baseline: f32,
+    // Scratch for iterative constraint freezing
+    active_weight: f32,
+    constraint_delta: f32,
+    frozen: bool,
+}
+
+impl FlexItem {
+    fn clamp_main(&self, v: f32) -> f32 {
+        arena.clamp_f32(v, self.min_main, self.max_main)
+    }
+
+    fn clamp_cross(&self, v: f32) -> f32 {
+        arena.clamp_f32(v, self.min_cross, self.max_cross)
+    }
+
+    fn outer_main(&self) -> f32 {
+        self.main_size + self.margin_main_start + self.margin_main_end
+    }
+
+    fn outer_cross(&self) -> f32 {
+        self.cross_size + self.margin_cross_start + self.margin_cross_end
+    }
+}
+
+struct FlexLine {
+    start_idx: i32,
+    end_idx: i32,
+    cross_size: f32,
+    max_baseline: f32,
+}
+
+// Resolve flexible lengths on one line slice [start_idx, end_idx) with iterative min/max freezing.
+fn resolve_line_main_sizes(items: &mut []FlexItem, start_idx: i32, end_idx: i32, avail_main: f32, main_gap: f32) {
+    count := end_idx - start_idx
+    if count <= 0 || !arena.is_constrained(avail_main) {
+        return
+    }
+    gaps := if count > 1 { f32(count - 1) * main_gap } else { 0.0 }
+    mut margin_sum: f32 = 0.0
+    mut initial_sum: f32 = 0.0
+    for i in start_idx..end_idx {
+        margin_sum += items[i].margin_main_start + items[i].margin_main_end
+        initial_sum += items[i].main_size
+    }
+    inner := avail_main - gaps - margin_sum
+    growing := initial_sum < inner
+
+    mut remaining := inner
+    mut total_weight: f32 = 0.0
+
+    for i in start_idx..end_idx {
+        factor := if growing { items[i].flex_grow } else { items[i].flex_shrink * arena.max_f32(items[i].base_main, 1.0) }
+        inflexible := factor <= 0.0 ||
+            (growing && items[i].base_main > items[i].main_size) ||
+            (!growing && items[i].base_main < items[i].main_size)
+        if inflexible {
+            items[i].frozen = true
+            items[i].active_weight = 0.0
+            remaining -= items[i].main_size
+        } else {
+            items[i].frozen = false
+            items[i].active_weight = factor
+            total_weight += factor
+            remaining -= items[i].base_main
+        }
+    }
+
+    // Up to `count` iterations; each freezing iteration locks at least one item.
+    for _iter in 0..count {
+        if total_weight <= 0.0 { break }
+        mut total_violation: f32 = 0.0
+        for i in start_idx..end_idx {
+            if items[i].frozen { continue }
+            target := items[i].base_main + remaining * (items[i].active_weight / total_weight)
+            clamped := items[i].clamp_main(target)
+            items[i].main_size = clamped
+            delta := clamped - target
+            items[i].constraint_delta = delta
+            total_violation += delta
+        }
+        if total_violation.abs() < 0.001 {
+            break
+        }
+        // Freeze items clamped in the direction of the net violation (using saved deltas)
+        mut froze_any := false
+        for i in start_idx..end_idx {
+            if items[i].frozen { continue }
+            delta := items[i].constraint_delta
+            if (total_violation > 0.0 && delta > 0.0005) || (total_violation < 0.0 && delta < -0.0005) {
+                items[i].frozen = true
+                remaining -= items[i].main_size - items[i].base_main
+                total_weight -= items[i].active_weight
+                items[i].active_weight = 0.0
+                froze_any = true
+            }
+        }
+        if !froze_any { break }
+    }
+}
+
+fn collect_flex_items(
+    tree: &mut arena.LayoutTree,
+    parent: id.NodeId,
+    pstyle: st.Style,
+    avail_w: f32,
+    avail_h: f32,
+) -> []FlexItem {
+    is_row := is_row_dir(pstyle.flex_direction)
+    avail_main := if is_row { avail_w } else { avail_h }
+    avail_cross := if is_row { avail_h } else { avail_w }
+    scrolls_main := if is_row { pstyle.overflow_x == .Scroll } else { pstyle.overflow_y == .Scroll }
+
+    mut items: []FlexItem = []
+    count := tree.child_count(parent)
+    for i in 0..count {
+        cid := tree.child_at(parent, i)
+        if !tree.is_alive(cid) { continue }
+        cs := tree.style(cid)
+        if cs.display == .None { continue }
+        if cs.position == .Absolute { continue }
+
+        main_len := if is_row { cs.width } else { cs.height }
+        cross_len := if is_row { cs.height } else { cs.width }
+        min_main_len := if is_row { cs.min_width } else { cs.min_height }
+        max_main_len := if is_row { cs.max_width } else { cs.max_height }
+        min_cross_len := if is_row { cs.min_height } else { cs.min_width }
+        max_cross_len := if is_row { cs.max_height } else { cs.max_width }
+
+        m_main_start := if is_row { cs.margin.left } else { cs.margin.top }
+        m_main_end := if is_row { cs.margin.right } else { cs.margin.bottom }
+        m_cross_start := if is_row { cs.margin.top } else { cs.margin.left }
+        m_cross_end := if is_row { cs.margin.bottom } else { cs.margin.right }
+
+        min_main := arena.resolve_min(min_main_len, avail_main)
+        max_main := arena.resolve_max(max_main_len, avail_main)
+        min_cross := arena.resolve_min(min_cross_len, avail_cross)
+        max_cross := arena.resolve_max(max_cross_len, avail_cross)
+
+        explicit_basis := arena.resolve_length(cs.flex_basis, avail_main)
+        explicit_main := arena.resolve_length(main_len, avail_main)
+        explicit_cross := arena.resolve_length(cross_len, avail_cross)
+
+        // Determine intrinsic size if either axis needs it
+        needs_intrinsic := (explicit_basis.is_none() && explicit_main.is_none()) || explicit_cross.is_none()
+        intrinsic := if needs_intrinsic {
+            // Pass constrained cross width if laying out a column child with known container width
+            child_av_w := if !is_row && arena.is_constrained(avail_w) {
+                arena.max_f32(0.0, avail_w - cs.margin.horizontal())
+            } else {
+                arena.UNCONSTRAINED
+            }
+            child_av_h := if is_row && arena.is_constrained(avail_h) {
+                arena.max_f32(0.0, avail_h - cs.margin.vertical())
+            } else {
+                arena.UNCONSTRAINED
+            }
+            tree.measure_intrinsic(cid, child_av_w, child_av_h)
+        } else {
+            geom.Size::zero()
+        }
+
+        mut base_main := match explicit_basis {
+            .Some(v) => v,
+            .None => match explicit_main {
+                .Some(v) => v,
+                .None => if is_row { intrinsic.w } else { intrinsic.h },
+            },
+        }
+        mut cross_size := match explicit_cross {
+            .Some(v) => v,
+            .None => if is_row { intrinsic.h } else { intrinsic.w },
+        }
+
+        // Aspect ratio derivation when one axis is explicit and the other is auto
+        if cs.aspect_ratio > 0.0 {
+            has_main := explicit_basis.is_some() || explicit_main.is_some()
+            if has_main && explicit_cross.is_none() {
+                cross_size = if is_row { base_main / cs.aspect_ratio } else { base_main * cs.aspect_ratio }
+            } else if explicit_cross.is_some() && !has_main {
+                base_main = if is_row { cross_size * cs.aspect_ratio } else { cross_size / cs.aspect_ratio }
+            }
+        }
+
+        clamped_main := arena.clamp_f32(base_main, min_main, max_main)
+        clamped_cross := arena.clamp_f32(cross_size, min_cross, max_cross)
+
+        eff_shrink: f32 = if scrolls_main { 0.0 } else { cs.flex_shrink }
+        align := resolve_align_self(cs.align_self, pstyle.align_items)
+        bl := if is_row { tree.node_baseline(cid, clamped_cross) } else { clamped_cross }
+
+        items.push(FlexItem {
+            node_id: cid,
+            flex_grow: cs.flex_grow,
+            flex_shrink: eff_shrink,
+            base_main: base_main,
+            min_main: min_main,
+            max_main: max_main,
+            main_size: clamped_main,
+            cross_size: clamped_cross,
+            min_cross: min_cross,
+            max_cross: max_cross,
+            cross_is_auto: explicit_cross.is_none(),
+            align: align,
+            margin_main_start: m_main_start,
+            margin_main_end: m_main_end,
+            margin_cross_start: m_cross_start,
+            margin_cross_end: m_cross_end,
+            aspect_ratio: cs.aspect_ratio,
+            baseline: bl,
+            active_weight: 0.0,
+            constraint_delta: 0.0,
+            frozen: false,
+        })
+    }
+    items
+}
+
+fn break_into_lines(items: &[]FlexItem, wrap: st.FlexWrap, avail_main: f32, main_gap: f32) -> []FlexLine {
+    mut lines: []FlexLine = []
+    if items.len == 0 { return lines }
+
+    if wrap == .NoWrap || !arena.is_constrained(avail_main) {
+        lines.push(FlexLine { start_idx: 0, end_idx: items.len, cross_size: 0.0, max_baseline: 0.0 })
+        return lines
+    }
+
+    mut line_start: i32 = 0
+    mut line_used: f32 = 0.0
+    for i in 0..items.len {
+        item_outer := items[i].outer_main()
+        gap_before := if i > line_start { main_gap } else { 0.0 }
+        if i > line_start && line_used + gap_before + item_outer > avail_main + 0.05 {
+            lines.push(FlexLine { start_idx: line_start, end_idx: i, cross_size: 0.0, max_baseline: 0.0 })
+            line_start = i
+            line_used = item_outer
+        } else {
+            line_used += gap_before + item_outer
+        }
+    }
+    lines.push(FlexLine { start_idx: line_start, end_idx: items.len, cross_size: 0.0, max_baseline: 0.0 })
+    lines
+}
+
+pub fn measure_flex_content(tree: &mut arena.LayoutTree, parent: id.NodeId, avail_w: f32, avail_h: f32) -> geom.Size {
+    pstyle := tree.style(parent)
+    is_row := is_row_dir(pstyle.flex_direction)
+    main_gap := if is_row { pstyle.col_gap } else { pstyle.row_gap }
+    cross_gap := if is_row { pstyle.row_gap } else { pstyle.col_gap }
+    avail_main := if is_row { avail_w } else { avail_h }
+
+    mut items := collect_flex_items(tree, parent, pstyle, avail_w, avail_h)
+    if items.len == 0 { return geom.Size::zero() }
+
+    lines := break_into_lines(&items, pstyle.flex_wrap, avail_main, main_gap)
+    mut max_main: f32 = 0.0
+    mut total_cross: f32 = 0.0
+
+    for li in 0..lines.len {
+        ln := lines[li]
+        mut line_main: f32 = 0.0
+        mut line_cross: f32 = 0.0
+        count := ln.end_idx - ln.start_idx
+        for i in ln.start_idx..ln.end_idx {
+            line_main += items[i].outer_main()
+            oc := items[i].outer_cross()
+            if oc > line_cross { line_cross = oc }
+        }
+        if count > 1 {
+            line_main += f32(count - 1) * main_gap
+        }
+        if line_main > max_main { max_main = line_main }
+        total_cross += line_cross
+        if li > 0 { total_cross += cross_gap }
+    }
+
+    if is_row {
+        geom.Size::new(max_main, total_cross)
+    } else {
+        geom.Size::new(total_cross, max_main)
+    }
+}
+
+pub fn layout_flex_children(
+    tree: &mut arena.LayoutTree,
+    parent: id.NodeId,
+    parent_local: geom.Rect,
+    parent_abs_x: f32,
+    parent_abs_y: f32,
+    scale: f32,
+) -> geom.Size {
+    pstyle := tree.style(parent)
+    is_row := is_row_dir(pstyle.flex_direction)
+    is_rev := is_reverse_dir(pstyle.flex_direction)
+
+    pad_left := pstyle.border_width.left + pstyle.padding.left
+    pad_top := pstyle.border_width.top + pstyle.padding.top
+    pad_right := pstyle.border_width.right + pstyle.padding.right
+    pad_bottom := pstyle.border_width.bottom + pstyle.padding.bottom
+
+    inner_w := arena.max_f32(0.0, parent_local.w - pad_left - pad_right)
+    inner_h := arena.max_f32(0.0, parent_local.h - pad_top - pad_bottom)
+
+    avail_main := if is_row { inner_w } else { inner_h }
+    avail_cross := if is_row { inner_h } else { inner_w }
+    main_gap := if is_row { pstyle.col_gap } else { pstyle.row_gap }
+    cross_gap := if is_row { pstyle.row_gap } else { pstyle.col_gap }
+
+    // First zero any Display::None children
+    child_count := tree.child_count(parent)
+    for i in 0..child_count {
+        cid := tree.child_at(parent, i)
+        if tree.is_alive(cid) && tree.style(cid).display == .None {
+            tree.zero_subtree(cid)
+        }
+    }
+
+    mut items := collect_flex_items(tree, parent, pstyle, inner_w, inner_h)
+    if items.len == 0 {
+        return geom.Size::new(pstyle.padding.horizontal(), pstyle.padding.vertical())
+    }
+
+    mut lines := break_into_lines(&items, pstyle.flex_wrap, avail_main, main_gap)
+
+    // 1. Resolve flexible main sizes on every line & update cross sizes for wrapped/aspect items
+    for li in 0..lines.len {
+        s := lines[li].start_idx
+        e := lines[li].end_idx
+        resolve_line_main_sizes(&mut items, s, e, avail_main, main_gap)
+
+        // Update cross size for aspect_ratio items whose main size changed
+        for i in s..e {
+            if items[i].aspect_ratio > 0.0 && items[i].cross_is_auto {
+                derived := if is_row { items[i].main_size / items[i].aspect_ratio } else { items[i].main_size * items[i].aspect_ratio }
+                items[i].cross_size = items[i].clamp_cross(derived)
+                if is_row {
+                    items[i].baseline = tree.node_baseline(items[i].node_id, items[i].cross_size)
+                }
+            }
+        }
+
+        // Compute line cross size & baseline metrics
+        mut max_cross: f32 = 0.0
+        mut max_bl_ascent: f32 = 0.0
+        mut max_bl_descent: f32 = 0.0
+        mut has_baseline := false
+        for i in s..e {
+            if is_row && items[i].align == .Baseline {
+                has_baseline = true
+                asc := items[i].margin_cross_start + items[i].baseline
+                desc := (items[i].cross_size - items[i].baseline) + items[i].margin_cross_end
+                if asc > max_bl_ascent { max_bl_ascent = asc }
+                if desc > max_bl_descent { max_bl_descent = desc }
+            } else {
+                oc := items[i].outer_cross()
+                if oc > max_cross { max_cross = oc }
+            }
+        }
+        if has_baseline {
+            bl_total := max_bl_ascent + max_bl_descent
+            if bl_total > max_cross { max_cross = bl_total }
+        }
+        lines[li].cross_size = max_cross
+        lines[li].max_baseline = max_bl_ascent
+    }
+
+    // For a single-line flex container, line cross size fills the container's inner cross size
+    if lines.len == 1 {
+        scrolls_cross := if is_row { pstyle.overflow_y == .Scroll } else { pstyle.overflow_x == .Scroll }
+        if !scrolls_cross || avail_cross > lines[0].cross_size {
+            lines[0].cross_size = avail_cross
+        }
+    }
+
+    // 2. Position lines & items and recurse
+    mut cross_cursor: f32 = 0.0
+    mut max_content_x: f32 = 0.0
+    mut max_content_y: f32 = 0.0
+
+    for li in 0..lines.len {
+        ln := lines[li]
+        count := ln.end_idx - ln.start_idx
+        gaps := if count > 1 { f32(count - 1) * main_gap } else { 0.0 }
+
+        mut used_main: f32 = gaps
+        for i in ln.start_idx..ln.end_idx {
+            used_main += items[i].outer_main()
+        }
+        free_main := arena.max_f32(0.0, avail_main - used_main)
+
+        // Justify content along main axis
+        mut main_start_offset: f32 = 0.0
+        mut extra_between: f32 = 0.0
+        match pstyle.justify_content {
+            .Start => {
+                main_start_offset = 0.0
+            }
+            .End => {
+                main_start_offset = free_main
+            }
+            .Center => {
+                main_start_offset = free_main * 0.5
+            }
+            .SpaceBetween => {
+                if count > 1 {
+                    extra_between = free_main / f32(count - 1)
+                }
+            }
+            .SpaceAround => {
+                if count > 0 {
+                    slot := free_main / f32(count)
+                    main_start_offset = slot * 0.5
+                    extra_between = slot
+                }
+            }
+            .SpaceEvenly => {
+                if count > 0 {
+                    slot := free_main / f32(count + 1)
+                    main_start_offset = slot
+                    extra_between = slot
+                }
+            }
+        }
+
+        mut main_cursor := main_start_offset
+        for step in 0..count {
+            idx := if is_rev { ln.end_idx - 1 - step } else { ln.start_idx + step }
+            it := &items[idx]
+
+            // Cross size (stretch if Align::Stretch and cross dimension is Auto)
+            mut final_cross := it.cross_size
+            if it.align == .Stretch && it.cross_is_auto {
+                stretched := arena.max_f32(0.0, ln.cross_size - it.margin_cross_start - it.margin_cross_end)
+                final_cross = it.clamp_cross(stretched)
+            }
+
+            // Cross offset within line
+            cross_offset := match it.align {
+                .Start | .Stretch => it.margin_cross_start,
+                .End => ln.cross_size - final_cross - it.margin_cross_end,
+                .Center => it.margin_cross_start + (ln.cross_size - final_cross - it.margin_cross_start - it.margin_cross_end) * 0.5,
+                .Baseline => {
+                    if is_row {
+                        arena.max_f32(it.margin_cross_start, ln.max_baseline - it.baseline)
+                    } else {
+                        it.margin_cross_start
+                    }
+                }
+            }
+
+            main_pos := main_cursor + it.margin_main_start
+            cross_pos := cross_cursor + cross_offset
+
+            child_x := if is_row { pad_left + main_pos } else { pad_left + cross_pos }
+            child_y := if is_row { pad_top + cross_pos } else { pad_top + main_pos }
+            child_w := if is_row { it.main_size } else { final_cross }
+            child_h := if is_row { final_cross } else { it.main_size }
+
+            // Track scrollable content bounds (including child's trailing margin)
+            end_x := child_x + child_w + (if is_row { it.margin_main_end } else { it.margin_cross_end }) - pstyle.border_width.left
+            end_y := child_y + child_h + (if is_row { it.margin_cross_end } else { it.margin_main_end }) - pstyle.border_width.top
+            if end_x > max_content_x { max_content_x = end_x }
+            if end_y > max_content_y { max_content_y = end_y }
+
+            child_local := geom.Rect::new(child_x, child_y, child_w, child_h)
+            tree.layout_node_at(it.node_id, child_local, parent_abs_x, parent_abs_y, scale)
+
+            main_cursor += it.outer_main() + main_gap + extra_between
+        }
+
+        cross_cursor += ln.cross_size + cross_gap
+    }
+
+    geom.Size::new(max_content_x + pstyle.padding.right, max_content_y + pstyle.padding.bottom)
+}

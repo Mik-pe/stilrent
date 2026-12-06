@@ -1,0 +1,308 @@
+// Comprehensive unit & scale tests for `src/extra/**` (charts, formula, markdown, sqlite).
+
+import ..core.color as color
+import ..core.geom as geom
+import ..scene.scene as sc
+import .charts as charts
+import .formula as formula
+import .markdown as md
+import .sqlite as sql
+
+fn approx64(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+fn approx32(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+// --- 1. Charts Tests (Candlestick 50k, Flamegraph 50k, Treemap, Waveform/Sparkline/Depth) ---
+
+@test fn test_candlestick_50k_indicators_and_crosshair() {
+    mut bars: []charts.OhlcBar = []
+    mut price: f64 = 100.0
+    for i in 0..50000 {
+        delta := if (i % 3) == 0 { 0.4 } else { -0.15 }
+        o := price
+        c := price + delta
+        h := (if o > c { o } else { c }) + 0.5
+        l := (if o < c { o } else { c }) - 0.5
+        bars.push(charts.OhlcBar::new(i64(i) * 60, o, h, l, c, 1000.0 + f64(i % 500)))
+        price = c
+    }
+    series := charts.CandlestickSeries::from_bars(move bars)
+    assert(series.len() == 50000)
+
+    ha := series.to_heikin_ashi()
+    assert(ha.len() == 50000)
+
+    sma := series.compute_sma(20)
+    ema := series.compute_ema(20)
+    bb := series.compute_bollinger(20, 2.0)
+    vwap := series.compute_vwap()
+    assert(sma.len == 50000 && ema.len == 50000 && bb.upper.len == 50000 && vwap.len == 50000)
+    assert(bb.upper[49999] >= bb.middle[49999] && bb.middle[49999] >= bb.lower[49999])
+
+    mut scene := sc.GpuScene::new(1000.0, 600.0, 2.0)
+    rect := geom.Rect::new(20.0, 20.0, 960.0, 500.0)
+    emitted := series.emit_to_scene(&mut scene, rect, 49800, 200, charts.CandleStyle::default())
+    assert(emitted == 200)
+    assert(scene.instance_count() >= 400) // wick + body (+ volume) per visible bar
+
+    series.emit_overlay_line(&mut scene, &ema, rect, 49800, 200, 0.82, 1.5, color.Color::hex(0xf59e0b))
+    xh := series.crosshair_at(rect, 49800, 200, geom.Vec2::new(500.0, 200.0))
+    assert(xh.valid)
+    assert(xh.bar_index >= 49895 && xh.bar_index <= 49905)
+}
+
+@test fn test_flamegraph_50k_spans_hit_test_and_zoom() {
+    mut spans: []charts.FlameSpan = []
+    // 10 depths * 5,000 spans/depth = 50,000 spans
+    mut sid: u32 = 1
+    for d in 0..10 {
+        for i in 0..5000 {
+            t0 := f64(i) * 10.0
+            t1 := t0 + 8.5
+            diff: f32 = if (i % 7) == 0 { 0.6 } else if (i % 11) == 0 { -0.5 } else { 0.0 }
+            spans.push(charts.FlameSpan::new(sid, d, t0, t1, "fn_work").with_diff(diff))
+            sid += 1
+        }
+    }
+    mut fg := charts.FlamegraphLayout::build(move spans)
+    assert(fg.span_count() == 50000)
+    assert(fg.depth_count() == 10)
+
+    rect := geom.Rect::new(0.0, 0.0, 1000.0, 300.0)
+    // Zoom into middle 1000us window [20000, 21000]
+    fg.zoom_to_range(20000.0, 21000.0)
+    mut scene := sc.GpuScene::new(1000.0, 300.0, 2.0)
+    emitted := fg.emit_to_scene(&mut scene, rect, 20.0, 0.0)
+    assert(emitted >= 900 && emitted <= 1100) // ~100 spans/row * 10 rows
+
+    // Hit-test depth 3 at x=500 (t = 20500 -> span i=2050 on depth 3!)
+    hit := fg.hit_test(rect, 20.0, 0.0, 502.0, 65.0)
+    assert(hit.is_some())
+    hit_depth := fg.spans[hit.unwrap()].depth
+    hit_start := fg.spans[hit.unwrap()].start_us
+    hit_end := fg.spans[hit.unwrap()].end_us
+    assert(hit_depth == 3)
+    assert(hit_start <= 20502.0 && hit_end >= 20502.0)
+
+    fg.zoom_to_span(hit.unwrap())
+    assert(approx64(fg.zoom_start_us, hit_start))
+    fg.reset_zoom()
+    assert(approx64(fg.zoom_start_us, 0.0))
+}
+
+@test fn test_squarified_treemap_invariants_and_other_charts() {
+    mut items: []charts.TreemapItem = []
+    items.push(charts.TreemapItem::new(1, "src", 600.0, color.Color::hex(0x3b82f6)))
+    items.push(charts.TreemapItem::new(2, "assets", 400.0, color.Color::hex(0x10b981)))
+    items.push(charts.TreemapItem::new(3, "build", 200.0, color.Color::hex(0xf59e0b)))
+    items.push(charts.TreemapItem::new(4, "docs", 100.0, color.Color::hex(0x8b5cf6)))
+    items.push(charts.TreemapItem::new(5, "tests", 100.0, color.Color::hex(0xec4899)))
+
+    bounds := geom.Rect::new(10.0, 20.0, 600.0, 400.0)
+    tm := charts.SquarifiedTreemap::layout(&items, bounds)
+    assert(tm.tile_count() == 5)
+
+    // Sum of tile areas must equal bounds area (600 * 400 = 240000), and all tiles inside bounds
+    mut area_sum: f64 = 0.0
+    for i in 0..tm.tile_count() {
+        r := tm.tiles[i].rect
+        assert(r.w > 0.0 && r.h > 0.0)
+        assert(r.x >= bounds.x - 0.1 && r.y >= bounds.y - 0.1)
+        assert(r.right() <= bounds.right() + 0.1 && r.bottom() <= bounds.bottom() + 0.1)
+        area_sum += f64(r.w) * f64(r.h)
+    }
+    assert((area_sum - 240000.0).abs() < 10.0)
+    assert(tm.hit_test(50.0, 50.0).is_some())
+
+    mut scene := sc.GpuScene::new(800.0, 600.0, 2.0)
+    tm.emit_to_scene(&mut scene, 1.0, 3.0, color.Color::hex(0x111111))
+
+    // Exercise Sparkline, Waveform, Histogram, DepthChart
+    mut vals: []f32 = [0.1, 0.5, -0.3, 0.9, -0.8, 0.2, 0.4, -0.1]
+    charts.emit_sparkline(&mut scene, &vals, geom.Rect::new(0.0, 0.0, 200.0, 40.0), 1.5, color.Color::hex(0x38bdf8))
+    charts.emit_waveform(&mut scene, &vals, geom.Rect::new(0.0, 50.0, 200.0, 60.0), 4.0, color.Color::hex(0x22c55e), color.Color::hex(0x334155))
+    charts.emit_histogram(&mut scene, &vals, geom.Rect::new(0.0, 120.0, 200.0, 60.0), 2.0, color.Color::hex(0xa855f7))
+    mut bids: []charts.DepthLevel = [charts.DepthLevel { price: 99.5, cum_size: 10.0 }, charts.DepthLevel { price: 99.0, cum_size: 25.0 }]
+    mut asks: []charts.DepthLevel = [charts.DepthLevel { price: 100.5, cum_size: 12.0 }, charts.DepthLevel { price: 101.0, cum_size: 30.0 }]
+    charts.emit_depth_chart(&mut scene, &bids, &asks, geom.Rect::new(0.0, 190.0, 200.0, 80.0), color.Color::hex(0x22c55e), color.Color::hex(0xef4444))
+    assert(scene.instance_count() > 20)
+}
+
+// --- 2. Spreadsheet Formula Engine Tests ---
+
+@test fn test_formula_parser_dag_incremental_recalc_and_cycles() {
+    assert(formula.format_cell_ref(0, 0) == "A1")
+    assert(formula.format_cell_ref(26, 9) == "AA10")
+    pr := formula.parse_cell_ref("$B$12")
+    assert(pr.is_some() && pr.unwrap().col == 1 && pr.unwrap().row == 11)
+
+    mut sheet := formula.FormulaSheet::new()
+    // Populate A1:A5 = 10, 20, 30, 40, 50
+    _ := sheet.set_cell(0, 0, "10")
+    _ := sheet.set_cell(0, 1, "20")
+    _ := sheet.set_cell(0, 2, "30")
+    _ := sheet.set_cell(0, 3, "40")
+    _ := sheet.set_cell(0, 4, "50")
+
+    // Unrelated island cell Z1 = 999 (must NOT be recalculated when A1 changes!)
+    _ := sheet.set_cell(25, 0, "999")
+
+    // B1 = SUM(A1:A5) -> 150
+    _ := sheet.set_cell(1, 0, "=SUM(A1:A5)")
+    // B2 = AVG(A1:A5) -> 30
+    _ := sheet.set_cell(1, 1, "=AVG(A1:A5)")
+    // B3 = IF(B1 > 100, ROUND(SQRT(B2) * 2^2, 2), 0) -> ROUND(5.477225 * 4, 2) = 21.91
+    _ := sheet.set_cell(1, 2, "=IF(B1 > 100, ROUND(SQRT(B2) * 2^2, 2), 0)")
+
+    match sheet.get_value(1, 0) { .Number(v) => assert(approx64(v, 150.0)), _ => assert(false) }
+    match sheet.get_value(1, 1) { .Number(v) => assert(approx64(v, 30.0)), _ => assert(false) }
+    match sheet.get_value(1, 2) { .Number(v) => assert(approx64(v, 21.91)), _ => assert(false) }
+
+    // VLOOKUP table in C1:D3
+    _ := sheet.set_cell(2, 0, "SKU-1")
+    _ := sheet.set_cell(3, 0, "49.5")
+    _ := sheet.set_cell(2, 1, "SKU-2")
+    _ := sheet.set_cell(3, 1, "89.0")
+    _ := sheet.set_cell(4, 0, "=VLOOKUP(\"SKU-2\", C1:D2, 2)")
+    match sheet.get_value(4, 0) { .Number(v) => assert(approx64(v, 89.0)), _ => assert(false) }
+
+    // Incremental dirty recalc: editing A1 (0,0) only recalculates {A1, B1, B2, B3} = 4 cells!
+    recalc_n := sheet.set_cell(0, 0, "60")
+    assert(recalc_n == 4)
+    match sheet.get_value(1, 0) { .Number(v) => assert(approx64(v, 200.0)), _ => assert(false) }
+    match sheet.get_value(1, 1) { .Number(v) => assert(approx64(v, 40.0)), _ => assert(false) }
+
+    // Division by zero -> #DIV/0!
+    _ := sheet.set_cell(5, 0, "=10 / (5 - 5)")
+    match sheet.get_value(5, 0) { .Error(e) => assert(e == formula.ERR_DIV0), _ => assert(false) }
+
+    // Cycle detection: F2 = G2 + 1, G2 = F2 + 1 -> BOTH become #CYCLE!
+    _ := sheet.set_cell(5, 1, "=G2 + 1")
+    _ := sheet.set_cell(6, 1, "=F2 + 1")
+    match sheet.get_value(5, 1) { .Error(e) => assert(e == formula.ERR_CYCLE), _ => assert(false) }
+    match sheet.get_value(6, 1) { .Error(e) => assert(e == formula.ERR_CYCLE), _ => assert(false) }
+
+    // Breaking the cycle recovers both cells cleanly!
+    _ := sheet.set_cell(6, 1, "10")
+    match sheet.get_value(5, 1) { .Number(v) => assert(approx64(v, 11.0)), _ => assert(false) }
+}
+
+// --- 3. Markdown & Wikilink Parser Tests ---
+
+@test fn test_markdown_blocks_inline_callouts_tables_and_wikilinks() {
+    src := r#"""# Stilrent **Architecture**
+
+> [!NOTE] Design Goal
+> Zero shims with [[Metal Pipeline]] and [[Layout Engine|Taffy-style layout]].
+
+- [x] Build `stilrent-layout`
+- [ ] Ship *22 flagship apps* with ~~toy demos~~ [Docs](https://stilrent.dev)
+
+1. First step
+2. Second step
+
+| Crate | Speed |
+| --- | --- |
+| core | 14ms |
+| layout | 12ms |
+
+```dunder
+fn main() { }
+```
+
+---
+"""#
+
+    doc := md.parse_markdown(src.as_str())
+    assert(doc.headings.len == 1)
+    assert(doc.headings[0].level == 1)
+    assert(doc.headings[0].text == "Stilrent Architecture")
+
+    // Extracted backlink targets
+    assert(doc.wikilinks.len == 2)
+    assert(doc.wikilinks[0] == "Metal Pipeline")
+    assert(doc.wikilinks[1] == "Layout Engine")
+
+    // Verify block types: Heading, Callout, 2 TaskItems, 2 Ordered ListItems, Table, CodeBlock, HR
+    assert(doc.blocks.len == 9)
+    match &doc.blocks[1] {
+        .Callout(k, title, spans) => {
+            assert(k == .Note)
+            assert(title == "Design Goal")
+            assert(spans.len >= 4)
+        }
+        _ => assert(false),
+    }
+    match &doc.blocks[2] {
+        .TaskItem(checked, _) => assert(checked),
+        _ => assert(false),
+    }
+    match &doc.blocks[3] {
+        .TaskItem(checked, _) => assert(!checked),
+        _ => assert(false),
+    }
+    match &doc.blocks[6] {
+        .Table(headers, rows) => {
+            assert(headers.len == 2 && headers[0] == "Crate")
+            assert(rows.len == 2 && rows[1][0] == "layout" && rows[1][1] == "12ms")
+        }
+        _ => assert(false),
+    }
+    match &doc.blocks[7] {
+        .CodeBlock(lang, body) => {
+            assert(lang == "dunder")
+            assert(body == "fn main() { }")
+        }
+        _ => assert(false),
+    }
+    match &doc.blocks[8] {
+        .HorizontalRule => {}
+        _ => assert(false),
+    }
+}
+
+// --- 4. Pure-Dunder macOS libsqlite3 Tests ---
+
+@test fn test_sqlite_in_memory_crud_schema_and_explain() {
+    mut db := match sql.SqliteDb::open_memory() {
+        .Ok(d) => d,
+        .Err(e) => {
+            assert(false)
+            return
+        }
+    }
+
+    r1 := db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL, note TEXT);")
+    assert(r1.is_ok())
+    r2 := db.exec("CREATE INDEX idx_items_name ON items(name);")
+    assert(r2.is_ok())
+    r3 := db.exec("INSERT INTO items (name, price, note) VALUES ('Metal', 99.5, 'fast'), ('Layout', 42.0, NULL);")
+    assert(r3.is_ok())
+    assert(db.changes() == 2)
+
+    tables := db.list_tables().unwrap()
+    assert(tables.len == 1 && tables[0] == "items")
+
+    schema := db.table_schema("items").unwrap()
+    assert(schema.len == 4)
+    assert(schema[0].name == "id" && schema[0].primary_key)
+    assert(schema[1].name == "name" && schema[1].not_null)
+
+    qr := db.query("SELECT id, name, price, note FROM items ORDER BY id;").unwrap()
+    assert(qr.columns.len == 4 && qr.columns[1] == "name")
+    assert(qr.rows.len == 2)
+    match &qr.rows[0][0] { .Int(v) => assert(v == 1), _ => assert(false) }
+    match &qr.rows[0][1] { .Text(s) => assert(s == "Metal"), _ => assert(false) }
+    match &qr.rows[0][2] { .Float(f) => assert(approx64(f, 99.5)), _ => assert(false) }
+    match &qr.rows[1][3] { .Null => {}, _ => assert(false) }
+
+    plan := db.explain_query_plan("SELECT * FROM items WHERE name = 'Metal';").unwrap()
+    assert(plan.len >= 1)
+    assert(plan[0].detail.len > 0)
+
+    db.close()
+}

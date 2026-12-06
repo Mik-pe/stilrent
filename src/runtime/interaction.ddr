@@ -1,0 +1,358 @@
+// Z-ordered Hitbox routing, pointer capture, drag state machine, hover/active/focus, and Tab cycling.
+
+import ..core.geom as geom
+import ..core.input as input
+import .node as ui
+import .reconciler as rec
+
+pub struct Hitbox {
+    stable_key: u64,
+    key_name: string,
+    rect: geom.Rect,
+    clip_rect: geom.Rect,
+    z_layer: i32,
+    order: i32,
+    click_id: u64,
+    drag_id: u64,
+    scroll_id: u64,
+    hover_id: u64,
+    focus_id: u64,
+    focusable: bool,
+    tab_index: i32,
+    cursor: input.CursorKind,
+    blocks_pointer: bool,
+}
+
+impl Hitbox {
+    pub fn contains(&self, p: geom.Vec2) -> bool {
+        self.rect.contains(p) && self.clip_rect.contains(p)
+    }
+}
+
+pub struct InteractionState {
+    hitboxes: []Hitbox,
+    mouse_pos: geom.Vec2,
+    mouse_down_pos: geom.Vec2,
+    mouse_down_active: bool,
+    mouse_down_btn: input.MouseButton,
+
+    hovered_key: u64,
+    hovered_hover_id: u64,
+    active_key: u64,
+    active_click_id: u64,
+    active_cursor: input.CursorKind,
+
+    // Drag pointer capture
+    drag_armed: bool,
+    drag_started: bool,
+    drag_key: u64,
+    drag_id: u64,
+    drag_last_pos: geom.Vec2,
+
+    // Multi-click detection fallback
+    last_click_ms: f64,
+    last_click_pos: geom.Vec2,
+    last_click_count: i32,
+
+    // Focus tree + modal focus trap
+    focused_key: u64,
+    focused_id: u64,
+    modal_trap_z: i32,
+}
+
+impl InteractionState {
+    pub fn new() -> Self {
+        Self {
+            hitboxes: [],
+            mouse_pos: geom.Vec2::zero(),
+            mouse_down_pos: geom.Vec2::zero(),
+            mouse_down_active: false,
+            mouse_down_btn: .Left,
+            hovered_key: 0,
+            hovered_hover_id: 0,
+            active_key: 0,
+            active_click_id: 0,
+            active_cursor: .Arrow,
+            drag_armed: false,
+            drag_started: false,
+            drag_key: 0,
+            drag_id: 0,
+            drag_last_pos: geom.Vec2::zero(),
+            last_click_ms: -10000.0,
+            last_click_pos: geom.Vec2::zero(),
+            last_click_count: 0,
+            focused_key: 0,
+            focused_id: 0,
+            modal_trap_z: -1_000_000,
+        }
+    }
+
+    pub fn begin_prepaint(&mut self) {
+        self.hitboxes.clear()
+        self.modal_trap_z = -1_000_000
+    }
+
+    pub fn push_hitbox(&mut self, move hb: Hitbox) {
+        self.hitboxes.push(move hb)
+    }
+
+    pub fn set_modal_trap(&mut self, z_layer: i32) {
+        if z_layer > self.modal_trap_z {
+            self.modal_trap_z = z_layer
+        }
+    }
+
+    pub fn is_hovered(&self, stable_key: u64) -> bool {
+        stable_key != 0 && self.hovered_key == stable_key
+    }
+
+    pub fn is_active(&self, stable_key: u64) -> bool {
+        stable_key != 0 && self.active_key == stable_key
+    }
+
+    pub fn is_focused(&self, stable_key: u64) -> bool {
+        stable_key != 0 && self.focused_key == stable_key
+    }
+
+    pub fn focused_id(&self) -> u64 { self.focused_id }
+    pub fn active_cursor(&self) -> input.CursorKind { self.active_cursor }
+
+    pub fn set_focus(&mut self, stable_key: u64, focus_id: u64, out: &mut []ui.UiEvent) {
+        if self.focused_key == stable_key && self.focused_id == focus_id { return }
+        self.focused_key = stable_key
+        self.focused_id = focus_id
+        out.push(.FocusChanged(focus_id))
+    }
+
+    // Returns index of topmost hitbox containing `p` (highest z_layer, then highest paint order)
+    pub fn hit_test_index(&self, p: geom.Vec2) -> i32 {
+        mut best_idx := -1
+        mut best_z := -2_000_000_000
+        mut best_order := -1
+        for i in 0..self.hitboxes.len {
+            hb := &self.hitboxes[i]
+            if hb.z_layer < self.modal_trap_z { continue }
+            if !hb.contains(p) { continue }
+            interactive := hb.click_id != 0 || hb.drag_id != 0 || hb.hover_id != 0 ||
+                hb.focusable || hb.blocks_pointer || hb.cursor != .Arrow
+            if !interactive { continue }
+            if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
+                best_idx = i
+                best_z = hb.z_layer
+                best_order = hb.order
+            }
+        }
+        best_idx
+    }
+
+    pub fn hit_test_scroll_index(&self, p: geom.Vec2) -> i32 {
+        mut best_idx := -1
+        mut best_z := -2_000_000_000
+        mut best_order := -1
+        for i in 0..self.hitboxes.len {
+            hb := &self.hitboxes[i]
+            if hb.z_layer < self.modal_trap_z { continue }
+            if hb.scroll_id == 0 || !hb.contains(p) { continue }
+            if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
+                best_idx = i
+                best_z = hb.z_layer
+                best_order = hb.order
+            }
+        }
+        best_idx
+    }
+
+    pub fn cycle_focus(&mut self, reverse: bool, out: &mut []ui.UiEvent) {
+        mut focusables: []i32 = []
+        for i in 0..self.hitboxes.len {
+            hb := &self.hitboxes[i]
+            if hb.focusable && hb.z_layer >= self.modal_trap_z {
+                focusables.push(i)
+            }
+        }
+        if focusables.len == 0 { return }
+        // Sort by (tab_index, order)
+        for i in 1..focusables.len {
+            idx := focusables[i]
+            mut j := i - 1
+            while j >= 0 {
+                prev := &self.hitboxes[focusables[j]]
+                cur := &self.hitboxes[idx]
+                if prev.tab_index > cur.tab_index ||
+                    (prev.tab_index == cur.tab_index && prev.order > cur.order) {
+                    focusables[j + 1] = focusables[j]
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            focusables[j + 1] = idx
+        }
+        mut cur_pos := -1
+        for i in 0..focusables.len {
+            if self.hitboxes[focusables[i]].stable_key == self.focused_key {
+                cur_pos = i
+                break
+            }
+        }
+        next_pos := if cur_pos < 0 {
+            if reverse { focusables.len - 1 } else { 0 }
+        } else if reverse {
+            if cur_pos == 0 { focusables.len - 1 } else { cur_pos - 1 }
+        } else {
+            (cur_pos + 1) % focusables.len
+        }
+        t_key := self.hitboxes[focusables[next_pos]].stable_key
+        t_fid := self.hitboxes[focusables[next_pos]].focus_id
+        self.set_focus(t_key, t_fid, &mut out)
+    }
+
+    pub fn process_input(
+        &mut self,
+        ev: &input.InputEvent,
+        surface: &mut rec.SurfaceTree,
+        now_ms: f64,
+        out: &mut []ui.UiEvent,
+    ) {
+        match ev {
+            .MouseMove(x, y, _) => {
+                p := geom.Vec2::new(x, y)
+                self.mouse_pos = p
+                if self.drag_armed {
+                    if !self.drag_started {
+                        if p.dist(self.mouse_down_pos) >= 2.0 {
+                            self.drag_started = true
+                            self.drag_last_pos = self.mouse_down_pos
+                            out.push(.DragStart(self.drag_id, self.mouse_down_pos))
+                        }
+                    }
+                    if self.drag_started {
+                        delta := p.sub(self.drag_last_pos)
+                        self.drag_last_pos = p
+                        out.push(.DragMove(self.drag_id, p, delta))
+                        return
+                    }
+                }
+                idx := self.hit_test_index(p)
+                next_key := if idx >= 0 { self.hitboxes[idx].stable_key } else { u64(0) }
+                next_hover := if idx >= 0 { self.hitboxes[idx].hover_id } else { u64(0) }
+                self.active_cursor = if idx >= 0 { self.hitboxes[idx].cursor } else { .Arrow }
+                if next_key != self.hovered_key {
+                    if self.hovered_hover_id != 0 {
+                        out.push(.Hover(self.hovered_hover_id, false))
+                    }
+                    self.hovered_key = next_key
+                    self.hovered_hover_id = next_hover
+                    if next_hover != 0 {
+                        out.push(.Hover(next_hover, true))
+                    }
+                }
+            },
+            .MouseDown(x, y, btn, clicks_in, _) => {
+                p := geom.Vec2::new(x, y)
+                self.mouse_pos = p
+                self.mouse_down_pos = p
+                self.mouse_down_active = true
+                self.mouse_down_btn = btn
+
+                // Multi-click computation if caller passed <= 0
+                mut clicks := clicks_in
+                if clicks <= 0 {
+                    if now_ms - self.last_click_ms <= 350.0 && p.dist(self.last_click_pos) <= 5.0 {
+                        clicks = self.last_click_count + 1
+                    } else {
+                        clicks = 1
+                    }
+                }
+                self.last_click_ms = now_ms
+                self.last_click_pos = p
+                self.last_click_count = clicks
+
+                idx := self.hit_test_index(p)
+                if idx >= 0 {
+                    hb_key := self.hitboxes[idx].stable_key
+                    hb_click := self.hitboxes[idx].click_id
+                    hb_focusable := self.hitboxes[idx].focusable
+                    hb_fid := self.hitboxes[idx].focus_id
+                    hb_drag := self.hitboxes[idx].drag_id
+                    self.active_key = hb_key
+                    self.active_click_id = hb_click
+                    if hb_focusable {
+                        self.set_focus(hb_key, hb_fid, &mut out)
+                    } else if self.focused_key != 0 {
+                        self.set_focus(0, 0, &mut out)
+                    }
+                    if btn == .Left && hb_drag != 0 {
+                        self.drag_armed = true
+                        self.drag_started = false
+                        self.drag_key = hb_key
+                        self.drag_id = hb_drag
+                        self.drag_last_pos = p
+                    }
+                } else {
+                    self.active_key = 0
+                    self.active_click_id = 0
+                    if self.focused_key != 0 {
+                        self.set_focus(0, 0, &mut out)
+                    }
+                }
+            },
+            .MouseUp(x, y, btn, _) => {
+                p := geom.Vec2::new(x, y)
+                self.mouse_pos = p
+                self.mouse_down_active = false
+                if self.drag_armed {
+                    was_started := self.drag_started
+                    did := self.drag_id
+                    self.drag_armed = false
+                    self.drag_started = false
+                    self.drag_key = 0
+                    self.drag_id = 0
+                    if was_started {
+                        out.push(.DragEnd(did, p))
+                        self.active_key = 0
+                        self.active_click_id = 0
+                        return
+                    }
+                }
+                idx := self.hit_test_index(p)
+                if idx >= 0 {
+                    hb := &self.hitboxes[idx]
+                    if hb.click_id != 0 && (hb.stable_key == self.active_key || hb.click_id == self.active_click_id) {
+                        out.push(.Click(hb.click_id, btn, self.last_click_count))
+                    }
+                }
+                self.active_key = 0
+                self.active_click_id = 0
+            },
+            .Scroll(x, y, dx, dy, precise, phase, _) => {
+                p := geom.Vec2::new(x, y)
+                self.mouse_pos = p
+                idx := self.hit_test_scroll_index(p)
+                if idx >= 0 {
+                    hb := &self.hitboxes[idx]
+                    scale := if precise { f32(1.0) } else { f32(24.0) }
+                    glide := !precise && phase == .Ended
+                    new_off := surface.apply_scroll_delta(hb.stable_key, dx * scale, dy * scale, glide)
+                    out.push(.Scroll(hb.scroll_id, new_off))
+                }
+            },
+            .KeyDown(code, vk, _, mods, _) => {
+                if code == .Tab && !mods.cmd() && !mods.ctrl() && !mods.alt() {
+                    self.cycle_focus(mods.shift(), &mut out)
+                }
+                out.push(.Key(code, vk, mods))
+            },
+            .TextInput(txt) => {
+                if txt.len > 0 { out.push(.Text(txt.clone())) }
+            },
+            .ImeCommit(txt) => {
+                if txt.len > 0 { out.push(.Text(txt.clone())) }
+            },
+            .FileDrop(path) => {
+                out.push(.FileDrop(path.clone()))
+            },
+            _ => {},
+        }
+    }
+}

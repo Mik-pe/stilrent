@@ -1,0 +1,585 @@
+// MacApp: Top-level macOS NSApplication host, menu bar, appearance query,
+// multi-window event loop (0% idle CPU wait + non-blocking poll), clipboard,
+// file dialogs, WakeHandle, and 120Hz ProMotion CVDisplayLink integration.
+
+capability unsafe
+
+import .clipboard as clipboard
+import .dialogs as dialogs
+import .display_link as dl
+import .events as events
+import .frameworks as fw
+import .window as win
+import ..core.input as input
+import ..objc as objc
+import std.ffi as ffi
+
+const NSEVENT_MASK_ANY: u64 = 0xffff_ffff_ffff_ffff
+// NSTerminateCancel = 0 (lets Stilrent's own run loop exit cleanly)
+const NS_TERMINATE_CANCEL: usize = 0
+
+@derive(Eq, Hash, Display)
+pub enum SystemAppearance {
+    Light,
+    Dark,
+}
+
+@derive(Eq, Hash, Display)
+pub enum ActivationPolicy {
+    Regular,    // Standard Dock app with menu bar
+    Accessory,  // Menu bar / floating helper without Dock icon
+    Prohibited, // Background / automated test mode (no Dock icon bounce)
+}
+
+impl ActivationPolicy {
+    fn to_ns(&self) -> isize {
+        match self {
+            .Regular => 0,
+            .Accessory => 1,
+            .Prohibited => 2,
+        }
+    }
+}
+
+// Multi-window event tagged with window index (-1 for app-global events like Wake).
+pub struct WindowEvent {
+    window_index: i32,
+    event: input.InputEvent,
+}
+
+impl WindowEvent {
+    pub fn new(window_index: i32, move event: input.InputEvent) -> Self {
+        Self { window_index: window_index, event: move event }
+    }
+}
+
+@repr(C)
+struct AppCallbackState {
+    quit_requested: u32,
+}
+
+extern "C" fn on_app_should_terminate(self_obj: objc.Id, _sel: objc.Sel, _sender: objc.Id) -> usize {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if !st_raw.is_null() {
+            st := st_raw.cast<AppCallbackState>()
+            mut v := st.read()
+            v.quit_requested = 1
+            st.write(v)
+        }
+    }
+    NS_TERMINATE_CANCEL
+}
+
+unsafe fn ensure_app_delegate_class() -> objc.Class {
+    existing := objc.objc_lookUpClass(c"StilrentAppDelegate".as_ptr())
+    if !existing.is_null() { return existing }
+    super_cls := objc.cls(c"NSObject")
+    if super_cls.is_null() { return ffi.null_mut<ffi.c_void>() }
+    cls := objc.objc_allocateClassPair(super_cls, c"StilrentAppDelegate".as_ptr(), 0)
+    if cls.is_null() { return cls }
+    _ := objc.class_addIvar(cls, c"_state_ptr".as_ptr(), size_of(usize), 3, c"^v".as_ptr())
+    _ := objc.class_add_method_id_ret_usize(
+        cls,
+        objc.sel(c"applicationShouldTerminate:"),
+        on_app_should_terminate,
+        c"Q@:@".as_ptr(),
+    )
+    objc.objc_registerClassPair(cls)
+    cls
+}
+
+unsafe fn add_menu_item(menu: objc.Id, title: string, action_sel: objc.Sel, key: string) {
+    ns_title := objc.nsstring(title)
+    ns_key := objc.nsstring(key)
+    item := objc.msg_ptr_ptr_sel_ptr(
+        objc.alloc(c"NSMenuItem"),
+        objc.sel(c"initWithTitle:action:keyEquivalent:"),
+        ns_title,
+        action_sel,
+        ns_key,
+    )
+    objc.release(ns_title)
+    objc.release(ns_key)
+    if !item.is_null() {
+        objc.msg_set_ptr(menu, objc.sel(c"addItem:"), item)
+        objc.release(item)
+    }
+}
+
+unsafe fn add_menu_separator(menu: objc.Id) {
+    sep := objc.msg_ptr(objc.cls(c"NSMenuItem"), objc.sel(c"separatorItem"))
+    if !sep.is_null() {
+        objc.msg_set_ptr(menu, objc.sel(c"addItem:"), sep)
+    }
+}
+
+unsafe fn install_default_menubar(app: objc.Id, app_name: string) {
+    menubar := objc.new_obj(c"NSMenu")
+    if menubar.is_null() { return }
+
+    // 1. Application Menu
+    app_menu_item := objc.new_obj(c"NSMenuItem")
+    objc.msg_set_ptr(menubar, objc.sel(c"addItem:"), app_menu_item)
+    ns_app_name := objc.nsstring(app_name.clone())
+    app_menu := objc.msg_ptr_ptr(objc.alloc(c"NSMenu"), objc.sel(c"initWithTitle:"), ns_app_name)
+    objc.release(ns_app_name)
+
+    add_menu_item(app_menu, "Hide " + app_name.clone(), objc.sel(c"hide:"), "h")
+    add_menu_separator(app_menu)
+    add_menu_item(app_menu, "Quit " + app_name, objc.sel(c"terminate:"), "q")
+
+    objc.msg_set_ptr(app_menu_item, objc.sel(c"setSubmenu:"), app_menu)
+    objc.release(app_menu)
+    objc.release(app_menu_item)
+
+    // 2. Edit Menu (standard responder actions)
+    edit_item := objc.new_obj(c"NSMenuItem")
+    objc.msg_set_ptr(menubar, objc.sel(c"addItem:"), edit_item)
+    ns_edit := objc.nsstring_cstr(c"Edit")
+    edit_menu := objc.msg_ptr_ptr(objc.alloc(c"NSMenu"), objc.sel(c"initWithTitle:"), ns_edit)
+    add_menu_item(edit_menu, "Undo", objc.sel(c"undo:"), "z")
+    add_menu_item(edit_menu, "Redo", objc.sel(c"redo:"), "Z")
+    add_menu_separator(edit_menu)
+    add_menu_item(edit_menu, "Cut", objc.sel(c"cut:"), "x")
+    add_menu_item(edit_menu, "Copy", objc.sel(c"copy:"), "c")
+    add_menu_item(edit_menu, "Paste", objc.sel(c"paste:"), "v")
+    add_menu_item(edit_menu, "Select All", objc.sel(c"selectAll:"), "a")
+    objc.msg_set_ptr(edit_item, objc.sel(c"setSubmenu:"), edit_menu)
+    objc.release(edit_menu)
+    objc.release(edit_item)
+
+    // 3. Window Menu
+    win_item := objc.new_obj(c"NSMenuItem")
+    objc.msg_set_ptr(menubar, objc.sel(c"addItem:"), win_item)
+    ns_win := objc.nsstring_cstr(c"Window")
+    win_menu := objc.msg_ptr_ptr(objc.alloc(c"NSMenu"), objc.sel(c"initWithTitle:"), ns_win)
+    add_menu_item(win_menu, "Minimize", objc.sel(c"performMiniaturize:"), "m")
+    add_menu_item(win_menu, "Zoom", objc.sel(c"performZoom:"), "")
+    add_menu_item(win_menu, "Close", objc.sel(c"performClose:"), "w")
+    objc.msg_set_ptr(win_item, objc.sel(c"setSubmenu:"), win_menu)
+    objc.release(win_menu)
+    objc.release(win_item)
+
+    objc.msg_set_ptr(app, objc.sel(c"setMainMenu:"), menubar)
+    objc.release(menubar)
+}
+
+@resource(dispose)
+pub opaque struct MacApp {
+    frameworks: fw.MacFrameworks,
+    application: objc.Id,
+    delegate: objc.Id,
+    state_ptr: *mut AppCallbackState,
+    wake: dl.WakeHandle,
+    root_pool: objc.Id,
+    quit_requested: bool,
+}
+
+impl MacApp {
+    // Initializes a standard foreground macOS application (lazily opens AppKit/QuartzCore/CoreVideo).
+    pub fn new(app_name: string) -> Result<Self, string> {
+        Self::new_with_policy(app_name, .Regular)
+    }
+
+    // Initializes macOS NSApplication with an explicit ActivationPolicy
+    // (use .Prohibited for automated tests so no Dock icon appears).
+    pub fn new_with_policy(app_name: string, policy: ActivationPolicy) -> Result<Self, string> {
+        frameworks := fw.MacFrameworks::load()?
+        unsafe {
+            root_pool := objc.pool_push()
+
+            app_cls := objc.cls(c"NSApplication")
+            if app_cls.is_null() {
+                objc.pool_pop(root_pool)
+                return .Err("NSApplication class unavailable after loading AppKit")
+            }
+            shared_app := objc.msg_ptr(app_cls, objc.sel(c"sharedApplication"))
+            if shared_app.is_null() {
+                objc.pool_pop(root_pool)
+                return .Err("NSApplication.sharedApplication returned null")
+            }
+            application := objc.retain(shared_app)
+
+            _ := objc.msg_get_bool_isize(application, objc.sel(c"setActivationPolicy:"), policy.to_ns())
+
+            state_ptr := fw.calloc(1, size_of(AppCallbackState)).cast<AppCallbackState>()
+            if state_ptr.is_null() {
+                objc.release(application)
+                objc.pool_pop(root_pool)
+                return .Err("failed to allocate AppCallbackState")
+            }
+
+            dcls := ensure_app_delegate_class()
+            mut delegate := ffi.null_mut<ffi.c_void>()
+            if !dcls.is_null() {
+                delegate = objc.msg_ptr(dcls, objc.sel(c"new"))
+                if !delegate.is_null() {
+                    _ := objc.set_ivar_ptr(delegate, c"_state_ptr", state_ptr.cast<ffi.c_void>())
+                    objc.msg_set_ptr(application, objc.sel(c"setDelegate:"), delegate)
+                }
+            }
+
+            if policy == .Regular {
+                install_default_menubar(application, if app_name.len > 0 { app_name.clone() } else { "Stilrent" })
+            }
+
+            objc.msg_void(application, objc.sel(c"finishLaunching"))
+            wake := dl.WakeHandle::create(application)
+
+            .Ok(Self {
+                frameworks: move frameworks,
+                application: application,
+                delegate: delegate,
+                state_ptr: state_ptr,
+                wake: move wake,
+                root_pool: root_pool,
+                quit_requested: false,
+            })
+        }
+    }
+
+    pub fn activate(&self) {
+        if self.application.is_null() { return }
+        unsafe {
+            objc.msg_set_bool(self.application, objc.sel(c"activateIgnoringOtherApps:"), 1)
+        }
+    }
+
+    // Queries macOS effective system appearance (Light vs Dark).
+    pub fn system_appearance(&self) -> SystemAppearance {
+        if !target_is("macos") || self.application.is_null() {
+            return .Dark
+        }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            eff := objc.msg_ptr(self.application, objc.sel(c"effectiveAppearance"))
+            if eff.is_null() { return .Light }
+
+            names := objc.msg_ptr(objc.cls(c"NSMutableArray"), objc.sel(c"array"))
+            if names.is_null() { return .Light }
+
+            g := self.frameworks.globals()
+            aqua_name := if !g.appearance_aqua.is_null() {
+                g.appearance_aqua
+            } else {
+                objc.nsstring_cstr(c"NSAppearanceNameAqua")
+            }
+            dark_name := if !g.appearance_dark_aqua.is_null() {
+                g.appearance_dark_aqua
+            } else {
+                objc.nsstring_cstr(c"NSAppearanceNameDarkAqua")
+            }
+            objc.msg_set_ptr(names, objc.sel(c"addObject:"), aqua_name)
+            objc.msg_set_ptr(names, objc.sel(c"addObject:"), dark_name)
+
+            best := objc.msg_ptr_ptr(eff, objc.sel(c"bestMatchFromAppearancesWithNames:"), names)
+            if best.is_null() { return .Light }
+            best_str := objc.nsstring_to_string(best)
+            if best_str == "NSAppearanceNameDarkAqua" || best_str == "NSAppearanceNameVibrantDark" {
+                return .Dark
+            }
+            .Light
+        }
+    }
+
+    pub fn is_dark_mode(&self) -> bool {
+        self.system_appearance() == .Dark
+    }
+
+    pub fn current_media_time(&self) -> f64 {
+        self.frameworks.current_media_time()
+    }
+
+    pub fn create_window(&self, metal_device: objc.Id, cfg: &win.WindowConfig) -> Result<win.MacWindow, string> {
+        win.MacWindow::create(metal_device, cfg)
+    }
+
+    // Returns a Sendable thread-safe WakeHandle for background threads (PTY, HTTP, Git, SQLite, audio).
+    pub fn wake_handle(&self) -> dl.WakeHandle {
+        self.wake.clone_handle()
+    }
+
+    // Creates a lazily-loaded 120Hz ProMotion CVDisplayLink wired to wake the main event loop.
+    pub fn create_display_link(&self) -> Result<dl.DisplayLink, string> {
+        dl.DisplayLink::new(self.frameworks.cv_fns(), self.wake.clone_handle())
+    }
+
+    pub fn should_quit(&mut self) -> bool {
+        if self.quit_requested { return true }
+        if !self.state_ptr.is_null() {
+            st := unsafe { self.state_ptr.read() }
+            if st.quit_requested != 0 {
+                self.quit_requested = true
+            }
+        }
+        self.quit_requested
+    }
+
+    pub fn request_quit(&mut self) {
+        self.quit_requested = true
+    }
+
+    pub fn clipboard_read(&self) -> Option<string> {
+        clipboard.clipboard_read_text()
+    }
+
+    pub fn clipboard_write(&self, text: string) -> bool {
+        clipboard.clipboard_write_text(text)
+    }
+
+    pub fn open_file_dialog(&self, opts: &dialogs.OpenDialogOptions) -> []string {
+        dialogs.open_file_dialog(opts)
+    }
+
+    pub fn save_file_dialog(&self, opts: &dialogs.SaveDialogOptions) -> Option<string> {
+        dialogs.save_file_dialog(opts)
+    }
+
+    // Internal helper: dispatch one dequeued NSEvent against the multi-window slice.
+    unsafe fn dispatch_ns_event(
+        &self,
+        ev: objc.Id,
+        windows: &mut []win.MacWindow,
+        out: &mut []WindowEvent,
+    ) {
+        ev_win := objc.msg_ptr(ev, objc.sel(c"window"))
+        mut target_idx: i32 = -1
+        for i in 0..windows.len {
+            if !ev_win.is_null() && windows[i].ns_window() == ev_win {
+                target_idx = i
+                break
+            }
+        }
+
+        mut raw_events: []input.InputEvent = []
+        forward := if target_idx >= 0 {
+            events.translate_ns_event(
+                ev,
+                windows[target_idx].ns_view(),
+                f64(windows[target_idx].height()),
+                &mut raw_events,
+            )
+        } else {
+            events.translate_ns_event(ev, ffi.null_mut<ffi.c_void>(), 0.0, &mut raw_events)
+        }
+
+        for ev_item in move raw_events {
+            out.push(WindowEvent::new(target_idx, move ev_item))
+        }
+
+        if forward {
+            objc.msg_set_ptr(self.application, objc.sel(c"sendEvent:"), ev)
+        }
+    }
+
+    fn drain_all_delegates(&mut self, windows: &mut []win.MacWindow, out: &mut []WindowEvent) {
+        for i in 0..windows.len {
+            mut local: []input.InputEvent = []
+            windows[i].drain_delegate_events(&mut local)
+            for item in move local {
+                out.push(WindowEvent::new(i, move item))
+            }
+        }
+    }
+
+    // Non-blocking drain of all pending AppKit + delegate events across all open windows.
+    pub fn poll_events(&mut self, windows: &mut []win.MacWindow, out: &mut []WindowEvent) {
+        if !target_is("macos") || self.application.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            self.drain_all_delegates(windows, out)
+            distant_past := objc.msg_ptr(objc.cls(c"NSDate"), objc.sel(c"distantPast"))
+
+            for _ in 0..256 {
+                ev := objc.msg_next_event(
+                    self.application,
+                    objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                    NSEVENT_MASK_ANY,
+                    distant_past,
+                    objc.NSDefaultRunLoopMode,
+                    1,
+                )
+                if ev.is_null() { break }
+                self.dispatch_ns_event(ev, windows, out)
+                self.drain_all_delegates(windows, out)
+            }
+            self.wake.clear_pending()
+            objc.msg_void(self.application, objc.sel(c"updateWindows"))
+        }
+    }
+
+    // Sleeps at 0% CPU until an AppKit event, WakeHandle::wake(), CVDisplayLink tick,
+    // or timeout expires (`timeout_secs < 0.0` sleeps indefinitely until woken), then drains all pending events.
+    pub fn wait_events(&mut self, timeout_secs: f64, windows: &mut []win.MacWindow, out: &mut []WindowEvent) {
+        if !target_is("macos") || self.application.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            self.drain_all_delegates(windows, out)
+            if out.len > 0 {
+                // Already have pending delegate events; do a quick non-blocking drain.
+                self.poll_events(windows, out)
+                return
+            }
+
+            date_cls := objc.cls(c"NSDate")
+            until_date := if timeout_secs < 0.0 {
+                objc.msg_ptr(date_cls, objc.sel(c"distantFuture"))
+            } else if timeout_secs == 0.0 {
+                objc.msg_ptr(date_cls, objc.sel(c"distantPast"))
+            } else {
+                objc.msg_ptr_f64(date_cls, objc.sel(c"dateWithTimeIntervalSinceNow:"), timeout_secs)
+            }
+
+            first := objc.msg_next_event(
+                self.application,
+                objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                NSEVENT_MASK_ANY,
+                until_date,
+                objc.NSDefaultRunLoopMode,
+                1,
+            )
+            if !first.is_null() {
+                self.dispatch_ns_event(first, windows, out)
+                self.drain_all_delegates(windows, out)
+
+                // Drain any remaining queued events without blocking.
+                distant_past := objc.msg_ptr(date_cls, objc.sel(c"distantPast"))
+                for _ in 0..255 {
+                    ev := objc.msg_next_event(
+                        self.application,
+                        objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                        NSEVENT_MASK_ANY,
+                        distant_past,
+                        objc.NSDefaultRunLoopMode,
+                        1,
+                    )
+                    if ev.is_null() { break }
+                    self.dispatch_ns_event(ev, windows, out)
+                    self.drain_all_delegates(windows, out)
+                }
+            } else {
+                self.drain_all_delegates(windows, out)
+            }
+            self.wake.clear_pending()
+            objc.msg_void(self.application, objc.sel(c"updateWindows"))
+        }
+    }
+
+    // Convenience single-window non-blocking event poll.
+    pub fn poll_window_events(&mut self, window: &mut win.MacWindow, out: &mut []input.InputEvent) {
+        if !target_is("macos") || self.application.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            window.drain_delegate_events(out)
+            distant_past := objc.msg_ptr(objc.cls(c"NSDate"), objc.sel(c"distantPast"))
+            for _ in 0..256 {
+                ev := objc.msg_next_event(
+                    self.application,
+                    objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                    NSEVENT_MASK_ANY,
+                    distant_past,
+                    objc.NSDefaultRunLoopMode,
+                    1,
+                )
+                if ev.is_null() { break }
+                ev_win := objc.msg_ptr(ev, objc.sel(c"window"))
+                forward := if !ev_win.is_null() && ev_win == window.ns_window() {
+                    events.translate_ns_event(ev, window.ns_view(), f64(window.height()), out)
+                } else {
+                    events.translate_ns_event(ev, ffi.null_mut<ffi.c_void>(), 0.0, out)
+                }
+                if forward {
+                    objc.msg_set_ptr(self.application, objc.sel(c"sendEvent:"), ev)
+                }
+                window.drain_delegate_events(out)
+            }
+            self.wake.clear_pending()
+            objc.msg_void(self.application, objc.sel(c"updateWindows"))
+        }
+    }
+
+    // Convenience single-window 0% idle CPU wait + drain.
+    pub fn wait_window_events(&mut self, timeout_secs: f64, window: &mut win.MacWindow, out: &mut []input.InputEvent) {
+        if !target_is("macos") || self.application.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            window.drain_delegate_events(out)
+            if out.len > 0 {
+                self.poll_window_events(window, out)
+                return
+            }
+
+            date_cls := objc.cls(c"NSDate")
+            until_date := if timeout_secs < 0.0 {
+                objc.msg_ptr(date_cls, objc.sel(c"distantFuture"))
+            } else if timeout_secs == 0.0 {
+                objc.msg_ptr(date_cls, objc.sel(c"distantPast"))
+            } else {
+                objc.msg_ptr_f64(date_cls, objc.sel(c"dateWithTimeIntervalSinceNow:"), timeout_secs)
+            }
+
+            first := objc.msg_next_event(
+                self.application,
+                objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                NSEVENT_MASK_ANY,
+                until_date,
+                objc.NSDefaultRunLoopMode,
+                1,
+            )
+            if !first.is_null() {
+                ev_win := objc.msg_ptr(first, objc.sel(c"window"))
+                forward := if !ev_win.is_null() && ev_win == window.ns_window() {
+                    events.translate_ns_event(first, window.ns_view(), f64(window.height()), out)
+                } else {
+                    events.translate_ns_event(first, ffi.null_mut<ffi.c_void>(), 0.0, out)
+                }
+                if forward {
+                    objc.msg_set_ptr(self.application, objc.sel(c"sendEvent:"), first)
+                }
+                window.drain_delegate_events(out)
+                self.poll_window_events(window, out)
+            } else {
+                window.drain_delegate_events(out)
+                self.wake.clear_pending()
+                objc.msg_void(self.application, objc.sel(c"updateWindows"))
+            }
+        }
+    }
+
+    fn dispose(&mut self) {
+        self.wake.invalidate()
+        unsafe {
+            if !self.delegate.is_null() {
+                _ := objc.set_ivar_ptr(self.delegate, c"_state_ptr", ffi.null_mut<ffi.c_void>())
+            }
+            if !self.application.is_null() {
+                objc.msg_set_ptr(self.application, objc.sel(c"setDelegate:"), ffi.null_mut<ffi.c_void>())
+                objc.release(self.application)
+                self.application = ffi.null_mut<ffi.c_void>()
+            }
+            if !self.delegate.is_null() {
+                objc.release(self.delegate)
+                self.delegate = ffi.null_mut<ffi.c_void>()
+            }
+            if !self.state_ptr.is_null() {
+                fw.free(self.state_ptr.cast<ffi.c_void>())
+                self.state_ptr = ffi.null_mut<AppCallbackState>()
+            }
+            if !self.root_pool.is_null() {
+                objc.pool_pop(self.root_pool)
+                self.root_pool = ffi.null_mut<ffi.c_void>()
+            }
+        }
+    }
+}

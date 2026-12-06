@@ -1,0 +1,670 @@
+// High-level CodeEditorState combining Piece-Table buffer, multi-cursor, incremental syntax,
+// find/replace, code folding, gutter diagnostics, git diff gutter, viewport scroll, minimap, and events.
+
+import ..core.input as input
+import .buffer as buf
+import .cursor as cur
+import .search as search
+import .syntax as syn
+
+@derive(Eq, Hash, Display)
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+pub struct Diagnostic {
+    line: i32,
+    col_start: i32,
+    col_end: i32,
+    severity: DiagnosticSeverity,
+    message: string,
+}
+
+@derive(Eq, Hash, Display)
+pub enum GitLineChange {
+    None,
+    Added,
+    Modified,
+    Deleted,
+}
+
+pub struct GitGutterMark {
+    line: i32,
+    kind: GitLineChange,
+}
+
+@derive(Eq, Display)
+pub struct FoldRegion {
+    start_line: i32,
+    end_line: i32,
+    collapsed: bool,
+}
+
+pub struct MinimapLine {
+    line: i32,
+    indent_cols: i32,
+    length_cols: i32,
+    has_error: bool,
+    has_warning: bool,
+    git_change: GitLineChange,
+    has_match: bool,
+}
+
+pub struct CodeEditorState {
+    buffer: buf.TextBuffer,
+    cursors: cur.CursorSet,
+    highlighter: syn.SyntaxHighlighter,
+    search: search.SearchState,
+    folds: []FoldRegion,
+    diagnostics: []Diagnostic,
+    git_marks: []GitGutterMark,
+
+    tab_width: i32,
+    read_only: bool,
+    gutter_width: f32,
+    line_height: f32,
+    char_width: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+}
+
+fn line_indent_cols(line_str: &string, tab_width: i32) -> i32 {
+    mut cols := 0
+    for i in 0..line_str.len {
+        b := line_str[i]
+        if b == u8(32) { cols += 1 }
+        else if b == u8(9) { cols += tab_width }
+        else { break }
+    }
+    cols
+}
+
+fn leading_ws_str(line_str: string) -> string {
+    mut end := 0
+    while end < line_str.len && (line_str[end] == u8(32) || line_str[end] == u8(9)) {
+        end += 1
+    }
+    if end == 0 { return "" }
+    line_str[0..end]
+}
+
+impl CodeEditorState {
+    pub fn new(text: string, lang: syn.Language) -> Self {
+        mut b := buf.TextBuffer::from_str(text)
+        mut hl := syn.SyntaxHighlighter::new(lang)
+        hl.sync_up_to(&b, 64)
+        mut ed := Self {
+            buffer: move b,
+            cursors: cur.CursorSet::new(0),
+            highlighter: move hl,
+            search: search.SearchState::new(),
+            folds: [],
+            diagnostics: [],
+            git_marks: [],
+            tab_width: 4,
+            read_only: false,
+            gutter_width: 56.0,
+            line_height: 20.0,
+            char_width: 8.0,
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        }
+        ed.recompute_folds()
+        ed
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        self.viewport_w = if w > 0.0 { w } else { 1.0 }
+        self.viewport_h = if h > 0.0 { h } else { 1.0 }
+        self.clamp_scroll()
+    }
+
+    pub fn set_metrics(&mut self, line_height: f32, char_width: f32, gutter_width: f32) {
+        if line_height > 0.0 { self.line_height = line_height }
+        if char_width > 0.0 { self.char_width = char_width }
+        if gutter_width >= 0.0 { self.gutter_width = gutter_width }
+    }
+
+    pub fn set_language(&mut self, lang: syn.Language) {
+        self.highlighter.set_language(lang)
+        (_, end_l) := self.visible_line_range()
+        self.highlighter.sync_up_to(&self.buffer, end_l + 32)
+    }
+
+    pub fn set_diagnostics(&mut self, move diags: []Diagnostic) {
+        self.diagnostics = move diags
+    }
+
+    pub fn set_git_marks(&mut self, move marks: []GitGutterMark) {
+        self.git_marks = move marks
+    }
+
+    pub fn diagnostics_for_line(&self, line: i32) -> []i32 {
+        mut out: []i32 = []
+        for i in 0..self.diagnostics.len {
+            if self.diagnostics[i].line == line { out.push(i) }
+        }
+        out
+    }
+
+    pub fn git_change_for_line(&self, line: i32) -> GitLineChange {
+        for i in 0..self.git_marks.len {
+            if self.git_marks[i].line == line { return self.git_marks[i].kind }
+        }
+        .None
+    }
+
+    // --- Code Folding ---
+
+    pub fn recompute_folds(&mut self) {
+        // Preserve collapsed state for unchanged start lines
+        mut prev_collapsed: []i32 = []
+        for i in 0..self.folds.len {
+            if self.folds[i].collapsed { prev_collapsed.push(self.folds[i].start_line) }
+        }
+        self.folds.clear()
+        total := self.buffer.line_count()
+        if total <= 1 { return }
+
+        // Stack of (line, indent) for brace/indent-based foldable blocks
+        mut stack_lines: []i32 = []
+        mut stack_indents: []i32 = []
+        for l in 0..total {
+            lt := self.buffer.line_text(l)
+            mut non_empty := false
+            for k in 0..lt.len {
+                if lt[k] != u8(32) && lt[k] != u8(9) && lt[k] != u8(13) {
+                    non_empty = true
+                    break
+                }
+            }
+            if !non_empty { continue }
+            ind := line_indent_cols(&lt, self.tab_width)
+            while stack_indents.len > 0 && ind <= stack_indents[stack_indents.len - 1] {
+                start_l := stack_lines.pop()
+                _ := stack_indents.pop()
+                if l - 1 > start_l {
+                    mut was_collapsed := false
+                    for ci in 0..prev_collapsed.len {
+                        if prev_collapsed[ci] == start_l { was_collapsed = true; break }
+                    }
+                    self.folds.push(FoldRegion {
+                        start_line: start_l,
+                        end_line: l - 1,
+                        collapsed: was_collapsed,
+                    })
+                }
+            }
+            // Push candidate block header if line ends with '{' or ':'
+            mut last_nw := lt.len - 1
+            while last_nw >= 0 && (lt[last_nw] == u8(32) || lt[last_nw] == u8(9) || lt[last_nw] == u8(13)) {
+                last_nw -= 1
+            }
+            if last_nw >= 0 && (lt[last_nw] == u8(123) || lt[last_nw] == u8(58)) {
+                stack_lines.push(l)
+                stack_indents.push(ind)
+            }
+        }
+        while stack_lines.len > 0 {
+            start_l := stack_lines.pop()
+            _ := stack_indents.pop()
+            if total - 1 > start_l {
+                self.folds.push(FoldRegion {
+                    start_line: start_l,
+                    end_line: total - 1,
+                    collapsed: false,
+                })
+            }
+        }
+    }
+
+    pub fn toggle_fold(&mut self, start_line: i32) -> bool {
+        for i in 0..self.folds.len {
+            if self.folds[i].start_line == start_line {
+                self.folds[i].collapsed = !self.folds[i].collapsed
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn is_line_hidden(&self, line: i32) -> bool {
+        for i in 0..self.folds.len {
+            f := self.folds[i]
+            if f.collapsed && line > f.start_line && line <= f.end_line {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn visible_line_range(&self) -> (i32, i32) {
+        total := self.buffer.line_count()
+        if total <= 0 { return (0, 0) }
+        first := i32((self.scroll_y / self.line_height).floor())
+        vis_count := i32((self.viewport_h / self.line_height).ceil()) + 2
+        s := if first < 0 { 0 } else if first >= total { total - 1 } else { first }
+        e := if s + vis_count >= total { total - 1 } else { s + vis_count }
+        (s, e)
+    }
+
+    pub fn sync_syntax(&mut self) {
+        (_, end_l) := self.visible_line_range()
+        self.highlighter.sync_up_to(&self.buffer, end_l + 32)
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        total_h := f32(self.buffer.line_count()) * self.line_height
+        max_y := if total_h > self.viewport_h { total_h - self.viewport_h + self.line_height * 2.0 } else { 0.0 }
+        if self.scroll_y < 0.0 { self.scroll_y = 0.0 }
+        if self.scroll_y > max_y { self.scroll_y = max_y }
+        if self.scroll_x < 0.0 { self.scroll_x = 0.0 }
+    }
+
+    pub fn ensure_cursor_visible(&mut self) {
+        p := self.cursors.primary_cursor()
+        (line, col) := self.buffer.byte_to_line_col(p.head)
+        top_y := f32(line) * self.line_height
+        bot_y := top_y + self.line_height
+        if top_y < self.scroll_y {
+            self.scroll_y = top_y
+        } else if bot_y > self.scroll_y + self.viewport_h {
+            self.scroll_y = bot_y - self.viewport_h
+        }
+        cx := f32(col) * self.char_width
+        text_w := if self.viewport_w > self.gutter_width { self.viewport_w - self.gutter_width } else { 100.0 }
+        if cx < self.scroll_x {
+            self.scroll_x = cx
+        } else if cx + self.char_width * 2.0 > self.scroll_x + text_w {
+            self.scroll_x = cx + self.char_width * 2.0 - text_w
+        }
+        self.clamp_scroll()
+    }
+
+    // Build compact minimap summary for lines in [start_line..end_line)
+    pub fn minimap_summary(&self, start_line: i32, max_lines: i32) -> []MinimapLine {
+        mut out: []MinimapLine = []
+        total := self.buffer.line_count()
+        s := if start_line < 0 { 0 } else { start_line }
+        e := if s + max_lines > total { total } else { s + max_lines }
+        if e <= s { return out }
+        out.reserve(e - s)
+        for l in s..e {
+            lt := self.buffer.line_text(l)
+            ind := line_indent_cols(&lt, self.tab_width)
+            mut has_err := false
+            mut has_warn := false
+            for di in 0..self.diagnostics.len {
+                if self.diagnostics[di].line == l {
+                    if self.diagnostics[di].severity == .Error { has_err = true }
+                    else if self.diagnostics[di].severity == .Warning { has_warn = true }
+                }
+            }
+            out.push(MinimapLine {
+                line: l,
+                indent_cols: ind,
+                length_cols: lt.len,
+                has_error: has_err,
+                has_warning: has_warn,
+                git_change: self.git_change_for_line(l),
+                has_match: self.search.has_match_on_line(l),
+            })
+        }
+        out
+    }
+
+    pub fn hit_test_point(&self, local_x: f32, local_y: f32) -> i32 {
+        line := i32(((local_y + self.scroll_y) / self.line_height).floor())
+        col_x := local_x - self.gutter_width + self.scroll_x
+        col := i32((col_x / self.char_width).round())
+        self.buffer.line_col_to_byte(line, if col < 0 { 0 } else { col })
+    }
+
+    fn after_edit(&mut self, edited_line: i32) {
+        self.highlighter.invalidate_from(edited_line)
+        self.recompute_folds()
+        self.ensure_cursor_visible()
+        self.sync_syntax()
+    }
+
+    pub fn handle_event(&mut self, ev: &input.InputEvent, now_ms: i64) -> bool {
+        match ev {
+            .Scroll(_, _, dx, dy, _, _, _) => {
+                self.scroll_x -= dx
+                self.scroll_y -= dy
+                self.clamp_scroll()
+                self.sync_syntax()
+                true
+            },
+            .MouseDown(x, y, btn, clicks, mods) => {
+                if btn != .Left { return false }
+                pos := self.hit_test_point(x, y)
+                if clicks >= 3 {
+                    self.cursors.select_line_at(&self.buffer, pos)
+                } else if clicks == 2 {
+                    self.cursors.select_word_at(&self.buffer, pos)
+                } else if mods.alt() {
+                    self.cursors.add_cursor(pos, pos)
+                } else if mods.shift() {
+                    p := self.cursors.primary_cursor()
+                    self.cursors.set_single(p.anchor, pos)
+                } else {
+                    self.cursors.set_single(pos, pos)
+                }
+                true
+            },
+            .TextInput(txt) => {
+                if self.read_only || txt.len == 0 { return false }
+                (edit_line, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.insert_text(&mut self.buffer, txt.clone(), now_ms)
+                self.after_edit(edit_line)
+                true
+            },
+            .ImeCommit(txt) => {
+                if self.read_only || txt.len == 0 { return false }
+                (edit_line, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.insert_text(&mut self.buffer, txt.clone(), now_ms)
+                self.after_edit(edit_line)
+                true
+            },
+            .KeyDown(code, vk, _, mods, _) => {
+                self.handle_key(code, vk, mods, now_ms)
+            },
+            _ => false,
+        }
+    }
+
+    fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers, now_ms: i64) -> bool {
+        // Cmd shortcuts
+        if mods.cmd() {
+            if vk == input.KEY_Z {
+                if self.read_only { return false }
+                res := if mods.shift() { self.buffer.redo() } else { self.buffer.undo() }
+                match res {
+                    .Some(pos) => {
+                        self.cursors.set_single(pos, pos)
+                        self.after_edit(0)
+                        return true
+                    },
+                    .None => { return false },
+                }
+            }
+            if vk == input.KEY_A {
+                self.cursors.select_all(&self.buffer)
+                return true
+            }
+            if vk == input.KEY_D {
+                if mods.shift() && !self.read_only {
+                    (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                    self.cursors.duplicate_lines(&mut self.buffer, now_ms)
+                    self.after_edit(l)
+                    return true
+                }
+                return self.cursors.select_next_occurrence(&self.buffer)
+            }
+            if vk == input.KEY_SLASH && !self.read_only {
+                prefix := syn.line_comment_prefix(self.highlighter.language)
+                if prefix.len > 0 {
+                    (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                    self.cursors.toggle_line_comment(&mut self.buffer, move prefix, now_ms)
+                    self.after_edit(l)
+                    return true
+                }
+            }
+            if code == .Left {
+                self.cursors.move_line_start(&self.buffer, mods.shift())
+                self.ensure_cursor_visible()
+                return true
+            }
+            if code == .Right {
+                self.cursors.move_line_end(&self.buffer, mods.shift())
+                self.ensure_cursor_visible()
+                return true
+            }
+            if code == .Up {
+                self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { 0 }, 0)
+                self.ensure_cursor_visible()
+                return true
+            }
+            if code == .Down {
+                end := self.buffer.len()
+                self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { end }, end)
+                self.ensure_cursor_visible()
+                return true
+            }
+        }
+
+        // Alt+Up / Alt+Down: move lines (or Alt+Cmd+Up/Down: add cursor above/below)
+        if mods.alt() && !mods.cmd() && !self.read_only {
+            if code == .Up {
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.move_lines_up(&mut self.buffer, now_ms)
+                self.after_edit(if l > 0 { l - 1 } else { 0 })
+                return true
+            }
+            if code == .Down {
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.move_lines_down(&mut self.buffer, now_ms)
+                self.after_edit(l)
+                return true
+            }
+        }
+
+        match code {
+            .Escape => {
+                if self.cursors.len() > 1 {
+                    self.cursors.clear_secondary()
+                    return true
+                }
+                false
+            },
+            .Left => {
+                self.cursors.move_left(&self.buffer, mods.shift(), mods.alt())
+                self.ensure_cursor_visible()
+                true
+            },
+            .Right => {
+                self.cursors.move_right(&self.buffer, mods.shift(), mods.alt())
+                self.ensure_cursor_visible()
+                true
+            },
+            .Up => {
+                self.cursors.move_vertical(&self.buffer, -1, mods.shift())
+                self.ensure_cursor_visible()
+                true
+            },
+            .Down => {
+                self.cursors.move_vertical(&self.buffer, 1, mods.shift())
+                self.ensure_cursor_visible()
+                true
+            },
+            .Home => {
+                self.cursors.move_line_start(&self.buffer, mods.shift())
+                self.ensure_cursor_visible()
+                true
+            },
+            .End => {
+                self.cursors.move_line_end(&self.buffer, mods.shift())
+                self.ensure_cursor_visible()
+                true
+            },
+            .PageUp => {
+                step := i32((self.viewport_h / self.line_height).floor())
+                self.cursors.move_vertical(&self.buffer, if step > 1 { -step } else { -1 }, mods.shift())
+                self.ensure_cursor_visible()
+                true
+            },
+            .PageDown => {
+                step := i32((self.viewport_h / self.line_height).floor())
+                self.cursors.move_vertical(&self.buffer, if step > 1 { step } else { 1 }, mods.shift())
+                self.ensure_cursor_visible()
+                true
+            },
+            .Backspace => {
+                if self.read_only { return false }
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.backspace(&mut self.buffer, mods.alt(), now_ms)
+                self.after_edit(if l > 0 { l - 1 } else { 0 })
+                true
+            },
+            .Delete => {
+                if self.read_only { return false }
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                self.cursors.delete_forward(&mut self.buffer, mods.alt(), now_ms)
+                self.after_edit(l)
+                true
+            },
+            .Tab => {
+                if self.read_only { return false }
+                (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                if mods.shift() {
+                    self.cursors.dedent_lines(&mut self.buffer, self.tab_width, now_ms)
+                } else if self.cursors.len() == 1 && self.cursors.primary_cursor().is_empty() {
+                    mut sp := ""
+                    for _ in 0..self.tab_width { sp = sp + " " }
+                    self.cursors.insert_text(&mut self.buffer, move sp, now_ms)
+                } else {
+                    self.cursors.indent_lines(&mut self.buffer, self.tab_width, now_ms)
+                }
+                self.after_edit(l)
+                true
+            },
+            .Return => {
+                if self.read_only { return false }
+                p := self.cursors.primary_cursor()
+                (l, _) := self.buffer.byte_to_line_col(p.start())
+                indent := if self.cursors.len() == 1 { leading_ws_str(self.buffer.line_text(l)) } else { "" }
+                self.cursors.insert_text(&mut self.buffer, "\n" + indent, now_ms)
+                self.after_edit(l)
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
+// --- Unit Tests for src/edit/** ---
+
+@test fn edit_piece_table_edits_lines_brackets_and_undo() {
+    mut b := buf.TextBuffer::from_str("fn main() {\n    x := 42\n}\n")
+    assert(b.line_count() == 4)
+    assert(b.line_text(0) == "fn main() {")
+    assert(b.line_text(1) == "    x := 42")
+    assert(b.find_matching_bracket(10) == .Some(24))
+    assert(b.find_matching_bracket(24) == .Some(10))
+
+    // Sequential typing coalesces in add_buf AND in undo within 400ms
+    end0 := b.line_end_byte(1)
+    b.insert(end0, " ", 100)
+    b.insert(end0 + 1, "+", 150)
+    b.insert(end0 + 2, " ", 200)
+    b.insert(end0 + 3, "1", 250)
+    assert(b.line_text(1) == "    x := 42 + 1")
+
+    // Single coalesced undo restores whole " + 1"
+    _ := b.undo()
+    assert(b.line_text(1) == "    x := 42")
+    _ := b.redo()
+    assert(b.line_text(1) == "    x := 42 + 1")
+
+    // UTF-8 boundary navigation
+    mut u := buf.TextBuffer::from_str("åäö")
+    assert(u.next_char_boundary(0) == 2)
+    assert(u.next_char_boundary(2) == 4)
+    assert(u.prev_char_boundary(6) == 4)
+}
+
+@test fn edit_multi_cursor_cmd_d_indent_comment_and_column() {
+    mut b := buf.TextBuffer::from_str("foo = 1\nfoo = 2\nfoo = 3")
+    mut cs := cur.CursorSet::new(0)
+    // Cmd+D three times selects all three "foo"
+    assert(cs.select_next_occurrence(&b))
+    assert(cs.select_next_occurrence(&b))
+    assert(cs.select_next_occurrence(&b))
+    assert(cs.len() == 3)
+
+    // Multi-cursor replace in ONE atomic undo transaction
+    cs.insert_text(&mut b, "bar", 1000)
+    assert(b.to_string() == "bar = 1\nbar = 2\nbar = 3")
+    _ := b.undo()
+    assert(b.to_string() == "foo = 1\nfoo = 2\nfoo = 3")
+
+    // Column selection across lines 0..2 at col 0..3
+    cs.set_column_selection(&b, 0, 0, 2, 3)
+    assert(cs.len() == 3)
+    cs.toggle_line_comment(&mut b, "//", 2000)
+    assert(b.to_string() == "// foo = 1\n// foo = 2\n// foo = 3")
+    cs.toggle_line_comment(&mut b, "//", 3000)
+    assert(b.to_string() == "foo = 1\nfoo = 2\nfoo = 3")
+}
+
+@test fn edit_incremental_syntax_highlighting() {
+    src := "@derive(Eq)\npub fn add(a: i32, b: i32) -> i32 {\n    /* multi\n       comment */\n    a + b // sum\n}"
+    b := buf.TextBuffer::from_str(src)
+    mut hl := syn.SyntaxHighlighter::new(.Dunder)
+    hl.sync_up_to(&b, 10)
+
+    s0 := hl.spans_for_line(0)
+    assert(s0.len > 0 && s0[0].kind == .Attribute)
+    s1 := hl.spans_for_line(1)
+    assert(s1[0].kind == .Keyword && s1[1].kind == .Keyword && s1[2].kind == .Function)
+    s3 := hl.spans_for_line(3)
+    assert(s3.len == 1 && s3[0].kind == .Comment)
+
+    // JSON, SQL, Diff quick checks
+    (js, _) := syn.tokenize_line("{\"count\": 42, \"ok\": true}", .Json, .Normal)
+    assert(js[1].kind == .Property)
+    (ds, _) := syn.tokenize_line("+added line", .GitDiff, .Normal)
+    assert(ds[0].kind == .DiffAdd)
+    (ss, _) := syn.tokenize_line("SELECT id FROM users -- query", .Sql, .Normal)
+    assert(ss[0].kind == .Keyword && ss[ss.len - 1].kind == .Comment)
+}
+
+@test fn edit_search_replace_all_and_fuzzy_scorer() {
+    mut b := buf.TextBuffer::from_str("alpha beta Alpha alphabet ALPHA")
+    mut st := search.SearchState::new()
+    opts := search.SearchOptions { case_sensitive: false, whole_word: true }
+    n := st.find_all(&b, "alpha", opts)
+    assert(n == 3) // matches "alpha", "Alpha", "ALPHA" — skips "alphabet"
+    replaced := st.replace_all(&mut b, "omega", 500)
+    assert(replaced == 3)
+    assert(b.to_string() == "omega beta omega alphabet omega")
+    // Single undo reverts all 3 replacements!
+    _ := b.undo()
+    assert(b.to_string() == "alpha beta Alpha alphabet ALPHA")
+
+    // Fuzzy scorer ranks boundary/prefix matches higher
+    m_good := search.fuzzy_score("ces", "src/edit/CodeEditorState.ddr").unwrap()
+    m_loose := search.fuzzy_score("ces", "src/abc_x_e_y_s.ddr").unwrap()
+    assert(m_good.score > m_loose.score)
+    assert(search.fuzzy_score("zzz", "src/edit/buffer.ddr").is_none())
+}
+
+@test fn edit_code_editor_state_folding_diagnostics_and_events() {
+    src := "fn outer() {\n    if true {\n        print(\"hi\")\n    }\n}\n"
+    mut ed := CodeEditorState::new(src, .Dunder)
+    assert(ed.folds.len >= 1)
+    assert(ed.toggle_fold(0))
+    assert(ed.is_line_hidden(1))
+    assert(ed.toggle_fold(0))
+    assert(!ed.is_line_hidden(1))
+
+    ed.set_diagnostics([Diagnostic { line: 2, col_start: 8, col_end: 13, severity: .Error, message: "test err" }])
+    ed.set_git_marks([GitGutterMark { line: 2, kind: .Added }])
+    mm := ed.minimap_summary(0, 5)
+    assert(mm.len == 5 && mm[2].has_error && mm[2].git_change == .Added)
+
+    // Type text via InputEvent and undo with Cmd+Z
+    assert(ed.handle_event(&input.InputEvent.TextInput("// hdr\n"), 100))
+    assert(ed.buffer.line_text(0) == "// hdr")
+    cmd := input.Modifiers::none().with_cmd()
+    assert(ed.handle_event(&input.InputEvent.KeyDown(.Char(input.KEY_Z), input.KEY_Z, false, cmd, ""), 200))
+    assert(ed.buffer.line_text(0) == "fn outer() {")
+}

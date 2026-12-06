@@ -1,0 +1,719 @@
+// 3-Phase Stilrent Frame Pipeline: Layout -> Prepaint (Hitboxes/Scroll/Overlays) -> Paint (GpuScene + CoreText).
+
+capability unsafe
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.id as id
+import ..layout.arena as larena
+import ..layout.overlay as ov
+import ..layout.text_setter as ts
+import ..metal.renderer as mren
+import ..metal.text_measurer as tm
+import ..scene.scene as sc
+import ..style.style as st
+import .interaction as inter
+import .node as ui
+import .reconciler as rec
+import std.json as json
+
+struct FlatNodeInfo {
+    layout_id: id.NodeId,
+    stable_key: u64,
+    explicit_key_hash: u64,
+    key_name: string,
+    parent_flat: i32,
+    z_layer: i32,
+    effective_rect: geom.Rect,
+    clip_rect: geom.Rect,
+    clip_radius: f32,
+    scroll_offset: geom.Vec2,
+    kind_tag: string,
+}
+
+pub struct FramePipeline {
+    layout_tree: larena.LayoutTree,
+    flat: []FlatNodeInfo,
+    viewport: geom.Rect,
+    scale: f32,
+    order_counter: i32,
+}
+
+fn resolve_font_family(spec: ts.FontSpec) -> u32 {
+    base := spec.font_id.raw
+    if base == u32(0) {
+        if spec.weight >= 600 && spec.italic { return u32(3) }
+        if spec.weight >= 600 { return u32(1) }
+        if spec.italic { return u32(2) }
+        return u32(0)
+    }
+    if base == u32(4) && spec.weight >= 600 { return u32(5) }
+    base
+}
+
+fn kind_name(kind: &ui.NodeKind) -> string {
+    match kind {
+        .Div => "Div",
+        .Text(_) => "Text",
+        .RichText(_) => "RichText",
+        .Scroll(_) => "Scroll",
+        .Canvas(_) => "Canvas",
+        .Image(_) => "Image",
+        .TextureTarget(_) => "TextureTarget",
+        .Glass(_) => "Glass",
+        .CellGrid(_) => "CellGrid",
+        .Anchored(_) => "Anchored",
+        .Modal(_) => "Modal",
+        .Spacer => "Spacer",
+    }
+}
+
+fn is_finite_rect(r: geom.Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.w >= 0.0 && r.h >= 0.0
+}
+
+impl FramePipeline {
+    pub fn new() -> Self {
+        Self {
+            layout_tree: larena.LayoutTree::new(),
+            flat: [],
+            viewport: geom.Rect::new(0.0, 0.0, 800.0, 600.0),
+            scale: 1.0,
+            order_counter: 0,
+        }
+    }
+
+    pub fn node_count(&self) -> i32 { self.flat.len }
+
+    // Phase 1: Build LayoutTree & compute Flexbox/Grid/Absolute/Text layout
+    fn build_layout_rec(
+        &mut self,
+        node: &ui.Node,
+        parent_layout: id.NodeId,
+        parent_flat: i32,
+        parent_key: u64,
+        sibling_idx: i32,
+        inherited_z: i32,
+        surface: &mut rec.SurfaceTree,
+        interaction: &inter.InteractionState,
+        setter: &ts.TextSetter,
+        avail_w: f32,
+    ) -> i32 {
+        stable_key := surface.compute_key(parent_key, sibling_idx, node.key_hash)
+        surface.touch(stable_key, node.key.clone())
+
+        // Resolve interactive style overrides (hover/active/focus)
+        mut eff_style := node.style
+        if interaction.is_hovered(stable_key) {
+            match node.hover_style { .Some(hs) => { eff_style = hs }, .None => {} }
+        }
+        if interaction.is_active(stable_key) {
+            match node.active_style { .Some(as_) => { eff_style = as_ }, .None => {} }
+        }
+        if interaction.is_focused(stable_key) {
+            match node.focus_style { .Some(fs) => { eff_style = fs }, .None => {} }
+        }
+
+        mut lid := id.NodeId::invalid()
+        match &node.kind {
+            .Text(tp) => {
+                mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
+                    .with_align(tp.align)
+                    .with_wrap(tp.wrap)
+                    .with_overflow(tp.overflow)
+                    .with_line_height(tp.line_height_mult)
+                if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
+                // Use explicit width if set on node, else available width for wrapping
+                mw := match eff_style.width.resolve(avail_w) {
+                    .Some(w) => w - eff_style.padding.horizontal() - eff_style.border_width.horizontal(),
+                    .None => if tp.wrap == .NoWrap { 0.0 } else { avail_w },
+                }
+                if mw > 0.0 { opts = opts.with_max_width(mw) }
+                para := setter.layout(tp.content.clone(), opts)
+                lid = self.layout_tree.add_leaf_with_baseline(
+                    eff_style,
+                    para.size,
+                    para.first_baseline(),
+                )
+            },
+            .RichText(rp) => {
+                mut opts := ts.ParagraphOptions::default(rp.font, rp.color)
+                    .with_align(rp.align)
+                    .with_wrap(rp.wrap)
+                    .with_overflow(rp.overflow)
+                    .with_line_height(rp.line_height_mult)
+                if rp.max_lines > 0 { opts = opts.with_max_lines(rp.max_lines) }
+                mw := match eff_style.width.resolve(avail_w) {
+                    .Some(w) => w - eff_style.padding.horizontal() - eff_style.border_width.horizontal(),
+                    .None => if rp.wrap == .NoWrap { 0.0 } else { avail_w },
+                }
+                if mw > 0.0 { opts = opts.with_max_width(mw) }
+                para := setter.layout_runs(rp.content.clone(), &rp.runs, opts)
+                lid = self.layout_tree.add_leaf_with_baseline(
+                    eff_style,
+                    para.size,
+                    para.first_baseline(),
+                )
+            },
+            .CellGrid(cg) => {
+                intrinsic := geom.Size::new(f32(cg.cols) * cg.cell_w, f32(cg.rows) * cg.cell_h)
+                lid = self.layout_tree.add_leaf(eff_style, intrinsic)
+            },
+            _ => {
+                lid = self.layout_tree.add_node(eff_style)
+            },
+        }
+
+        // Restore persisted scroll offset onto LayoutTree node
+        scroll_off := surface.scroll_offset(stable_key)
+        if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
+            self.layout_tree.set_scroll_offset(lid, scroll_off)
+        }
+
+        if parent_layout.is_valid() {
+            self.layout_tree.append_child(parent_layout, lid)
+        }
+
+        eff_z := if node.z_layer != 0 { node.z_layer } else { inherited_z }
+        my_flat := self.flat.len
+        self.flat.push(FlatNodeInfo {
+            layout_id: lid,
+            stable_key: stable_key,
+            explicit_key_hash: node.key_hash,
+            key_name: node.key.clone(),
+            parent_flat: parent_flat,
+            z_layer: eff_z,
+            effective_rect: geom.Rect::zero(),
+            clip_rect: self.viewport,
+            clip_radius: 0.0,
+            scroll_offset: scroll_off,
+            kind_tag: kind_name(&node.kind),
+        })
+
+        child_avail_w := match eff_style.width.resolve(avail_w) {
+            .Some(w) => {
+                inner := w - eff_style.padding.horizontal() - eff_style.border_width.horizontal()
+                if inner > 0.0 { inner } else { avail_w }
+            },
+            .None => avail_w,
+        }
+
+        for i in 0..node.children.len {
+            _ := self.build_layout_rec(
+                &node.children[i],
+                lid,
+                my_flat,
+                stable_key,
+                i,
+                eff_z,
+                surface,
+                interaction,
+                setter,
+                child_avail_w,
+            )
+        }
+        my_flat
+    }
+
+    // Phase 2: Prepaint — resolve final rects (incl. Anchored/Modal overlays), record SurfaceTree, build Hitboxes
+    fn prepaint_rec(
+        &mut self,
+        node: &ui.Node,
+        flat_cursor: &mut i32,
+        parent_clip: geom.Rect,
+        parent_clip_r: f32,
+        parent_shift: geom.Vec2,
+        surface: &mut rec.SurfaceTree,
+        interaction: &mut inter.InteractionState,
+    ) {
+        fi := flat_cursor
+        flat_cursor += 1
+        lid := self.flat[fi].layout_id
+        stable_key := self.flat[fi].stable_key
+        explicit_hash := self.flat[fi].explicit_key_hash
+        eff_z := self.flat[fi].z_layer
+
+        raw_rect := self.layout_tree.layout_rect(lid)
+        content_sz := self.layout_tree.content_size(lid)
+        mut rect := raw_rect.translate(parent_shift.x + node.transform_offset.x, parent_shift.y + node.transform_offset.y)
+        mut child_extra_shift := parent_shift.add(node.transform_offset)
+
+        // Overlay positioning for Anchored / Modal
+        match &node.kind {
+            .Anchored(ap) => {
+                anchor_r := if ap.anchor_key.len > 0 {
+                    match surface.rect_of_key(ap.anchor_key.clone()) {
+                        .Some(r) => r,
+                        .None => ap.anchor_rect,
+                    }
+                } else {
+                    ap.anchor_rect
+                }
+                solved := ov.solve_anchored(anchor_r, rect.size(), self.viewport, ap.placement, ap.offset).rect
+                dx := solved.x - rect.x
+                dy := solved.y - rect.y
+                rect = solved
+                child_extra_shift = child_extra_shift.add(geom.Vec2::new(dx, dy))
+            },
+            .Modal(_) => {
+                rect = self.viewport
+                interaction.set_modal_trap(eff_z)
+            },
+            _ => {},
+        }
+
+        let_clip := match &node.kind {
+            .Anchored(_) | .Modal(_) => self.viewport,
+            _ => parent_clip,
+        }
+        let_clip_r := match &node.kind {
+            .Anchored(_) | .Modal(_) => f32(0.0),
+            _ => parent_clip_r,
+        }
+
+        self.flat[fi].effective_rect = rect
+        self.flat[fi].clip_rect = let_clip
+        self.flat[fi].clip_radius = let_clip_r
+
+        surface.record_layout(stable_key, explicit_hash, rect, content_sz)
+        scroll_off := surface.scroll_offset(stable_key)
+        self.flat[fi].scroll_offset = scroll_off
+        if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
+            child_extra_shift = child_extra_shift.sub(scroll_off)
+        }
+
+        // Register hitbox if interactive or modal backdrop
+        mut click_id := node.click_id
+        mut blocks := false
+        match &node.kind {
+            .Modal(mp) => {
+                blocks = true
+                if click_id == 0 { click_id = mp.dismiss_id }
+            },
+            _ => {},
+        }
+        is_interactive := click_id != 0 || node.drag_id != 0 || node.scroll_id != 0 ||
+            node.hover_id != 0 || node.focusable || node.cursor != .Arrow || blocks
+        if is_interactive {
+            self.order_counter += 1
+            interaction.push_hitbox(inter.Hitbox {
+                stable_key: stable_key,
+                key_name: node.key.clone(),
+                rect: rect,
+                clip_rect: let_clip,
+                z_layer: eff_z,
+                order: self.order_counter,
+                click_id: click_id,
+                drag_id: node.drag_id,
+                scroll_id: node.scroll_id,
+                hover_id: node.hover_id,
+                focus_id: if node.focus_id != 0 { node.focus_id } else { stable_key },
+                focusable: node.focusable,
+                tab_index: node.tab_index,
+                cursor: node.cursor,
+                blocks_pointer: blocks,
+            })
+        }
+
+        // Compute child clip
+        is_clipped := node.clip || node.style.overflow_x != .Visible || node.style.overflow_y != .Visible
+        child_clip := if is_clipped { let_clip.intersect(rect) } else { let_clip }
+        child_clip_r := if is_clipped {
+            if node.clip_radius > 0.0 { node.clip_radius } else { node.style.corner_radii.max_radius() }
+        } else {
+            let_clip_r
+        }
+
+        for i in 0..node.children.len {
+            self.prepaint_rec(
+                &node.children[i],
+                flat_cursor,
+                child_clip,
+                child_clip_r,
+                child_extra_shift,
+                surface,
+                interaction,
+            )
+        }
+    }
+
+    // Phase 3: Paint — emit GpuScene SDF primitives, CoreText glyphs, CanvasOps, CellGrids, scrollbars
+    fn paint_rec(
+        &mut self,
+        node: &ui.Node,
+        flat_cursor: &mut i32,
+        inherited_opacity: f32,
+        interaction: &inter.InteractionState,
+        setter: &ts.TextSetter,
+        renderer: &mut mren.MetalRenderer,
+        gpu_scene: &mut sc.GpuScene,
+        hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) {
+        fi := flat_cursor
+        flat_cursor += 1
+        rect := self.flat[fi].effective_rect
+        stable_key := self.flat[fi].stable_key
+        eff_z := self.flat[fi].z_layer
+        clip_r := self.flat[fi].clip_rect
+        clip_rad := self.flat[fi].clip_radius
+        lid := self.flat[fi].layout_id
+        scroll_off := self.flat[fi].scroll_offset
+        op := inherited_opacity * node.opacity
+        if op <= 0.0 || node.style.display == .None {
+            // Skip subtree; still advance flat_cursor for skipped descendants
+            self.skip_flat_subtree(node, flat_cursor)
+            return
+        }
+
+        // Resolve effective visual colors with hover/active/focus overrides
+        mut bg := node.style.bg
+        mut border_c := node.style.border_color
+        mut border_w := node.style.border_width.top
+        if node.style.border_width.left > border_w { border_w = node.style.border_width.left }
+        mut radii := node.style.corner_radii
+        mut squircle := node.style.squircle
+
+        if interaction.is_hovered(stable_key) {
+            match node.hover_style {
+                .Some(hs) => { bg = hs.bg; border_c = hs.border_color; radii = hs.corner_radii },
+                .None => {},
+            }
+            match node.hover_bg { .Some(c) => { bg = c }, .None => {} }
+            match node.hover_border { .Some(c) => { border_c = c; if border_w <= 0.0 { border_w = 1.0 } }, .None => {} }
+        }
+        if interaction.is_active(stable_key) {
+            match node.active_style {
+                .Some(as_) => { bg = as_.bg; border_c = as_.border_color },
+                .None => {},
+            }
+            match node.active_bg { .Some(c) => { bg = c }, .None => {} }
+        }
+        if interaction.is_focused(stable_key) {
+            match node.focus_style {
+                .Some(fs) => { border_c = fs.border_color },
+                .None => {},
+            }
+            match node.focus_border { .Some(c) => { border_c = c; if border_w < 1.5 { border_w = 1.5 } }, .None => {} }
+        }
+
+        gpu_scene.set_layer(eff_z)
+        gpu_scene.push_clip(clip_r, clip_rad)
+
+        // Modal backdrop
+        match &node.kind {
+            .Modal(mp) => {
+                if mp.blur_sigma > 0.0 {
+                    g := st.Glass::frosted(mp.blur_sigma, mp.backdrop_color)
+                    gpu_scene.push_glass(rect, geom.CornerRadii::zero(), 2.0, g, 0.0, color.Color::transparent(), op)
+                } else {
+                    gpu_scene.push_rect(rect, geom.CornerRadii::zero(), mp.backdrop_color, 0.0, color.Color::transparent(), op)
+                }
+            },
+            _ => {},
+        }
+
+        // Background / border / extras (gradients, shadows, glass, patterns)
+        match &node.extras {
+            .Some(ex) => {
+                gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, ex)
+            },
+            .None => {
+                if !bg.is_transparent() || (border_w > 0.0 && !border_c.is_transparent()) {
+                    if squircle > 2.01 {
+                        gpu_scene.push_squircle(rect, radii, squircle, bg, border_w, border_c, op)
+                    } else {
+                        gpu_scene.push_rect(rect, radii, bg, border_w, border_c, op)
+                    }
+                }
+            },
+        }
+
+        // Kind-specific content painting
+        content_rect := rect.inset(node.style.padding).inset(node.style.border_width)
+        match &node.kind {
+            .Text(tp) => {
+                mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
+                    .with_align(tp.align)
+                    .with_wrap(tp.wrap)
+                    .with_overflow(tp.overflow)
+                    .with_line_height(tp.line_height_mult)
+                if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
+                if content_rect.w > 0.0 { opts = opts.with_max_width(content_rect.w) }
+                para := setter.layout(tp.content.clone(), opts)
+                fam := resolve_font_family(tp.font)
+                for li in 0..para.lines.len {
+                    ln := &para.lines[li]
+                    for ri in ln.run_start..ln.run_end {
+                        pr := &para.runs[ri]
+                        run_txt := if pr.is_ellipsis { "…" }
+                            else if pr.end > pr.start { para.text[pr.start..pr.end] }
+                            else { "" }
+                        if run_txt.len > 0 {
+                            _ := renderer.push_text_baseline(
+                                gpu_scene,
+                                &run_txt,
+                                content_rect.x + pr.x,
+                                content_rect.y + ln.baseline,
+                                fam,
+                                tp.font.size,
+                                pr.color,
+                                op,
+                            )
+                        }
+                    }
+                }
+            },
+            .RichText(rp) => {
+                mut opts := ts.ParagraphOptions::default(rp.font, rp.color)
+                    .with_align(rp.align)
+                    .with_wrap(rp.wrap)
+                    .with_overflow(rp.overflow)
+                    .with_line_height(rp.line_height_mult)
+                if rp.max_lines > 0 { opts = opts.with_max_lines(rp.max_lines) }
+                if content_rect.w > 0.0 { opts = opts.with_max_width(content_rect.w) }
+                para := setter.layout_runs(rp.content.clone(), &rp.runs, opts)
+                for li in 0..para.lines.len {
+                    ln := &para.lines[li]
+                    for ri in ln.run_start..ln.run_end {
+                        pr := &para.runs[ri]
+                        if pr.has_bg {
+                            gpu_scene.push_rect(
+                                geom.Rect::new(content_rect.x + pr.x, content_rect.y + ln.y, pr.width, ln.height),
+                                geom.CornerRadii::all(2.0),
+                                pr.bg_color,
+                                0.0,
+                                color.Color::transparent(),
+                                op,
+                            )
+                        }
+                        run_txt := if pr.is_ellipsis { "…" }
+                            else if pr.end > pr.start { para.text[pr.start..pr.end] }
+                            else { "" }
+                        if run_txt.len > 0 {
+                            fam := resolve_font_family(pr.font)
+                            _ := renderer.push_text_baseline(
+                                gpu_scene,
+                                &run_txt,
+                                content_rect.x + pr.x,
+                                content_rect.y + ln.baseline,
+                                fam,
+                                pr.font.size,
+                                pr.color,
+                                op,
+                            )
+                        }
+                        if pr.underline {
+                            uy := content_rect.y + ln.baseline + 2.0
+                            gpu_scene.push_line(
+                                geom.Vec2::new(content_rect.x + pr.x, uy),
+                                geom.Vec2::new(content_rect.x + pr.x + pr.width, uy),
+                                1.0,
+                                pr.color,
+                                op,
+                            )
+                        }
+                    }
+                }
+            },
+            .Image(ip) => {
+                gpu_scene.push_image(rect, radii, ip.uv, ip.tex_id, ip.tint, op)
+            },
+            .TextureTarget(ttp) => {
+                gpu_scene.push_texture_target(rect, radii, ttp.tex_id, op)
+            },
+            .CellGrid(cg) => {
+                gpu_scene.push_clip(rect, 0.0)
+                gpu_scene.push_cell_grid(rect.origin(), cg.cell_w, cg.cell_h, cg.cols, cg.rows, &cg.entries)
+                gpu_scene.pop_clip()
+            },
+            .Canvas(cp) => {
+                gpu_scene.push_clip(rect, radii.max_radius())
+                mut clip_depth := 0
+                for oi in 0..cp.ops.len {
+                    match &cp.ops[oi] {
+                        .FillRect(r, c) => {
+                            gpu_scene.push_rect(r.translate(rect.x, rect.y), geom.CornerRadii::zero(), c, 0.0, color.Color::transparent(), op)
+                        },
+                        .FillRoundedRect(r, rr, c) => {
+                            gpu_scene.push_rect(r.translate(rect.x, rect.y), rr, c, 0.0, color.Color::transparent(), op)
+                        },
+                        .FillSquircle(r, rr, sq, c) => {
+                            gpu_scene.push_squircle(r.translate(rect.x, rect.y), rr, sq, c, 0.0, color.Color::transparent(), op)
+                        },
+                        .StrokeRect(r, sw, c) => {
+                            gpu_scene.push_rect(r.translate(rect.x, rect.y), geom.CornerRadii::zero(), color.Color::transparent(), sw, c, op)
+                        },
+                        .StrokeRoundedRect(r, rr, sw, c) => {
+                            gpu_scene.push_rect(r.translate(rect.x, rect.y), rr, color.Color::transparent(), sw, c, op)
+                        },
+                        .FillCircle(center, rad, c) => {
+                            gpu_scene.push_circle(center.add(rect.origin()), rad, c, 0.0, color.Color::transparent(), op)
+                        },
+                        .StrokeCircle(center, rad, sw, c) => {
+                            gpu_scene.push_circle(center.add(rect.origin()), rad, color.Color::transparent(), sw, c, op)
+                        },
+                        .Line(p0, p1, sw, c) => {
+                            gpu_scene.push_line(p0.add(rect.origin()), p1.add(rect.origin()), sw, c, op)
+                        },
+                        .CubicBezier(p0, p1, p2, p3, sw, c) => {
+                            o := rect.origin()
+                            gpu_scene.push_bezier(p0.add(o), p1.add(o), p2.add(o), p3.add(o), sw, c, op)
+                        },
+                        .Text(pos, txt, sz, fam, c) => {
+                            _ := renderer.push_text(gpu_scene, txt, rect.x + pos.x, rect.y + pos.y, fam, sz, c, op)
+                        },
+                        .Image(r, rr, tid, tint) => {
+                            gpu_scene.push_image(r.translate(rect.x, rect.y), rr, [0.0, 0.0, 1.0, 1.0], tid, tint, op)
+                        },
+                        .DropShadow(r, rr, ds) => {
+                            gpu_scene.push_drop_shadow(r.translate(rect.x, rect.y), rr, ds)
+                        },
+                        .PushClip(r, cr) => {
+                            gpu_scene.push_clip(r.translate(rect.x, rect.y), cr)
+                            clip_depth += 1
+                        },
+                        .PopClip => {
+                            if clip_depth > 0 {
+                                gpu_scene.pop_clip()
+                                clip_depth -= 1
+                            }
+                        },
+                    }
+                }
+                while clip_depth > 0 {
+                    gpu_scene.pop_clip()
+                    clip_depth -= 1
+                }
+                if cp.paint_id != 0 {
+                    hook(cp.paint_id, rect, gpu_scene)
+                }
+                gpu_scene.pop_clip()
+            },
+            _ => {},
+        }
+
+        // Paint children
+        for i in 0..node.children.len {
+            self.paint_rec(&node.children[i], flat_cursor, op, interaction, setter, renderer, gpu_scene, hook)
+        }
+
+        // Subtle overlay scrollbar thumb for Scroll nodes when content exceeds viewport
+        match &node.kind {
+            .Scroll(sp) => {
+                if sp.show_scrollbar && sp.scroll_y {
+                    csz := self.layout_tree.content_size(lid)
+                    if csz.h > rect.h + 1.0 && rect.h > 20.0 {
+                        ratio := rect.h / csz.h
+                        raw_thumb := rect.h * ratio
+                        thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
+                        max_scroll := csz.h - rect.h
+                        frac := if max_scroll > 0.0 { scroll_off.y / max_scroll } else { 0.0 }
+                        thumb_y := rect.y + 3.0 + (rect.h - thumb_h - 6.0) * frac
+                        gpu_scene.push_rect(
+                            geom.Rect::new(rect.right() - 8.0, thumb_y, 5.0, thumb_h),
+                            geom.CornerRadii::all(2.5),
+                            color.Color::rgba(1.0, 1.0, 1.0, 0.28),
+                            0.0,
+                            color.Color::transparent(),
+                            op,
+                        )
+                    }
+                }
+            },
+            _ => {},
+        }
+
+        gpu_scene.pop_clip()
+    }
+
+    fn skip_flat_subtree(&self, node: &ui.Node, flat_cursor: &mut i32) {
+        for i in 0..node.children.len {
+            flat_cursor += 1
+            self.skip_flat_subtree(&node.children[i], flat_cursor)
+        }
+    }
+
+    // Execute full 3-phase frame: Layout -> Prepaint -> Paint into GpuScene
+    pub fn run_frame(
+        &mut self,
+        root: &ui.Node,
+        viewport_w: f32,
+        viewport_h: f32,
+        scale: f32,
+        time_secs: f32,
+        surface: &mut rec.SurfaceTree,
+        interaction: &mut inter.InteractionState,
+        renderer: &mut mren.MetalRenderer,
+        gpu_scene: &mut sc.GpuScene,
+        hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) {
+        self.viewport = geom.Rect::new(0.0, 0.0, viewport_w, viewport_h)
+        self.scale = if scale > 0.0 { scale } else { 1.0 }
+        self.layout_tree.clear()
+        self.flat.clear()
+        self.order_counter = 0
+
+        surface.begin_frame()
+        interaction.begin_prepaint()
+
+        measurer := unsafe { tm.make_text_measurer(addr_of(&mut renderer.fonts)) }
+        setter := ts.TextSetter::new(measurer)
+
+        // Phase 1: Layout
+        _ := self.build_layout_rec(root, id.NodeId::invalid(), -1, u64(0x517cc1b727220a95), 0, 0, surface, interaction, &setter, viewport_w)
+        if self.flat.len > 0 {
+            self.layout_tree.compute_layout(self.flat[0].layout_id, geom.Size::new(viewport_w, viewport_h), self.scale)
+        }
+
+        // Phase 2: Prepaint
+        mut prepaint_cursor := 0
+        self.prepaint_rec(root, &mut prepaint_cursor, self.viewport, 0.0, geom.Vec2::zero(), surface, interaction)
+        surface.end_frame_prune()
+
+        // Phase 3: Paint
+        gpu_scene.clear(viewport_w, viewport_h, self.scale, time_secs)
+        mut paint_cursor := 0
+        self.paint_rec(root, &mut paint_cursor, 1.0, interaction, &setter, renderer, gpu_scene, hook)
+        gpu_scene.sort_by_layer()
+    }
+
+    pub fn check_layout_invariants(&self) -> Result<(), string> {
+        for i in 0..self.flat.len {
+            r := self.flat[i].effective_rect
+            if !is_finite_rect(r) {
+                return .Err(f"node {i} ({self.flat[i].kind_tag} '{self.flat[i].key_name}') has invalid rect: {r.x},{r.y},{r.w},{r.h}")
+            }
+        }
+        .Ok
+    }
+
+    pub fn dump_tree_json(&self) -> string {
+        mut w := json.Writer::new()
+        w.object()
+        w.key("viewport")
+        w.object()
+        w.key("w"); w.decimal(f64(self.viewport.w))
+        w.key("h"); w.decimal(f64(self.viewport.h))
+        w.key("scale"); w.decimal(f64(self.scale))
+        w.end()
+        w.key("nodes")
+        w.array()
+        for i in 0..self.flat.len {
+            n := &self.flat[i]
+            w.object()
+            w.key("index"); w.integer(i64(i))
+            w.key("parent"); w.integer(i64(n.parent_flat))
+            w.key("kind"); w.string(n.kind_tag.clone())
+            w.key("key"); w.string(n.key_name.clone())
+            w.key("z"); w.integer(i64(n.z_layer))
+            w.key("x"); w.decimal(f64(n.effective_rect.x))
+            w.key("y"); w.decimal(f64(n.effective_rect.y))
+            w.key("w"); w.decimal(f64(n.effective_rect.w))
+            w.key("h"); w.decimal(f64(n.effective_rect.h))
+            w.end()
+        }
+        w.end()
+        w.end()
+        w.finish().unwrap_or_default()
+    }
+}

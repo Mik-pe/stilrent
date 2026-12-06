@@ -1,0 +1,583 @@
+// Fast incremental multi-language syntax highlighter for Stilrent.
+// Supports: Dunder, Rust, MSL (Metal Shading Language), SQL, JSON, Markdown, GitDiff, PlainText.
+
+import ..core.color as color
+import ..style.theme as theme
+import .buffer as buf
+import std.text as text
+
+@derive(Eq, Hash, Display)
+pub enum Language {
+    PlainText,
+    Dunder,
+    Rust,
+    Msl,
+    Sql,
+    Json,
+    Markdown,
+    GitDiff,
+}
+
+@derive(Eq, Hash, Display)
+pub enum TokenKind {
+    Normal,
+    Keyword,
+    TypeName,
+    Function,
+    StringLit,
+    NumberLit,
+    Comment,
+    Operator,
+    Punctuation,
+    Attribute,
+    Heading,
+    DiffAdd,
+    DiffDel,
+    DiffHunk,
+    Property,
+}
+
+@derive(Eq, Display)
+pub struct SyntaxSpan {
+    start: i32,
+    end: i32,
+    kind: TokenKind,
+}
+
+@derive(Eq)
+pub enum LineLexState {
+    Normal,
+    BlockComment(i32),
+    MultilineString,
+}
+
+pub fn language_from_extension(ext_in: string) -> Language {
+    ext := text.lower(ext_in)
+    if ext == "ddr" || ext == "dunder" { return .Dunder }
+    if ext == "rs" { return .Rust }
+    if ext == "metal" || ext == "msl" || ext == "hlsl" || ext == "glsl" || ext == "c" || ext == "h" { return .Msl }
+    if ext == "sql" { return .Sql }
+    if ext == "json" || ext == "jsonl" { return .Json }
+    if ext == "md" || ext == "markdown" { return .Markdown }
+    if ext == "diff" || ext == "patch" { return .GitDiff }
+    .PlainText
+}
+
+pub fn line_comment_prefix(lang: Language) -> string {
+    match lang {
+        .Dunder | .Rust | .Msl => "//",
+        .Sql => "--",
+        _ => "",
+    }
+}
+
+pub fn token_color(kind: TokenKind, th: &theme.Theme) -> color.Color {
+    match kind {
+        .Normal => th.text_primary,
+        .Keyword => th.syntax_keyword,
+        .TypeName => th.syntax_type,
+        .Function => th.syntax_func,
+        .StringLit => th.syntax_string,
+        .NumberLit => th.syntax_number,
+        .Comment => th.syntax_comment,
+        .Operator => th.text_secondary,
+        .Punctuation => th.text_muted,
+        .Attribute => th.warning,
+        .Heading => th.accent,
+        .DiffAdd => th.success,
+        .DiffDel => th.danger,
+        .DiffHunk => th.info,
+        .Property => th.syntax_type,
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= u8(65) && b <= u8(90)) || (b >= u8(97) && b <= u8(122)) || b == u8(95)
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= u8(48) && b <= u8(57))
+}
+
+fn is_digit(b: u8) -> bool { b >= u8(48) && b <= u8(57) }
+
+fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= u8(65) && b <= u8(70)) || (b >= u8(97) && b <= u8(102))
+}
+
+fn is_dunder_keyword(w: &str) -> bool {
+    w == "fn" || w == "pub" || w == "struct" || w == "enum" || w == "union" ||
+        w == "impl" || w == "trait" || w == "mut" || w == "move" || w == "if" ||
+        w == "else" || w == "match" || w == "for" || w == "while" || w == "in" ||
+        w == "return" || w == "break" || w == "continue" || w == "defer" ||
+        w == "import" || w == "as" || w == "const" || w == "static" || w == "type" ||
+        w == "unsafe" || w == "extern" || w == "opaque" || w == "capability" ||
+        w == "where" || w == "from" || w == "region" || w == "task" || w == "scope" ||
+        w == "true" || w == "false" || w == "self" || w == "Self"
+}
+
+fn is_dunder_type(w: &str) -> bool {
+    w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "isize" ||
+        w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "usize" ||
+        w == "f32" || w == "f64" || w == "bool" || w == "string" || w == "str" ||
+        w == "rune" || w == "Option" || w == "Result" || w == "Map" || w == "Set"
+}
+
+fn is_rust_keyword(w: &str) -> bool {
+    w == "fn" || w == "pub" || w == "struct" || w == "enum" || w == "impl" ||
+        w == "trait" || w == "let" || w == "mut" || w == "if" || w == "else" ||
+        w == "match" || w == "for" || w == "while" || w == "loop" || w == "in" ||
+        w == "return" || w == "break" || w == "continue" || w == "use" || w == "mod" ||
+        w == "const" || w == "static" || w == "type" || w == "unsafe" || w == "extern" ||
+        w == "where" || w == "as" || w == "ref" || w == "move" || w == "async" ||
+        w == "await" || w == "dyn" || w == "true" || w == "false" || w == "self" || w == "Self"
+}
+
+fn is_msl_keyword(w: &str) -> bool {
+    w == "vertex" || w == "fragment" || w == "kernel" || w == "struct" || w == "const" ||
+        w == "constant" || w == "device" || w == "thread" || w == "threadgroup" ||
+        w == "if" || w == "else" || w == "for" || w == "while" || w == "return" ||
+        w == "break" || w == "continue" || w == "switch" || w == "case" || w == "default" ||
+        w == "using" || w == "namespace" || w == "metal" || w == "true" || w == "false" ||
+        w == "void" || w == "static" || w == "inline" || w == "discard_fragment"
+}
+
+fn is_msl_type(w: &str) -> bool {
+    w == "float" || w == "float2" || w == "float3" || w == "float4" ||
+        w == "half" || w == "half2" || w == "half3" || w == "half4" ||
+        w == "int" || w == "int2" || w == "int4" || w == "uint" || w == "uint2" || w == "uint4" ||
+        w == "bool" || w == "uchar" || w == "ushort" || w == "float4x4" || w == "float2x2" ||
+        w == "texture2d" || w == "sampler"
+}
+
+fn is_sql_keyword(w_in: string) -> bool {
+    w := text.upper(w_in)
+    w == "SELECT" || w == "FROM" || w == "WHERE" || w == "INSERT" || w == "INTO" ||
+        w == "VALUES" || w == "UPDATE" || w == "SET" || w == "DELETE" || w == "CREATE" ||
+        w == "TABLE" || w == "INDEX" || w == "DROP" || w == "ALTER" || w == "JOIN" ||
+        w == "LEFT" || w == "RIGHT" || w == "INNER" || w == "OUTER" || w == "ON" ||
+        w == "GROUP" || w == "BY" || w == "ORDER" || w == "ASC" || w == "DESC" ||
+        w == "LIMIT" || w == "OFFSET" || w == "HAVING" || w == "AS" || w == "AND" ||
+        w == "OR" || w == "NOT" || w == "NULL" || w == "IS" || w == "IN" || w == "LIKE" ||
+        w == "DISTINCT" || w == "UNION" || w == "PRIMARY" || w == "KEY" || w == "BEGIN" ||
+        w == "COMMIT" || w == "ROLLBACK" || w == "CASE" || w == "WHEN" || w == "THEN" ||
+        w == "ELSE" || w == "END" || w == "WITH" || w == "EXPLAIN"
+}
+
+fn is_sql_type(w_in: string) -> bool {
+    w := text.upper(w_in)
+    w == "INT" || w == "INTEGER" || w == "BIGINT" || w == "TEXT" || w == "VARCHAR" ||
+        w == "REAL" || w == "FLOAT" || w == "DOUBLE" || w == "BLOB" || w == "BOOLEAN" ||
+        w == "TIMESTAMP" || w == "DATE" || w == "NUMERIC"
+}
+
+fn lex_code_line(line: string, lang: Language, state_in: LineLexState) -> ([]SyntaxSpan, LineLexState) {
+    mut spans: []SyntaxSpan = []
+    n := line.len
+    mut i := 0
+    mut state := state_in
+
+    // Handle active block comment from previous line
+    match state {
+        .BlockComment(depth_in) => {
+            mut depth := depth_in
+            start := 0
+            while i < n && depth > 0 {
+                if i + 1 < n && line[i] == u8(47) && line[i + 1] == u8(42) && (lang == .Dunder || lang == .Rust) {
+                    depth += 1
+                    i += 2
+                } else if i + 1 < n && line[i] == u8(42) && line[i + 1] == u8(47) {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if i > start { spans.push(SyntaxSpan { start: start, end: i, kind: .Comment }) }
+            state = if depth > 0 { .BlockComment(depth) } else { .Normal }
+        },
+        .MultilineString => {
+            start := 0
+            mut closed := false
+            while i < n {
+                if i + 2 < n && line[i] == u8(34) && line[i + 1] == u8(34) && line[i + 2] == u8(34) {
+                    i += 3
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if i > start { spans.push(SyntaxSpan { start: start, end: i, kind: .StringLit }) }
+            state = if closed { .Normal } else { .MultilineString }
+        },
+        .Normal => {},
+    }
+
+    while i < n {
+        b := line[i]
+        // Whitespace
+        if b == u8(32) || b == u8(9) || b == u8(13) {
+            i += 1
+            continue
+        }
+        // Line comment: // or -- (SQL)
+        if (lang != .Sql && i + 1 < n && b == u8(47) && line[i + 1] == u8(47)) ||
+            (lang == .Sql && i + 1 < n && b == u8(45) && line[i + 1] == u8(45)) {
+            spans.push(SyntaxSpan { start: i, end: n, kind: .Comment })
+            return (move spans, state)
+        }
+        // Block comment: /* ... */
+        if i + 1 < n && b == u8(47) && line[i + 1] == u8(42) {
+            start := i
+            i += 2
+            mut depth := 1
+            while i < n && depth > 0 {
+                if i + 1 < n && line[i] == u8(47) && line[i + 1] == u8(42) && (lang == .Dunder || lang == .Rust) {
+                    depth += 1
+                    i += 2
+                } else if i + 1 < n && line[i] == u8(42) && line[i + 1] == u8(47) {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .Comment })
+            if depth > 0 {
+                return (move spans, .BlockComment(depth))
+            }
+            continue
+        }
+        // Preprocessor / Attribute (#include, @derive, #[...])
+        if (lang == .Dunder && b == u8(64)) || (lang == .Msl && b == u8(35)) {
+            start := i
+            i += 1
+            while i < n && is_ident_cont(line[i]) { i += 1 }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .Attribute })
+            continue
+        }
+        if lang == .Rust && i + 1 < n && b == u8(35) && line[i + 1] == u8(91) {
+            start := i
+            while i < n && line[i] != u8(93) { i += 1 }
+            if i < n { i += 1 }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .Attribute })
+            continue
+        }
+        // Multiline """ string in Dunder
+        if lang == .Dunder && i + 2 < n && b == u8(34) && line[i + 1] == u8(34) && line[i + 2] == u8(34) {
+            start := i
+            i += 3
+            mut closed := false
+            while i < n {
+                if i + 2 < n && line[i] == u8(34) && line[i + 1] == u8(34) && line[i + 2] == u8(34) {
+                    i += 3
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .StringLit })
+            if !closed { return (move spans, .MultilineString) }
+            continue
+        }
+        // String / char literal
+        if b == u8(34) || b == u8(39) || (lang == .Dunder && b == u8(96)) {
+            quote := b
+            start := i
+            i += 1
+            while i < n {
+                if line[i] == u8(92) && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if line[i] == quote {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .StringLit })
+            continue
+        }
+        // Number literal
+        if is_digit(b) {
+            start := i
+            if b == u8(48) && i + 1 < n && (line[i + 1] == u8(120) || line[i + 1] == u8(88)) {
+                i += 2
+                while i < n && (is_hex_digit(line[i]) || line[i] == u8(95)) { i += 1 }
+            } else {
+                while i < n && (is_digit(line[i]) || line[i] == u8(95)) { i += 1 }
+                if i + 1 < n && line[i] == u8(46) && is_digit(line[i + 1]) {
+                    i += 1
+                    while i < n && (is_digit(line[i]) || line[i] == u8(95)) { i += 1 }
+                }
+                if i < n && (line[i] == u8(101) || line[i] == u8(69)) {
+                    i += 1
+                    if i < n && (line[i] == u8(43) || line[i] == u8(45)) { i += 1 }
+                    while i < n && is_digit(line[i]) { i += 1 }
+                }
+                if i < n && (line[i] == u8(102) || line[i] == u8(117)) { i += 1 }
+            }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .NumberLit })
+            continue
+        }
+        // Identifier / keyword / type / function call
+        if is_ident_start(b) {
+            start := i
+            while i < n && is_ident_cont(line[i]) { i += 1 }
+            word_view := &line[start..i]
+            mut kind := TokenKind.Normal
+            if lang == .Dunder {
+                if is_dunder_keyword(word_view) { kind = .Keyword }
+                else if is_dunder_type(word_view) || (b >= u8(65) && b <= u8(90)) { kind = .TypeName }
+                else if i < n && line[i] == u8(40) { kind = .Function }
+            } else if lang == .Rust {
+                if is_rust_keyword(word_view) { kind = .Keyword }
+                else if is_dunder_type(word_view) || (b >= u8(65) && b <= u8(90)) { kind = .TypeName }
+                else if i < n && (line[i] == u8(40) || line[i] == u8(33)) { kind = .Function }
+            } else if lang == .Msl {
+                if is_msl_keyword(word_view) { kind = .Keyword }
+                else if is_msl_type(word_view) || (b >= u8(65) && b <= u8(90)) { kind = .TypeName }
+                else if i < n && line[i] == u8(40) { kind = .Function }
+            } else if lang == .Sql {
+                word_owned := word_view.str()
+                if is_sql_keyword(word_owned.clone()) { kind = .Keyword }
+                else if is_sql_type(move word_owned) { kind = .TypeName }
+                else if i < n && line[i] == u8(40) { kind = .Function }
+            }
+            spans.push(SyntaxSpan { start: start, end: i, kind: kind })
+            continue
+        }
+        // Operators / punctuation
+        start := i
+        i += 1
+        kind := if b == u8(40) || b == u8(41) || b == u8(91) || b == u8(93) ||
+            b == u8(123) || b == u8(125) || b == u8(44) || b == u8(59) {
+            TokenKind.Punctuation
+        } else {
+            TokenKind.Operator
+        }
+        spans.push(SyntaxSpan { start: start, end: i, kind: kind })
+    }
+    (move spans, state)
+}
+
+fn lex_json_line(line: string) -> []SyntaxSpan {
+    mut spans: []SyntaxSpan = []
+    n := line.len
+    mut i := 0
+    while i < n {
+        b := line[i]
+        if b == u8(32) || b == u8(9) || b == u8(13) { i += 1; continue }
+        if b == u8(34) {
+            start := i
+            i += 1
+            while i < n {
+                if line[i] == u8(92) && i + 1 < n { i += 2; continue }
+                if line[i] == u8(34) { i += 1; break }
+                i += 1
+            }
+            // Look ahead for ':' to distinguish object key property vs string value
+            mut j := i
+            while j < n && (line[j] == u8(32) || line[j] == u8(9)) { j += 1 }
+            kind := if j < n && line[j] == u8(58) { TokenKind.Property } else { TokenKind.StringLit }
+            spans.push(SyntaxSpan { start: start, end: i, kind: kind })
+            continue
+        }
+        if is_digit(b) || (b == u8(45) && i + 1 < n && is_digit(line[i + 1])) {
+            start := i
+            i += 1
+            while i < n && (is_digit(line[i]) || line[i] == u8(46) || line[i] == u8(101) ||
+                line[i] == u8(69) || line[i] == u8(43) || line[i] == u8(45)) {
+                i += 1
+            }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .NumberLit })
+            continue
+        }
+        if is_ident_start(b) {
+            start := i
+            while i < n && is_ident_cont(line[i]) { i += 1 }
+            w := &line[start..i]
+            kind := if w == "true" || w == "false" || w == "null" { TokenKind.Keyword } else { TokenKind.Normal }
+            spans.push(SyntaxSpan { start: start, end: i, kind: kind })
+            continue
+        }
+        spans.push(SyntaxSpan { start: i, end: i + 1, kind: .Punctuation })
+        i += 1
+    }
+    spans
+}
+
+fn lex_markdown_line(line: string, state_in: LineLexState) -> ([]SyntaxSpan, LineLexState) {
+    mut spans: []SyntaxSpan = []
+    n := line.len
+    if n == 0 { return (move spans, state_in) }
+    trimmed := text.trim(line.clone())
+    if text.starts_with(trimmed.clone(), "```") {
+        spans.push(SyntaxSpan { start: 0, end: n, kind: .Comment })
+        next_st := match state_in {
+            .MultilineString => LineLexState.Normal,
+            _ => LineLexState.MultilineString,
+        }
+        return (move spans, next_st)
+    }
+    match state_in {
+        .MultilineString => {
+            spans.push(SyntaxSpan { start: 0, end: n, kind: .StringLit })
+            return (move spans, .MultilineString)
+        },
+        _ => {},
+    }
+    if text.starts_with(trimmed.clone(), "#") {
+        spans.push(SyntaxSpan { start: 0, end: n, kind: .Heading })
+        return (move spans, .Normal)
+    }
+    if text.starts_with(trimmed, ">") {
+        spans.push(SyntaxSpan { start: 0, end: n, kind: .Comment })
+        return (move spans, .Normal)
+    }
+    // Inline code `...` and emphasis
+    mut i := 0
+    while i < n {
+        if line[i] == u8(96) {
+            start := i
+            i += 1
+            while i < n && line[i] != u8(96) { i += 1 }
+            if i < n { i += 1 }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .StringLit })
+        } else {
+            start := i
+            while i < n && line[i] != u8(96) { i += 1 }
+            spans.push(SyntaxSpan { start: start, end: i, kind: .Normal })
+        }
+    }
+    (move spans, .Normal)
+}
+
+fn lex_diff_line(line: string) -> []SyntaxSpan {
+    mut spans: []SyntaxSpan = []
+    if line.len == 0 { return spans }
+    b0 := line[0]
+    kind := if text.starts_with(line.clone(), "@@") { TokenKind.DiffHunk }
+        else if text.starts_with(line.clone(), "+++") || text.starts_with(line.clone(), "---") || text.starts_with(line.clone(), "diff ") {
+            TokenKind.Heading
+        }
+        else if b0 == u8(43) { TokenKind.DiffAdd }
+        else if b0 == u8(45) { TokenKind.DiffDel }
+        else { TokenKind.Normal }
+    spans.push(SyntaxSpan { start: 0, end: line.len, kind: kind })
+    spans
+}
+
+pub fn tokenize_line(line: string, lang: Language, state_in: LineLexState) -> ([]SyntaxSpan, LineLexState) {
+    match lang {
+        .PlainText => {
+            mut s: []SyntaxSpan = []
+            if line.len > 0 { s.push(SyntaxSpan { start: 0, end: line.len, kind: .Normal }) }
+            return (move s, .Normal)
+        },
+        .Json => { return (lex_json_line(line), .Normal) },
+        .Markdown => { return lex_markdown_line(line, state_in) },
+        .GitDiff => { return (lex_diff_line(line), .Normal) },
+        _ => { return lex_code_line(line, lang, state_in) },
+    }
+}
+
+// Incremental per-line syntax highlighter with early state-convergence cutoff.
+pub struct SyntaxHighlighter {
+    language: Language,
+    line_spans: [][]SyntaxSpan,
+    line_end_states: []LineLexState,
+    empty_spans: []SyntaxSpan,
+    dirty_from: i32,
+    synced_version: u64,
+}
+
+impl SyntaxHighlighter {
+    pub fn new(lang: Language) -> Self {
+        Self {
+            language: lang,
+            line_spans: [],
+            line_end_states: [],
+            empty_spans: [],
+            dirty_from: 0,
+            synced_version: 0,
+        }
+    }
+
+    pub fn set_language(&mut self, lang: Language) {
+        if self.language != lang {
+            self.language = lang
+            self.invalidate_all()
+        }
+    }
+
+    pub fn invalidate_from(&mut self, line: i32) {
+        l := if line < 0 { 0 } else { line }
+        if l < self.dirty_from { self.dirty_from = l }
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.line_spans.clear()
+        self.line_end_states.clear()
+        self.dirty_from = 0
+        self.synced_version = 0
+    }
+
+    // Incrementally re-lex lines from `dirty_from` up to `max_line` (inclusive).
+    pub fn sync_up_to(&mut self, b: &buf.TextBuffer, max_line_in: i32) {
+        total := b.line_count()
+        if total <= 0 { return }
+        max_line := if max_line_in >= total { total - 1 } else if max_line_in < 0 { 0 } else { max_line_in }
+
+        if b.version() != self.synced_version {
+            // Resize caches if line count changed
+            while self.line_spans.len > total {
+                _ := self.line_spans.pop()
+                _ := self.line_end_states.pop()
+            }
+            if self.dirty_from > total { self.dirty_from = total }
+            self.synced_version = b.version()
+        }
+
+        // Extend cache if needed up to max_line
+        mut start_line := self.dirty_from
+        if start_line > self.line_spans.len { start_line = self.line_spans.len }
+        if start_line > max_line { return }
+
+        mut state := if start_line > 0 && start_line - 1 < self.line_end_states.len {
+            self.line_end_states[start_line - 1]
+        } else {
+            LineLexState.Normal
+        }
+
+        mut l := start_line
+        while l <= max_line {
+            line_str := b.line_text(l)
+            (spans, next_state) := tokenize_line(move line_str, self.language, state)
+            if l < self.line_spans.len {
+                old_state := self.line_end_states[l]
+                self.line_spans[l] = move spans
+                self.line_end_states[l] = next_state
+                // Early exit once lexer end-state converges with cached state (after at least 1 re-lexed line)
+                if l > start_line && old_state == next_state {
+                    self.dirty_from = total
+                    return
+                }
+            } else {
+                self.line_spans.push(move spans)
+                self.line_end_states.push(next_state)
+            }
+            state = next_state
+            l += 1
+        }
+        self.dirty_from = max_line + 1
+    }
+
+    pub fn spans_for_line(&self, line: i32) -> &[]SyntaxSpan from self {
+        if line < 0 || line >= self.line_spans.len {
+            return &self.empty_spans
+        }
+        &self.line_spans[line]
+    }
+}

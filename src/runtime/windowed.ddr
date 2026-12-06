@@ -1,0 +1,256 @@
+// WindowedApp: Native 120Hz ProMotion macOS Metal + AppKit runner (lazy-loads AppKit only on launch).
+
+import ..core.clock as clock
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..macos.app as mac_app
+import ..macos.display_link as dl
+import ..macos.window as mac_win
+import ..metal.renderer as mren
+import ..scene.scene as sc
+import .interaction as inter
+import .keymap as km
+import .node as ui
+import .pipeline as pipe
+import .reconciler as rec
+
+pub struct WindowedConfig {
+    title: string,
+    width: f32,
+    height: f32,
+    min_width: f32,
+    min_height: f32,
+    clear_color: color.Color,
+    unified_titlebar: bool,
+    transparent_titlebar: bool,
+    resizable: bool,
+}
+
+impl WindowedConfig {
+    pub fn default(title: string, width: f32, height: f32) -> Self {
+        Self {
+            title: title.clone(),
+            width: width,
+            height: height,
+            min_width: 480.0,
+            min_height: 320.0,
+            clear_color: color.Color::hex(0x111317),
+            unified_titlebar: true,
+            transparent_titlebar: true,
+            resizable: true,
+        }
+    }
+}
+
+pub struct WindowedApp {
+    app: mac_app.MacApp,
+    window: mac_win.MacWindow,
+    display_link: Option<dl.DisplayLink>,
+    renderer: mren.MetalRenderer,
+    pipeline: pipe.FramePipeline,
+    surface: rec.SurfaceTree,
+    interaction: inter.InteractionState,
+    keymap: km.Keymap,
+    scene: sc.GpuScene,
+    clear_color: color.Color,
+    contexts: []string,
+    start_ns: i64,
+    last_frame_ms: f64,
+    running: bool,
+    dirty: bool,
+}
+
+fn noop_window_hook(_id: u64, _rect: geom.Rect, _sc: &mut sc.GpuScene) {}
+
+impl WindowedApp {
+    pub fn new(cfg: &WindowedConfig) -> Result<Self, string> {
+        mut renderer := mren.MetalRenderer::new()?
+        app := mac_app.MacApp::new(cfg.title.clone())?
+
+        mut wcfg := mac_win.WindowConfig::default(cfg.title.clone(), cfg.width, cfg.height)
+            .with_min_size(cfg.min_width, cfg.min_height)
+            .with_resizable(cfg.resizable)
+            .with_framebuffer_only(true)
+        if cfg.unified_titlebar { wcfg = wcfg.with_unified_titlebar() }
+        if cfg.transparent_titlebar { wcfg = wcfg.with_transparent_titlebar(true) }
+
+        window := app.create_window(renderer.device(), &wcfg)?
+        window.center()
+        window.show()
+        app.activate()
+
+        display_link := match app.create_display_link() {
+            .Ok(mut link) => {
+                _ := link.set_display(window.display_id())
+                _ := link.start()
+                .Some(move link)
+            },
+            .Err(_) => .None,
+        }
+
+        now_ns := clock.monotonic_ns()
+        .Ok(Self {
+            app: move app,
+            window: move window,
+            display_link: move display_link,
+            renderer: move renderer,
+            pipeline: pipe.FramePipeline::new(),
+            surface: rec.SurfaceTree::new(),
+            interaction: inter.InteractionState::new(),
+            keymap: km.Keymap::with_defaults(),
+            scene: sc.GpuScene::new(cfg.width, cfg.height, 2.0),
+            clear_color: cfg.clear_color,
+            contexts: [],
+            start_ns: now_ns,
+            last_frame_ms: 0.0,
+            running: true,
+            dirty: true,
+        })
+    }
+
+    pub fn dispose(&mut self) {
+        match &mut self.display_link {
+            .Some(link) => { _ := link.stop() },
+            .None => {},
+        }
+        self.window.close()
+        self.renderer.dispose()
+    }
+
+    pub fn wake_handle(&self) -> dl.WakeHandle { self.app.wake_handle() }
+    pub fn is_dark_mode(&self) -> bool { self.app.is_dark_mode() }
+    pub fn clipboard_read(&self) -> Option<string> { self.app.clipboard_read() }
+    pub fn clipboard_write(&self, text: string) -> bool { self.app.clipboard_write(text) }
+    pub fn set_title(&self, title: string) { self.window.set_title(title) }
+    pub fn set_clear_color(&mut self, c: color.Color) { self.clear_color = c; self.dirty = true }
+    pub fn set_contexts(&mut self, move ctxs: []string) { self.contexts = move ctxs }
+    pub fn request_redraw(&mut self) { self.dirty = true }
+    pub fn quit(&mut self) { self.running = false }
+    pub fn is_running(&self) -> bool { self.running && !self.window.is_closed() }
+
+    pub fn elapsed_ms(&self) -> f64 {
+        f64(clock.monotonic_ns() - self.start_ns) / 1_000_000.0
+    }
+
+    // Wait for events (0% idle CPU when no animations active), dispatch UiEvents, and present Metal frame.
+    pub fn pump_and_render(
+        &mut self,
+        on_event: &mut FnMut(&ui.UiEvent),
+        build_tree: &mut FnMut(f64) -> ui.Node,
+    ) -> Result<bool, string> {
+        mut hook := fn(id: u64, r: geom.Rect, s: &mut sc.GpuScene) { noop_window_hook(id, r, s) }
+        self.pump_and_render_with_hook(on_event, build_tree, &mut hook)
+    }
+
+    pub fn pump_and_render_with_hook(
+        &mut self,
+        on_event: &mut FnMut(&ui.UiEvent),
+        build_tree: &mut FnMut(f64) -> ui.Node,
+        paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<bool, string> {
+        if !self.is_running() || self.app.should_quit() {
+            self.running = false
+            return .Ok(false)
+        }
+
+        mut raw_events: []input.InputEvent = []
+        animating := self.surface.motion.is_active() || self.dirty
+        timeout := if animating { 0.004 } else { 0.25 }
+        self.app.wait_window_events(timeout, &mut self.window, &mut raw_events)
+
+        now_ms := self.elapsed_ms()
+        dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
+        self.last_frame_ms = now_ms
+
+        mut ui_events: []ui.UiEvent = []
+        for i in 0..raw_events.len {
+            ev := &raw_events[i]
+            self.dirty = true
+            match ev {
+                .Close => {
+                    self.running = false
+                    return .Ok(false)
+                },
+                .Resize(w, h) => {
+                    ui_events.push(.Resize(geom.Size::new(w, h), self.window.scale()))
+                },
+                .ScaleChange(s) => {
+                    ui_events.push(.Resize(self.window.logical_size(), s))
+                },
+                .KeyDown(code, vk, _, mods, _) => {
+                    match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
+                        .Some(act) => {
+                            if act == "quit" {
+                                self.running = false
+                                return .Ok(false)
+                            }
+                            ui_events.push(.Action(move act))
+                        },
+                        .None => {},
+                    }
+                },
+                _ => {},
+            }
+            self.interaction.process_input(ev, &mut self.surface, now_ms, &mut ui_events)
+        }
+
+        if self.surface.motion.step(now_ms) { self.dirty = true }
+        if self.surface.step_scroll_glide(dt_secs) { self.dirty = true }
+
+        // Dispatch translated UiEvents + cursor sync
+        for i in 0..ui_events.len {
+            on_event(&ui_events[i])
+        }
+        on_event(&ui.UiEvent.Tick(now_ms))
+        self.window.set_cursor(self.interaction.active_cursor())
+
+        if self.dirty {
+            self.dirty = false
+            root := build_tree(now_ms)
+            self.pipeline.run_frame(
+                &root,
+                self.window.width(),
+                self.window.height(),
+                self.window.scale(),
+                f32(now_ms * 0.001),
+                &mut self.surface,
+                &mut self.interaction,
+                &mut self.renderer,
+                &mut self.scene,
+                paint_hook,
+            )
+            drawable := self.window.next_drawable()
+            if !drawable.is_null() {
+                (pw, ph) := self.window.pixel_size()
+                self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
+            }
+        }
+        .Ok(true)
+    }
+
+    pub fn run(
+        &mut self,
+        on_event: &mut FnMut(&ui.UiEvent),
+        build_tree: &mut FnMut(f64) -> ui.Node,
+    ) -> Result<(), string> {
+        while self.is_running() {
+            cont := self.pump_and_render(on_event, build_tree)?
+            if !cont { break }
+        }
+        .Ok
+    }
+
+    pub fn run_with_hook(
+        &mut self,
+        on_event: &mut FnMut(&ui.UiEvent),
+        build_tree: &mut FnMut(f64) -> ui.Node,
+        paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<(), string> {
+        while self.is_running() {
+            cont := self.pump_and_render_with_hook(on_event, build_tree, paint_hook)?
+            if !cont { break }
+        }
+        .Ok
+    }
+}

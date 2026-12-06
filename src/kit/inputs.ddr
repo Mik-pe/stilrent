@@ -1,0 +1,575 @@
+// Pro input widgets for Stilrent: single-line TextInput (caret/selection/editing),
+// SearchBar, SelectDropdown (anchored popup), ColorSwatch, and HSV ColorPicker.
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..layout.overlay as ov
+import ..runtime.node as ui
+import ..style.style as st
+import ..style.theme as theme
+import .controls as ctrl
+
+// --- UTF-8 byte boundary helpers for single-line TextInputState ---
+
+fn prev_char_idx(s: &string, idx: i32) -> i32 {
+    if idx <= 0 { return 0 }
+    mut p := idx - 1
+    while p > 0 && s[p].bit_and(u8(0xc0)) == u8(0x80) {
+        p -= 1
+    }
+    p
+}
+
+fn next_char_idx(s: &string, idx: i32) -> i32 {
+    if idx >= s.len { return s.len }
+    mut p := idx + 1
+    while p < s.len && s[p].bit_and(u8(0xc0)) == u8(0x80) {
+        p += 1
+    }
+    p
+}
+
+// --- Single-Line TextInputState ---
+
+pub struct TextInputState {
+    value: string,
+    placeholder: string,
+    cursor: i32,
+    anchor: i32,
+    focused: bool,
+    disabled: bool,
+}
+
+impl TextInputState {
+    pub fn new(initial: string, placeholder: string) -> Self {
+        len := initial.len
+        Self {
+            value: initial.clone(),
+            placeholder: placeholder.clone(),
+            cursor: len,
+            anchor: len,
+            focused: false,
+            disabled: false,
+        }
+    }
+
+    pub fn set_value(&mut self, text: string) {
+        self.value = text.clone()
+        self.cursor = self.value.len
+        self.anchor = self.value.len
+    }
+
+    pub fn clear(&mut self) {
+        self.value = ""
+        self.cursor = 0
+        self.anchor = 0
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.cursor != self.anchor
+    }
+
+    pub fn selection_range(&self) -> (i32, i32) {
+        if self.cursor <= self.anchor { (self.cursor, self.anchor) } else { (self.anchor, self.cursor) }
+    }
+
+    pub fn selected_text(&self) -> string {
+        (a, b) := self.selection_range()
+        if a >= b { return "" }
+        self.value[a..b]
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0
+        self.cursor = self.value.len
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        (a, b) := self.selection_range()
+        if a >= b { return false }
+        prefix := if a > 0 { self.value[0..a] } else { "" }
+        suffix := if b < self.value.len { self.value[b..self.value.len] } else { "" }
+        self.value = prefix + suffix
+        self.cursor = a
+        self.anchor = a
+        true
+    }
+
+    pub fn insert_text(&mut self, txt: string) {
+        if self.disabled || txt.len == 0 { return }
+        _ := self.delete_selection()
+        prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
+        suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
+        self.value = prefix + txt + suffix
+        self.cursor += txt.len
+        self.anchor = self.cursor
+    }
+
+    pub fn backspace(&mut self) {
+        if self.disabled { return }
+        if self.delete_selection() { return }
+        if self.cursor == 0 { return }
+        prev := prev_char_idx(&self.value, self.cursor)
+        prefix := if prev > 0 { self.value[0..prev] } else { "" }
+        suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
+        self.value = prefix + suffix
+        self.cursor = prev
+        self.anchor = prev
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.disabled { return }
+        if self.delete_selection() { return }
+        if self.cursor >= self.value.len { return }
+        nxt := next_char_idx(&self.value, self.cursor)
+        prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
+        suffix := if nxt < self.value.len { self.value[nxt..self.value.len] } else { "" }
+        self.value = prefix + suffix
+        self.anchor = self.cursor
+    }
+
+    // Returns true if text value changed
+    pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
+        if self.disabled { return false }
+        match ev {
+            .FocusChanged(fid) => {
+                self.focused = fid == focus_id
+                false
+            },
+            .Click(cid, _, clicks) => {
+                if cid == focus_id {
+                    self.focused = true
+                    if clicks >= 2 { self.select_all() }
+                }
+                false
+            },
+            .Text(s) => {
+                if !self.focused { return false }
+                self.insert_text(s.clone())
+                true
+            },
+            .Key(code, raw_vk, mods) => {
+                if !self.focused { return false }
+                shift := mods.shift()
+                cmd := mods.cmd()
+                if cmd && raw_vk == input.KEY_A {
+                    self.select_all()
+                    return false
+                }
+                match code {
+                    .Backspace => { self.backspace(); true },
+                    .Delete => { self.delete_forward(); true },
+                    .Left => {
+                        if !shift && self.has_selection() {
+                            (a, _) := self.selection_range()
+                            self.cursor = a
+                            self.anchor = a
+                        } else if cmd {
+                            self.cursor = 0
+                            if !shift { self.anchor = 0 }
+                        } else {
+                            self.cursor = prev_char_idx(&self.value, self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        }
+                        false
+                    },
+                    .Right => {
+                        if !shift && self.has_selection() {
+                            (_, b) := self.selection_range()
+                            self.cursor = b
+                            self.anchor = b
+                        } else if cmd {
+                            self.cursor = self.value.len
+                            if !shift { self.anchor = self.cursor }
+                        } else {
+                            self.cursor = next_char_idx(&self.value, self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        }
+                        false
+                    },
+                    .Home => {
+                        self.cursor = 0
+                        if !shift { self.anchor = 0 }
+                        false
+                    },
+                    .End => {
+                        self.cursor = self.value.len
+                        if !shift { self.anchor = self.cursor }
+                        false
+                    },
+                    .Char(ch) => {
+                        if cmd && (ch == u16(97) || ch == u16(65) || ch == input.KEY_A) {
+                            self.select_all()
+                        }
+                        false
+                    },
+                    _ => false,
+                }
+            },
+            _ => false,
+        }
+    }
+}
+
+pub fn text_input(th: &theme.Theme, state: &TextInputState, focus_id: u64, width: f32) -> ui.Node {
+    bc := if state.focused { th.border_focus } else { th.border_default }
+    bw: f32 = if state.focused { 1.5 } else { 1.0 }
+    showing_placeholder := state.value.len == 0
+    display_text := if showing_placeholder { state.placeholder.clone() } else { state.value.clone() }
+    fg := if showing_placeholder { th.text_muted } else { th.text_primary }
+
+    mut box := ui.row()
+        .h(30.0)
+        .px_py(9.0, 5.0)
+        .gap(2.0)
+        .items(.Center)
+        .rounded(th.radius_sm + 2.0)
+        .squircle(4.0)
+        .bg(th.bg_base)
+        .border(bw, bc)
+        .hover_border(if state.focused { th.border_focus } else { th.border_strong })
+        .cursor(.IBeam)
+        .on_click(focus_id)
+        .focusable(focus_id, 0)
+        .clip_content()
+
+    if width > 0.0 {
+        box = box.w(width)
+    } else {
+        box = box.flex_1()
+    }
+
+    if state.focused && !showing_placeholder && state.has_selection() {
+        (a, b) := state.selection_range()
+        if a > 0 {
+            box.push_child(ui.text(state.value[0..a]).font_size(th.font_size_sm).text_color(fg).no_wrap())
+        }
+        box.push_child(
+            ui.div()
+                .bg(th.bg_selected)
+                .rounded(2.0)
+                .child(ui.text(state.value[a..b]).font_size(th.font_size_sm).text_color(th.text_primary).no_wrap())
+        )
+        if b < state.value.len {
+            box.push_child(ui.text(state.value[b..state.value.len]).font_size(th.font_size_sm).text_color(fg).no_wrap())
+        }
+    } else {
+        box.push_child(ui.text(display_text).font_size(th.font_size_sm).text_color(fg).no_wrap())
+        if state.focused {
+            box.push_child(ui.div().w(1.5).h(15.0).bg(th.accent).rounded(1.0))
+        }
+    }
+    box
+}
+
+pub fn search_bar(
+    th: &theme.Theme,
+    state: &TextInputState,
+    focus_id: u64,
+    clear_id: u64,
+    match_summary: string,
+    width: f32,
+) -> ui.Node {
+    bc := if state.focused { th.border_focus } else { th.border_default }
+    mut bar := ui.row()
+        .h(30.0)
+        .px_py(8.0, 4.0)
+        .gap(6.0)
+        .items(.Center)
+        .rounded(th.radius_md)
+        .squircle(4.0)
+        .bg(th.bg_base)
+        .border(if state.focused { 1.5 } else { 1.0 }, bc)
+        .cursor(.IBeam)
+        .on_click(focus_id)
+        .focusable(focus_id, 0)
+
+    if width > 0.0 {
+        bar = bar.w(width)
+    } else {
+        bar = bar.flex_1()
+    }
+
+    bar.push_child(ui.text("⌕").font_size(th.font_size_md).text_color(th.text_muted).no_wrap())
+
+    showing_ph := state.value.len == 0
+    bar.push_child(
+        ui.text(if showing_ph { state.placeholder.clone() } else { state.value.clone() })
+            .font_size(th.font_size_sm)
+            .text_color(if showing_ph { th.text_muted } else { th.text_primary })
+            .no_wrap()
+            .flex_1()
+    )
+
+    if match_summary.len > 0 {
+        bar.push_child(
+            ui.text(match_summary)
+                .font_size(th.font_size_xs)
+                .mono()
+                .text_color(th.text_muted)
+                .no_wrap()
+        )
+    }
+    if state.value.len > 0 && clear_id != 0 {
+        bar.push_child(
+            ui.div()
+                .px_py(4.0, 1.0)
+                .rounded(4.0)
+                .hover_bg(th.bg_hover)
+                .cursor(.Pointer)
+                .on_click(clear_id)
+                .child(ui.text("×").font_size(th.font_size_sm).text_color(th.text_secondary).no_wrap())
+        )
+    }
+    bar
+}
+
+// --- Select Dropdown (with Anchored Popup) ---
+
+pub struct SelectState {
+    open: bool,
+    selected_idx: i32,
+}
+
+impl SelectState {
+    pub fn new(selected_idx: i32) -> Self {
+        Self { open: false, selected_idx: selected_idx }
+    }
+}
+
+pub fn select_dropdown(
+    th: &theme.Theme,
+    options: &[]string,
+    state: &SelectState,
+    trigger_key: string,
+    width: f32,
+    trigger_click_id: u64,
+    item_base_click_id: u64,
+) -> ui.Node {
+    w := if width > 60.0 { width } else { 160.0 }
+    cur_label := if state.selected_idx >= 0 && state.selected_idx < options.len {
+        options[state.selected_idx].clone()
+    } else {
+        "Select..."
+    }
+
+    mut wrap := ui.col().w(w)
+    wrap.push_child(
+        ui.row()
+            .key(trigger_key.clone())
+            .w(w)
+            .h(30.0)
+            .px_py(10.0, 5.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(th.radius_sm + 2.0)
+            .squircle(4.0)
+            .bg(th.bg_elevated)
+            .border(1.0, if state.open { th.border_focus } else { th.border_default })
+            .hover_bg(th.bg_hover)
+            .cursor(.Pointer)
+            .on_click(trigger_click_id)
+            .focusable(trigger_click_id, 0)
+            .child(ui.text(cur_label).font_size(th.font_size_sm).text_color(th.text_primary).ellipsis().flex_1())
+            .child(ui.text(if state.open { "▴" } else { "▾" }).font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+    )
+
+    if state.open {
+        mut menu := ui.col()
+            .w(w)
+            .p(4.0)
+            .gap(2.0)
+            .rounded(th.radius_md)
+            .squircle(4.0)
+            .bg(th.bg_overlay)
+            .border(1.0, th.border_strong)
+            .shadow(st.DropShadow::new(0.0, 10.0, 22.0, 0.0, th.shadow_color))
+
+        for i in 0..options.len {
+            is_sel := i == state.selected_idx
+            menu.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .px_py(8.0, 5.0)
+                    .gap(6.0)
+                    .items(.Center)
+                    .rounded(th.radius_sm)
+                    .bg(if is_sel { th.bg_selected } else { color.Color::transparent() })
+                    .hover_bg(th.bg_hover)
+                    .cursor(.Pointer)
+                    .on_click(item_base_click_id + u64(i))
+                    .child(
+                        ui.text(if is_sel { "✓" } else { " " })
+                            .font_size(th.font_size_xs)
+                            .mono()
+                            .text_color(th.accent)
+                            .no_wrap()
+                    )
+                    .child(
+                        ui.text(options[i].clone())
+                            .font_size(th.font_size_sm)
+                            .text_color(if is_sel { th.text_primary } else { th.text_secondary })
+                            .no_wrap()
+                    )
+            )
+        }
+        wrap.push_child(
+            ui.anchored_to_key(trigger_key, .BottomStart, 4.0)
+                .child(move menu)
+        )
+    }
+    wrap
+}
+
+// --- Color Swatch & HSV Color Picker ---
+
+pub fn color_swatch(th: &theme.Theme, c: color.Color, size: f32, selected: bool, click_id: u64) -> ui.Node {
+    s := if size >= 12.0 { size } else { 22.0 }
+    bc := if selected { color.Color::white() } else { th.border_strong }
+    bw: f32 = if selected { 2.0 } else { 1.0 }
+    ui.div()
+        .size(s, s)
+        .rounded(th.radius_sm + 1.0)
+        .squircle(4.0)
+        .bg(c)
+        .border(bw, bc)
+        .hover_border(color.Color::white())
+        .cursor(.Pointer)
+        .on_click(click_id)
+}
+
+pub struct ColorPickerState {
+    hue_deg: f32, // 0..360
+    sat: f32,     // 0..1
+    val: f32,     // 0..1
+    alpha: f32,   // 0..1
+}
+
+impl ColorPickerState {
+    pub fn new(hue_deg: f32, sat: f32, val: f32, alpha: f32) -> Self {
+        Self { hue_deg: hue_deg, sat: sat, val: val, alpha: alpha }
+    }
+
+    pub fn to_color(&self) -> color.Color {
+        h := self.hue_deg - (self.hue_deg / 360.0).floor() * 360.0
+        s: f32 = if self.sat < 0.0 { 0.0 } else if self.sat > 1.0 { 1.0 } else { self.sat }
+        v: f32 = if self.val < 0.0 { 0.0 } else if self.val > 1.0 { 1.0 } else { self.val }
+        a: f32 = if self.alpha < 0.0 { 0.0 } else if self.alpha > 1.0 { 1.0 } else { self.alpha }
+
+        c := v * s
+        hp := h / 60.0
+        x := c * (1.0 - (hp - (hp / 2.0).floor() * 2.0 - 1.0).abs())
+        m := v - c
+        z: f32 = 0.0
+        (r1, g1, b1) := if hp < 1.0 {
+            (c, x, z)
+        } else if hp < 2.0 {
+            (x, c, z)
+        } else if hp < 3.0 {
+            (z, c, x)
+        } else if hp < 4.0 {
+            (z, x, c)
+        } else if hp < 5.0 {
+            (x, z, c)
+        } else {
+            (c, z, x)
+        }
+        color.Color::rgba(r1 + m, g1 + m, b1 + m, a)
+    }
+
+    pub fn from_color(c: color.Color) -> Self {
+        mx := if c.r >= c.g && c.r >= c.b { c.r } else if c.g >= c.b { c.g } else { c.b }
+        mn := if c.r <= c.g && c.r <= c.b { c.r } else if c.g <= c.b { c.g } else { c.b }
+        delta := mx - mn
+        mut h: f32 = 0.0
+        if delta > 0.0001 {
+            if mx == c.r {
+                h = 60.0 * ((c.g - c.b) / delta)
+                if h < 0.0 { h += 360.0 }
+            } else if mx == c.g {
+                h = 60.0 * (((c.b - c.r) / delta) + 2.0)
+            } else {
+                h = 60.0 * (((c.r - c.g) / delta) + 4.0)
+            }
+        }
+        s := if mx > 0.0001 { delta / mx } else { 0.0 }
+        Self { hue_deg: h, sat: s, val: mx, alpha: c.a }
+    }
+}
+
+pub fn color_picker(
+    th: &theme.Theme,
+    state: &ColorPickerState,
+    hue_drag_id: u64,
+    sat_drag_id: u64,
+    val_drag_id: u64,
+    alpha_drag_id: u64,
+    swatch_base_click_id: u64,
+) -> ui.Node {
+    cur := state.to_color()
+    r8 := i32((cur.r * 255.0).round())
+    g8 := i32((cur.g * 255.0).round())
+    b8 := i32((cur.b * 255.0).round())
+    a_pct := i32((cur.a * 100.0).round())
+
+    // Build interactive 2D saturation-value preview canvas
+    w: f32 = 200.0
+    h: f32 = 96.0
+    mut ops: []ui.CanvasOp = []
+    cols: i32 = 10
+    rows: i32 = 6
+    cw := w / f32(cols)
+    ch := h / f32(rows)
+    for ry in 0..rows {
+        v_cell := 1.0 - (f32(ry) + 0.5) / f32(rows)
+        for rx in 0..cols {
+            s_cell := (f32(rx) + 0.5) / f32(cols)
+            cell_c := ColorPickerState::new(state.hue_deg, s_cell, v_cell, 1.0).to_color()
+            ops.push(.FillRect(geom.Rect::new(f32(rx) * cw, f32(ry) * ch, cw + 0.5, ch + 0.5), cell_c))
+        }
+    }
+    cx := state.sat * w
+    cy := (1.0 - state.val) * h
+    ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), 6.0, 2.0, color.Color::white()))
+    ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), 7.5, 1.0, color.Color::black()))
+
+    mut presets := ui.row().gap(6.0).items(.Center)
+    palette: [u32; 7] = [0xef4444, 0xf59e0b, 0x22c55e, 0x06b6d4, 0x3b82f6, 0x8b5cf6, 0xec4899]
+    for i in 0..7 {
+        presets.push_child(color_swatch(th, color.Color::hex(palette[i]), 20.0, false, swatch_base_click_id + u64(i)))
+    }
+
+    ui.col()
+        .w(224.0)
+        .p(12.0)
+        .gap(8.0)
+        .rounded(th.radius_md)
+        .squircle(4.0)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row()
+                .gap(8.0)
+                .items(.Center)
+                .child(color_swatch(th, cur, 28.0, true, 0))
+                .child(
+                    ui.text(f"rgb({r8},{g8},{b8}) {a_pct}%")
+                        .font_size(th.font_size_xs)
+                        .mono()
+                        .text_color(th.text_secondary)
+                        .no_wrap()
+                )
+        )
+        .child(
+            ui.canvas(move ops)
+                .size(w, h)
+                .clip_rounded(6.0)
+                .cursor(.Crosshair)
+                .on_drag(sat_drag_id)
+        )
+        .child(ctrl.slider(th, state.hue_deg / 360.0, w, "Hue", f"{i32(state.hue_deg.round())}°", hue_drag_id))
+        .child(ctrl.slider(th, state.val, w, "Value", f"{i32((state.val * 100.0).round())}%", val_drag_id))
+        .child(ctrl.slider(th, state.alpha, w, "Alpha", f"{a_pct}%", alpha_drag_id))
+        .child(move presets)
+}

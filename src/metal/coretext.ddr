@@ -1,0 +1,446 @@
+capability unsafe
+
+import ..objc as objc
+import .ffi as mffi
+import std.bytes as bytes
+import std.ffi as ffi
+
+// Logical font family / weight identifiers
+pub const FONT_UI_REGULAR: u32 = 0
+pub const FONT_UI_BOLD: u32 = 1
+pub const FONT_UI_ITALIC: u32 = 2
+pub const FONT_UI_BOLD_ITALIC: u32 = 3
+pub const FONT_MONO_REGULAR: u32 = 4
+pub const FONT_MONO_BOLD: u32 = 5
+pub const FONT_SERIF_REGULAR: u32 = 6
+
+pub struct FontMetrics {
+    ascent: f32,
+    descent: f32,
+    leading: f32,
+    line_height: f32,
+    x_height: f32,
+    cap_height: f32,
+    size: f32,
+}
+
+pub struct GlyphRaster {
+    glyph_id: u16,
+    width_px: i32,
+    height_px: i32,
+    bearing_x_px: f32,
+    bearing_y_px: f32,
+    advance_pt: f32,
+    pixels: []u8,
+}
+
+struct CachedFont {
+    family_id: u32,
+    size_q: i32, // size_pt * 4 rounded
+    ct_font: *mut mffi.CTFont,
+    metrics: FontMetrics,
+}
+
+struct CachedAdvance {
+    key: u64,
+    advance: f32,
+    glyph_id: u16,
+}
+
+pub struct FontSystem {
+    faces: []CachedFont,
+    custom_names: []string,
+    adv_cache: []CachedAdvance,
+}
+
+fn hash_adv_key(family_id: u32, size_q: i32, codepoint: u32) -> u64 {
+    mut h: u64 = 14695981039346656037
+    h = h.bit_xor(u64(family_id)).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(u32(size_q))).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(codepoint)).wrapping_mul(1099511628211)
+    h
+}
+
+unsafe fn make_cfstring(name: string) -> *mut mffi.CFString {
+    match ffi.CString::new(name) {
+        .Ok(cs) => mffi.CFStringCreateWithCString(
+            ffi.null<ffi.c_void>(),
+            cs.as_c_ptr(),
+            mffi.CF_STRING_ENCODING_UTF8,
+        ),
+        .Err(_) => ffi.null_mut<mffi.CFString>(),
+    }
+}
+
+unsafe fn create_named_ctfont(name: string, size_pt: f64) -> *mut mffi.CTFont {
+    cf := make_cfstring(name)
+    if cf.is_null() { return ffi.null_mut<mffi.CTFont>() }
+    defer { mffi.CFRelease(cf.cast_const().cast<ffi.c_void>()) }
+    mffi.CTFontCreateWithName(cf, size_pt, ffi.null<ffi.c_void>())
+}
+
+unsafe fn create_ctfont_for_family(family_id: u32, custom_names: &[]string, size_pt: f64) -> *mut mffi.CTFont {
+    if family_id == FONT_UI_REGULAR {
+        f := mffi.CTFontCreateUIFontForLanguage(mffi.CT_FONT_UI_SYSTEM, size_pt, ffi.null<mffi.CFString>())
+        if !f.is_null() { return f }
+        return create_named_ctfont("HelveticaNeue", size_pt)
+    }
+    if family_id == FONT_UI_BOLD {
+        f := mffi.CTFontCreateUIFontForLanguage(mffi.CT_FONT_UI_EMPHASIZED_SYSTEM, size_pt, ffi.null<mffi.CFString>())
+        if !f.is_null() { return f }
+        return create_named_ctfont("HelveticaNeue-Bold", size_pt)
+    }
+    if family_id == FONT_UI_ITALIC {
+        base := mffi.CTFontCreateUIFontForLanguage(mffi.CT_FONT_UI_SYSTEM, size_pt, ffi.null<mffi.CFString>())
+        if !base.is_null() {
+            it := mffi.CTFontCreateCopyWithSymbolicTraits(
+                base,
+                size_pt,
+                ffi.null<ffi.c_void>(),
+                mffi.CT_FONT_TRAIT_ITALIC,
+                mffi.CT_FONT_TRAIT_ITALIC,
+            )
+            if !it.is_null() {
+                mffi.CFRelease(base.cast_const().cast<ffi.c_void>())
+                return it
+            }
+            return base
+        }
+        return create_named_ctfont("HelveticaNeue-Italic", size_pt)
+    }
+    if family_id == FONT_UI_BOLD_ITALIC {
+        base := mffi.CTFontCreateUIFontForLanguage(mffi.CT_FONT_UI_SYSTEM, size_pt, ffi.null<mffi.CFString>())
+        if !base.is_null() {
+            traits := mffi.CT_FONT_TRAIT_BOLD.bit_or(mffi.CT_FONT_TRAIT_ITALIC)
+            bi := mffi.CTFontCreateCopyWithSymbolicTraits(
+                base,
+                size_pt,
+                ffi.null<ffi.c_void>(),
+                traits,
+                traits,
+            )
+            if !bi.is_null() {
+                mffi.CFRelease(base.cast_const().cast<ffi.c_void>())
+                return bi
+            }
+            return base
+        }
+        return create_named_ctfont("HelveticaNeue-BoldItalic", size_pt)
+    }
+    if family_id == FONT_MONO_REGULAR {
+        f := create_named_ctfont("Menlo-Regular", size_pt)
+        if !f.is_null() { return f }
+        return create_named_ctfont("SFMono-Regular", size_pt)
+    }
+    if family_id == FONT_MONO_BOLD {
+        f := create_named_ctfont("Menlo-Bold", size_pt)
+        if !f.is_null() { return f }
+        return create_named_ctfont("SFMono-Bold", size_pt)
+    }
+    if family_id == FONT_SERIF_REGULAR {
+        f := create_named_ctfont("Georgia", size_pt)
+        if !f.is_null() { return f }
+        return create_named_ctfont("TimesNewRomanPSMT", size_pt)
+    }
+    // Custom registered font names start at id >= 16
+    if family_id >= 16 {
+        idx := i32(family_id - 16)
+        if idx >= 0 && idx < custom_names.len {
+            f := create_named_ctfont(custom_names[idx].clone(), size_pt)
+            if !f.is_null() { return f }
+        }
+    }
+    create_named_ctfont("HelveticaNeue", size_pt)
+}
+
+pub fn decode_utf8_next(text: &string, pos: &mut i32) -> u32 {
+    if pos >= text.len { return 0 }
+    b0 := u32(text[pos])
+    pos += 1
+    if b0 < 0x80 { return b0 }
+    if b0.bit_and(0xe0) == 0xc0 && pos < text.len {
+        b1 := u32(text[pos]).bit_and(0x3f)
+        pos += 1
+        return b0.bit_and(0x1f).shl(6).bit_or(b1)
+    }
+    if b0.bit_and(0xf0) == 0xe0 && pos + 1 < text.len {
+        b1 := u32(text[pos]).bit_and(0x3f)
+        b2 := u32(text[pos + 1]).bit_and(0x3f)
+        pos += 2
+        return b0.bit_and(0x0f).shl(12).bit_or(b1.shl(6)).bit_or(b2)
+    }
+    if b0.bit_and(0xf8) == 0xf0 && pos + 2 < text.len {
+        b1 := u32(text[pos]).bit_and(0x3f)
+        b2 := u32(text[pos + 1]).bit_and(0x3f)
+        b3 := u32(text[pos + 2]).bit_and(0x3f)
+        pos += 3
+        return b0.bit_and(0x07).shl(18).bit_or(b1.shl(12)).bit_or(b2.shl(6)).bit_or(b3)
+    }
+    0xfffd
+}
+
+impl FontSystem {
+    pub fn new() -> Self {
+        Self {
+            faces: [],
+            custom_names: [],
+            adv_cache: [],
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            for i in 0..self.faces.len {
+                if !self.faces[i].ct_font.is_null() {
+                    mffi.CFRelease(self.faces[i].ct_font.cast_const().cast<ffi.c_void>())
+                }
+            }
+        }
+        self.faces.clear()
+        self.adv_cache.clear()
+    }
+
+    pub fn register_font_name(&mut self, postscript_name: string) -> u32 {
+        for i in 0..self.custom_names.len {
+            if self.custom_names[i] == postscript_name {
+                return u32(16 + i)
+            }
+        }
+        id := u32(16 + self.custom_names.len)
+        self.custom_names.push(postscript_name.clone())
+        id
+    }
+
+    fn ensure_face(&mut self, family_id: u32, size_pt: f32) -> i32 {
+        clamped: f32 = if size_pt < 4.0 { 4.0 } else if size_pt > 256.0 { 256.0 } else { size_pt }
+        size_q := i32((clamped * 4.0).round_ties_even())
+        for i in 0..self.faces.len {
+            if self.faces[i].family_id == family_id && self.faces[i].size_q == size_q {
+                return i
+            }
+        }
+        actual_pt := f64(size_q) / 4.0
+        unsafe {
+            ct := create_ctfont_for_family(family_id, &self.custom_names, actual_pt)
+            ascent := if !ct.is_null() { f32(mffi.CTFontGetAscent(ct)) } else { clamped * 0.8 }
+            descent := if !ct.is_null() { f32(mffi.CTFontGetDescent(ct)) } else { clamped * 0.2 }
+            leading := if !ct.is_null() { f32(mffi.CTFontGetLeading(ct)) } else { 0.0 }
+            x_h := if !ct.is_null() { f32(mffi.CTFontGetXHeight(ct)) } else { clamped * 0.5 }
+            cap_h := if !ct.is_null() { f32(mffi.CTFontGetCapHeight(ct)) } else { clamped * 0.72 }
+            lh := (ascent + descent + leading).ceil()
+            metrics := FontMetrics {
+                ascent: ascent,
+                descent: descent,
+                leading: leading,
+                line_height: if lh < clamped { clamped } else { lh },
+                x_height: x_h,
+                cap_height: cap_h,
+                size: f32(actual_pt),
+            }
+            idx := self.faces.len
+            self.faces.push(CachedFont {
+                family_id: family_id,
+                size_q: size_q,
+                ct_font: ct,
+                metrics: metrics,
+            })
+            idx
+        }
+    }
+
+    pub fn metrics(&mut self, family_id: u32, size_pt: f32) -> FontMetrics {
+        idx := self.ensure_face(family_id, size_pt)
+        self.faces[idx].metrics
+    }
+
+    pub fn lookup_glyph_and_advance(&mut self, family_id: u32, size_pt: f32, codepoint: u32) -> (u16, f32) {
+        idx := self.ensure_face(family_id, size_pt)
+        size_q := self.faces[idx].size_q
+        key := hash_adv_key(family_id, size_q, codepoint)
+        // Small linear probe / direct scan over cache (fast for typical <2048 unique glyphs)
+        for i in 0..self.adv_cache.len {
+            if self.adv_cache[i].key == key {
+                return (self.adv_cache[i].glyph_id, self.adv_cache[i].advance)
+            }
+        }
+        ct := self.faces[idx].ct_font
+        if ct.is_null() {
+            return (0, size_pt * 0.6)
+        }
+        unsafe {
+            mut gid: u16 = 0
+            mut adv_pt: f32 = 0.0
+            if codepoint <= 0xffff {
+                mut chars: [u16; 1] = [u16(codepoint)]
+                mut glyphs: [u16; 1] = [0]
+                if mffi.CTFontGetGlyphsForCharacters(ct, addr_of(&chars[0]), addr_of(&mut glyphs[0]), 1) {
+                    gid = glyphs[0]
+                }
+            } else {
+                // UTF-16 surrogate pair
+                v := codepoint - 0x10000
+                hi := u16(0xd800 + v.shr(10))
+                lo := u16(0xdc00 + v.bit_and(0x3ff))
+                mut chars: [u16; 2] = [hi, lo]
+                mut glyphs: [u16; 2] = [0, 0]
+                if mffi.CTFontGetGlyphsForCharacters(ct, addr_of(&chars[0]), addr_of(&mut glyphs[0]), 2) {
+                    gid = glyphs[0]
+                }
+            }
+            if gid != 0 {
+                mut g_arr: [u16; 1] = [gid]
+                mut adv_sz: objc.CGSize = ffi.zeroed<objc.CGSize>()
+                total := mffi.CTFontGetAdvancesForGlyphs(
+                    ct,
+                    mffi.CT_FONT_ORIENTATION_DEFAULT,
+                    addr_of(&g_arr[0]),
+                    addr_of(&mut adv_sz),
+                    1,
+                )
+                adv_pt = f32(total)
+            } else if codepoint == 32 || codepoint == 9 {
+                adv_pt = size_pt * 0.35
+            } else {
+                adv_pt = size_pt * 0.55
+            }
+            if self.adv_cache.len < 4096 {
+                self.adv_cache.push(CachedAdvance { key: key, advance: adv_pt, glyph_id: gid })
+            }
+            (gid, adv_pt)
+        }
+    }
+
+    pub fn measure_text(&mut self, family_id: u32, size_pt: f32, text: &string) -> f32 {
+        mut width: f32 = 0.0
+        mut pos: i32 = 0
+        while pos < text.len {
+            cp := decode_utf8_next(text, &mut pos)
+            if cp == 0 { break }
+            (_gid, adv) := self.lookup_glyph_and_advance(family_id, size_pt, cp)
+            width += adv
+        }
+        width
+    }
+
+    // Rasterize a single glyph at physical pixel size (size_pt * scale) into an 8-bit grayscale bitmap
+    pub fn rasterize_glyph(&mut self, family_id: u32, size_pt: f32, scale: f32, codepoint: u32) -> GlyphRaster {
+        s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
+        px_size := size_pt * s
+        idx := self.ensure_face(family_id, px_size)
+        ct := self.faces[idx].ct_font
+        (gid, adv_px) := self.lookup_glyph_and_advance(family_id, px_size, codepoint)
+        adv_pt := adv_px / s
+        if ct.is_null() || gid == 0 {
+            return GlyphRaster {
+                glyph_id: gid,
+                width_px: 0,
+                height_px: 0,
+                bearing_x_px: 0.0,
+                bearing_y_px: 0.0,
+                advance_pt: adv_pt,
+                pixels: [],
+            }
+        }
+        unsafe {
+            mut g_arr: [u16; 1] = [gid]
+            mut bbox: objc.CGRect = ffi.zeroed<objc.CGRect>()
+            _ := mffi.CTFontGetBoundingRectsForGlyphs(
+                ct,
+                mffi.CT_FONT_ORIENTATION_DEFAULT,
+                addr_of(&g_arr[0]),
+                addr_of(&mut bbox),
+                1,
+            )
+            if bbox.size.width <= 0.01 || bbox.size.height <= 0.01 {
+                return GlyphRaster {
+                    glyph_id: gid,
+                    width_px: 0,
+                    height_px: 0,
+                    bearing_x_px: 0.0,
+                    bearing_y_px: 0.0,
+                    advance_pt: adv_pt,
+                    pixels: [],
+                }
+            }
+            // 1px pad around tight bounding box for clean AA fringes
+            pad: i32 = 2
+            min_x := i32(bbox.origin.x.floor()) - pad
+            min_y := i32(bbox.origin.y.floor()) - pad
+            max_x := i32((bbox.origin.x + bbox.size.width).ceil()) + pad
+            max_y := i32((bbox.origin.y + bbox.size.height).ceil()) + pad
+            w := max_x - min_x
+            h := max_y - min_y
+            if w <= 0 || h <= 0 || w > 512 || h > 512 {
+                return GlyphRaster {
+                    glyph_id: gid,
+                    width_px: 0,
+                    height_px: 0,
+                    bearing_x_px: 0.0,
+                    bearing_y_px: 0.0,
+                    advance_pt: adv_pt,
+                    pixels: [],
+                }
+            }
+
+            mut pixels: []u8 = []
+            bytes.pad(&mut pixels, w * h)
+
+            cs := mffi.CGColorSpaceCreateDeviceGray()
+            if cs.is_null() {
+                return GlyphRaster {
+                    glyph_id: gid,
+                    width_px: 0,
+                    height_px: 0,
+                    bearing_x_px: 0.0,
+                    bearing_y_px: 0.0,
+                    advance_pt: adv_pt,
+                    pixels: [],
+                }
+            }
+            defer { mffi.CGColorSpaceRelease(cs) }
+
+            ctx := mffi.CGBitmapContextCreate(
+                addr_of(&mut pixels[0]).cast<ffi.c_void>(),
+                usize(w),
+                usize(h),
+                8,
+                usize(w),
+                cs,
+                mffi.CG_IMAGE_ALPHA_NONE,
+            )
+            if ctx.is_null() {
+                return GlyphRaster {
+                    glyph_id: gid,
+                    width_px: 0,
+                    height_px: 0,
+                    bearing_x_px: 0.0,
+                    bearing_y_px: 0.0,
+                    advance_pt: adv_pt,
+                    pixels: [],
+                }
+            }
+            defer { mffi.CGContextRelease(ctx) }
+
+            mffi.CGContextSetAllowsAntialiasing(ctx, true)
+            mffi.CGContextSetShouldAntialias(ctx, true)
+            mffi.CGContextSetAllowsFontSmoothing(ctx, false)
+            mffi.CGContextSetShouldSmoothFonts(ctx, false)
+            mffi.CGContextSetGrayFillColor(ctx, 1.0, 1.0)
+
+            // CoreGraphics origin is bottom-left; drawing at (-min_x, -min_y) puts baseline at y = -min_y from bottom,
+            // which corresponds to (h - (-min_y)) = max_y pixels from top of the top-down bitmap!
+            mut draw_pos: [objc.CGPoint; 1] = [objc.CGPoint { x: f64(-min_x), y: f64(-min_y) }]
+            mffi.CTFontDrawGlyphs(ct, addr_of(&g_arr[0]), addr_of(&draw_pos[0]), 1, ctx)
+
+            GlyphRaster {
+                glyph_id: gid,
+                width_px: w,
+                height_px: h,
+                bearing_x_px: f32(min_x),
+                bearing_y_px: f32(max_y), // distance above baseline to top edge of bitmap in px
+                advance_pt: adv_pt,
+                pixels: move pixels,
+            }
+        }
+    }
+}

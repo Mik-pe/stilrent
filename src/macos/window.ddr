@@ -1,0 +1,754 @@
+// Multi-window safe macOS NSWindow + NSView + Retina CAMetalLayer wrapper.
+// Uses dynamically registered ObjC subclasses (StilrentWindowDelegate, StilrentMetalView)
+// with per-instance `_state_ptr` ivars pointing to heap-allocated WindowCallbackState
+// (move-safe and multi-window safe; zero global singletons!).
+
+capability unsafe
+
+import .cursor as cursor
+import .dialogs as dialogs
+import .frameworks as fw
+import ..core.geom as geom
+import ..core.input as input
+import ..objc as objc
+import std.bytes.utf8 as utf8
+import std.ffi as ffi
+
+// AppKit NSWindowStyleMask flags
+const NS_STYLE_TITLED: usize                 = 1
+const NS_STYLE_CLOSABLE: usize               = 2
+const NS_STYLE_MINIATURIZABLE: usize         = 4
+const NS_STYLE_RESIZABLE: usize              = 8
+const NS_STYLE_FULL_SIZE_CONTENT_VIEW: usize = 32768 // 1 << 15
+
+// NSBackingStoreBuffered
+const NS_BACKING_STORE_BUFFERED: usize = 2
+// NSViewWidthSizable | NSViewHeightSizable (2 | 16)
+const NS_VIEW_AUTORESIZE_WH: usize = 18
+// MTLPixelFormatBGRA8Unorm
+const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80
+// NSWindowTitleHidden = 1, NSWindowTitleVisible = 0
+const NS_WINDOW_TITLE_HIDDEN: isize = 1
+// NSDragOperationCopy = 1
+const NS_DRAG_OP_COPY: usize = 1
+
+const DROP_BUF_CAP: i32 = 4096
+
+// Heap-allocated per-window callback state stored in ObjC ivar `_state_ptr`.
+// Kept strictly @repr(C) POD so ObjC callbacks never touch Dunder RC objects.
+@repr(C)
+pub struct WindowCallbackState {
+    closed: u32,
+    resized: u32,
+    scale_changed: u32,
+    focus_changed: u32,
+    focused: u32,
+    live_resize: u32,
+    drop_len: i32,
+    drop_buf: [u8; 4096],
+}
+
+pub struct WindowConfig {
+    title: string,
+    width: f32,
+    height: f32,
+    min_width: f32,
+    min_height: f32,
+    resizable: bool,
+    closable: bool,
+    miniaturizable: bool,
+    full_size_content_view: bool,
+    transparent_titlebar: bool,
+    framebuffer_only: bool,
+    display_sync: bool,
+    maximum_drawable_count: usize,
+    accept_file_drops: bool,
+    visible: bool,
+}
+
+impl WindowConfig {
+    pub fn default(title: string, width: f32, height: f32) -> Self {
+        Self {
+            title: title.clone(),
+            width: if width > 0.0 { width } else { 1024.0 },
+            height: if height > 0.0 { height } else { 720.0 },
+            min_width: 240.0,
+            min_height: 160.0,
+            resizable: true,
+            closable: true,
+            miniaturizable: true,
+            full_size_content_view: false,
+            transparent_titlebar: false,
+            framebuffer_only: true,
+            display_sync: true,
+            maximum_drawable_count: 3,
+            accept_file_drops: true,
+            visible: true,
+        }
+    }
+
+    pub fn with_min_size(move mut self, min_w: f32, min_h: f32) -> Self {
+        self.min_width = min_w
+        self.min_height = min_h
+        self
+    }
+
+    pub fn with_resizable(move mut self, resizable: bool) -> Self {
+        self.resizable = resizable
+        self
+    }
+
+    pub fn with_unified_titlebar(move mut self) -> Self {
+        self.full_size_content_view = true
+        self.transparent_titlebar = true
+        self
+    }
+
+    pub fn with_transparent_titlebar(move mut self, transparent: bool) -> Self {
+        self.transparent_titlebar = transparent
+        self
+    }
+
+    pub fn with_full_size_content_view(move mut self, full: bool) -> Self {
+        self.full_size_content_view = full
+        self
+    }
+
+    pub fn with_framebuffer_only(move mut self, fb_only: bool) -> Self {
+        self.framebuffer_only = fb_only
+        self
+    }
+
+    pub fn with_visible(move mut self, visible: bool) -> Self {
+        self.visible = visible
+        self
+    }
+
+    pub fn style_mask(&self) -> usize {
+        mut mask: usize = NS_STYLE_TITLED
+        if self.closable { mask = mask.bit_or(NS_STYLE_CLOSABLE) }
+        if self.miniaturizable { mask = mask.bit_or(NS_STYLE_MINIATURIZABLE) }
+        if self.resizable { mask = mask.bit_or(NS_STYLE_RESIZABLE) }
+        if self.full_size_content_view { mask = mask.bit_or(NS_STYLE_FULL_SIZE_CONTENT_VIEW) }
+        mask
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamically registered ObjC Window Delegate & Metal View Subclasses
+// ---------------------------------------------------------------------------
+
+extern "C" fn on_window_will_close(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.closed = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_did_resize(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.resized = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_did_change_backing(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.scale_changed = 1
+        v.resized = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_did_become_key(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.focus_changed = 1
+        v.focused = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_did_resign_key(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.focus_changed = 1
+        v.focused = 0
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_start_live_resize(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.live_resize = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_end_live_resize(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.live_resize = 0
+        v.resized = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn view_accepts_first_responder(_self_obj: objc.Id, _sel: objc.Sel) -> u8 {
+    1
+}
+
+extern "C" fn view_wants_update_layer(_self_obj: objc.Id, _sel: objc.Sel) -> u8 {
+    1
+}
+
+extern "C" fn view_dragging_entered(_self_obj: objc.Id, _sel: objc.Sel, _sender: objc.Id) -> usize {
+    NS_DRAG_OP_COPY
+}
+
+extern "C" fn view_perform_drag_op(self_obj: objc.Id, _sel: objc.Sel, sender: objc.Id) -> u8 {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() || sender.is_null() { return 0 }
+
+        pb := objc.msg_ptr(sender, objc.sel(c"draggingPasteboard"))
+        if pb.is_null() { return 0 }
+
+        // Read NSURL objects from draggingPasteboard via readObjectsForClasses:@[NSURL.class] options:nil
+        url_cls := objc.cls(c"NSURL")
+        if url_cls.is_null() { return 0 }
+        cls_arr := objc.msg_ptr_ptr(objc.cls(c"NSArray"), objc.sel(c"arrayWithObject:"), url_cls)
+        if cls_arr.is_null() { return 0 }
+
+        urls := objc.msg_ptr_2ptrs(pb, objc.sel(c"readObjectsForClasses:options:"), cls_arr, ffi.null_mut<ffi.c_void>())
+        if urls.is_null() { return 0 }
+
+        count := objc.msg_get_usize(urls, objc.sel(c"count"))
+        if count == 0 { return 0 }
+
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        mut i: usize = 0
+        while i < count {
+            url := objc.msg_ptr_usize(urls, objc.sel(c"objectAtIndex:"), i)
+            if !url.is_null() {
+                path_ns := objc.msg_ptr(url, objc.sel(c"path"))
+                if !path_ns.is_null() {
+                    path_str := objc.nsstring_to_string(path_ns)
+                    bs := path_str.as_str().as_bytes()
+                    if bs.len > 0 && v.drop_len + bs.len + 1 <= DROP_BUF_CAP {
+                        for b in 0..bs.len {
+                            v.drop_buf[v.drop_len + b] = bs[b]
+                        }
+                        v.drop_buf[v.drop_len + bs.len] = 0
+                        v.drop_len += bs.len + 1
+                    }
+                }
+            }
+            i += 1
+        }
+        st.write(v)
+        1
+    }
+}
+
+unsafe fn ensure_window_delegate_class() -> objc.Class {
+    existing := objc.objc_lookUpClass(c"StilrentWindowDelegate".as_ptr())
+    if !existing.is_null() { return existing }
+    super_cls := objc.cls(c"NSObject")
+    if super_cls.is_null() { return ffi.null_mut<ffi.c_void>() }
+    cls := objc.objc_allocateClassPair(super_cls, c"StilrentWindowDelegate".as_ptr(), 0)
+    if cls.is_null() { return cls }
+    _ := objc.class_addIvar(cls, c"_state_ptr".as_ptr(), size_of(usize), 3, c"^v".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowWillClose:"), on_window_will_close, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidResize:"), on_window_did_resize, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidChangeBackingProperties:"), on_window_did_change_backing, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidBecomeKey:"), on_window_did_become_key, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidResignKey:"), on_window_did_resign_key, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowWillStartLiveResize:"), on_window_start_live_resize, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidEndLiveResize:"), on_window_end_live_resize, c"v@:@".as_ptr())
+    objc.objc_registerClassPair(cls)
+    cls
+}
+
+unsafe fn ensure_metal_view_class() -> objc.Class {
+    existing := objc.objc_lookUpClass(c"StilrentMetalView".as_ptr())
+    if !existing.is_null() { return existing }
+    super_cls := objc.cls(c"NSView")
+    if super_cls.is_null() { return ffi.null_mut<ffi.c_void>() }
+    cls := objc.objc_allocateClassPair(super_cls, c"StilrentMetalView".as_ptr(), 0)
+    if cls.is_null() { return cls }
+    _ := objc.class_addIvar(cls, c"_state_ptr".as_ptr(), size_of(usize), 3, c"^v".as_ptr())
+    _ := objc.class_add_method_ret_bool(cls, objc.sel(c"acceptsFirstResponder"), view_accepts_first_responder, c"B@:".as_ptr())
+    _ := objc.class_add_method_ret_bool(cls, objc.sel(c"wantsUpdateLayer"), view_wants_update_layer, c"B@:".as_ptr())
+    _ := objc.class_add_method_id_ret_usize(cls, objc.sel(c"draggingEntered:"), view_dragging_entered, c"Q@:@".as_ptr())
+    _ := objc.class_add_method_id_ret_bool(cls, objc.sel(c"performDragOperation:"), view_perform_drag_op, c"B@:@".as_ptr())
+    objc.objc_registerClassPair(cls)
+    cls
+}
+
+// ---------------------------------------------------------------------------
+// MacWindow
+// ---------------------------------------------------------------------------
+
+@resource(dispose)
+pub opaque struct MacWindow {
+    window: objc.Id,
+    view: objc.Id,
+    layer: objc.Id,
+    delegate: objc.Id,
+    state_ptr: *mut WindowCallbackState,
+    width: f32,
+    height: f32,
+    pixel_width: i32,
+    pixel_height: i32,
+    scale: f32,
+    closed: bool,
+    focused: bool,
+    window_number: isize,
+    current_cursor: input.CursorKind,
+}
+
+impl MacWindow {
+    // Creates a new multi-window-safe NSWindow + StilrentMetalView + Retina CAMetalLayer.
+    // `metal_device` may be null if caller will attach a Metal device later via `set_metal_device`.
+    pub fn create(metal_device: objc.Id, cfg: &WindowConfig) -> Result<Self, string> {
+        if !target_is("macos") {
+            return .Err("MacWindow requires macOS")
+        }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+
+            dcls := ensure_window_delegate_class()
+            vcls := ensure_metal_view_class()
+            if dcls.is_null() || vcls.is_null() {
+                return .Err("failed to register StilrentWindowDelegate/StilrentMetalView (is AppKit loaded?)")
+            }
+
+            state_ptr := fw.calloc(1, size_of(WindowCallbackState)).cast<WindowCallbackState>()
+            if state_ptr.is_null() {
+                return .Err("failed to allocate WindowCallbackState")
+            }
+
+            w_f64 := f64(if cfg.width > 0.0 { cfg.width } else { 1024.0 })
+            h_f64 := f64(if cfg.height > 0.0 { cfg.height } else { 720.0 })
+            rect := objc.CGRect {
+                origin: objc.CGPoint { x: 100.0, y: 100.0 },
+                size: objc.CGSize { width: w_f64, height: h_f64 },
+            }
+
+            win := objc.msg_new_window(
+                objc.alloc(c"NSWindow"),
+                objc.sel(c"initWithContentRect:styleMask:backing:defer:"),
+                rect,
+                cfg.style_mask(),
+                NS_BACKING_STORE_BUFFERED,
+                0,
+            )
+            if win.is_null() {
+                fw.free(state_ptr.cast<ffi.c_void>())
+                return .Err("NSWindow initWithContentRect failed")
+            }
+
+            objc.msg_set_bool(win, objc.sel(c"setReleasedWhenClosed:"), 0)
+            objc.msg_set_bool(win, objc.sel(c"setAcceptsMouseMovedEvents:"), 1)
+
+            ns_title := objc.nsstring(cfg.title.clone())
+            objc.msg_set_ptr(win, objc.sel(c"setTitle:"), ns_title)
+            objc.release(ns_title)
+
+            if cfg.min_width > 0.0 && cfg.min_height > 0.0 {
+                objc.msg_set_size(
+                    win,
+                    objc.sel(c"setMinSize:"),
+                    objc.CGSize { width: f64(cfg.min_width), height: f64(cfg.min_height) },
+                )
+            }
+
+            if cfg.transparent_titlebar {
+                objc.msg_set_bool(win, objc.sel(c"setTitlebarAppearsTransparent:"), 1)
+                objc.msg_set_isize(win, objc.sel(c"setTitleVisibility:"), NS_WINDOW_TITLE_HIDDEN)
+            }
+
+            view_rect := objc.CGRect {
+                origin: objc.CGPoint { x: 0.0, y: 0.0 },
+                size: objc.CGSize { width: w_f64, height: h_f64 },
+            }
+            view_alloc := objc.msg_ptr(vcls, objc.sel(c"alloc"))
+            view := objc.msg_new_view(view_alloc, objc.sel(c"initWithFrame:"), view_rect)
+            layer := objc.new_obj(c"CAMetalLayer")
+            if view.is_null() || layer.is_null() {
+                objc.release(layer)
+                objc.release(view)
+                objc.release(win)
+                fw.free(state_ptr.cast<ffi.c_void>())
+                return .Err("failed to create StilrentMetalView or CAMetalLayer")
+            }
+
+            _ := objc.set_ivar_ptr(view, c"_state_ptr", state_ptr.cast<ffi.c_void>())
+            objc.msg_set_usize(view, objc.sel(c"setAutoresizingMask:"), NS_VIEW_AUTORESIZE_WH)
+
+            if !metal_device.is_null() {
+                objc.msg_set_ptr(layer, objc.sel(c"setDevice:"), metal_device)
+            }
+            objc.msg_set_usize(layer, objc.sel(c"setPixelFormat:"), MTL_PIXEL_FORMAT_BGRA8_UNORM)
+            objc.msg_set_bool(layer, objc.sel(c"setFramebufferOnly:"), if cfg.framebuffer_only { 1 } else { 0 })
+            objc.msg_set_bool(layer, objc.sel(c"setDisplaySyncEnabled:"), if cfg.display_sync { 1 } else { 0 })
+            max_drawables := if cfg.maximum_drawable_count >= 2 && cfg.maximum_drawable_count <= 3 {
+                cfg.maximum_drawable_count
+            } else {
+                usize(3)
+            }
+            objc.msg_set_usize(layer, objc.sel(c"setMaximumDrawableCount:"), max_drawables)
+
+            // Attach CAMetalLayer BEFORE setWantsLayer:YES (layer-hosting view pattern).
+            objc.msg_set_ptr(view, objc.sel(c"setLayer:"), layer)
+            objc.msg_set_bool(view, objc.sel(c"setWantsLayer:"), 1)
+
+            if cfg.accept_file_drops {
+                file_url_uti := objc.nsstring_cstr(c"public.file-url")
+                drag_types := objc.msg_ptr_ptr(objc.cls(c"NSArray"), objc.sel(c"arrayWithObject:"), file_url_uti)
+                if !drag_types.is_null() {
+                    objc.msg_set_ptr(view, objc.sel(c"registerForDraggedTypes:"), drag_types)
+                }
+            }
+
+            objc.msg_set_ptr(win, objc.sel(c"setContentView:"), view)
+            _ := objc.msg_get_bool_ptr(win, objc.sel(c"makeFirstResponder:"), view)
+
+            delegate := objc.msg_ptr(dcls, objc.sel(c"new"))
+            if !delegate.is_null() {
+                _ := objc.set_ivar_ptr(delegate, c"_state_ptr", state_ptr.cast<ffi.c_void>())
+                objc.msg_set_ptr(win, objc.sel(c"setDelegate:"), delegate)
+            }
+
+            objc.msg_void(win, objc.sel(c"center"))
+            if cfg.visible {
+                objc.msg_set_ptr(win, objc.sel(c"makeKeyAndOrderFront:"), ffi.null_mut<ffi.c_void>())
+            }
+
+            win_num := objc.msg_get_isize(win, objc.sel(c"windowNumber"))
+            mut mw := Self {
+                window: win,
+                view: view,
+                layer: layer,
+                delegate: delegate,
+                state_ptr: state_ptr,
+                width: f32(w_f64),
+                height: f32(h_f64),
+                pixel_width: i32(w_f64),
+                pixel_height: i32(h_f64),
+                scale: 1.0,
+                closed: false,
+                focused: cfg.visible,
+                window_number: win_num,
+                current_cursor: .Arrow,
+            }
+            mw.sync_layer_size()
+            .Ok(move mw)
+        }
+    }
+
+    // Synchronizes CAMetalLayer frame, contentsScale, and drawableSize atomically
+    // inside a CATransaction with animations disabled.
+    pub fn sync_layer_size(&mut self) {
+        if !target_is("macos") { return }
+        unsafe {
+            if self.view.is_null() || self.layer.is_null() || self.window.is_null() { return }
+            bounds := objc.msg_get_rect(self.view, objc.sel(c"bounds"))
+            backing := objc.msg_convert_rect(self.view, objc.sel(c"convertRectToBacking:"), bounds)
+            raw_scale := objc.msg_get_f64(self.window, objc.sel(c"backingScaleFactor"))
+            scale_f64 := if raw_scale > 0.0 { raw_scale } else { 1.0 }
+
+            lw := if bounds.size.width > 0.0 { f32(bounds.size.width) } else { self.width }
+            lh := if bounds.size.height > 0.0 { f32(bounds.size.height) } else { self.height }
+            pw := i32(backing.size.width.round_ties_even())
+            ph := i32(backing.size.height.round_ties_even())
+
+            self.width = lw
+            self.height = lh
+            self.scale = f32(scale_f64)
+            if pw > 0 && ph > 0 {
+                self.pixel_width = pw
+                self.pixel_height = ph
+            } else {
+                self.pixel_width = i32((f64(lw) * scale_f64).round_ties_even())
+                self.pixel_height = i32((f64(lh) * scale_f64).round_ties_even())
+            }
+
+            catx := objc.cls(c"CATransaction")
+            if !catx.is_null() {
+                objc.msg_void(catx, objc.sel(c"begin"))
+                objc.msg_set_bool(catx, objc.sel(c"setDisableActions:"), 1)
+            }
+            objc.msg_set_rect(self.layer, objc.sel(c"setFrame:"), bounds)
+            objc.msg_set_f64(self.layer, objc.sel(c"setContentsScale:"), scale_f64)
+            objc.msg_set_size(
+                self.layer,
+                objc.sel(c"setDrawableSize:"),
+                objc.CGSize { width: f64(self.pixel_width), height: f64(self.pixel_height) },
+            )
+            if !catx.is_null() {
+                objc.msg_void(catx, objc.sel(c"commit"))
+            }
+        }
+    }
+
+    // Drains pending delegate/view callback state (resize, backing scale, focus, close, file drops)
+    // and emits corresponding core.input.InputEvents.
+    pub fn drain_delegate_events(&mut self, out: &mut []input.InputEvent) {
+        if self.state_ptr.is_null() { return }
+        unsafe {
+            mut st := self.state_ptr.read()
+            mut changed := false
+
+            if st.closed != 0 {
+                st.closed = 0
+                changed = true
+                if !self.closed {
+                    self.closed = true
+                    out.push(.Close)
+                }
+            }
+
+            if st.scale_changed != 0 {
+                st.scale_changed = 0
+                changed = true
+                old_scale := self.scale
+                self.sync_layer_size()
+                if self.scale != old_scale {
+                    out.push(.ScaleChange(self.scale))
+                }
+            }
+
+            if st.resized != 0 {
+                st.resized = 0
+                changed = true
+                self.sync_layer_size()
+                out.push(.Resize(self.width, self.height))
+            }
+
+            if st.focus_changed != 0 {
+                st.focus_changed = 0
+                changed = true
+                is_f := st.focused != 0
+                self.focused = is_f
+                out.push(.Focus(is_f))
+            }
+
+            if st.drop_len > 0 {
+                changed = true
+                total := if st.drop_len <= DROP_BUF_CAP { st.drop_len } else { DROP_BUF_CAP }
+                mut start: i32 = 0
+                mut idx: i32 = 0
+                while idx < total {
+                    if st.drop_buf[idx] == 0 {
+                        if idx > start {
+                            mut seg: []u8 = []
+                            seg.reserve(idx - start)
+                            for k in start..idx {
+                                seg.push(st.drop_buf[k])
+                            }
+                            match utf8.decode(&seg) {
+                                .Ok(path_s) => { out.push(.FileDrop(move path_s)) },
+                                .Err(_) => {},
+                            }
+                        }
+                        start = idx + 1
+                    }
+                    idx += 1
+                }
+                st.drop_len = 0
+            }
+
+            if changed {
+                self.state_ptr.write(st)
+            }
+        }
+    }
+
+    pub fn metal_layer(&self) -> objc.Id { self.layer }
+    pub fn ns_window(&self) -> objc.Id { self.window }
+    pub fn ns_view(&self) -> objc.Id { self.view }
+    pub fn window_number(&self) -> isize { self.window_number }
+    pub fn logical_size(&self) -> geom.Size { geom.Size::new(self.width, self.height) }
+    pub fn width(&self) -> f32 { self.width }
+    pub fn height(&self) -> f32 { self.height }
+    pub fn pixel_size(&self) -> (i32, i32) { (self.pixel_width, self.pixel_height) }
+    pub fn scale(&self) -> f32 { self.scale }
+    pub fn is_closed(&self) -> bool { self.closed }
+    pub fn is_focused(&self) -> bool { self.focused }
+
+    pub fn next_drawable(&self) -> objc.Id {
+        if self.layer.is_null() { return ffi.null_mut<ffi.c_void>() }
+        unsafe { objc.msg_ptr(self.layer, objc.sel(c"nextDrawable")) }
+    }
+
+    pub fn set_metal_device(&self, metal_device: objc.Id) {
+        if self.layer.is_null() || metal_device.is_null() { return }
+        unsafe { objc.msg_set_ptr(self.layer, objc.sel(c"setDevice:"), metal_device) }
+    }
+
+    pub fn set_framebuffer_only(&self, fb_only: bool) {
+        if self.layer.is_null() { return }
+        unsafe { objc.msg_set_bool(self.layer, objc.sel(c"setFramebufferOnly:"), if fb_only { 1 } else { 0 }) }
+    }
+
+    pub fn set_title(&self, title: string) {
+        if self.window.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            ns_title := objc.nsstring(title)
+            objc.msg_set_ptr(self.window, objc.sel(c"setTitle:"), ns_title)
+            objc.release(ns_title)
+        }
+    }
+
+    pub fn set_size(&mut self, width: f32, height: f32) {
+        if self.window.is_null() || width <= 0.0 || height <= 0.0 { return }
+        unsafe {
+            objc.msg_set_size(
+                self.window,
+                objc.sel(c"setContentSize:"),
+                objc.CGSize { width: f64(width), height: f64(height) },
+            )
+            self.sync_layer_size()
+        }
+    }
+
+    pub fn set_min_size(&self, min_width: f32, min_height: f32) {
+        if self.window.is_null() { return }
+        unsafe {
+            objc.msg_set_size(
+                self.window,
+                objc.sel(c"setMinSize:"),
+                objc.CGSize { width: f64(min_width), height: f64(min_height) },
+            )
+        }
+    }
+
+    pub fn set_cursor(&mut self, kind: input.CursorKind) {
+        if self.current_cursor == kind { return }
+        self.current_cursor = kind
+        cursor.set_cursor(kind)
+    }
+
+    pub fn show(&self) {
+        if self.window.is_null() { return }
+        unsafe {
+            objc.msg_set_ptr(self.window, objc.sel(c"makeKeyAndOrderFront:"), ffi.null_mut<ffi.c_void>())
+        }
+    }
+
+    pub fn hide(&self) {
+        if self.window.is_null() { return }
+        unsafe {
+            objc.msg_set_ptr(self.window, objc.sel(c"orderOut:"), ffi.null_mut<ffi.c_void>())
+        }
+    }
+
+    pub fn center(&self) {
+        if self.window.is_null() { return }
+        unsafe { objc.msg_void(self.window, objc.sel(c"center")) }
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        if self.window.is_null() { return }
+        unsafe {
+            objc.msg_set_ptr(self.window, objc.sel(c"toggleFullScreen:"), ffi.null_mut<ffi.c_void>())
+        }
+    }
+
+    pub fn close(&mut self) {
+        if self.window.is_null() || self.closed { return }
+        unsafe { objc.msg_void(self.window, objc.sel(c"close")) }
+        self.closed = true
+    }
+
+    // Returns the CGDirectDisplayID for the NSScreen currently hosting this window (0 if unavailable).
+    pub fn display_id(&self) -> u32 {
+        if self.window.is_null() { return 0 }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            screen := objc.msg_ptr(self.window, objc.sel(c"screen"))
+            if screen.is_null() { return 0 }
+            desc := objc.msg_ptr(screen, objc.sel(c"deviceDescription"))
+            if desc.is_null() { return 0 }
+            key := objc.nsstring_cstr(c"NSScreenNumber")
+            num := objc.msg_ptr_ptr(desc, objc.sel(c"objectForKey:"), key)
+            if num.is_null() { return 0 }
+            objc.msg_get_u32(num, objc.sel(c"unsignedIntValue"))
+        }
+    }
+
+    // Displays a native NSMenu popup context menu at top-left logical coordinates inside this window.
+    pub fn popup_context_menu(&self, pos: geom.Vec2, items: &[]dialogs.MenuItem) -> Option<i32> {
+        unsafe { dialogs.popup_context_menu_raw(self.view, pos, self.height, items) }
+    }
+
+    fn dispose(&mut self) {
+        unsafe {
+            // Detach raw state pointer from ObjC objects BEFORE releasing/freeing.
+            if !self.delegate.is_null() {
+                _ := objc.set_ivar_ptr(self.delegate, c"_state_ptr", ffi.null_mut<ffi.c_void>())
+            }
+            if !self.view.is_null() {
+                _ := objc.set_ivar_ptr(self.view, c"_state_ptr", ffi.null_mut<ffi.c_void>())
+                objc.msg_void(self.view, objc.sel(c"unregisterDraggedTypes"))
+            }
+            if !self.window.is_null() {
+                objc.msg_set_ptr(self.window, objc.sel(c"setDelegate:"), ffi.null_mut<ffi.c_void>())
+                if !self.closed {
+                    objc.msg_void(self.window, objc.sel(c"close"))
+                }
+                objc.release(self.window)
+                self.window = ffi.null_mut<ffi.c_void>()
+            }
+            if !self.layer.is_null() {
+                objc.release(self.layer)
+                self.layer = ffi.null_mut<ffi.c_void>()
+            }
+            if !self.view.is_null() {
+                objc.release(self.view)
+                self.view = ffi.null_mut<ffi.c_void>()
+            }
+            if !self.delegate.is_null() {
+                objc.release(self.delegate)
+                self.delegate = ffi.null_mut<ffi.c_void>()
+            }
+            if !self.state_ptr.is_null() {
+                fw.free(self.state_ptr.cast<ffi.c_void>())
+                self.state_ptr = ffi.null_mut<WindowCallbackState>()
+            }
+            self.closed = true
+        }
+    }
+}

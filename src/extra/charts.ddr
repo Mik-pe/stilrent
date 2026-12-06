@@ -1,0 +1,986 @@
+// High-throughput GPU-batched charting & spatial visualization primitives for Stilrent:
+// - CandlestickSeries (50k+ OHLC / Heikin-Ashi, viewport culling, SMA/EMA/Bollinger/VWAP, crosshair)
+// - FlamegraphLayout (50k+ trace spans, depth-indexed O(log N) hit-test, zoom, differential coloring)
+// - SquarifiedTreemap (Bruls-Huizing-van Wijk squarified layout + hit-test)
+// - WaveformChart, Sparkline, Histogram, DepthChart
+
+import ..core.color as color
+import ..core.geom as geom
+import ..scene.canvas as canvas
+import ..scene.scene as sc
+
+fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+// =============================================================================
+// 1. CandlestickSeries (OHLC, Heikin-Ashi, Indicators, Crosshair)
+// =============================================================================
+
+pub struct OhlcBar {
+    timestamp: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+impl OhlcBar {
+    pub fn new(ts: i64, o: f64, h: f64, l: f64, c: f64, v: f64) -> Self {
+        Self { timestamp: ts, open: o, high: h, low: l, close: c, volume: v }
+    }
+}
+
+pub struct CandleStyle {
+    bull_color: color.Color,
+    bear_color: color.Color,
+    wick_width: f32,
+    body_ratio: f32, // 0.4..0.85
+    show_volume: bool,
+    volume_height_ratio: f32,
+    volume_alpha: f32,
+}
+
+impl CandleStyle {
+    pub fn default() -> Self {
+        Self {
+            bull_color: color.Color::hex(0x26a69a),
+            bear_color: color.Color::hex(0xef5350),
+            wick_width: 1.2,
+            body_ratio: 0.7,
+            show_volume: true,
+            volume_height_ratio: 0.18,
+            volume_alpha: 0.28,
+        }
+    }
+}
+
+pub struct BollingerBands {
+    middle: []f64,
+    upper: []f64,
+    lower: []f64,
+}
+
+pub struct CrosshairReadout {
+    valid: bool,
+    bar_index: i32,
+    price: f64,
+    snapped_x: f32,
+    cursor_y: f32,
+    bar: OhlcBar,
+}
+
+pub struct CandlestickSeries {
+    bars: []OhlcBar,
+}
+
+impl CandlestickSeries {
+    pub fn new() -> Self { Self { bars: [] } }
+    pub fn from_bars(move bars: []OhlcBar) -> Self { Self { bars: move bars } }
+    pub fn push(&mut self, bar: OhlcBar) { self.bars.push(bar) }
+    pub fn len(&self) -> i32 { self.bars.len }
+
+    pub fn to_heikin_ashi(&self) -> CandlestickSeries {
+        mut out: []OhlcBar = []
+        if self.bars.len == 0 { return CandlestickSeries { bars: move out } }
+        mut prev_open := (self.bars[0].open + self.bars[0].close) * 0.5
+        mut prev_close := (self.bars[0].open + self.bars[0].high + self.bars[0].low + self.bars[0].close) * 0.25
+        for i in 0..self.bars.len {
+            b := self.bars[i]
+            ha_close := (b.open + b.high + b.low + b.close) * 0.25
+            ha_open := if i == 0 { prev_open } else { (prev_open + prev_close) * 0.5 }
+            ha_high := max_f64(b.high, max_f64(ha_open, ha_close))
+            ha_low := min_f64(b.low, min_f64(ha_open, ha_close))
+            out.push(OhlcBar {
+                timestamp: b.timestamp,
+                open: ha_open,
+                high: ha_high,
+                low: ha_low,
+                close: ha_close,
+                volume: b.volume,
+            })
+            prev_open = ha_open
+            prev_close = ha_close
+        }
+        CandlestickSeries { bars: move out }
+    }
+
+    pub fn visible_price_range(&self, start_bar: i32, visible_count: i32) -> (f64, f64) {
+        if self.bars.len == 0 || visible_count <= 0 { return (0.0, 1.0) }
+        s := clamp_i32(start_bar, 0, self.bars.len - 1)
+        e := clamp_i32(s + visible_count, s + 1, self.bars.len)
+        mut lo := self.bars[s].low
+        mut hi := self.bars[s].high
+        for i in (s + 1)..e {
+            if self.bars[i].low < lo { lo = self.bars[i].low }
+            if self.bars[i].high > hi { hi = self.bars[i].high }
+        }
+        if hi <= lo {
+            hi = lo + 1.0
+        }
+        pad := (hi - lo) * 0.05
+        (lo - pad, hi + pad)
+    }
+
+    pub fn compute_sma(&self, period: i32) -> []f64 {
+        mut out: []f64 = []
+        p := if period < 1 { 1 } else { period }
+        mut sum: f64 = 0.0
+        for i in 0..self.bars.len {
+            sum += self.bars[i].close
+            if i >= p {
+                sum -= self.bars[i - p].close
+            }
+            denom := if i + 1 < p { f64(i + 1) } else { f64(p) }
+            out.push(sum / denom)
+        }
+        out
+    }
+
+    pub fn compute_ema(&self, period: i32) -> []f64 {
+        mut out: []f64 = []
+        if self.bars.len == 0 { return out }
+        p := if period < 1 { 1 } else { period }
+        k := 2.0 / f64(p + 1)
+        mut ema := self.bars[0].close
+        out.push(ema)
+        for i in 1..self.bars.len {
+            ema = self.bars[i].close * k + ema * (1.0 - k)
+            out.push(ema)
+        }
+        out
+    }
+
+    pub fn compute_bollinger(&self, period: i32, stddev_mult: f64) -> BollingerBands {
+        mid := self.compute_sma(period)
+        mut up: []f64 = []
+        mut lo: []f64 = []
+        p := if period < 1 { 1 } else { period }
+        for i in 0..self.bars.len {
+            win_start := if i + 1 > p { i + 1 - p } else { 0 }
+            win_len := i - win_start + 1
+            mean := mid[i]
+            mut var_sum: f64 = 0.0
+            for j in win_start..(i + 1) {
+                d := self.bars[j].close - mean
+                var_sum += d * d
+            }
+            sd := (var_sum / f64(win_len)).sqrt()
+            up.push(mean + sd * stddev_mult)
+            lo.push(mean - sd * stddev_mult)
+        }
+        BollingerBands { middle: move mid, upper: move up, lower: move lo }
+    }
+
+    pub fn compute_vwap(&self) -> []f64 {
+        mut out: []f64 = []
+        mut cum_pv: f64 = 0.0
+        mut cum_v: f64 = 0.0
+        for i in 0..self.bars.len {
+            b := self.bars[i]
+            tp := (b.high + b.low + b.close) / 3.0
+            v := if b.volume > 0.0 { b.volume } else { 1.0 }
+            cum_pv += tp * v
+            cum_v += v
+            out.push(cum_pv / cum_v)
+        }
+        out
+    }
+
+    pub fn crosshair_at(&self, rect: geom.Rect, start_bar: i32, visible_count: i32, cursor: geom.Vec2) -> CrosshairReadout {
+        empty_bar := OhlcBar::new(0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        if self.bars.len == 0 || visible_count <= 0 || !rect.contains(cursor) {
+            return CrosshairReadout {
+                valid: false,
+                bar_index: -1,
+                price: 0.0,
+                snapped_x: cursor.x,
+                cursor_y: cursor.y,
+                bar: empty_bar,
+            }
+        }
+        slot_w := rect.w / f32(visible_count)
+        rel_idx := i32(((cursor.x - rect.x) / slot_w).floor())
+        bar_idx := clamp_i32(start_bar + rel_idx, 0, self.bars.len - 1)
+        (min_p, max_p) := self.visible_price_range(start_bar, visible_count)
+        t_y := f64(1.0 - (cursor.y - rect.y) / rect.h)
+        price := min_p + t_y * (max_p - min_p)
+        snapped_x := rect.x + (f32(bar_idx - start_bar) + 0.5) * slot_w
+        CrosshairReadout {
+            valid: true,
+            bar_index: bar_idx,
+            price: price,
+            snapped_x: snapped_x,
+            cursor_y: cursor.y,
+            bar: self.bars[bar_idx],
+        }
+    }
+
+    // Emit viewport-culled candlesticks + volume histogram directly into GpuScene.
+    pub fn emit_to_scene(
+        &self,
+        scene: &mut sc.GpuScene,
+        rect: geom.Rect,
+        start_bar: i32,
+        visible_count: i32,
+        style: CandleStyle,
+    ) -> i32 {
+        if self.bars.len == 0 || visible_count <= 0 || rect.is_empty() { return 0 }
+        s := clamp_i32(start_bar, 0, self.bars.len - 1)
+        e := clamp_i32(s + visible_count, s + 1, self.bars.len)
+        (min_p, max_p) := self.visible_price_range(s, e - s)
+        price_span := max_f64(max_p - min_p, 1e-9)
+
+        // Reserve bottom band for volume if enabled
+        price_h := if style.show_volume { rect.h * (1.0 - style.volume_height_ratio) } else { rect.h }
+        vol_h := rect.h - price_h
+
+        mut max_vol: f64 = 1.0
+        if style.show_volume {
+            for i in s..e {
+                if self.bars[i].volume > max_vol { max_vol = self.bars[i].volume }
+            }
+        }
+
+        scene.push_clip(rect, 0.0)
+        slot_w := rect.w / f32(visible_count)
+        body_w := max_f32(1.0, slot_w * style.body_ratio)
+        mut emitted: i32 = 0
+
+        for i in s..e {
+            b := self.bars[i]
+            is_bull := b.close >= b.open
+            col := if is_bull { style.bull_color } else { style.bear_color }
+            cx := rect.x + (f32(i - s) + 0.5) * slot_w
+
+            y_high := rect.y + f32((max_p - b.high) / price_span) * price_h
+            y_low := rect.y + f32((max_p - b.low) / price_span) * price_h
+            y_open := rect.y + f32((max_p - b.open) / price_span) * price_h
+            y_close := rect.y + f32((max_p - b.close) / price_span) * price_h
+
+            // Wick line
+            scene.push_line(
+                geom.Vec2::new(cx, y_high),
+                geom.Vec2::new(cx, y_low),
+                style.wick_width,
+                col,
+                1.0,
+            )
+
+            // Body rect (minimum 1px tall for doji)
+            top_y := min_f32(y_open, y_close)
+            body_h := max_f32(1.0, (y_open - y_close).abs())
+            scene.push_rect(
+                geom.Rect::new(cx - body_w * 0.5, top_y, body_w, body_h),
+                geom.CornerRadii::all(if body_w >= 4.0 { 1.0 } else { 0.0 }),
+                col,
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+
+            if style.show_volume && vol_h > 2.0 {
+                vh := f32(b.volume / max_vol) * vol_h
+                if vh > 0.5 {
+                    scene.push_rect(
+                        geom.Rect::new(cx - body_w * 0.5, rect.bottom() - vh, body_w, vh),
+                        geom.CornerRadii::zero(),
+                        col.with_alpha(style.volume_alpha),
+                        0.0,
+                        color.Color::transparent(),
+                        1.0,
+                    )
+                }
+            }
+            emitted += 1
+        }
+        scene.pop_clip()
+        emitted
+    }
+
+    pub fn emit_overlay_line(
+        &self,
+        scene: &mut sc.GpuScene,
+        values: &[]f64,
+        rect: geom.Rect,
+        start_bar: i32,
+        visible_count: i32,
+        price_h_ratio: f32,
+        stroke_w: f32,
+        line_color: color.Color,
+    ) {
+        if self.bars.len == 0 || values.len < 2 || visible_count <= 1 { return }
+        s := clamp_i32(start_bar, 0, self.bars.len - 1)
+        mut e := clamp_i32(s + visible_count, s + 1, self.bars.len)
+        if e > values.len { e = values.len }
+        if e - s < 2 { return }
+        (min_p, max_p) := self.visible_price_range(s, e - s)
+        price_span := max_f64(max_p - min_p, 1e-9)
+        price_h := rect.h * price_h_ratio
+        slot_w := rect.w / f32(visible_count)
+
+        scene.push_clip(rect, 0.0)
+        mut prev_x := rect.x + 0.5 * slot_w
+        mut prev_y := rect.y + f32((max_p - values[s]) / price_span) * price_h
+        for i in (s + 1)..e {
+            x := rect.x + (f32(i - s) + 0.5) * slot_w
+            y := rect.y + f32((max_p - values[i]) / price_span) * price_h
+            scene.push_line(geom.Vec2::new(prev_x, prev_y), geom.Vec2::new(x, y), stroke_w, line_color, 1.0)
+            prev_x = x
+            prev_y = y
+        }
+        scene.pop_clip()
+    }
+}
+
+// =============================================================================
+// 2. FlamegraphLayout (50k+ Spans, Depth-Indexed O(log N) Hit-Test & Culling)
+// =============================================================================
+
+pub struct FlameSpan {
+    id: u32,
+    depth: i32,
+    start_us: f64,
+    end_us: f64,
+    label: string,
+    self_diff: f32, // -1.0..+1.0 (0.0 = standard flame palette, >0 regression red, <0 speedup blue)
+    color_hash: u32,
+}
+
+impl FlameSpan {
+    pub fn new(id: u32, depth: i32, start_us: f64, end_us: f64, label: string) -> Self {
+        Self {
+            id: id,
+            depth: depth,
+            start_us: start_us,
+            end_us: end_us,
+            label: label.clone(),
+            self_diff: 0.0,
+            color_hash: id.wrapping_mul(2654435761),
+        }
+    }
+
+    pub fn with_diff(self, diff: f32) -> Self {
+        mut s := self
+        s.self_diff = diff
+        s
+    }
+}
+
+struct DepthRow {
+    span_indices: []i32, // sorted ascending by spans[idx].start_us
+}
+
+pub struct FlamegraphLayout {
+    spans: []FlameSpan,
+    rows: []DepthRow,
+    total_start_us: f64,
+    total_end_us: f64,
+    zoom_start_us: f64,
+    zoom_end_us: f64,
+    max_depth: i32,
+}
+
+fn flame_color(span: &FlameSpan) -> color.Color {
+    if span.self_diff > 0.01 {
+        t := min_f32(1.0, span.self_diff)
+        return color.Color::rgb(0.85 + 0.15 * t, 0.45 - 0.30 * t, 0.35 - 0.25 * t)
+    }
+    if span.self_diff < -0.01 {
+        t := min_f32(1.0, -span.self_diff)
+        return color.Color::rgb(0.30 - 0.18 * t, 0.62 + 0.18 * t, 0.85 + 0.15 * t)
+    }
+    h := f32(span.color_hash.bit_and(255)) / 255.0
+    color.Color::rgb(0.82 + 0.16 * h, 0.34 + 0.40 * (1.0 - h * 0.7), 0.16 + 0.14 * h)
+}
+
+impl FlamegraphLayout {
+    pub fn new() -> Self {
+        Self {
+            spans: [],
+            rows: [],
+            total_start_us: 0.0,
+            total_end_us: 1.0,
+            zoom_start_us: 0.0,
+            zoom_end_us: 1.0,
+            max_depth: 0,
+        }
+    }
+
+    pub fn span_count(&self) -> i32 { self.spans.len }
+    pub fn depth_count(&self) -> i32 { self.rows.len }
+
+    // Bulk build depth index (assumes spans per depth are added in non-decreasing start_us order;
+    // sorts any out-of-order row using insertion-fast-path / shell sort so 50k spans index in <3ms).
+    pub fn build(move spans: []FlameSpan) -> Self {
+        mut fg := Self::new()
+        if spans.len == 0 {
+            fg.spans = move spans
+            return fg
+        }
+        mut min_t := spans[0].start_us
+        mut max_t := spans[0].end_us
+        mut max_d: i32 = 0
+        for i in 0..spans.len {
+            if spans[i].start_us < min_t { min_t = spans[i].start_us }
+            if spans[i].end_us > max_t { max_t = spans[i].end_us }
+            if spans[i].depth > max_d { max_d = spans[i].depth }
+        }
+        if max_t <= min_t { max_t = min_t + 1.0 }
+
+        for _d in 0..(max_d + 1) {
+            fg.rows.push(DepthRow { span_indices: [] })
+        }
+        for i in 0..spans.len {
+            d := spans[i].depth
+            if d >= 0 && d <= max_d {
+                fg.rows[d].span_indices.push(i)
+            }
+        }
+        fg.spans = move spans
+        fg.total_start_us = min_t
+        fg.total_end_us = max_t
+        fg.zoom_start_us = min_t
+        fg.zoom_end_us = max_t
+        fg.max_depth = max_d
+
+        // Ensure each depth row is sorted by start_us (O(n) check when already sorted!)
+        for d in 0..fg.rows.len {
+            fg.sort_row_if_needed(d)
+        }
+        fg
+    }
+
+    fn sort_row_if_needed(&mut self, depth: i32) {
+        n := self.rows[depth].span_indices.len
+        if n <= 1 { return }
+        mut sorted := true
+        for i in 1..n {
+            if self.spans[self.rows[depth].span_indices[i]].start_us <
+                self.spans[self.rows[depth].span_indices[i - 1]].start_us {
+                sorted = false
+                break
+            }
+        }
+        if sorted { return }
+        // Shell sort (in-place, fast even for large unsorted rows)
+        mut gap := n / 2
+        while gap > 0 {
+            for i in gap..n {
+                tmp := self.rows[depth].span_indices[i]
+                tmp_t := self.spans[tmp].start_us
+                mut j := i
+                while j >= gap && self.spans[self.rows[depth].span_indices[j - gap]].start_us > tmp_t {
+                    self.rows[depth].span_indices[j] = self.rows[depth].span_indices[j - gap]
+                    j -= gap
+                }
+                self.rows[depth].span_indices[j] = tmp
+            }
+            gap /= 2
+        }
+    }
+
+    pub fn zoom_to_range(&mut self, start_us: f64, end_us: f64) {
+        if end_us > start_us {
+            self.zoom_start_us = max_f64(self.total_start_us, start_us)
+            self.zoom_end_us = min_f64(self.total_end_us, end_us)
+        }
+    }
+
+    pub fn zoom_to_span(&mut self, span_index: i32) {
+        if span_index < 0 || span_index >= self.spans.len { return }
+        s := &self.spans[span_index]
+        if s.end_us > s.start_us {
+            self.zoom_start_us = s.start_us
+            self.zoom_end_us = s.end_us
+        }
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom_start_us = self.total_start_us
+        self.zoom_end_us = self.total_end_us
+    }
+
+    // Binary search for first index in `row` whose `end_us > target_us` (or first with `start_us >= target_us` minus 1).
+    fn lower_bound_row(&self, depth: i32, target_us: f64) -> i32 {
+        arr := &self.rows[depth].span_indices
+        mut lo: i32 = 0
+        mut hi := arr.len
+        while lo < hi {
+            mid := lo + (hi - lo) / 2
+            if self.spans[arr[mid]].start_us < target_us {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 { lo - 1 } else { 0 }
+    }
+
+    // O(log N) hover/click hit-test returning span index inside `self.spans`.
+    pub fn hit_test(&self, rect: geom.Rect, row_height: f32, scroll_y: f32, px: f32, py: f32) -> Option<i32> {
+        if !rect.contains_xy(px, py) || row_height <= 0.0 { return .None }
+        depth := i32(((py - rect.y + scroll_y) / row_height).floor())
+        if depth < 0 || depth >= self.rows.len { return .None }
+        arr := &self.rows[depth].span_indices
+        if arr.len == 0 { return .None }
+
+        span_us := max_f64(self.zoom_end_us - self.zoom_start_us, 1e-9)
+        t_us := self.zoom_start_us + f64((px - rect.x) / rect.w) * span_us
+
+        // Binary search last span in row with start_us <= t_us
+        mut lo: i32 = 0
+        mut hi := arr.len
+        while lo < hi {
+            mid := lo + (hi - lo) / 2
+            if self.spans[arr[mid]].start_us <= t_us {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo <= 0 { return .None }
+        cand := arr[lo - 1]
+        sp := &self.spans[cand]
+        if t_us >= sp.start_us && t_us <= sp.end_us {
+            return .Some(cand)
+        }
+        .None
+    }
+
+    // Emit viewport-culled, sub-pixel-merged flamegraph rectangles into GpuScene.
+    pub fn emit_to_scene(&self, scene: &mut sc.GpuScene, rect: geom.Rect, row_height: f32, scroll_y: f32) -> i32 {
+        if rect.is_empty() || row_height <= 0.0 || self.rows.len == 0 { return 0 }
+        span_us := max_f64(self.zoom_end_us - self.zoom_start_us, 1e-9)
+        px_per_us := f64(rect.w) / span_us
+
+        first_row := clamp_i32(i32((scroll_y / row_height).floor()), 0, self.rows.len - 1)
+        last_row := clamp_i32(i32(((scroll_y + rect.h) / row_height).ceil()), first_row, self.rows.len - 1)
+
+        scene.push_clip(rect, 0.0)
+        mut emitted: i32 = 0
+
+        for d in first_row..(last_row + 1) {
+            y := rect.y + f32(d) * row_height - scroll_y
+            h := max_f32(1.0, row_height - 1.0)
+            arr := &self.rows[d].span_indices
+            if arr.len == 0 { continue }
+
+            mut idx := self.lower_bound_row(d, self.zoom_start_us)
+            mut last_drawn_right: f32 = -1.0e9
+            while idx < arr.len {
+                sp := &self.spans[arr[idx]]
+                if sp.start_us >= self.zoom_end_us { break }
+                if sp.end_us <= self.zoom_start_us {
+                    idx += 1
+                    continue
+                }
+                x0 := rect.x + f32((max_f64(sp.start_us, self.zoom_start_us) - self.zoom_start_us) * px_per_us)
+                x1 := rect.x + f32((min_f64(sp.end_us, self.zoom_end_us) - self.zoom_start_us) * px_per_us)
+                w := x1 - x0
+                // Skip sub-pixel overdraw when already covered by an adjacent sub-pixel span
+                if w < 0.75 && x1 <= last_drawn_right + 0.5 {
+                    idx += 1
+                    continue
+                }
+                draw_w := max_f32(1.0, w - 0.5)
+                scene.push_rect(
+                    geom.Rect::new(x0, y, draw_w, h),
+                    geom.CornerRadii::all(if draw_w >= 4.0 { 2.0 } else { 0.0 }),
+                    flame_color(sp),
+                    0.0,
+                    color.Color::transparent(),
+                    1.0,
+                )
+                last_drawn_right = x0 + draw_w
+                emitted += 1
+                idx += 1
+            }
+        }
+        scene.pop_clip()
+        emitted
+    }
+}
+
+// =============================================================================
+// 3. SquarifiedTreemap (Bruls-Huizing-van Wijk Algorithm)
+// =============================================================================
+
+pub struct TreemapItem {
+    id: u32,
+    label: string,
+    weight: f64,
+    color: color.Color,
+}
+
+impl TreemapItem {
+    pub fn new(id: u32, label: string, weight: f64, c: color.Color) -> Self {
+        Self { id: id, label: label.clone(), weight: weight, color: c }
+    }
+}
+
+pub struct TreemapTile {
+    id: u32,
+    label: string,
+    weight: f64,
+    rect: geom.Rect,
+    color: color.Color,
+}
+
+pub struct SquarifiedTreemap {
+    tiles: []TreemapTile,
+    bounds: geom.Rect,
+}
+
+fn worst_aspect_ratio(areas: &[]f64, start: i32, end: i32, side_len: f64) -> f64 {
+    if start >= end || side_len <= 0.0 { return 1.0e30 }
+    mut sum: f64 = 0.0
+    mut lo := areas[start]
+    mut hi := areas[start]
+    for i in start..end {
+        a := areas[i]
+        sum += a
+        if a < lo { lo = a }
+        if a > hi { hi = a }
+    }
+    if lo <= 0.0 || sum <= 0.0 { return 1.0e30 }
+    s2 := sum * sum
+    w2 := side_len * side_len
+    r1 := (w2 * hi) / s2
+    r2 := s2 / (w2 * lo)
+    max_f64(r1, r2)
+}
+
+impl SquarifiedTreemap {
+    pub fn layout(items: &[]TreemapItem, bounds: geom.Rect) -> Self {
+        mut tiles: []TreemapTile = []
+        if items.len == 0 || bounds.is_empty() {
+            return Self { tiles: move tiles, bounds: bounds }
+        }
+
+        // Collect positive-weight indices and sort descending by weight
+        mut order: []i32 = []
+        mut total_weight: f64 = 0.0
+        for i in 0..items.len {
+            if items[i].weight > 0.0 {
+                order.push(i)
+                total_weight += items[i].weight
+            }
+        }
+        if order.len == 0 || total_weight <= 0.0 {
+            return Self { tiles: move tiles, bounds: bounds }
+        }
+
+        // Shell sort descending by weight
+        mut gap := order.len / 2
+        while gap > 0 {
+            for i in gap..order.len {
+                tmp := order[i]
+                tw := items[tmp].weight
+                mut j := i
+                while j >= gap && items[order[j - gap]].weight < tw {
+                    order[j] = order[j - gap]
+                    j -= gap
+                }
+                order[j] = tmp
+            }
+            gap /= 2
+        }
+
+        total_area := f64(bounds.w) * f64(bounds.h)
+        scale := total_area / total_weight
+        mut areas: []f64 = []
+        for i in 0..order.len {
+            areas.push(items[order[i]].weight * scale)
+        }
+
+        mut rx := f64(bounds.x)
+        mut ry := f64(bounds.y)
+        mut rw := f64(bounds.w)
+        mut rh := f64(bounds.h)
+
+        mut idx: i32 = 0
+        while idx < order.len {
+            short_side := min_f64(rw, rh)
+            if short_side <= 0.0001 { break }
+
+            // Greedily add items to current strip while worst aspect ratio does not worsen
+            mut end := idx + 1
+            mut best_worst := worst_aspect_ratio(&areas, idx, end, short_side)
+            while end < order.len {
+                cand := worst_aspect_ratio(&areas, idx, end + 1, short_side)
+                if cand <= best_worst {
+                    best_worst = cand
+                    end += 1
+                } else {
+                    break
+                }
+            }
+
+            // Lay out strip [idx, end) along the shorter side
+            mut strip_area: f64 = 0.0
+            for k in idx..end { strip_area += areas[k] }
+
+            if rw >= rh {
+                // Vertical strip on left side of remaining rect
+                strip_w := min_f64(rw, strip_area / rh)
+                mut cur_y := ry
+                for k in idx..end {
+                    it := &items[order[k]]
+                    th := if strip_w > 0.0 { areas[k] / strip_w } else { 0.0 }
+                    tiles.push(TreemapTile {
+                        id: it.id,
+                        label: it.label.clone(),
+                        weight: it.weight,
+                        rect: geom.Rect::new(f32(rx), f32(cur_y), f32(strip_w), f32(th)),
+                        color: it.color,
+                    })
+                    cur_y += th
+                }
+                rx += strip_w
+                rw = max_f64(0.0, rw - strip_w)
+            } else {
+                // Horizontal strip along top of remaining rect
+                strip_h := min_f64(rh, strip_area / rw)
+                mut cur_x := rx
+                for k in idx..end {
+                    it := &items[order[k]]
+                    tw := if strip_h > 0.0 { areas[k] / strip_h } else { 0.0 }
+                    tiles.push(TreemapTile {
+                        id: it.id,
+                        label: it.label.clone(),
+                        weight: it.weight,
+                        rect: geom.Rect::new(f32(cur_x), f32(ry), f32(tw), f32(strip_h)),
+                        color: it.color,
+                    })
+                    cur_x += tw
+                }
+                ry += strip_h
+                rh = max_f64(0.0, rh - strip_h)
+            }
+            idx = end
+        }
+
+        Self { tiles: move tiles, bounds: bounds }
+    }
+
+    pub fn tile_count(&self) -> i32 { self.tiles.len }
+
+    pub fn hit_test(&self, px: f32, py: f32) -> Option<i32> {
+        for i in 0..self.tiles.len {
+            if self.tiles[i].rect.contains_xy(px, py) {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn emit_to_scene(&self, scene: &mut sc.GpuScene, inset_px: f32, radius: f32, border_color: color.Color) {
+        scene.push_clip(self.bounds, 0.0)
+        for i in 0..self.tiles.len {
+            t := &self.tiles[i]
+            r := t.rect.inset(geom.Edges::all(inset_px))
+            if !r.is_empty() {
+                scene.push_rect(r, geom.CornerRadii::all(radius), t.color, 1.0, border_color, 1.0)
+            }
+        }
+        scene.pop_clip()
+    }
+}
+
+// =============================================================================
+// 4. Sparkline, WaveformChart, Histogram & Order-Book DepthChart
+// =============================================================================
+
+pub fn emit_sparkline(
+    scene: &mut sc.GpuScene,
+    values: &[]f32,
+    rect: geom.Rect,
+    stroke_w: f32,
+    stroke_color: color.Color,
+) {
+    if values.len < 2 || rect.is_empty() { return }
+    mut lo := values[0]
+    mut hi := values[0]
+    for i in 1..values.len {
+        if values[i] < lo { lo = values[i] }
+        if values[i] > hi { hi = values[i] }
+    }
+    span := max_f32(hi - lo, 1e-6)
+    step_x := rect.w / f32(values.len - 1)
+    c := canvas.Canvas::new()
+    scene.push_clip(rect, 0.0)
+    mut prev := geom.Vec2::new(rect.x, rect.bottom() - ((values[0] - lo) / span) * rect.h)
+    for i in 1..values.len {
+        cur := geom.Vec2::new(rect.x + f32(i) * step_x, rect.bottom() - ((values[i] - lo) / span) * rect.h)
+        c.line(scene, prev, cur, stroke_w, stroke_color)
+        prev = cur
+    }
+    scene.pop_clip()
+}
+
+// Downsamples arbitrary audio sample arrays into min/max vertical peak bars per pixel column.
+pub fn emit_waveform(
+    scene: &mut sc.GpuScene,
+    samples: &[]f32,
+    rect: geom.Rect,
+    bar_width: f32,
+    wave_color: color.Color,
+    center_line_color: color.Color,
+) {
+    if samples.len == 0 || rect.is_empty() { return }
+    mid_y := rect.y + rect.h * 0.5
+    half_h := rect.h * 0.48
+    bw := max_f32(1.0, bar_width)
+    cols := max_f32(1.0, (rect.w / bw).floor())
+    num_cols := i32(cols)
+
+    scene.push_clip(rect, 0.0)
+    scene.push_line(
+        geom.Vec2::new(rect.x, mid_y),
+        geom.Vec2::new(rect.right(), mid_y),
+        1.0,
+        center_line_color,
+        1.0,
+    )
+    for col in 0..num_cols {
+        s0 := (col * samples.len) / num_cols
+        mut s1 := ((col + 1) * samples.len) / num_cols
+        if s1 <= s0 { s1 = s0 + 1 }
+        if s1 > samples.len { s1 = samples.len }
+        mut lo := samples[s0]
+        mut hi := samples[s0]
+        for i in (s0 + 1)..s1 {
+            if samples[i] < lo { lo = samples[i] }
+            if samples[i] > hi { hi = samples[i] }
+        }
+        y_top := mid_y - max_f32(-1.0, min_f32(1.0, hi)) * half_h
+        y_bot := mid_y - max_f32(-1.0, min_f32(1.0, lo)) * half_h
+        bh := max_f32(1.0, y_bot - y_top)
+        scene.push_rect(
+            geom.Rect::new(rect.x + f32(col) * bw, y_top, max_f32(1.0, bw - 0.5), bh),
+            geom.CornerRadii::zero(),
+            wave_color,
+            0.0,
+            color.Color::transparent(),
+            1.0,
+        )
+    }
+    scene.pop_clip()
+}
+
+pub fn emit_histogram(
+    scene: &mut sc.GpuScene,
+    bins: &[]f32,
+    rect: geom.Rect,
+    gap: f32,
+    bar_color: color.Color,
+) {
+    if bins.len == 0 || rect.is_empty() { return }
+    mut max_v: f32 = 1e-6
+    for i in 0..bins.len {
+        if bins[i] > max_v { max_v = bins[i] }
+    }
+    total_gap := if bins.len > 1 { f32(bins.len - 1) * gap } else { 0.0 }
+    bw := max_f32(1.0, (rect.w - total_gap) / f32(bins.len))
+    scene.push_clip(rect, 0.0)
+    for i in 0..bins.len {
+        h := (max_f32(0.0, bins[i]) / max_v) * rect.h
+        if h > 0.5 {
+            x := rect.x + f32(i) * (bw + gap)
+            scene.push_rect(
+                geom.Rect::new(x, rect.bottom() - h, bw, h),
+                geom.CornerRadii::top(if bw >= 4.0 { 2.0 } else { 0.0 }),
+                bar_color,
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+    }
+    scene.pop_clip()
+}
+
+pub struct DepthLevel {
+    price: f64,
+    cum_size: f64,
+}
+
+// Emits a financial order-book cumulative depth chart (bids left green, asks right red).
+pub fn emit_depth_chart(
+    scene: &mut sc.GpuScene,
+    bids: &[]DepthLevel, // sorted descending by price (best bid first)
+    asks: &[]DepthLevel, // sorted ascending by price (best ask first)
+    rect: geom.Rect,
+    bid_color: color.Color,
+    ask_color: color.Color,
+) {
+    if rect.is_empty() || (bids.len == 0 && asks.len == 0) { return }
+    mut max_size: f64 = 1e-6
+    for i in 0..bids.len {
+        if bids[i].cum_size > max_size { max_size = bids[i].cum_size }
+    }
+    for i in 0..asks.len {
+        if asks[i].cum_size > max_size { max_size = asks[i].cum_size }
+    }
+
+    half_w := rect.w * 0.5
+    mid_x := rect.x + half_w
+    scene.push_clip(rect, 0.0)
+
+    // Bids extend left from mid_x
+    if bids.len > 0 {
+        bw := half_w / f32(bids.len)
+        for i in 0..bids.len {
+            h := f32(bids[i].cum_size / max_size) * rect.h
+            x := mid_x - f32(i + 1) * bw
+            scene.push_rect(
+                geom.Rect::new(x, rect.bottom() - h, max_f32(1.0, bw), h),
+                geom.CornerRadii::zero(),
+                bid_color.with_alpha(0.32),
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+            scene.push_line(
+                geom.Vec2::new(x, rect.bottom() - h),
+                geom.Vec2::new(x + bw, rect.bottom() - h),
+                1.5,
+                bid_color,
+                1.0,
+            )
+        }
+    }
+
+    // Asks extend right from mid_x
+    if asks.len > 0 {
+        aw := half_w / f32(asks.len)
+        for i in 0..asks.len {
+            h := f32(asks[i].cum_size / max_size) * rect.h
+            x := mid_x + f32(i) * aw
+            scene.push_rect(
+                geom.Rect::new(x, rect.bottom() - h, max_f32(1.0, aw), h),
+                geom.CornerRadii::zero(),
+                ask_color.with_alpha(0.32),
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+            scene.push_line(
+                geom.Vec2::new(x, rect.bottom() - h),
+                geom.Vec2::new(x + aw, rect.bottom() - h),
+                1.5,
+                ask_color,
+                1.0,
+            )
+        }
+    }
+    scene.pop_clip()
+}

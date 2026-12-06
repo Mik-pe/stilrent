@@ -1,0 +1,1107 @@
+// WorldCanvas — Infinite 2D pan/zoom camera, uniform-grid SpatialIndex (50k+ shapes),
+// snap_span smart alignment guide solver, marquee box selection, and 8-handle transform gizmo.
+
+import ..core.geom as geom
+import ..core.input as input
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn floor_i32(v: f32) -> i32 {
+    i32(v.floor())
+}
+
+// --- WorldCanvas: Infinite 2D Pan/Zoom Camera ---
+
+pub struct WorldCanvas {
+    viewport: geom.Rect,
+    // World-space coordinate mapped to viewport top-left (viewport.x, viewport.y)
+    origin_x: f64,
+    origin_y: f64,
+    zoom: f64,
+    min_zoom: f64,
+    max_zoom: f64,
+    // Interactive pan state
+    panning: bool,
+    pan_last_screen: geom.Vec2,
+}
+
+impl WorldCanvas {
+    pub fn new(viewport: geom.Rect) -> Self {
+        Self {
+            viewport: viewport,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            zoom: 1.0,
+            min_zoom: 0.02,
+            max_zoom: 64.0,
+            panning: false,
+            pan_last_screen: geom.Vec2::zero(),
+        }
+    }
+
+    pub fn set_viewport(&mut self, viewport: geom.Rect) {
+        self.viewport = viewport
+    }
+
+    pub fn set_zoom_limits(&mut self, min_zoom: f64, max_zoom: f64) {
+        lo := if min_zoom > 1e-4 { min_zoom } else { 1e-4 }
+        hi := if max_zoom > lo { max_zoom } else { lo }
+        self.min_zoom = lo
+        self.max_zoom = hi
+        self.zoom = clamp_f64(self.zoom, lo, hi)
+    }
+
+    pub fn reset(&mut self) {
+        self.origin_x = 0.0
+        self.origin_y = 0.0
+        self.zoom = 1.0
+    }
+
+    pub fn screen_to_world(&self, screen_pt: geom.Vec2) -> geom.Vec2 {
+        wx := self.origin_x + f64(screen_pt.x - self.viewport.x) / self.zoom
+        wy := self.origin_y + f64(screen_pt.y - self.viewport.y) / self.zoom
+        geom.Vec2::new(f32(wx), f32(wy))
+    }
+
+    pub fn world_to_screen(&self, world_pt: geom.Vec2) -> geom.Vec2 {
+        sx := f64(self.viewport.x) + (f64(world_pt.x) - self.origin_x) * self.zoom
+        sy := f64(self.viewport.y) + (f64(world_pt.y) - self.origin_y) * self.zoom
+        geom.Vec2::new(f32(sx), f32(sy))
+    }
+
+    pub fn world_rect_to_screen(&self, r: geom.Rect) -> geom.Rect {
+        p0 := self.world_to_screen(geom.Vec2::new(r.x, r.y))
+        geom.Rect::new(p0.x, p0.y, f32(f64(r.w) * self.zoom), f32(f64(r.h) * self.zoom))
+    }
+
+    pub fn screen_rect_to_world(&self, r: geom.Rect) -> geom.Rect {
+        p0 := self.screen_to_world(geom.Vec2::new(r.x, r.y))
+        geom.Rect::new(p0.x, p0.y, f32(f64(r.w) / self.zoom), f32(f64(r.h) / self.zoom))
+    }
+
+    pub fn visible_world_rect(&self) -> geom.Rect {
+        geom.Rect::new(
+            f32(self.origin_x),
+            f32(self.origin_y),
+            f32(f64(self.viewport.w) / self.zoom),
+            f32(f64(self.viewport.h) / self.zoom),
+        )
+    }
+
+    pub fn to_transform2d(&self) -> geom.Transform2D {
+        z := f32(self.zoom)
+        tx := f32(f64(self.viewport.x) - self.origin_x * self.zoom)
+        ty := f32(f64(self.viewport.y) - self.origin_y * self.zoom)
+        geom.Transform2D { a: z, b: 0.0, c: 0.0, d: z, tx: tx, ty: ty }
+    }
+
+    // Pan by screen-space delta (positive dx moves canvas content right -> origin_x decreases)
+    pub fn pan(&mut self, dx_screen: f32, dy_screen: f32) {
+        self.origin_x -= f64(dx_screen) / self.zoom
+        self.origin_y -= f64(dy_screen) / self.zoom
+    }
+
+    pub fn pan_world(&mut self, dx_world: f64, dy_world: f64) {
+        self.origin_x += dx_world
+        self.origin_y += dy_world
+    }
+
+    // Cursor-anchored zoom: world point under `anchor_screen` stays fixed at `anchor_screen`
+    pub fn set_zoom_at(&mut self, anchor_screen: geom.Vec2, new_zoom: f64) {
+        clamped := clamp_f64(new_zoom, self.min_zoom, self.max_zoom)
+        lx := f64(anchor_screen.x - self.viewport.x)
+        ly := f64(anchor_screen.y - self.viewport.y)
+        wx := self.origin_x + lx / self.zoom
+        wy := self.origin_y + ly / self.zoom
+        self.zoom = clamped
+        self.origin_x = wx - lx / clamped
+        self.origin_y = wy - ly / clamped
+    }
+
+    pub fn zoom_by(&mut self, anchor_screen: geom.Vec2, factor: f64) {
+        if factor <= 0.0 { return }
+        self.set_zoom_at(anchor_screen, self.zoom * factor)
+    }
+
+    // Wheel / trackpad pinch zoom helper (delta > 0 zooms in)
+    pub fn zoom_wheel(&mut self, anchor_screen: geom.Vec2, wheel_dy: f32) {
+        // Smooth exponential zoom factor (~1.12x per 100 units)
+        step := clamp_f64(f64(wheel_dy) * 0.0025, -0.5, 0.5)
+        factor := if step >= 0.0 { 1.0 + step } else { 1.0 / (1.0 - step) }
+        self.zoom_by(anchor_screen, factor)
+    }
+
+    // macOS Magnify gesture helper (magnification_delta ~ 0.02 per pinch step)
+    pub fn zoom_magnify(&mut self, anchor_screen: geom.Vec2, mag_delta: f32) {
+        factor := clamp_f64(1.0 + f64(mag_delta), 0.5, 2.0)
+        self.zoom_by(anchor_screen, factor)
+    }
+
+    pub fn zoom_to_fit(&mut self, world_bounds: geom.Rect, padding_px: f32) {
+        if world_bounds.is_empty() || self.viewport.is_empty() { return }
+        pad := if padding_px >= 0.0 { padding_px } else { 0.0 }
+        avail_w := f64(self.viewport.w - pad * 2.0)
+        avail_h := f64(self.viewport.h - pad * 2.0)
+        if avail_w <= 1.0 || avail_h <= 1.0 { return }
+
+        zx := avail_w / f64(world_bounds.w)
+        zy := avail_h / f64(world_bounds.h)
+        target_z := clamp_f64(if zx < zy { zx } else { zy }, self.min_zoom, self.max_zoom)
+        self.zoom = target_z
+
+        cx := f64(world_bounds.x) + f64(world_bounds.w) * 0.5
+        cy := f64(world_bounds.y) + f64(world_bounds.h) * 0.5
+        self.origin_x = cx - (f64(self.viewport.w) * 0.5) / target_z
+        self.origin_y = cy - (f64(self.viewport.h) * 0.5) / target_z
+    }
+
+    pub fn begin_pan(&mut self, screen_pt: geom.Vec2) {
+        self.panning = true
+        self.pan_last_screen = screen_pt
+    }
+
+    pub fn update_pan(&mut self, screen_pt: geom.Vec2) {
+        if !self.panning { return }
+        dx := screen_pt.x - self.pan_last_screen.x
+        dy := screen_pt.y - self.pan_last_screen.y
+        self.pan_last_screen = screen_pt
+        self.pan(dx, dy)
+    }
+
+    pub fn end_pan(&mut self) {
+        self.panning = false
+    }
+}
+
+// --- SpatialIndex: Uniform-Grid Spatial Hash for O(1) Picking & Frustum Culling (50k+ shapes) ---
+
+pub struct SpatialItem {
+    id: u64,
+    bounds: geom.Rect,
+    z_order: i32,
+    alive: bool,
+    last_stamp: u32,
+}
+
+struct GridBucket {
+    key: u64,
+    head: i32, // -1 if empty slot
+}
+
+struct CellNode {
+    item_idx: i32,
+    next: i32,
+}
+
+fn pack_cell_key(gx: i32, gy: i32) -> u64 {
+    // Avoid 0 as empty sentinel by biasing with a fixed tag when needed; we track occupancy via head >= 0
+    x := u64(u32(gx))
+    y := u64(u32(gy))
+    x.shl(32).bit_or(y)
+}
+
+fn hash_cell_key(key: u64) -> u64 {
+    mut h := key.wrapping_mul(11400714819323198485)
+    h = h.bit_xor(h.shr(31)).wrapping_mul(14029467366897019727)
+    h.bit_xor(h.shr(29))
+}
+
+pub struct SpatialIndex {
+    cell_size: f32,
+    inv_cell_size: f32,
+    items: []SpatialItem,
+    alive_count: i32,
+    // Open-addressed hash table of (packed_cell_key -> head index into `nodes`)
+    buckets: []GridBucket,
+    bucket_mask: u64,
+    bucket_used: i32,
+    nodes: []CellNode,
+    // Monotonic stamp for O(1) query deduplication (no allocations per query)
+    query_stamp: u32,
+    // Direct id -> item_idx map for fast update/remove
+    id_keys: []u64,
+    id_vals: []i32,
+    id_mask: u64,
+    id_used: i32,
+}
+
+impl SpatialIndex {
+    pub fn new(cell_size: f32) -> Self {
+        cs := if cell_size > 1.0 { cell_size } else { 128.0 }
+        mut idx := Self {
+            cell_size: cs,
+            inv_cell_size: 1.0 / cs,
+            items: [],
+            alive_count: 0,
+            buckets: [],
+            bucket_mask: 0,
+            bucket_used: 0,
+            nodes: [],
+            query_stamp: 1,
+            id_keys: [],
+            id_vals: [],
+            id_mask: 0,
+            id_used: 0,
+        }
+        idx.init_buckets(256)
+        idx.init_id_table(256)
+        idx
+    }
+
+    pub fn count(&self) -> i32 { self.alive_count }
+
+    fn init_buckets(&mut self, cap_pow2: i32) {
+        self.buckets.clear()
+        self.buckets.reserve(cap_pow2)
+        for _ in 0..cap_pow2 {
+            self.buckets.push(GridBucket { key: 0, head: -1 })
+        }
+        self.bucket_mask = u64(cap_pow2 - 1)
+        self.bucket_used = 0
+    }
+
+    fn init_id_table(&mut self, cap_pow2: i32) {
+        self.id_keys.clear()
+        self.id_vals.clear()
+        self.id_keys.reserve(cap_pow2)
+        self.id_vals.reserve(cap_pow2)
+        for _ in 0..cap_pow2 {
+            self.id_keys.push(0)
+            self.id_vals.push(-1)
+        }
+        self.id_mask = u64(cap_pow2 - 1)
+        self.id_used = 0
+    }
+
+    fn grow_buckets(&mut self) {
+        new_cap := self.buckets.len * 2
+        old_buckets := self.buckets.clone()
+        self.init_buckets(new_cap)
+        for i in 0..old_buckets.len {
+            b := old_buckets[i]
+            if b.head >= 0 {
+                mut slot := i32(hash_cell_key(b.key).bit_and(self.bucket_mask))
+                while self.buckets[slot].head >= 0 {
+                    slot = i32(u64(slot + 1).bit_and(self.bucket_mask))
+                }
+                self.buckets[slot] = b
+                self.bucket_used += 1
+            }
+        }
+    }
+
+    fn grow_id_table(&mut self) {
+        new_cap := self.id_keys.len * 2
+        old_keys := self.id_keys.clone()
+        old_vals := self.id_vals.clone()
+        self.init_id_table(new_cap)
+        for i in 0..old_keys.len {
+            if old_vals[i] >= 0 {
+                k := old_keys[i]
+                v := old_vals[i]
+                mut slot := i32(hash_cell_key(k).bit_and(self.id_mask))
+                while self.id_vals[slot] >= 0 {
+                    slot = i32(u64(slot + 1).bit_and(self.id_mask))
+                }
+                self.id_keys[slot] = k
+                self.id_vals[slot] = v
+                self.id_used += 1
+            }
+        }
+    }
+
+    fn id_map_put(&mut self, id: u64, item_idx: i32) {
+        if (self.id_used + 1) * 10 >= self.id_keys.len * 7 {
+            self.grow_id_table()
+        }
+        mut slot := i32(hash_cell_key(id).bit_and(self.id_mask))
+        while self.id_vals[slot] >= 0 {
+            if self.id_keys[slot] == id {
+                self.id_vals[slot] = item_idx
+                return
+            }
+            slot = i32(u64(slot + 1).bit_and(self.id_mask))
+        }
+        self.id_keys[slot] = id
+        self.id_vals[slot] = item_idx
+        self.id_used += 1
+    }
+
+    fn id_map_get(&self, id: u64) -> i32 {
+        mut slot := i32(hash_cell_key(id).bit_and(self.id_mask))
+        while self.id_vals[slot] >= 0 {
+            if self.id_keys[slot] == id {
+                return self.id_vals[slot]
+            }
+            slot = i32(u64(slot + 1).bit_and(self.id_mask))
+        }
+        -1
+    }
+
+    fn bucket_insert_node(&mut self, key: u64, item_idx: i32) {
+        if (self.bucket_used + 1) * 10 >= self.buckets.len * 7 {
+            self.grow_buckets()
+        }
+        mut slot := i32(hash_cell_key(key).bit_and(self.bucket_mask))
+        while self.buckets[slot].head >= 0 {
+            if self.buckets[slot].key == key {
+                node_idx := self.nodes.len
+                self.nodes.push(CellNode { item_idx: item_idx, next: self.buckets[slot].head })
+                self.buckets[slot].head = node_idx
+                return
+            }
+            slot = i32(u64(slot + 1).bit_and(self.bucket_mask))
+        }
+        node_idx := self.nodes.len
+        self.nodes.push(CellNode { item_idx: item_idx, next: -1 })
+        self.buckets[slot] = GridBucket { key: key, head: node_idx }
+        self.bucket_used += 1
+    }
+
+    fn bucket_find_head(&self, key: u64) -> i32 {
+        mut slot := i32(hash_cell_key(key).bit_and(self.bucket_mask))
+        while self.buckets[slot].head >= 0 {
+            if self.buckets[slot].key == key {
+                return self.buckets[slot].head
+            }
+            slot = i32(u64(slot + 1).bit_and(self.bucket_mask))
+        }
+        -1
+    }
+
+    fn index_item_cells(&mut self, item_idx: i32, bounds: geom.Rect) {
+        x0 := floor_i32(bounds.x * self.inv_cell_size)
+        y0 := floor_i32(bounds.y * self.inv_cell_size)
+        x1 := floor_i32(bounds.right() * self.inv_cell_size)
+        y1 := floor_i32(bounds.bottom() * self.inv_cell_size)
+
+        // Cap degenerate gigantic shapes to avoid blowing up cell table
+        span_x := x1 - x0 + 1
+        span_y := y1 - y0 + 1
+        if span_x <= 0 || span_y <= 0 { return }
+        cx1 := if span_x > 64 { x0 + 63 } else { x1 }
+        cy1 := if span_y > 64 { y0 + 63 } else { y1 }
+
+        mut gy := y0
+        while gy <= cy1 {
+            mut gx := x0
+            while gx <= cx1 {
+                self.bucket_insert_node(pack_cell_key(gx, gy), item_idx)
+                gx += 1
+            }
+            gy += 1
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear()
+        self.alive_count = 0
+        self.nodes.clear()
+        self.init_buckets(256)
+        self.init_id_table(256)
+        self.query_stamp = 1
+    }
+
+    pub fn reserve(&mut self, count: i32) {
+        if count <= 0 { return }
+        self.items.reserve(count)
+        self.nodes.reserve(count * 2)
+    }
+
+    pub fn insert(&mut self, id: u64, bounds: geom.Rect, z_order: i32) {
+        existing := self.id_map_get(id)
+        if existing >= 0 {
+            self.update(id, bounds, z_order)
+            return
+        }
+        idx := self.items.len
+        self.items.push(SpatialItem {
+            id: id,
+            bounds: bounds,
+            z_order: z_order,
+            alive: true,
+            last_stamp: 0,
+        })
+        self.alive_count += 1
+        self.id_map_put(id, idx)
+        self.index_item_cells(idx, bounds)
+    }
+
+    pub fn update(&mut self, id: u64, bounds: geom.Rect, z_order: i32) {
+        idx := self.id_map_get(id)
+        if idx < 0 {
+            self.insert(id, bounds, z_order)
+            return
+        }
+        was_alive := self.items[idx].alive
+        self.items[idx].bounds = bounds
+        self.items[idx].z_order = z_order
+        self.items[idx].alive = true
+        if !was_alive {
+            self.alive_count += 1
+        }
+        // Re-insert into new cells; stale cell refs are filtered by exact bounds check & stamp
+        self.index_item_cells(idx, bounds)
+        if self.nodes.len > (self.alive_count + 64) * 12 {
+            self.rebuild()
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        idx := self.id_map_get(id)
+        if idx < 0 || !self.items[idx].alive { return false }
+        self.items[idx].alive = false
+        self.alive_count -= 1
+        if self.items.len > 1024 && self.alive_count * 2 < self.items.len {
+            self.rebuild()
+        }
+        true
+    }
+
+    pub fn rebuild(&mut self) {
+        mut live: []SpatialItem = []
+        live.reserve(self.alive_count)
+        for i in 0..self.items.len {
+            if self.items[i].alive {
+                mut it := self.items[i]
+                it.last_stamp = 0
+                live.push(it)
+            }
+        }
+        self.items = move live
+        self.alive_count = self.items.len
+        self.nodes.clear()
+        mut cap: i32 = 256
+        while cap < self.alive_count * 2 {
+            cap *= 2
+        }
+        self.init_buckets(cap)
+        self.init_id_table(cap)
+        self.query_stamp = 1
+        for i in 0..self.items.len {
+            self.id_map_put(self.items[i].id, i)
+            self.index_item_cells(i, self.items[i].bounds)
+        }
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        self.query_stamp = self.query_stamp.wrapping_add(1)
+        if self.query_stamp == 0 {
+            for i in 0..self.items.len {
+                self.items[i].last_stamp = 0
+            }
+            self.query_stamp = 1
+        }
+        self.query_stamp
+    }
+
+    // O(1) point query: appends all hit item IDs to `out`
+    pub fn query_point(&mut self, pt: geom.Vec2, out: &mut []u64) {
+        stamp := self.next_stamp()
+        gx := floor_i32(pt.x * self.inv_cell_size)
+        gy := floor_i32(pt.y * self.inv_cell_size)
+        mut node := self.bucket_find_head(pack_cell_key(gx, gy))
+        while node >= 0 {
+            idx := self.nodes[node].item_idx
+            node = self.nodes[node].next
+            if self.items[idx].alive && self.items[idx].last_stamp != stamp {
+                self.items[idx].last_stamp = stamp
+                if self.items[idx].bounds.contains(pt) {
+                    out.push(self.items[idx].id)
+                }
+            }
+        }
+    }
+
+    // O(1) topmost hit picking (highest z_order, breaking ties by latest insertion)
+    pub fn pick_topmost(&mut self, pt: geom.Vec2) -> Option<u64> {
+        stamp := self.next_stamp()
+        gx := floor_i32(pt.x * self.inv_cell_size)
+        gy := floor_i32(pt.y * self.inv_cell_size)
+        mut best_idx: i32 = -1
+        mut best_z: i32 = -2147483648
+        mut node := self.bucket_find_head(pack_cell_key(gx, gy))
+        while node >= 0 {
+            idx := self.nodes[node].item_idx
+            node = self.nodes[node].next
+            if self.items[idx].alive && self.items[idx].last_stamp != stamp {
+                self.items[idx].last_stamp = stamp
+                if self.items[idx].bounds.contains(pt) {
+                    z := self.items[idx].z_order
+                    if best_idx < 0 || z > best_z || (z == best_z && idx > best_idx) {
+                        best_idx = idx
+                        best_z = z
+                    }
+                }
+            }
+        }
+        if best_idx >= 0 { .Some(self.items[best_idx].id) } else { .None }
+    }
+
+    // O(visible cells) frustum culling / marquee rect query
+    pub fn query_rect(&mut self, rect: geom.Rect, out: &mut []u64) {
+        if rect.is_empty() { return }
+        stamp := self.next_stamp()
+        x0 := floor_i32(rect.x * self.inv_cell_size)
+        y0 := floor_i32(rect.y * self.inv_cell_size)
+        x1 := floor_i32(rect.right() * self.inv_cell_size)
+        y1 := floor_i32(rect.bottom() * self.inv_cell_size)
+
+        // If query spans enormous number of empty cells compared to item count, linear scan is faster
+        cell_area := i64(x1 - x0 + 1) * i64(y1 - y0 + 1)
+        if cell_area > i64(self.items.len) * 2 + 256 {
+            for i in 0..self.items.len {
+                if self.items[i].alive && self.items[i].bounds.intersects(rect) {
+                    out.push(self.items[i].id)
+                }
+            }
+            return
+        }
+
+        mut gy := y0
+        while gy <= y1 {
+            mut gx := x0
+            while gx <= x1 {
+                mut node := self.bucket_find_head(pack_cell_key(gx, gy))
+                while node >= 0 {
+                    idx := self.nodes[node].item_idx
+                    node = self.nodes[node].next
+                    if self.items[idx].alive && self.items[idx].last_stamp != stamp {
+                        self.items[idx].last_stamp = stamp
+                        if self.items[idx].bounds.intersects(rect) {
+                            out.push(self.items[idx].id)
+                        }
+                    }
+                }
+                gx += 1
+            }
+            gy += 1
+        }
+    }
+}
+
+// --- snap_span Smart Alignment Guide Solver ---
+
+@derive(Eq, Display)
+pub enum SnapAxis {
+    Vertical,   // constant X line (snaps X edges/centers)
+    Horizontal, // constant Y line (snaps Y edges/centers)
+}
+
+@derive(Eq, Display)
+pub enum SnapKind {
+    None,
+    Grid,
+    EdgeMin,
+    Center,
+    EdgeMax,
+}
+
+pub struct SnapGuide {
+    axis: SnapAxis,
+    coord: f32,
+    span_min: f32,
+    span_max: f32,
+    kind: SnapKind,
+}
+
+pub struct SpanSnap {
+    snapped: bool,
+    delta: f32,
+    guide_coord: f32,
+    kind: SnapKind,
+    matched_target: i32, // -1 if grid or none
+}
+
+// Snap a 1D interval [moving_min, moving_max] against target intervals [target_mins[i], target_maxs[i]]
+// and optional uniform grid spacing `grid_step` (> 0.0) within `threshold` world units.
+pub fn snap_span(
+    moving_min: f32,
+    moving_max: f32,
+    target_mins: &[]f32,
+    target_maxs: &[]f32,
+    grid_step: f32,
+    threshold: f32,
+) -> SpanSnap {
+    moving_center := (moving_min + moving_max) * 0.5
+    mut best_abs := threshold + 1e-4
+    mut best_delta: f32 = 0.0
+    mut best_coord: f32 = 0.0
+    mut best_kind: SnapKind = .None
+    mut best_target: i32 = -1
+
+    // 1. Check shape edges & centers (min, center, max against target min, center, max)
+    n := if target_mins.len < target_maxs.len { target_mins.len } else { target_maxs.len }
+    for i in 0..n {
+        t_min := target_mins[i]
+        t_max := target_maxs[i]
+        t_mid := (t_min + t_max) * 0.5
+
+        // Candidate pairs: (moving_val, target_val, kind)
+        // moving_min -> t_min, t_mid, t_max
+        d0 := t_min - moving_min
+        if d0.abs() < best_abs {
+            best_abs = d0.abs(); best_delta = d0; best_coord = t_min; best_kind = .EdgeMin; best_target = i
+        }
+        d1 := t_max - moving_min
+        if d1.abs() < best_abs {
+            best_abs = d1.abs(); best_delta = d1; best_coord = t_max; best_kind = .EdgeMin; best_target = i
+        }
+        // moving_max -> t_max, t_min
+        d2 := t_max - moving_max
+        if d2.abs() < best_abs {
+            best_abs = d2.abs(); best_delta = d2; best_coord = t_max; best_kind = .EdgeMax; best_target = i
+        }
+        d3 := t_min - moving_max
+        if d3.abs() < best_abs {
+            best_abs = d3.abs(); best_delta = d3; best_coord = t_min; best_kind = .EdgeMax; best_target = i
+        }
+        // moving_center -> t_mid
+        d4 := t_mid - moving_center
+        if d4.abs() < best_abs {
+            best_abs = d4.abs(); best_delta = d4; best_coord = t_mid; best_kind = .Center; best_target = i
+        }
+    }
+
+    // 2. Fallback to grid snap if no closer object snap found
+    if best_kind == .None && grid_step > 0.0 {
+        g_min := (moving_min / grid_step).round() * grid_step
+        dg_min := g_min - moving_min
+        if dg_min.abs() <= threshold && dg_min.abs() < best_abs {
+            best_abs = dg_min.abs()
+            best_delta = dg_min
+            best_coord = g_min
+            best_kind = .Grid
+            best_target = -1
+        }
+        g_max := (moving_max / grid_step).round() * grid_step
+        dg_max := g_max - moving_max
+        if dg_max.abs() <= threshold && dg_max.abs() < best_abs {
+            best_abs = dg_max.abs()
+            best_delta = dg_max
+            best_coord = g_max
+            best_kind = .Grid
+            best_target = -1
+        }
+    }
+
+    SpanSnap {
+        snapped: best_kind != .None,
+        delta: if best_kind != .None { best_delta } else { 0.0 },
+        guide_coord: best_coord,
+        kind: best_kind,
+        matched_target: best_target,
+    }
+}
+
+pub struct RectSnapResult {
+    dx: f32,
+    dy: f32,
+    snapped_rect: geom.Rect,
+    guides: []SnapGuide,
+}
+
+// 2D smart alignment guide solver for a moving rect against nearby target rects + optional grid
+pub fn snap_rect(
+    moving: geom.Rect,
+    targets: &[]geom.Rect,
+    grid_step: f32,
+    threshold: f32,
+) -> RectSnapResult {
+    mut tx0: []f32 = []
+    mut tx1: []f32 = []
+    mut ty0: []f32 = []
+    mut ty1: []f32 = []
+    tx0.reserve(targets.len)
+    tx1.reserve(targets.len)
+    ty0.reserve(targets.len)
+    ty1.reserve(targets.len)
+    for i in 0..targets.len {
+        r := targets[i]
+        tx0.push(r.x)
+        tx1.push(r.right())
+        ty0.push(r.y)
+        ty1.push(r.bottom())
+    }
+
+    sx := snap_span(moving.x, moving.right(), &tx0, &tx1, grid_step, threshold)
+    sy := snap_span(moving.y, moving.bottom(), &ty0, &ty1, grid_step, threshold)
+    snapped := moving.translate(sx.delta, sy.delta)
+
+    mut guides: []SnapGuide = []
+    if sx.snapped {
+        mut ymin := snapped.y
+        mut ymax := snapped.bottom()
+        if sx.matched_target >= 0 && sx.matched_target < targets.len {
+            tr := targets[sx.matched_target]
+            if tr.y < ymin { ymin = tr.y }
+            if tr.bottom() > ymax { ymax = tr.bottom() }
+        }
+        guides.push(SnapGuide {
+            axis: .Vertical,
+            coord: sx.guide_coord,
+            span_min: ymin,
+            span_max: ymax,
+            kind: sx.kind,
+        })
+    }
+    if sy.snapped {
+        mut xmin := snapped.x
+        mut xmax := snapped.right()
+        if sy.matched_target >= 0 && sy.matched_target < targets.len {
+            tr := targets[sy.matched_target]
+            if tr.x < xmin { xmin = tr.x }
+            if tr.right() > xmax { xmax = tr.right() }
+        }
+        guides.push(SnapGuide {
+            axis: .Horizontal,
+            coord: sy.guide_coord,
+            span_min: xmin,
+            span_max: xmax,
+            kind: sy.kind,
+        })
+    }
+
+    RectSnapResult {
+        dx: sx.delta,
+        dy: sy.delta,
+        snapped_rect: snapped,
+        guides: move guides,
+    }
+}
+
+// --- Marquee Box Selection ---
+
+pub struct MarqueeState {
+    active: bool,
+    start_world: geom.Vec2,
+    current_world: geom.Vec2,
+}
+
+impl MarqueeState {
+    pub fn idle() -> Self {
+        Self {
+            active: false,
+            start_world: geom.Vec2::zero(),
+            current_world: geom.Vec2::zero(),
+        }
+    }
+
+    pub fn begin(&mut self, world_pt: geom.Vec2) {
+        self.active = true
+        self.start_world = world_pt
+        self.current_world = world_pt
+    }
+
+    pub fn update(&mut self, world_pt: geom.Vec2) {
+        if !self.active { return }
+        self.current_world = world_pt
+    }
+
+    pub fn end(&mut self) -> geom.Rect {
+        r := self.world_rect()
+        self.active = false
+        r
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = false
+    }
+
+    pub fn world_rect(&self) -> geom.Rect {
+        min_p := self.start_world.min(self.current_world)
+        max_p := self.start_world.max(self.current_world)
+        geom.Rect::from_min_max(min_p.x, min_p.y, max_p.x, max_p.y)
+    }
+
+    pub fn screen_rect(&self, canvas: &WorldCanvas) -> geom.Rect {
+        canvas.world_rect_to_screen(self.world_rect())
+    }
+}
+
+// --- 8-Handle Bounding-Box Transform Gizmo ---
+
+@derive(Eq, Hash, Display)
+pub enum TransformHandle {
+    None,
+    Move,
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+pub struct TransformGizmo {
+    active: bool,
+    handle: TransformHandle,
+    start_world: geom.Vec2,
+    initial_bounds: geom.Rect,
+    current_bounds: geom.Rect,
+    min_size: f32,
+}
+
+impl TransformGizmo {
+    pub fn idle() -> Self {
+        Self {
+            active: false,
+            handle: .None,
+            start_world: geom.Vec2::zero(),
+            initial_bounds: geom.Rect::zero(),
+            current_bounds: geom.Rect::zero(),
+            min_size: 4.0,
+        }
+    }
+
+    // Returns 8 handle anchor positions in world space: [NW, N, NE, E, SE, S, SW, W]
+    pub fn handle_positions(bounds: geom.Rect) -> [geom.Vec2; 8] {
+        x0 := bounds.x
+        xc := bounds.x + bounds.w * 0.5
+        x1 := bounds.right()
+        y0 := bounds.y
+        yc := bounds.y + bounds.h * 0.5
+        y1 := bounds.bottom()
+        [
+            geom.Vec2::new(x0, y0), // NW
+            geom.Vec2::new(xc, y0), // N
+            geom.Vec2::new(x1, y0), // NE
+            geom.Vec2::new(x1, yc), // E
+            geom.Vec2::new(x1, y1), // SE
+            geom.Vec2::new(xc, y1), // S
+            geom.Vec2::new(x0, y1), // SW
+            geom.Vec2::new(x0, yc), // W
+        ]
+    }
+
+    pub fn hit_test(
+        canvas: &WorldCanvas,
+        world_bounds: geom.Rect,
+        screen_pt: geom.Vec2,
+        handle_radius_px: f32,
+    ) -> TransformHandle {
+        if world_bounds.is_empty() { return .None }
+        r2 := handle_radius_px * handle_radius_px
+        pts := TransformGizmo::handle_positions(world_bounds)
+        handles: [TransformHandle; 8] = [.NW, .N, .NE, .E, .SE, .S, .SW, .W]
+        for i in 0..8 {
+            sp := canvas.world_to_screen(pts[i])
+            dx := screen_pt.x - sp.x
+            dy := screen_pt.y - sp.y
+            if dx * dx + dy * dy <= r2 {
+                return handles[i]
+            }
+        }
+        sr := canvas.world_rect_to_screen(world_bounds)
+        if sr.contains(screen_pt) {
+            return .Move
+        }
+        .None
+    }
+
+    pub fn cursor_for_handle(h: TransformHandle) -> input.CursorKind {
+        match h {
+            .None => return .Arrow,
+            .Move => return .Grab,
+            .NW => return .ResizeNWSE,
+            .SE => return .ResizeNWSE,
+            .NE => return .ResizeNESW,
+            .SW => return .ResizeNESW,
+            .N => return .ResizeNS,
+            .S => return .ResizeNS,
+            .E => return .ResizeEW,
+            .W => return .ResizeEW,
+        }
+    }
+
+    pub fn begin_drag(&mut self, handle: TransformHandle, start_world: geom.Vec2, bounds: geom.Rect) {
+        if handle == .None { return }
+        self.active = true
+        self.handle = handle
+        self.start_world = start_world
+        self.initial_bounds = bounds
+        self.current_bounds = bounds
+    }
+
+    pub fn update_drag(
+        &mut self,
+        cur_world: geom.Vec2,
+        keep_aspect: bool,
+        from_center: bool,
+    ) -> geom.Rect {
+        if !self.active { return self.current_bounds }
+        dx := cur_world.x - self.start_world.x
+        dy := cur_world.y - self.start_world.y
+        ib := self.initial_bounds
+
+        if self.handle == .Move {
+            self.current_bounds = ib.translate(dx, dy)
+            return self.current_bounds
+        }
+
+        mut x0 := ib.x
+        mut y0 := ib.y
+        mut x1 := ib.right()
+        mut y1 := ib.bottom()
+
+        // Apply handle deltas
+        match self.handle {
+            .NW => { x0 += dx; y0 += dy; if from_center { x1 -= dx; y1 -= dy } },
+            .N  => { y0 += dy; if from_center { y1 -= dy } },
+            .NE => { x1 += dx; y0 += dy; if from_center { x0 -= dx; y1 -= dy } },
+            .E  => { x1 += dx; if from_center { x0 -= dx } },
+            .SE => { x1 += dx; y1 += dy; if from_center { x0 -= dx; y0 -= dy } },
+            .S  => { y1 += dy; if from_center { y0 -= dy } },
+            .SW => { x0 += dx; y1 += dy; if from_center { x1 -= dx; y0 -= dy } },
+            .W  => { x0 += dx; if from_center { x1 -= dx } },
+            _   => {},
+        }
+
+        // Enforce min_size while keeping opposite anchor fixed
+        ms := self.min_size
+        if x1 - x0 < ms {
+            match self.handle {
+                .NW | .W | .SW => { x0 = x1 - ms },
+                _ => { x1 = x0 + ms },
+            }
+        }
+        if y1 - y0 < ms {
+            match self.handle {
+                .NW | .N | .NE => { y0 = y1 - ms },
+                _ => { y1 = y0 + ms },
+            }
+        }
+
+        // Aspect ratio preservation for corner handles
+        if keep_aspect && ib.w > 1e-4 && ib.h > 1e-4 {
+            is_corner := match self.handle {
+                .NW | .NE | .SE | .SW => true,
+                _ => false,
+            }
+            if is_corner {
+                aspect := ib.w / ib.h
+                mut nw := x1 - x0
+                mut nh := y1 - y0
+                if nw / nh > aspect {
+                    nh = nw / aspect
+                } else {
+                    nw = nh * aspect
+                }
+                if from_center {
+                    cx := ib.x + ib.w * 0.5
+                    cy := ib.y + ib.h * 0.5
+                    x0 = cx - nw * 0.5
+                    x1 = cx + nw * 0.5
+                    y0 = cy - nh * 0.5
+                    y1 = cy + nh * 0.5
+                } else {
+                    match self.handle {
+                        .NW => { x0 = x1 - nw; y0 = y1 - nh },
+                        .NE => { x1 = x0 + nw; y0 = y1 - nh },
+                        .SE => { x1 = x0 + nw; y1 = y0 + nh },
+                        .SW => { x0 = x1 - nw; y1 = y0 + nh },
+                        _ => {},
+                    }
+                }
+            }
+        }
+
+        self.current_bounds = geom.Rect::from_min_max(x0, y0, x1, y1)
+        self.current_bounds
+    }
+
+    pub fn end_drag(&mut self) -> geom.Rect {
+        r := self.current_bounds
+        self.active = false
+        self.handle = .None
+        r
+    }
+
+    pub fn cancel_drag(&mut self) -> geom.Rect {
+        r := self.initial_bounds
+        self.active = false
+        self.handle = .None
+        self.current_bounds = r
+        r
+    }
+}
+
+// --- Unit Tests ---
+
+@test
+fn test_world_canvas_camera_and_cursor_anchored_zoom() {
+    mut cam := WorldCanvas::new(geom.Rect::new(100.0, 50.0, 1000.0, 600.0))
+    cam.pan(40.0, -20.0)
+    anchor := geom.Vec2::new(450.0, 310.0)
+    before := cam.screen_to_world(anchor)
+    cam.zoom_by(anchor, 2.5)
+    after := cam.screen_to_world(anchor)
+    assert((before.x - after.x).abs() < 1e-3)
+    assert((before.y - after.y).abs() < 1e-3)
+
+    // Zoom to fit
+    bounds := geom.Rect::new(-200.0, -100.0, 400.0, 200.0)
+    cam.zoom_to_fit(bounds, 50.0)
+    vis := cam.visible_world_rect()
+    assert(vis.x <= bounds.x && vis.right() >= bounds.right())
+    assert(vis.y <= bounds.y && vis.bottom() >= bounds.bottom())
+}
+
+@test
+fn test_spatial_index_50k_shapes_picking_and_culling() {
+    mut idx := SpatialIndex::new(128.0)
+    idx.reserve(50000)
+    for i in 0..50000 {
+        gx := i % 250
+        gy := i / 250
+        r := geom.Rect::new(f32(gx) * 60.0, f32(gy) * 60.0, 40.0, 40.0)
+        idx.insert(u64(i + 1), r, i)
+    }
+    assert(idx.count() == 50000)
+
+    // Point pick shape at (gx=100, gy=50) -> id = 50*250 + 100 + 1 = 12601
+    hit := idx.pick_topmost(geom.Vec2::new(6015.0, 3015.0))
+    assert(hit == .Some(u64(12601)))
+
+    // Frustum query small viewport
+    mut visible: []u64 = []
+    idx.query_rect(geom.Rect::new(0.0, 0.0, 290.0, 170.0), &mut visible)
+    // 5 cols (0..240+40) x 3 rows (0..120+40) = 15 shapes
+    assert(visible.len == 15)
+
+    // Remove and confirm gone
+    assert(idx.remove(u64(12601)))
+    assert(idx.pick_topmost(geom.Vec2::new(6015.0, 3015.0)) == .None)
+}
+
+@test
+fn test_snap_span_and_transform_gizmo() {
+    targets := [
+        geom.Rect::new(100.0, 50.0, 80.0, 40.0),
+        geom.Rect::new(300.0, 200.0, 60.0, 60.0),
+    ]
+    // Moving rect near x=103 (should snap left edge to 100) and center y near 230
+    moving := geom.Rect::new(103.0, 212.0, 50.0, 38.0)
+    res := snap_rect(moving, &targets, 10.0, 6.0)
+    assert((res.snapped_rect.x - 100.0).abs() < 1e-3)
+    assert(res.guides.len >= 1)
+
+    // 8-handle gizmo SE resize with aspect lock
+    cam := WorldCanvas::new(geom.Rect::new(0.0, 0.0, 800.0, 600.0))
+    box := geom.Rect::new(100.0, 100.0, 200.0, 100.0)
+    h := TransformGizmo::hit_test(&cam, box, geom.Vec2::new(300.0, 200.0), 8.0)
+    assert(h == .SE)
+
+    mut gz := TransformGizmo::idle()
+    gz.begin_drag(.SE, geom.Vec2::new(300.0, 200.0), box)
+    resized := gz.update_drag(geom.Vec2::new(400.0, 220.0), true, false)
+    // Aspect 2:1, width grew to 300 -> height should be 150
+    assert((resized.w - 300.0).abs() < 1e-2)
+    assert((resized.h - 150.0).abs() < 1e-2)
+}

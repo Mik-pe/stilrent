@@ -1,0 +1,214 @@
+capability unsafe
+
+import ..objc as objc
+import .coretext as ct
+import .ffi as mffi
+import std.bytes as bytes
+import std.ffi as ffi
+
+pub struct AtlasGlyph {
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    width_px: i32,
+    height_px: i32,
+    bearing_x_px: f32,
+    bearing_y_px: f32,
+    advance_pt: f32,
+    valid: bool,
+}
+
+struct AtlasEntry {
+    key: u64,
+    glyph: AtlasGlyph,
+}
+
+pub struct GlyphAtlas {
+    device: objc.Id,
+    texture: objc.Id,
+    width: i32,
+    height: i32,
+    cursor_x: i32,
+    cursor_y: i32,
+    shelf_h: i32,
+    entries: []AtlasEntry,
+    generation: u32,
+}
+
+fn glyph_key(family_id: u32, size_q: i32, scale_q: i32, codepoint: u32) -> u64 {
+    mut h: u64 = 14695981039346656037
+    h = h.bit_xor(u64(family_id)).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(u32(size_q))).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(u32(scale_q))).wrapping_mul(1099511628211)
+    h = h.bit_xor(u64(codepoint)).wrapping_mul(1099511628211)
+    h
+}
+
+fn empty_glyph(advance_pt: f32) -> AtlasGlyph {
+    AtlasGlyph {
+        u0: 0.0,
+        v0: 0.0,
+        u1: 0.0,
+        v1: 0.0,
+        width_px: 0,
+        height_px: 0,
+        bearing_x_px: 0.0,
+        bearing_y_px: 0.0,
+        advance_pt: advance_pt,
+        valid: false,
+    }
+}
+
+impl GlyphAtlas {
+    pub fn new(device: objc.Id, size: i32) -> Result<Self, string> {
+        dim := if size < 256 { 256 } else if size > 4096 { 4096 } else { size }
+        unsafe {
+            tex := mffi.new_texture_2d(
+                device,
+                mffi.MTL_PIXEL_FORMAT_R8_UNORM,
+                dim,
+                dim,
+                mffi.MTL_TEXTURE_USAGE_SHADER_READ,
+                mffi.MTL_STORAGE_MODE_SHARED,
+            )
+            if tex.is_null() {
+                return .Err("failed to allocate R8Unorm glyph atlas texture")
+            }
+            // Zero-initialize the atlas texture so unused areas sample 0.0
+            mut zeros: []u8 = []
+            bytes.pad(&mut zeros, dim * dim)
+            mffi.upload_texture_region(
+                tex,
+                0,
+                0,
+                dim,
+                dim,
+                addr_of(&zeros[0]).cast<ffi.c_void>(),
+                usize(dim),
+            )
+            .Ok(Self {
+                device: objc.retain(device),
+                texture: tex,
+                width: dim,
+                height: dim,
+                cursor_x: 1,
+                cursor_y: 1,
+                shelf_h: 0,
+                entries: [],
+                generation: 1,
+            })
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            objc.release(self.texture)
+            objc.release(self.device)
+        }
+        self.texture = ffi.null_mut<ffi.c_void>()
+        self.device = ffi.null_mut<ffi.c_void>()
+        self.entries.clear()
+    }
+
+    pub fn clear(&mut self) {
+        self.cursor_x = 1
+        self.cursor_y = 1
+        self.shelf_h = 0
+        self.entries.clear()
+        self.generation += 1
+        if !self.texture.is_null() {
+            unsafe {
+                mut zeros: []u8 = []
+                bytes.pad(&mut zeros, self.width * self.height)
+                mffi.upload_texture_region(
+                    self.texture,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    addr_of(&zeros[0]).cast<ffi.c_void>(),
+                    usize(self.width),
+                )
+            }
+        }
+    }
+
+    pub fn get_or_rasterize(
+        &mut self,
+        fonts: &mut ct.FontSystem,
+        family_id: u32,
+        size_pt: f32,
+        scale: f32,
+        codepoint: u32,
+    ) -> AtlasGlyph {
+        s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
+        size_q := i32((size_pt * 4.0).round_ties_even())
+        scale_q := i32((s * 4.0).round_ties_even())
+        key := glyph_key(family_id, size_q, scale_q, codepoint)
+
+        for i in 0..self.entries.len {
+            if self.entries[i].key == key {
+                return self.entries[i].glyph
+            }
+        }
+
+        raster := fonts.rasterize_glyph(family_id, size_pt, s, codepoint)
+        if raster.width_px <= 0 || raster.height_px <= 0 || raster.pixels.len < raster.width_px * raster.height_px {
+            g := empty_glyph(raster.advance_pt)
+            self.entries.push(AtlasEntry { key: key, glyph: g })
+            return g
+        }
+
+        w := raster.width_px
+        h := raster.height_px
+        pad: i32 = 1
+
+        // Shelf-pack: advance shelf if needed
+        if self.cursor_x + w + pad >= self.width {
+            self.cursor_x = 1
+            self.cursor_y += self.shelf_h + pad
+            self.shelf_h = 0
+        }
+        // If atlas is full, clear and start fresh
+        if self.cursor_y + h + pad >= self.height {
+            self.clear()
+        }
+
+        px := self.cursor_x
+        py := self.cursor_y
+        self.cursor_x += w + pad
+        if h > self.shelf_h {
+            self.shelf_h = h
+        }
+
+        unsafe {
+            mffi.upload_texture_region(
+                self.texture,
+                px,
+                py,
+                w,
+                h,
+                addr_of(&raster.pixels[0]).cast<ffi.c_void>(),
+                usize(w),
+            )
+        }
+
+        inv_w := 1.0 / f32(self.width)
+        inv_h := 1.0 / f32(self.height)
+        g := AtlasGlyph {
+            u0: f32(px) * inv_w,
+            v0: f32(py) * inv_h,
+            u1: f32(px + w) * inv_w,
+            v1: f32(py + h) * inv_h,
+            width_px: w,
+            height_px: h,
+            bearing_x_px: raster.bearing_x_px,
+            bearing_y_px: raster.bearing_y_px,
+            advance_pt: raster.advance_pt,
+            valid: true,
+        }
+        self.entries.push(AtlasEntry { key: key, glyph: g })
+        g
+    }
+}

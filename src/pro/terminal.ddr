@@ -1,0 +1,2037 @@
+// Pure-Dunder VT100/ANSI Terminal Emulator + macOS PTY (`PtySession` + `TerminalState`).
+// Drives live macOS shells (/bin/zsh) for Skal & Smedja, with 50k-line ring-buffer scrollback,
+// primary & alternate screen buffers, full CSI/SGR/OSC parser (16/256/24-bit TrueColor),
+// mouse selection, scrollback search, and zero-alloc `emit_cell_grid` into `GpuScene`.
+
+capability unsafe
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..scene.scene as scene
+import ..scene.types as st
+import std.bytes as bytes
+import std.ffi as ffi
+import std.sys as sys
+
+// --- macOS POSIX / PTY FFI ---
+
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 4
+const TIOCSCTTY: usize = 0x20007461
+const TIOCSWINSZ: usize = 0x80087467
+const WNOHANG: i32 = 1
+const SIGHUP: i32 = 1
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+const EINTR: i32 = 4
+const EAGAIN: i32 = 35
+
+@repr(C)
+struct Winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+@link("c")
+extern "C" {
+    @link_name("openpty")
+    fn c_openpty(
+        amaster: *mut i32,
+        aslave: *mut i32,
+        name: *mut ffi.c_char,
+        termp: *mut ffi.c_void,
+        winp: *const Winsize,
+    ) -> i32
+    @link_name("fork")
+    fn c_fork() -> i32
+    @link_name("setsid")
+    fn c_setsid() -> i32
+    @link_name("ioctl")
+    fn c_ioctl(fd: i32, request: usize, ...) -> i32
+    @link_name("dup2")
+    fn c_dup2(oldfd: i32, newfd: i32) -> i32
+    @link_name("close")
+    fn c_close(fd: i32) -> i32
+    @link_name("chdir")
+    fn c_chdir(path: *const ffi.c_char) -> i32
+    @link_name("setenv")
+    fn c_setenv(name: *const ffi.c_char, val: *const ffi.c_char, overwrite: i32) -> i32
+    @link_name("execvp")
+    fn c_execvp(file: *const ffi.c_char, argv: *const *const ffi.c_char) -> i32
+    @link_name("_exit")
+    fn c_exit(code: i32)
+    @link_name("fcntl")
+    fn c_fcntl(fd: i32, cmd: i32, ...) -> i32
+    @link_name("read")
+    fn c_read(fd: i32, buf: *mut ffi.c_void, count: usize) -> i64
+    @link_name("write")
+    fn c_write(fd: i32, buf: *const ffi.c_void, count: usize) -> i64
+    @link_name("kill")
+    fn c_kill(pid: i32, sig: i32) -> i32
+    @link_name("waitpid")
+    fn c_waitpid(pid: i32, status: *mut i32, options: i32) -> i32
+    @link_name("getenv")
+    fn c_getenv(name: *const ffi.c_char) -> *const ffi.c_char
+}
+
+// --- PtySession: Live macOS PTY Process ---
+
+@resource(dispose)
+pub struct PtySession {
+    master_fd: i32,
+    child_pid: i32,
+    cols: u16,
+    rows: u16,
+    exited: bool,
+    exit_code: i32,
+}
+
+fn cstr_to_string(p: *const ffi.c_char) -> string {
+    if p.is_null() { return "" }
+    mut out: []u8 = []
+    mut i: i32 = 0
+    unsafe {
+        while i < 4096 {
+            b := p.add(usize(i)).read()
+            if b == 0 { break }
+            out.push(u8(b))
+            i += 1
+        }
+    }
+    match bytes.decode(&out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn default_shell() -> string {
+    unsafe {
+        p := c_getenv(c"SHELL".as_ptr())
+        s := cstr_to_string(p)
+        if s.len > 0 { return s }
+    }
+    "/bin/zsh"
+}
+
+impl PtySession {
+    pub fn spawn(
+        program: string,
+        args: []string,
+        cwd: string,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, string> {
+        if program.len == 0 {
+            return .Err("empty PTY program path")
+        }
+        c_cols := if cols > 0 { cols } else { 80 }
+        c_rows := if rows > 0 { rows } else { 24 }
+
+        // Pre-build C strings & argv BEFORE fork() so child allocates nothing
+        prog_cs := match ffi.CString::new(program) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("invalid NUL in program path"),
+        }
+        mut arg_cstrings: []ffi.CString = []
+        arg_cstrings.reserve(args.len + 1)
+        arg_cstrings.push(move prog_cs)
+        for i in 0..args.len {
+            cs := match ffi.CString::new(args[i]) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("invalid NUL in argument"),
+            }
+            arg_cstrings.push(move cs)
+        }
+        mut argv_ptrs: []*const ffi.c_char = []
+        argv_ptrs.reserve(arg_cstrings.len + 1)
+        for i in 0..arg_cstrings.len {
+            argv_ptrs.push(arg_cstrings[i].as_c_ptr())
+        }
+        argv_ptrs.push(ffi.null<ffi.c_char>())
+
+        mut has_cwd := false
+        mut cwd_cs := match ffi.CString::new(if cwd.len > 0 { cwd.clone() } else { "." }) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("invalid NUL in cwd"),
+        }
+        if cwd.len > 0 {
+            has_cwd = true
+        }
+
+        ws := Winsize { ws_row: c_rows, ws_col: c_cols, ws_xpixel: 0, ws_ypixel: 0 }
+        mut master_fd: i32 = -1
+        mut slave_fd: i32 = -1
+
+        unsafe {
+            r := c_openpty(
+                addr_of(&mut master_fd),
+                addr_of(&mut slave_fd),
+                ffi.null_mut<ffi.c_char>(),
+                ffi.null_mut<ffi.c_void>(),
+                addr_of(&ws),
+            )
+            if r != 0 || master_fd < 0 || slave_fd < 0 {
+                return .Err("openpty failed")
+            }
+
+            pid := c_fork()
+            if pid < 0 {
+                _ := c_close(master_fd)
+                _ := c_close(slave_fd)
+                return .Err("fork failed")
+            }
+
+            if pid == 0 {
+                // Child process: attach controlling terminal, wire stdio, exec shell
+                _ := c_close(master_fd)
+                _ := c_setsid()
+                _ := c_ioctl(slave_fd, TIOCSCTTY, i32(0))
+                _ := c_dup2(slave_fd, 0)
+                _ := c_dup2(slave_fd, 1)
+                _ := c_dup2(slave_fd, 2)
+                if slave_fd > 2 {
+                    _ := c_close(slave_fd)
+                }
+                if has_cwd {
+                    _ := c_chdir(cwd_cs.as_c_ptr())
+                }
+                _ := c_setenv(c"TERM".as_ptr(), c"xterm-256color".as_ptr(), 1)
+                _ := c_setenv(c"COLORTERM".as_ptr(), c"truecolor".as_ptr(), 1)
+                _ := c_setenv(c"LANG".as_ptr(), c"en_US.UTF-8".as_ptr(), 1)
+                _ := c_execvp(argv_ptrs[0], addr_of(&argv_ptrs[0]))
+                c_exit(127)
+            }
+
+            // Parent process
+            _ := c_close(slave_fd)
+            fl := c_fcntl(master_fd, F_GETFL, i32(0))
+            if fl >= 0 {
+                _ := c_fcntl(master_fd, F_SETFL, fl.bit_or(O_NONBLOCK))
+            }
+
+            // Keep pre-fork buffers alive until after fork() returns
+            _ := arg_cstrings.len
+            _ := argv_ptrs.len
+            _ := cwd_cs.as_c_ptr()
+
+            .Ok(Self {
+                master_fd: master_fd,
+                child_pid: pid,
+                cols: c_cols,
+                rows: c_rows,
+                exited: false,
+                exit_code: 0,
+            })
+        }
+    }
+
+    pub fn spawn_shell(cwd: string, cols: u16, rows: u16) -> Result<Self, string> {
+        sh := default_shell()
+        PtySession::spawn(sh, [], cwd, cols, rows)
+    }
+
+    pub fn master_fd(&self) -> i32 { self.master_fd }
+    pub fn pid(&self) -> i32 { self.child_pid }
+    pub fn is_alive(&self) -> bool { !self.exited && self.master_fd >= 0 }
+    pub fn exit_code(&self) -> i32 { self.exit_code }
+
+    // Non-blocking read from PTY master; appends bytes to `out` and returns byte count read (0 if EAGAIN)
+    pub fn read_nonblocking(&mut self, out: &mut []u8, max_bytes: i32) -> Result<i32, string> {
+        if self.master_fd < 0 || max_bytes <= 0 { return .Ok(0) }
+        mut total: i32 = 0
+        mut buf: [u8; 4096] = [0; 4096]
+        while total < max_bytes {
+            rem := max_bytes - total
+            chunk := if rem < 4096 { rem } else { 4096 }
+            mut n: i64 = 0
+            mut err: i32 = 0
+            unsafe {
+                n = c_read(self.master_fd, addr_of(&mut buf[0]).cast<ffi.c_void>(), usize(chunk))
+                if n < 0 {
+                    err = ffi.errno()
+                }
+            }
+            if n > 0 {
+                cnt := i32(n)
+                out.reserve(out.len + cnt)
+                for i in 0..cnt {
+                    out.push(buf[i])
+                }
+                total += cnt
+                if cnt < chunk { break }
+            } else if n == 0 {
+                // EOF from slave
+                _ := self.poll_exit()
+                break
+            } else {
+                if err == EINTR { continue }
+                if err == EAGAIN { break }
+                // EIO (5) is normal on macOS when the slave side closes
+                if err == 5 {
+                    _ := self.poll_exit()
+                    break
+                }
+                return .Err(f"PTY read error (errno={err})")
+            }
+        }
+        .Ok(total)
+    }
+
+    pub fn write_bytes(&mut self, data: &[]u8) -> Result<i32, string> {
+        if self.master_fd < 0 { return .Err("PTY closed") }
+        if data.len == 0 { return .Ok(0) }
+        mut written: i32 = 0
+        while written < data.len {
+            rem := data.len - written
+            mut n: i64 = 0
+            mut err: i32 = 0
+            unsafe {
+                n = c_write(self.master_fd, addr_of(&data[written]).cast<ffi.c_void>(), usize(rem))
+                if n < 0 { err = ffi.errno() }
+            }
+            if n > 0 {
+                written += i32(n)
+            } else if n < 0 && err == EINTR {
+                continue
+            } else if n < 0 && err == EAGAIN {
+                break
+            } else {
+                return .Err(f"PTY write error (errno={err})")
+            }
+        }
+        .Ok(written)
+    }
+
+    pub fn write_str(&mut self, text: string) -> Result<i32, string> {
+        mut buf: []u8 = []
+        bytes.append_utf8(&mut buf, text)
+        self.write_bytes(&buf)
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        if self.master_fd < 0 || cols == 0 || rows == 0 { return false }
+        self.cols = cols
+        self.rows = rows
+        ws := Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+        unsafe {
+            c_ioctl(self.master_fd, TIOCSWINSZ, addr_of(&ws)) == 0
+        }
+    }
+
+    pub fn poll_exit(&mut self) -> Option<i32> {
+        if self.exited { return .Some(self.exit_code) }
+        if self.child_pid <= 0 { return .None }
+        mut status: i32 = 0
+        mut w: i32 = 0
+        unsafe {
+            w = c_waitpid(self.child_pid, addr_of(&mut status), WNOHANG)
+        }
+        if w == self.child_pid {
+            self.exited = true
+            // POSIX WIFEXITED / WEXITSTATUS / WTERMSIG
+            sig := status.bit_and(0x7f)
+            if sig == 0 {
+                self.exit_code = status.shr(8).bit_and(0xff)
+            } else {
+                self.exit_code = 128 + sig
+            }
+            return .Some(self.exit_code)
+        }
+        .None
+    }
+
+    pub fn terminate(&mut self) {
+        if self.child_pid > 0 && !self.exited {
+            unsafe {
+                _ := c_kill(self.child_pid, SIGHUP)
+                _ := c_kill(self.child_pid, SIGTERM)
+            }
+        }
+    }
+
+    pub fn kill(&mut self) {
+        if self.child_pid > 0 && !self.exited {
+            unsafe { _ := c_kill(self.child_pid, SIGKILL) }
+        }
+    }
+
+    pub fn close(&mut self) {
+        if self.master_fd >= 0 {
+            unsafe { _ := c_close(self.master_fd) }
+            self.master_fd = -1
+        }
+        if self.child_pid > 0 && !self.exited {
+            self.terminate()
+            _ := self.poll_exit()
+        }
+    }
+
+    fn dispose(&mut self) {
+        self.close()
+    }
+}
+
+// --- Terminal Cell, Attributes, Palette & Cursor Types ---
+
+pub const ATTR_NONE: u16      = 0
+pub const ATTR_BOLD: u16      = 1
+pub const ATTR_DIM: u16       = 2
+pub const ATTR_ITALIC: u16    = 4
+pub const ATTR_UNDERLINE: u16 = 8
+pub const ATTR_INVERSE: u16   = 16
+pub const ATTR_STRIKE: u16    = 32
+pub const ATTR_HIDDEN: u16    = 64
+
+@derive(Eq, Display)
+pub enum TermCursorStyle {
+    Block,
+    Underline,
+    Bar,
+}
+
+// Compact 16-byte Copy cell
+pub struct TermCell {
+    cp: u32,
+    fg: u32,    // packed RGBA8 (matches Color.to_u32_rgba & CellGridEntry.fg_rgba)
+    bg: u32,    // packed RGBA8
+    attrs: u16,
+    width: u8,  // 1 for normal, 2 for wide lead, 0 for continuation
+    pad: u8,
+}
+
+pub struct TermLine {
+    cells: []TermCell,
+    wrapped: bool,
+}
+
+pub struct TermGlyphBox {
+    uv_rect: [f32; 4],    // (u0, v0, u1, v1) in atlas
+    glyph_rect: [f32; 4], // (off_x, off_y, w, h) in cell-local logical px
+}
+
+impl TermGlyphBox {
+    pub fn empty() -> Self {
+        Self { uv_rect: [0.0, 0.0, 0.0, 0.0], glyph_rect: [0.0, 0.0, 0.0, 0.0] }
+    }
+}
+
+// --- Selection & Search Types ---
+
+@derive(Eq, Display)
+pub struct TermPos {
+    abs_row: i32, // 0 = oldest scrollback line; sb_len = top active screen row
+    col: i32,
+}
+
+pub struct TermSelection {
+    active: bool,
+    start: TermPos,
+    end: TermPos,
+}
+
+impl TermSelection {
+    pub fn none() -> Self {
+        Self {
+            active: false,
+            start: TermPos { abs_row: 0, col: 0 },
+            end: TermPos { abs_row: 0, col: 0 },
+        }
+    }
+
+    pub fn ordered(&self) -> (TermPos, TermPos) {
+        if self.start.abs_row < self.end.abs_row ||
+            (self.start.abs_row == self.end.abs_row && self.start.col <= self.end.col) {
+            return (self.start, self.end)
+        }
+        (self.end, self.start)
+    }
+
+    pub fn contains(&self, abs_row: i32, col: i32) -> bool {
+        if !self.active { return false }
+        (a, b) := self.ordered()
+        if abs_row < a.abs_row || abs_row > b.abs_row { return false }
+        if a.abs_row == b.abs_row {
+            return col >= a.col && col <= b.col
+        }
+        if abs_row == a.abs_row { return col >= a.col }
+        if abs_row == b.abs_row { return col <= b.col }
+        true
+    }
+}
+
+pub struct TermSearchMatch {
+    abs_row: i32,
+    col_start: i32,
+    col_end: i32,
+}
+
+// --- Color Palette Helpers (16 ANSI + 256 xterm + 24-bit TrueColor) ---
+
+pub fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32(r).bit_or(u32(g).shl(8)).bit_or(u32(b).shl(16)).bit_or(u32(a).shl(24))
+}
+
+fn dim_rgba8(rgba: u32) -> u32 {
+    r := u8((rgba.bit_and(0xff) * 2) / 3)
+    g := u8((rgba.shr(8).bit_and(0xff) * 2) / 3)
+    b := u8((rgba.shr(16).bit_and(0xff) * 2) / 3)
+    a := u8(rgba.shr(24).bit_and(0xff))
+    pack_rgba8(r, g, b, a)
+}
+
+pub fn default_ansi_palette() -> [u32; 16] {
+    [
+        pack_rgba8(29, 31, 37, 255),     // 0  Black
+        pack_rgba8(239, 95, 107, 255),   // 1  Red
+        pack_rgba8(135, 209, 130, 255),  // 2  Green
+        pack_rgba8(235, 198, 114, 255),  // 3  Yellow
+        pack_rgba8(104, 168, 245, 255),  // 4  Blue
+        pack_rgba8(198, 134, 238, 255),  // 5  Magenta
+        pack_rgba8(95, 205, 214, 255),   // 6  Cyan
+        pack_rgba8(212, 217, 224, 255),  // 7  White
+        pack_rgba8(102, 110, 124, 255),  // 8  Bright Black
+        pack_rgba8(255, 124, 134, 255),  // 9  Bright Red
+        pack_rgba8(163, 229, 158, 255),  // 10 Bright Green
+        pack_rgba8(250, 220, 145, 255),  // 11 Bright Yellow
+        pack_rgba8(138, 194, 255, 255),  // 12 Bright Blue
+        pack_rgba8(220, 166, 252, 255),  // 13 Bright Magenta
+        pack_rgba8(134, 229, 236, 255),  // 14 Bright Cyan
+        pack_rgba8(244, 246, 250, 255),  // 15 Bright White
+    ]
+}
+
+pub fn ansi256_color(palette: &[u32; 16], idx: i32) -> u32 {
+    if idx < 0 { return palette[7] }
+    if idx < 16 { return palette[idx] }
+    if idx < 232 {
+        c := idx - 16
+        r_i := c / 36
+        g_i := (c / 6) % 6
+        b_i := c % 6
+        r := if r_i == 0 { u8(0) } else { u8(55 + r_i * 40) }
+        g := if g_i == 0 { u8(0) } else { u8(55 + g_i * 40) }
+        b := if b_i == 0 { u8(0) } else { u8(55 + b_i * 40) }
+        return pack_rgba8(r, g, b, 255)
+    }
+    if idx < 256 {
+        v := u8(8 + (idx - 232) * 10)
+        return pack_rgba8(v, v, v, 255)
+    }
+    palette[7]
+}
+
+// --- Parser State ---
+
+enum ParseState {
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    CsiEntry,
+    CsiParam,
+    OscString,
+    OscEsc,
+    DcsIgnore,
+    DcsEsc,
+}
+
+struct SavedCursor {
+    row: i32,
+    col: i32,
+    fg: u32,
+    bg: u32,
+    attrs: u16,
+    pending_wrap: bool,
+}
+
+// --- TerminalState ---
+
+pub const DEFAULT_SCROLLBACK_LINES: i32 = 50000
+
+pub struct TerminalState {
+    cols: i32,
+    rows: i32,
+
+    // Active screen grid & saved primary/alternate screen
+    grid: []TermLine,
+    alt_grid: []TermLine,
+    in_alt_screen: bool,
+
+    // 50k-line ring-buffer scrollback
+    scrollback: []TermLine,
+    scrollback_cap: i32,
+    sb_head: i32,
+    sb_len: i32,
+    // Viewport scroll offset (0 = live bottom, >0 = lines scrolled up into scrollback)
+    scroll_offset: i32,
+
+    // Cursor & scroll region (0-based inclusive top..bottom)
+    cursor_row: i32,
+    cursor_col: i32,
+    pending_wrap: bool,
+    cursor_visible: bool,
+    cursor_style: TermCursorStyle,
+    scroll_top: i32,
+    scroll_bottom: i32,
+    saved_primary: SavedCursor,
+    saved_alt: SavedCursor,
+
+    // Current SGR pen & theme colors
+    palette: [u32; 16],
+    default_fg: u32,
+    default_bg: u32,
+    selection_bg: u32,
+    cur_fg: u32,
+    cur_bg: u32,
+    cur_attrs: u16,
+
+    // Terminal modes
+    auto_wrap: bool,
+    bracketed_paste: bool,
+    app_cursor_keys: bool,
+    mouse_reporting: bool,
+    mouse_sgr: bool,
+    title: string,
+    bell_count: u32,
+
+    // VT parser scratch state
+    parse_state: ParseState,
+    csi_private: u8,       // 0 or '?' or '>'
+    csi_inter: u8,         // intermediate byte (e.g. ' ' for DECSCUSR)
+    csi_params: [i32; 16],
+    csi_param_count: i32,
+    csi_cur_param: i32,
+    csi_has_param: bool,
+    osc_buf: []u8,
+
+    // UTF-8 streaming decoder
+    utf8_buf: [u8; 4],
+    utf8_len: i32,
+    utf8_need: i32,
+
+    // Outbound device responses (e.g. DSR cursor position report)
+    pending_responses: []u8,
+
+    // Mouse text selection
+    selection: TermSelection,
+
+    // Pre-allocated scratch buffer for zero-alloc emit_cell_grid()
+    scratch_cells: []st.CellGridEntry,
+}
+
+fn blank_cell(fg: u32, bg: u32) -> TermCell {
+    TermCell { cp: 32, fg: fg, bg: bg, attrs: ATTR_NONE, width: 1, pad: 0 }
+}
+
+fn make_blank_line(cols: i32, fg: u32, bg: u32) -> TermLine {
+    mut cells: []TermCell = []
+    cells.reserve(cols)
+    c := blank_cell(fg, bg)
+    for _ in 0..cols {
+        cells.push(c)
+    }
+    TermLine { cells: move cells, wrapped: false }
+}
+
+fn make_grid(cols: i32, rows: i32, fg: u32, bg: u32) -> []TermLine {
+    mut g: []TermLine = []
+    g.reserve(rows)
+    for _ in 0..rows {
+        g.push(make_blank_line(cols, fg, bg))
+    }
+    g
+}
+
+fn append_utf8_cp(out: &mut []u8, cp: u32) {
+    if cp < 0x80 {
+        out.push(u8(cp))
+    } else if cp < 0x800 {
+        out.push(u8(0xc0).bit_or(u8(cp.shr(6))))
+        out.push(u8(0x80).bit_or(u8(cp.bit_and(0x3f))))
+    } else if cp < 0x10000 {
+        out.push(u8(0xe0).bit_or(u8(cp.shr(12))))
+        out.push(u8(0x80).bit_or(u8(cp.shr(6).bit_and(0x3f))))
+        out.push(u8(0x80).bit_or(u8(cp.bit_and(0x3f))))
+    } else if cp <= 0x10ffff {
+        out.push(u8(0xf0).bit_or(u8(cp.shr(18))))
+        out.push(u8(0x80).bit_or(u8(cp.shr(12).bit_and(0x3f))))
+        out.push(u8(0x80).bit_or(u8(cp.shr(6).bit_and(0x3f))))
+        out.push(u8(0x80).bit_or(u8(cp.bit_and(0x3f))))
+    }
+}
+
+fn ascii_lower(cp: u32) -> u32 {
+    if cp >= 65 && cp <= 90 { cp + 32 } else { cp }
+}
+
+fn decode_utf8_cps(s: string) -> []u32 {
+    mut out: []u32 = []
+    mut i: i32 = 0
+    while i < s.len {
+        b0 := u32(s[i])
+        if b0 < 0x80 {
+            out.push(b0)
+            i += 1
+        } else if b0.bit_and(0xe0) == 0xc0 && i + 1 < s.len {
+            b1 := u32(s[i + 1]).bit_and(0x3f)
+            out.push(b0.bit_and(0x1f).shl(6).bit_or(b1))
+            i += 2
+        } else if b0.bit_and(0xf0) == 0xe0 && i + 2 < s.len {
+            b1 := u32(s[i + 1]).bit_and(0x3f)
+            b2 := u32(s[i + 2]).bit_and(0x3f)
+            out.push(b0.bit_and(0x0f).shl(12).bit_or(b1.shl(6)).bit_or(b2))
+            i += 3
+        } else if b0.bit_and(0xf8) == 0xf0 && i + 3 < s.len {
+            b1 := u32(s[i + 1]).bit_and(0x3f)
+            b2 := u32(s[i + 2]).bit_and(0x3f)
+            b3 := u32(s[i + 3]).bit_and(0x3f)
+            out.push(b0.bit_and(0x07).shl(18).bit_or(b1.shl(12)).bit_or(b2.shl(6)).bit_or(b3))
+            i += 4
+        } else {
+            out.push(0xfffd)
+            i += 1
+        }
+    }
+    out
+}
+
+impl TerminalState {
+    pub fn new(cols: i32, rows: i32) -> Self {
+        TerminalState::new_with_scrollback(cols, rows, DEFAULT_SCROLLBACK_LINES)
+    }
+
+    pub fn new_with_scrollback(cols: i32, rows: i32, max_scrollback: i32) -> Self {
+        c := if cols > 1 { cols } else { 80 }
+        r := if rows > 1 { rows } else { 24 }
+        cap := if max_scrollback >= 0 { max_scrollback } else { DEFAULT_SCROLLBACK_LINES }
+        def_fg := pack_rgba8(226, 232, 240, 255)
+        def_bg := pack_rgba8(18, 20, 26, 255)
+        sel_bg := pack_rgba8(62, 114, 198, 200)
+        mut scratch: []st.CellGridEntry = []
+        scratch.reserve(c * r)
+        saved := SavedCursor { row: 0, col: 0, fg: def_fg, bg: def_bg, attrs: ATTR_NONE, pending_wrap: false }
+        Self {
+            cols: c,
+            rows: r,
+            grid: make_grid(c, r, def_fg, def_bg),
+            alt_grid: make_grid(c, r, def_fg, def_bg),
+            in_alt_screen: false,
+            scrollback: [],
+            scrollback_cap: cap,
+            sb_head: 0,
+            sb_len: 0,
+            scroll_offset: 0,
+            cursor_row: 0,
+            cursor_col: 0,
+            pending_wrap: false,
+            cursor_visible: true,
+            cursor_style: .Block,
+            scroll_top: 0,
+            scroll_bottom: r - 1,
+            saved_primary: saved,
+            saved_alt: saved,
+            palette: default_ansi_palette(),
+            default_fg: def_fg,
+            default_bg: def_bg,
+            selection_bg: sel_bg,
+            cur_fg: def_fg,
+            cur_bg: def_bg,
+            cur_attrs: ATTR_NONE,
+            auto_wrap: true,
+            bracketed_paste: false,
+            app_cursor_keys: false,
+            mouse_reporting: false,
+            mouse_sgr: false,
+            title: "",
+            bell_count: 0,
+            parse_state: .Ground,
+            csi_private: 0,
+            csi_inter: 0,
+            csi_params: [0; 16],
+            csi_param_count: 0,
+            csi_cur_param: 0,
+            csi_has_param: false,
+            osc_buf: [],
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
+            pending_responses: [],
+            selection: TermSelection::none(),
+            scratch_cells: move scratch,
+        }
+    }
+
+    pub fn set_default_colors(&mut self, fg: color.Color, bg: color.Color, selection_bg: color.Color) {
+        self.default_fg = fg.to_u32_rgba()
+        self.default_bg = bg.to_u32_rgba()
+        self.selection_bg = selection_bg.to_u32_rgba()
+        self.cur_fg = self.default_fg
+        self.cur_bg = self.default_bg
+    }
+
+    pub fn cols(&self) -> i32 { self.cols }
+    pub fn rows(&self) -> i32 { self.rows }
+    pub fn scrollback_len(&self) -> i32 { self.sb_len }
+    pub fn total_lines(&self) -> i32 { self.sb_len + self.rows }
+    pub fn title(&self) -> string { self.title.clone() }
+    pub fn in_alt_screen(&self) -> bool { self.in_alt_screen }
+    pub fn bracketed_paste(&self) -> bool { self.bracketed_paste }
+
+    pub fn take_pending_responses(&mut self) -> []u8 {
+        out := self.pending_responses.clone()
+        self.pending_responses.clear()
+        out
+    }
+
+    // --- Scrollback Ring Buffer ---
+
+    fn push_scrollback(&mut self, move line: TermLine) {
+        if self.scrollback_cap <= 0 { return }
+        if self.scrollback.len < self.scrollback_cap {
+            self.scrollback.push(move line)
+            self.sb_len = self.scrollback.len
+        } else {
+            self.scrollback[self.sb_head] = move line
+            self.sb_head = (self.sb_head + 1) % self.scrollback_cap
+            self.sb_len = self.scrollback_cap
+        }
+        if self.scroll_offset > 0 && self.scroll_offset < self.sb_len {
+            self.scroll_offset += 1
+        }
+    }
+
+    fn scrollback_line(&self, idx: i32) -> &TermLine {
+        phys := (self.sb_head + idx) % self.scrollback.len
+        &self.scrollback[phys]
+    }
+
+    pub fn abs_line(&self, abs_row: i32) -> &TermLine {
+        if abs_row < self.sb_len {
+            return self.scrollback_line(abs_row)
+        }
+        r := abs_row - self.sb_len
+        clamped := if r < 0 { 0 } else if r >= self.rows { self.rows - 1 } else { r }
+        &self.grid[clamped]
+    }
+
+    pub fn view_abs_row(&self, view_row: i32) -> i32 {
+        if self.in_alt_screen {
+            return self.sb_len + view_row
+        }
+        base := self.sb_len - self.scroll_offset
+        r := base + view_row
+        if r < 0 { 0 } else { r }
+    }
+
+    pub fn scroll_lines(&mut self, delta_up: i32) {
+        if self.in_alt_screen {
+            self.scroll_offset = 0
+            return
+        }
+        mut next := self.scroll_offset + delta_up
+        if next < 0 { next = 0 }
+        if next > self.sb_len { next = self.sb_len }
+        self.scroll_offset = next
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0
+    }
+
+    pub fn scroll_to_abs_row(&mut self, abs_row: i32) {
+        if self.in_alt_screen { return }
+        target_top := abs_row - self.rows / 3
+        mut off := self.sb_len - target_top
+        if off < 0 { off = 0 }
+        if off > self.sb_len { off = self.sb_len }
+        self.scroll_offset = off
+    }
+
+    // --- Grid Manipulation & Resize ---
+
+    pub fn resize(&mut self, new_cols: i32, new_rows: i32) {
+        c := if new_cols > 1 { new_cols } else { 1 }
+        r := if new_rows > 1 { new_rows } else { 1 }
+        if c == self.cols && r == self.rows { return }
+
+        mut new_grid := make_grid(c, r, self.default_fg, self.default_bg)
+        copy_rows := if r < self.rows { r } else { self.rows }
+        copy_cols := if c < self.cols { c } else { self.cols }
+        for y in 0..copy_rows {
+            new_grid[y].wrapped = self.grid[y].wrapped
+            for x in 0..copy_cols {
+                new_grid[y].cells[x] = self.grid[y].cells[x]
+            }
+        }
+        self.grid = move new_grid
+        self.alt_grid = make_grid(c, r, self.default_fg, self.default_bg)
+        self.cols = c
+        self.rows = r
+        self.scroll_top = 0
+        self.scroll_bottom = r - 1
+        if self.cursor_row >= r { self.cursor_row = r - 1 }
+        if self.cursor_col >= c { self.cursor_col = c - 1 }
+        self.pending_wrap = false
+        self.scratch_cells.reserve(c * r)
+    }
+
+    pub fn reset(&mut self) {
+        self.in_alt_screen = false
+        self.grid = make_grid(self.cols, self.rows, self.default_fg, self.default_bg)
+        self.alt_grid = make_grid(self.cols, self.rows, self.default_fg, self.default_bg)
+        self.cursor_row = 0
+        self.cursor_col = 0
+        self.pending_wrap = false
+        self.cursor_visible = true
+        self.cursor_style = .Block
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        self.cur_fg = self.default_fg
+        self.cur_bg = self.default_bg
+        self.cur_attrs = ATTR_NONE
+        self.auto_wrap = true
+        self.bracketed_paste = false
+        self.app_cursor_keys = false
+        self.mouse_reporting = false
+        self.mouse_sgr = false
+        self.scroll_offset = 0
+        self.parse_state = .Ground
+        self.utf8_len = 0
+        self.utf8_need = 0
+        self.selection = TermSelection::none()
+    }
+
+    fn clear_line_range(&mut self, row: i32, c0: i32, c1: i32) {
+        if row < 0 || row >= self.rows { return }
+        start := if c0 < 0 { 0 } else { c0 }
+        end := if c1 > self.cols { self.cols } else { c1 }
+        blank := blank_cell(self.cur_fg, self.cur_bg)
+        for x in start..end {
+            self.grid[row].cells[x] = blank
+        }
+    }
+
+    fn scroll_region_up(&mut self, top: i32, bottom: i32, count: i32) {
+        if top < 0 || bottom >= self.rows || top > bottom || count <= 0 { return }
+        span := bottom - top + 1
+        n := if count > span { span } else { count }
+        push_sb := !self.in_alt_screen && top == 0 && bottom == self.rows - 1
+
+        for _ in 0..n {
+            if push_sb {
+                // Save top line into scrollback ring buffer
+                mut saved_cells: []TermCell = []
+                saved_cells.reserve(self.cols)
+                for x in 0..self.cols {
+                    saved_cells.push(self.grid[top].cells[x])
+                }
+                self.push_scrollback(TermLine {
+                    cells: move saved_cells,
+                    wrapped: self.grid[top].wrapped,
+                })
+            }
+            mut y := top
+            while y < bottom {
+                // Copy row y+1 -> y
+                self.grid[y].wrapped = self.grid[y + 1].wrapped
+                for x in 0..self.cols {
+                    self.grid[y].cells[x] = self.grid[y + 1].cells[x]
+                }
+                y += 1
+            }
+            self.grid[bottom].wrapped = false
+            self.clear_line_range(bottom, 0, self.cols)
+        }
+    }
+
+    fn scroll_region_down(&mut self, top: i32, bottom: i32, count: i32) {
+        if top < 0 || bottom >= self.rows || top > bottom || count <= 0 { return }
+        span := bottom - top + 1
+        n := if count > span { span } else { count }
+        for _ in 0..n {
+            mut y := bottom
+            while y > top {
+                self.grid[y].wrapped = self.grid[y - 1].wrapped
+                for x in 0..self.cols {
+                    self.grid[y].cells[x] = self.grid[y - 1].cells[x]
+                }
+                y -= 1
+            }
+            self.grid[top].wrapped = false
+            self.clear_line_range(top, 0, self.cols)
+        }
+    }
+
+    fn enter_alt_screen(&mut self) {
+        if self.in_alt_screen { return }
+        self.saved_primary = SavedCursor {
+            row: self.cursor_row,
+            col: self.cursor_col,
+            fg: self.cur_fg,
+            bg: self.cur_bg,
+            attrs: self.cur_attrs,
+            pending_wrap: self.pending_wrap,
+        }
+        // Swap primary into alt_grid and clear active grid
+        tmp := self.grid.clone()
+        self.grid = make_grid(self.cols, self.rows, self.default_fg, self.default_bg)
+        self.alt_grid = move tmp
+        self.in_alt_screen = true
+        self.cursor_row = 0
+        self.cursor_col = 0
+        self.pending_wrap = false
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        self.scroll_offset = 0
+        self.selection = TermSelection::none()
+    }
+
+    fn exit_alt_screen(&mut self) {
+        if !self.in_alt_screen { return }
+        tmp := self.alt_grid.clone()
+        self.alt_grid = make_grid(self.cols, self.rows, self.default_fg, self.default_bg)
+        self.grid = move tmp
+        self.in_alt_screen = false
+        self.cursor_row = if self.saved_primary.row < self.rows { self.saved_primary.row } else { self.rows - 1 }
+        self.cursor_col = if self.saved_primary.col < self.cols { self.saved_primary.col } else { self.cols - 1 }
+        self.cur_fg = self.saved_primary.fg
+        self.cur_bg = self.saved_primary.bg
+        self.cur_attrs = self.saved_primary.attrs
+        self.pending_wrap = self.saved_primary.pending_wrap
+        self.scroll_top = 0
+        self.scroll_bottom = self.rows - 1
+        self.selection = TermSelection::none()
+    }
+
+    // --- VT100 / ANSI Stream Ingestion ---
+
+    pub fn feed(&mut self, data: &[]u8) {
+        for i in 0..data.len {
+            self.feed_byte(data[i])
+        }
+    }
+
+    pub fn feed_str(&mut self, text: string) {
+        mut buf: []u8 = []
+        bytes.append_utf8(&mut buf, text)
+        self.feed(&buf)
+    }
+
+    fn put_codepoint(&mut self, cp: u32) {
+        if self.pending_wrap && self.auto_wrap {
+            self.grid[self.cursor_row].wrapped = true
+            self.cursor_col = 0
+            self.pending_wrap = false
+            self.linefeed()
+        }
+        if self.cursor_row >= 0 && self.cursor_row < self.rows &&
+            self.cursor_col >= 0 && self.cursor_col < self.cols {
+            self.grid[self.cursor_row].cells[self.cursor_col] = TermCell {
+                cp: cp,
+                fg: self.cur_fg,
+                bg: self.cur_bg,
+                attrs: self.cur_attrs,
+                width: 1,
+                pad: 0,
+            }
+        }
+        if self.cursor_col + 1 >= self.cols {
+            if self.auto_wrap {
+                self.pending_wrap = true
+            }
+        } else {
+            self.cursor_col += 1
+        }
+    }
+
+    fn linefeed(&mut self) {
+        self.pending_wrap = false
+        if self.cursor_row == self.scroll_bottom {
+            self.scroll_region_up(self.scroll_top, self.scroll_bottom, 1)
+        } else if self.cursor_row + 1 < self.rows {
+            self.cursor_row += 1
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        self.pending_wrap = false
+        if self.cursor_row == self.scroll_top {
+            self.scroll_region_down(self.scroll_top, self.scroll_bottom, 1)
+        } else if self.cursor_row > 0 {
+            self.cursor_row -= 1
+        }
+    }
+
+    fn execute_c0(&mut self, b: u8) {
+        if b == 0x07 {
+            self.bell_count = self.bell_count.wrapping_add(1)
+        } else if b == 0x08 {
+            self.pending_wrap = false
+            if self.cursor_col > 0 { self.cursor_col -= 1 }
+        } else if b == 0x09 {
+            self.pending_wrap = false
+            next_tab := ((self.cursor_col / 8) + 1) * 8
+            self.cursor_col = if next_tab < self.cols { next_tab } else { self.cols - 1 }
+        } else if b == 0x0a || b == 0x0b || b == 0x0c {
+            self.linefeed()
+        } else if b == 0x0d {
+            self.cursor_col = 0
+            self.pending_wrap = false
+        }
+    }
+
+    fn csi_reset(&mut self) {
+        self.csi_private = 0
+        self.csi_inter = 0
+        self.csi_param_count = 0
+        self.csi_cur_param = 0
+        self.csi_has_param = false
+        for i in 0..16 {
+            self.csi_params[i] = 0
+        }
+    }
+
+    fn csi_push_param(&mut self) {
+        if self.csi_param_count < 16 {
+            self.csi_params[self.csi_param_count] = self.csi_cur_param
+            self.csi_param_count += 1
+        }
+        self.csi_cur_param = 0
+        self.csi_has_param = false
+    }
+
+    fn csi_param(&self, idx: i32, default_val: i32) -> i32 {
+        if idx < 0 || idx >= self.csi_param_count { return default_val }
+        v := self.csi_params[idx]
+        if v == 0 { default_val } else { v }
+    }
+
+    fn csi_param_raw(&self, idx: i32, default_val: i32) -> i32 {
+        if idx < 0 || idx >= self.csi_param_count { return default_val }
+        self.csi_params[idx]
+    }
+
+    fn handle_sgr(&mut self) {
+        if self.csi_param_count == 0 {
+            self.cur_fg = self.default_fg
+            self.cur_bg = self.default_bg
+            self.cur_attrs = ATTR_NONE
+            return
+        }
+        mut i: i32 = 0
+        while i < self.csi_param_count {
+            p := self.csi_params[i]
+            if p == 0 {
+                self.cur_fg = self.default_fg
+                self.cur_bg = self.default_bg
+                self.cur_attrs = ATTR_NONE
+            } else if p == 1 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_BOLD)
+            } else if p == 2 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_DIM)
+            } else if p == 3 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_ITALIC)
+            } else if p == 4 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_UNDERLINE)
+            } else if p == 7 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_INVERSE)
+            } else if p == 8 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_HIDDEN)
+            } else if p == 9 {
+                self.cur_attrs = self.cur_attrs.bit_or(ATTR_STRIKE)
+            } else if p == 22 {
+                self.cur_attrs = self.cur_attrs.bit_and(ATTR_BOLD.bit_or(ATTR_DIM).bit_not())
+            } else if p == 23 {
+                self.cur_attrs = self.cur_attrs.bit_and(ATTR_ITALIC.bit_not())
+            } else if p == 24 {
+                self.cur_attrs = self.cur_attrs.bit_and(ATTR_UNDERLINE.bit_not())
+            } else if p == 27 {
+                self.cur_attrs = self.cur_attrs.bit_and(ATTR_INVERSE.bit_not())
+            } else if p == 28 {
+                self.cur_attrs = self.cur_attrs.bit_and(ATTR_HIDDEN.bit_not())
+            } else if p == 29 {
+                self.cur_attrs = self.cur_attrs.bit_and(ATTR_STRIKE.bit_not())
+            } else if p >= 30 && p <= 37 {
+                self.cur_fg = self.palette[p - 30]
+            } else if p == 38 {
+                // Extended foreground: 38;5;n or 38;2;r;g;b
+                if i + 2 < self.csi_param_count && self.csi_params[i + 1] == 5 {
+                    self.cur_fg = ansi256_color(&self.palette, self.csi_params[i + 2])
+                    i += 2
+                } else if i + 4 < self.csi_param_count && self.csi_params[i + 1] == 2 {
+                    r := u8(self.csi_params[i + 2].bit_and(0xff))
+                    g := u8(self.csi_params[i + 3].bit_and(0xff))
+                    b := u8(self.csi_params[i + 4].bit_and(0xff))
+                    self.cur_fg = pack_rgba8(r, g, b, 255)
+                    i += 4
+                }
+            } else if p == 39 {
+                self.cur_fg = self.default_fg
+            } else if p >= 40 && p <= 47 {
+                self.cur_bg = self.palette[p - 40]
+            } else if p == 48 {
+                // Extended background: 48;5;n or 48;2;r;g;b
+                if i + 2 < self.csi_param_count && self.csi_params[i + 1] == 5 {
+                    self.cur_bg = ansi256_color(&self.palette, self.csi_params[i + 2])
+                    i += 2
+                } else if i + 4 < self.csi_param_count && self.csi_params[i + 1] == 2 {
+                    r := u8(self.csi_params[i + 2].bit_and(0xff))
+                    g := u8(self.csi_params[i + 3].bit_and(0xff))
+                    b := u8(self.csi_params[i + 4].bit_and(0xff))
+                    self.cur_bg = pack_rgba8(r, g, b, 255)
+                    i += 4
+                }
+            } else if p == 49 {
+                self.cur_bg = self.default_bg
+            } else if p >= 90 && p <= 97 {
+                self.cur_fg = self.palette[8 + (p - 90)]
+            } else if p >= 100 && p <= 107 {
+                self.cur_bg = self.palette[8 + (p - 100)]
+            }
+            i += 1
+        }
+    }
+
+    fn handle_private_mode(&mut self, set: bool) {
+        for i in 0..self.csi_param_count {
+            m := self.csi_params[i]
+            if m == 1 {
+                self.app_cursor_keys = set
+            } else if m == 7 {
+                self.auto_wrap = set
+            } else if m == 25 {
+                self.cursor_visible = set
+            } else if m == 47 || m == 1047 || m == 1049 {
+                if set { self.enter_alt_screen() } else { self.exit_alt_screen() }
+            } else if m == 2004 {
+                self.bracketed_paste = set
+            } else if m == 1000 || m == 1002 || m == 1003 {
+                self.mouse_reporting = set
+            } else if m == 1006 {
+                self.mouse_sgr = set
+            }
+        }
+    }
+
+    fn dispatch_csi(&mut self, cmd: u8) {
+        if self.csi_has_param || self.csi_param_count > 0 {
+            self.csi_push_param()
+        }
+
+        // Private mode set/reset: CSI ? ... h / l
+        if self.csi_private == b'?' {
+            if cmd == b'h' { self.handle_private_mode(true) }
+            else if cmd == b'l' { self.handle_private_mode(false) }
+            return
+        }
+
+        // DECSCUSR cursor shape: CSI Ps SP q
+        if self.csi_inter == b' ' && cmd == b'q' {
+            p := self.csi_param_raw(0, 0)
+            if p == 0 || p == 1 || p == 2 { self.cursor_style = .Block }
+            else if p == 3 || p == 4 { self.cursor_style = .Underline }
+            else if p == 5 || p == 6 { self.cursor_style = .Bar }
+            return
+        }
+
+        if cmd == b'm' {
+            self.handle_sgr()
+        } else if cmd == b'A' {
+            n := self.csi_param(0, 1)
+            self.pending_wrap = false
+            self.cursor_row -= n
+            if self.cursor_row < self.scroll_top { self.cursor_row = self.scroll_top }
+        } else if cmd == b'B' {
+            n := self.csi_param(0, 1)
+            self.pending_wrap = false
+            self.cursor_row += n
+            if self.cursor_row > self.scroll_bottom { self.cursor_row = self.scroll_bottom }
+        } else if cmd == b'C' {
+            n := self.csi_param(0, 1)
+            self.pending_wrap = false
+            self.cursor_col += n
+            if self.cursor_col >= self.cols { self.cursor_col = self.cols - 1 }
+        } else if cmd == b'D' {
+            n := self.csi_param(0, 1)
+            self.pending_wrap = false
+            self.cursor_col -= n
+            if self.cursor_col < 0 { self.cursor_col = 0 }
+        } else if cmd == b'E' {
+            n := self.csi_param(0, 1)
+            self.pending_wrap = false
+            self.cursor_col = 0
+            self.cursor_row += n
+            if self.cursor_row >= self.rows { self.cursor_row = self.rows - 1 }
+        } else if cmd == b'F' {
+            n := self.csi_param(0, 1)
+            self.pending_wrap = false
+            self.cursor_col = 0
+            self.cursor_row -= n
+            if self.cursor_row < 0 { self.cursor_row = 0 }
+        } else if cmd == b'G' {
+            col := self.csi_param(0, 1) - 1
+            self.pending_wrap = false
+            self.cursor_col = if col < 0 { 0 } else if col >= self.cols { self.cols - 1 } else { col }
+        } else if cmd == b'd' {
+            row := self.csi_param(0, 1) - 1
+            self.pending_wrap = false
+            self.cursor_row = if row < 0 { 0 } else if row >= self.rows { self.rows - 1 } else { row }
+        } else if cmd == b'H' || cmd == b'f' {
+            row := self.csi_param(0, 1) - 1
+            col := self.csi_param(1, 1) - 1
+            self.pending_wrap = false
+            self.cursor_row = if row < 0 { 0 } else if row >= self.rows { self.rows - 1 } else { row }
+            self.cursor_col = if col < 0 { 0 } else if col >= self.cols { self.cols - 1 } else { col }
+        } else if cmd == b'J' {
+            mode := self.csi_param_raw(0, 0)
+            if mode == 0 {
+                self.clear_line_range(self.cursor_row, self.cursor_col, self.cols)
+                for y in (self.cursor_row + 1)..self.rows {
+                    self.clear_line_range(y, 0, self.cols)
+                    self.grid[y].wrapped = false
+                }
+            } else if mode == 1 {
+                for y in 0..self.cursor_row {
+                    self.clear_line_range(y, 0, self.cols)
+                    self.grid[y].wrapped = false
+                }
+                self.clear_line_range(self.cursor_row, 0, self.cursor_col + 1)
+            } else if mode == 2 || mode == 3 {
+                for y in 0..self.rows {
+                    self.clear_line_range(y, 0, self.cols)
+                    self.grid[y].wrapped = false
+                }
+                if mode == 3 {
+                    self.scrollback.clear()
+                    self.sb_head = 0
+                    self.sb_len = 0
+                    self.scroll_offset = 0
+                }
+            }
+        } else if cmd == b'K' {
+            mode := self.csi_param_raw(0, 0)
+            if mode == 0 {
+                self.clear_line_range(self.cursor_row, self.cursor_col, self.cols)
+            } else if mode == 1 {
+                self.clear_line_range(self.cursor_row, 0, self.cursor_col + 1)
+            } else if mode == 2 {
+                self.clear_line_range(self.cursor_row, 0, self.cols)
+            }
+        } else if cmd == b'X' {
+            n := self.csi_param(0, 1)
+            self.clear_line_range(self.cursor_row, self.cursor_col, self.cursor_col + n)
+        } else if cmd == b'S' {
+            n := self.csi_param(0, 1)
+            self.scroll_region_up(self.scroll_top, self.scroll_bottom, n)
+        } else if cmd == b'T' {
+            n := self.csi_param(0, 1)
+            self.scroll_region_down(self.scroll_top, self.scroll_bottom, n)
+        } else if cmd == b'L' {
+            n := self.csi_param(0, 1)
+            if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                self.scroll_region_down(self.cursor_row, self.scroll_bottom, n)
+            }
+        } else if cmd == b'M' {
+            n := self.csi_param(0, 1)
+            if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                self.scroll_region_up(self.cursor_row, self.scroll_bottom, n)
+            }
+        } else if cmd == b'@' {
+            // Insert blank characters
+            n := self.csi_param(0, 1)
+            row := self.cursor_row
+            mut x := self.cols - 1
+            while x >= self.cursor_col + n {
+                self.grid[row].cells[x] = self.grid[row].cells[x - n]
+                x -= 1
+            }
+            self.clear_line_range(row, self.cursor_col, self.cursor_col + n)
+        } else if cmd == b'P' {
+            // Delete characters
+            n := self.csi_param(0, 1)
+            row := self.cursor_row
+            mut x := self.cursor_col
+            while x + n < self.cols {
+                self.grid[row].cells[x] = self.grid[row].cells[x + n]
+                x += 1
+            }
+            self.clear_line_range(row, self.cols - n, self.cols)
+        } else if cmd == b'r' {
+            top := self.csi_param(0, 1) - 1
+            bot := self.csi_param(1, self.rows) - 1
+            t := if top < 0 { 0 } else if top >= self.rows { self.rows - 1 } else { top }
+            b := if bot < 0 { 0 } else if bot >= self.rows { self.rows - 1 } else { bot }
+            if t < b {
+                self.scroll_top = t
+                self.scroll_bottom = b
+            }
+            self.cursor_row = 0
+            self.cursor_col = 0
+            self.pending_wrap = false
+        } else if cmd == b's' {
+            self.saved_primary = SavedCursor {
+                row: self.cursor_row,
+                col: self.cursor_col,
+                fg: self.cur_fg,
+                bg: self.cur_bg,
+                attrs: self.cur_attrs,
+                pending_wrap: self.pending_wrap,
+            }
+        } else if cmd == b'u' {
+            self.cursor_row = if self.saved_primary.row < self.rows { self.saved_primary.row } else { self.rows - 1 }
+            self.cursor_col = if self.saved_primary.col < self.cols { self.saved_primary.col } else { self.cols - 1 }
+            self.cur_fg = self.saved_primary.fg
+            self.cur_bg = self.saved_primary.bg
+            self.cur_attrs = self.saved_primary.attrs
+            self.pending_wrap = self.saved_primary.pending_wrap
+        } else if cmd == b'n' {
+            p := self.csi_param_raw(0, 0)
+            if p == 6 {
+                resp := f"\x1b[{self.cursor_row + 1};{self.cursor_col + 1}R"
+                bytes.append_utf8(&mut self.pending_responses, resp)
+            }
+        }
+    }
+
+    fn dispatch_osc(&mut self) {
+        // Parse `Ps;Pt` where Ps == 0 or 2 sets terminal window title
+        mut semi: i32 = -1
+        for i in 0..self.osc_buf.len {
+            if self.osc_buf[i] == b';' {
+                semi = i
+                break
+            }
+        }
+        if semi < 0 { return }
+        mut code: i32 = 0
+        for i in 0..semi {
+            b := self.osc_buf[i]
+            if b >= b'0' && b <= b'9' {
+                code = code * 10 + i32(b - b'0')
+            }
+        }
+        if code == 0 || code == 2 {
+            mut payload: []u8 = []
+            for i in (semi + 1)..self.osc_buf.len {
+                payload.push(self.osc_buf[i])
+            }
+            match bytes.decode(&payload) {
+                .Ok(t) => { self.title = t },
+                .Err(_) => {},
+            }
+        }
+    }
+
+    fn feed_ground_byte(&mut self, b: u8) {
+        if b == 0x1b {
+            self.utf8_len = 0
+            self.utf8_need = 0
+            self.parse_state = .Escape
+            return
+        }
+        if b < 0x20 {
+            self.utf8_len = 0
+            self.utf8_need = 0
+            self.execute_c0(b)
+            return
+        }
+        if b == 0x7f { return }
+
+        // ASCII fast path
+        if b < 0x80 && self.utf8_need == 0 {
+            self.put_codepoint(u32(b))
+            return
+        }
+
+        // Streaming UTF-8 decoder
+        if self.utf8_need == 0 {
+            if b.bit_and(0xe0) == 0xc0 {
+                self.utf8_buf[0] = b; self.utf8_len = 1; self.utf8_need = 2
+            } else if b.bit_and(0xf0) == 0xe0 {
+                self.utf8_buf[0] = b; self.utf8_len = 1; self.utf8_need = 3
+            } else if b.bit_and(0xf8) == 0xf0 {
+                self.utf8_buf[0] = b; self.utf8_len = 1; self.utf8_need = 4
+            } else {
+                self.put_codepoint(0xfffd)
+            }
+            return
+        }
+
+        if b.bit_and(0xc0) != 0x80 {
+            self.utf8_len = 0
+            self.utf8_need = 0
+            self.put_codepoint(0xfffd)
+            if b < 0x80 { self.put_codepoint(u32(b)) }
+            return
+        }
+
+        self.utf8_buf[self.utf8_len] = b
+        self.utf8_len += 1
+        if self.utf8_len == self.utf8_need {
+            mut cp: u32 = 0xfffd
+            if self.utf8_need == 2 {
+                cp = u32(self.utf8_buf[0].bit_and(0x1f)).shl(6)
+                    .bit_or(u32(self.utf8_buf[1].bit_and(0x3f)))
+            } else if self.utf8_need == 3 {
+                cp = u32(self.utf8_buf[0].bit_and(0x0f)).shl(12)
+                    .bit_or(u32(self.utf8_buf[1].bit_and(0x3f)).shl(6))
+                    .bit_or(u32(self.utf8_buf[2].bit_and(0x3f)))
+            } else if self.utf8_need == 4 {
+                cp = u32(self.utf8_buf[0].bit_and(0x07)).shl(18)
+                    .bit_or(u32(self.utf8_buf[1].bit_and(0x3f)).shl(12))
+                    .bit_or(u32(self.utf8_buf[2].bit_and(0x3f)).shl(6))
+                    .bit_or(u32(self.utf8_buf[3].bit_and(0x3f)))
+            }
+            self.utf8_len = 0
+            self.utf8_need = 0
+            self.put_codepoint(cp)
+        }
+    }
+
+    fn feed_byte(&mut self, b: u8) {
+        match self.parse_state {
+            .Ground => {
+                self.feed_ground_byte(b)
+            },
+            .Escape => {
+                if b == b'[' {
+                    self.csi_reset()
+                    self.parse_state = .CsiEntry
+                } else if b == b']' {
+                    self.osc_buf.clear()
+                    self.parse_state = .OscString
+                } else if b == b'P' {
+                    self.parse_state = .DcsIgnore
+                } else if b == b'7' {
+                    self.saved_primary = SavedCursor {
+                        row: self.cursor_row, col: self.cursor_col,
+                        fg: self.cur_fg, bg: self.cur_bg, attrs: self.cur_attrs,
+                        pending_wrap: self.pending_wrap,
+                    }
+                    self.parse_state = .Ground
+                } else if b == b'8' {
+                    self.cursor_row = if self.saved_primary.row < self.rows { self.saved_primary.row } else { self.rows - 1 }
+                    self.cursor_col = if self.saved_primary.col < self.cols { self.saved_primary.col } else { self.cols - 1 }
+                    self.cur_fg = self.saved_primary.fg
+                    self.cur_bg = self.saved_primary.bg
+                    self.cur_attrs = self.saved_primary.attrs
+                    self.pending_wrap = self.saved_primary.pending_wrap
+                    self.parse_state = .Ground
+                } else if b == b'D' {
+                    self.linefeed()
+                    self.parse_state = .Ground
+                } else if b == b'E' {
+                    self.cursor_col = 0
+                    self.linefeed()
+                    self.parse_state = .Ground
+                } else if b == b'M' {
+                    self.reverse_index()
+                    self.parse_state = .Ground
+                } else if b == b'c' {
+                    self.reset()
+                } else if b >= 0x20 && b <= 0x2f {
+                    self.parse_state = .EscapeIntermediate
+                } else {
+                    self.parse_state = .Ground
+                }
+            },
+            .EscapeIntermediate => {
+                if b >= 0x30 && b <= 0x7e {
+                    self.parse_state = .Ground
+                } else if b == 0x1b {
+                    self.parse_state = .Escape
+                }
+            },
+            .CsiEntry => {
+                if b == b'?' || b == b'>' || b == b'!' || b == b'=' {
+                    self.csi_private = b
+                    self.parse_state = .CsiParam
+                } else if b >= b'0' && b <= b'9' {
+                    self.csi_cur_param = i32(b - b'0')
+                    self.csi_has_param = true
+                    self.parse_state = .CsiParam
+                } else if b == b';' || b == b':' {
+                    self.csi_push_param()
+                    self.parse_state = .CsiParam
+                } else if b >= 0x20 && b <= 0x2f {
+                    self.csi_inter = b
+                    self.parse_state = .CsiParam
+                } else if b >= 0x40 && b <= 0x7e {
+                    self.dispatch_csi(b)
+                    self.parse_state = .Ground
+                } else if b == 0x1b {
+                    self.parse_state = .Escape
+                } else if b < 0x20 {
+                    self.execute_c0(b)
+                }
+            },
+            .CsiParam => {
+                if b >= b'0' && b <= b'9' {
+                    self.csi_cur_param = self.csi_cur_param * 10 + i32(b - b'0')
+                    if self.csi_cur_param > 65535 { self.csi_cur_param = 65535 }
+                    self.csi_has_param = true
+                } else if b == b';' || b == b':' {
+                    self.csi_push_param()
+                } else if b >= 0x20 && b <= 0x2f {
+                    self.csi_inter = b
+                } else if b >= 0x40 && b <= 0x7e {
+                    self.dispatch_csi(b)
+                    self.parse_state = .Ground
+                } else if b == 0x1b {
+                    self.parse_state = .Escape
+                } else if b < 0x20 {
+                    self.execute_c0(b)
+                }
+            },
+            .OscString => {
+                if b == 0x07 {
+                    self.dispatch_osc()
+                    self.osc_buf.clear()
+                    self.parse_state = .Ground
+                } else if b == 0x1b {
+                    self.parse_state = .OscEsc
+                } else if self.osc_buf.len < 2048 {
+                    self.osc_buf.push(b)
+                }
+            },
+            .OscEsc => {
+                if b == b'\\' {
+                    self.dispatch_osc()
+                    self.osc_buf.clear()
+                    self.parse_state = .Ground
+                } else {
+                    self.osc_buf.clear()
+                    self.parse_state = .Ground
+                }
+            },
+            .DcsIgnore => {
+                if b == 0x1b { self.parse_state = .DcsEsc }
+            },
+            .DcsEsc => {
+                if b == b'\\' { self.parse_state = .Ground }
+                else { self.parse_state = .DcsIgnore }
+            },
+        }
+    }
+
+    // --- Mouse Text Selection ---
+
+    pub fn begin_selection(&mut self, view_row: i32, col: i32) {
+        r := if view_row < 0 { 0 } else if view_row >= self.rows { self.rows - 1 } else { view_row }
+        c := if col < 0 { 0 } else if col >= self.cols { self.cols - 1 } else { col }
+        pos := TermPos { abs_row: self.view_abs_row(r), col: c }
+        self.selection = TermSelection { active: true, start: pos, end: pos }
+    }
+
+    pub fn update_selection(&mut self, view_row: i32, col: i32) {
+        if !self.selection.active { return }
+        r := if view_row < 0 { 0 } else if view_row >= self.rows { self.rows - 1 } else { view_row }
+        c := if col < 0 { 0 } else if col >= self.cols { self.cols - 1 } else { col }
+        self.selection.end = TermPos { abs_row: self.view_abs_row(r), col: c }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = TermSelection::none()
+    }
+
+    pub fn selected_text(&self) -> string {
+        if !self.selection.active { return "" }
+        (a, b) := self.selection.ordered()
+        total := self.total_lines()
+        if total <= 0 { return "" }
+        r0 := if a.abs_row < 0 { 0 } else if a.abs_row >= total { total - 1 } else { a.abs_row }
+        r1 := if b.abs_row < 0 { 0 } else if b.abs_row >= total { total - 1 } else { b.abs_row }
+
+        mut out: []u8 = []
+        mut row := r0
+        while row <= r1 {
+            line := self.abs_line(row)
+            c0 := if row == r0 { a.col } else { 0 }
+            c1 := if row == r1 { b.col } else { line.cells.len - 1 }
+            start := if c0 < 0 { 0 } else { c0 }
+            mut end := if c1 >= line.cells.len { line.cells.len - 1 } else { c1 }
+            // Trim trailing spaces on non-wrapped rows
+            if !line.wrapped && row < r1 {
+                while end >= start && line.cells[end].cp == 32 {
+                    end -= 1
+                }
+            }
+            mut c := start
+            while c <= end {
+                append_utf8_cp(&mut out, line.cells[c].cp)
+                c += 1
+            }
+            if row < r1 && !line.wrapped {
+                out.push(b'\n')
+            }
+            row += 1
+        }
+        match bytes.decode(&out) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    }
+
+    // --- Scrollback Search ---
+
+    pub fn search_scrollback(&self, query: string, case_sensitive: bool) -> []TermSearchMatch {
+        mut matches: []TermSearchMatch = []
+        if query.len == 0 { return matches }
+        mut needle := decode_utf8_cps(query)
+        if !case_sensitive {
+            for i in 0..needle.len {
+                needle[i] = ascii_lower(needle[i])
+            }
+        }
+        qlen := needle.len
+        if qlen == 0 { return matches }
+
+        total := self.total_lines()
+        for abs_row in 0..total {
+            line := self.abs_line(abs_row)
+            if line.cells.len < qlen { continue }
+            limit := line.cells.len - qlen + 1
+            mut c: i32 = 0
+            while c < limit {
+                mut ok := true
+                for k in 0..qlen {
+                    cp := if case_sensitive { line.cells[c + k].cp } else { ascii_lower(line.cells[c + k].cp) }
+                    if cp != needle[k] {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    matches.push(TermSearchMatch { abs_row: abs_row, col_start: c, col_end: c + qlen })
+                    c += qlen
+                } else {
+                    c += 1
+                }
+            }
+        }
+        matches
+    }
+
+    // --- Line Text Inspection Helper ---
+
+    pub fn row_text(&self, row: i32) -> string {
+        if row < 0 || row >= self.rows { return "" }
+        line := &self.grid[row]
+        mut end := line.cells.len - 1
+        while end >= 0 && line.cells[end].cp == 32 {
+            end -= 1
+        }
+        mut out: []u8 = []
+        mut c: i32 = 0
+        while c <= end {
+            append_utf8_cp(&mut out, line.cells[c].cp)
+            c += 1
+        }
+        match bytes.decode(&out) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    }
+
+    // --- Zero-Alloc GPU CellGrid Emission ---
+
+    fn pack_visible_cells(&mut self, lookup_fn: fn(u32) -> TermGlyphBox) {
+        self.scratch_cells.clear()
+        needed := self.cols * self.rows
+        if self.scratch_cells.cap() < needed {
+            self.scratch_cells.reserve(needed)
+        }
+        show_cursor := self.cursor_visible && self.scroll_offset == 0
+
+        for view_y in 0..self.rows {
+            abs_r := self.view_abs_row(view_y)
+            for x in 0..self.cols {
+                cell := self.abs_line(abs_r).cells[x]
+                mut fg := cell.fg
+                mut bg := cell.bg
+                attrs := cell.attrs
+
+                if attrs.bit_and(ATTR_DIM) != 0 {
+                    fg = dim_rgba8(fg)
+                }
+                if attrs.bit_and(ATTR_INVERSE) != 0 {
+                    tmp := fg
+                    fg = bg
+                    bg = tmp
+                }
+                if attrs.bit_and(ATTR_HIDDEN) != 0 {
+                    fg = bg
+                }
+                if self.selection.contains(abs_r, x) {
+                    bg = self.selection_bg
+                }
+
+                mut flags: u32 = 0
+                if attrs.bit_and(ATTR_BOLD) != 0 { flags = flags.bit_or(st.CELL_FLAG_BOLD) }
+                if attrs.bit_and(ATTR_ITALIC) != 0 { flags = flags.bit_or(st.CELL_FLAG_ITALIC) }
+                if attrs.bit_and(ATTR_UNDERLINE) != 0 { flags = flags.bit_or(st.CELL_FLAG_UNDERLINE) }
+                if attrs.bit_and(ATTR_STRIKE) != 0 { flags = flags.bit_or(st.CELL_FLAG_STRIKETHROUGH) }
+
+                if show_cursor && view_y == self.cursor_row && x == self.cursor_col {
+                    match self.cursor_style {
+                        .Block => { flags = flags.bit_or(st.CELL_FLAG_CURSOR_BLOCK) },
+                        .Bar => { flags = flags.bit_or(st.CELL_FLAG_CURSOR_BAR) },
+                        .Underline => { flags = flags.bit_or(st.CELL_FLAG_CURSOR_UNDER) },
+                    }
+                }
+
+                gbox := if cell.cp <= 32 { TermGlyphBox::empty() } else { lookup_fn(cell.cp) }
+                self.scratch_cells.push(st.CellGridEntry {
+                    fg_rgba: fg,
+                    bg_rgba: bg,
+                    flags: flags,
+                    pad: 0,
+                    uv_rect: gbox.uv_rect,
+                    glyph_rect: gbox.glyph_rect,
+                })
+            }
+        }
+    }
+
+    // Zero-alloc steady-state emitter using a non-capturing glyph lookup function
+    pub fn emit_cell_grid(
+        &mut self,
+        dst: &mut scene.GpuScene,
+        origin: geom.Vec2,
+        cell_w: f32,
+        cell_h: f32,
+        lookup_fn: fn(u32) -> TermGlyphBox,
+    ) {
+        if self.cols <= 0 || self.rows <= 0 { return }
+        self.pack_visible_cells(lookup_fn)
+        dst.push_cell_grid(origin, cell_w, cell_h, u32(self.cols), u32(self.rows), &self.scratch_cells)
+    }
+
+    // Zero-alloc steady-state emitter using a pre-baked glyph lookup table (indexed by codepoint)
+    pub fn emit_cell_grid_table(
+        &mut self,
+        dst: &mut scene.GpuScene,
+        origin: geom.Vec2,
+        cell_w: f32,
+        cell_h: f32,
+        glyph_table: &[]TermGlyphBox,
+    ) {
+        if self.cols <= 0 || self.rows <= 0 { return }
+        self.scratch_cells.clear()
+        needed := self.cols * self.rows
+        if self.scratch_cells.cap() < needed {
+            self.scratch_cells.reserve(needed)
+        }
+        show_cursor := self.cursor_visible && self.scroll_offset == 0
+
+        for view_y in 0..self.rows {
+            abs_r := self.view_abs_row(view_y)
+            for x in 0..self.cols {
+                cell := self.abs_line(abs_r).cells[x]
+                mut fg := cell.fg
+                mut bg := cell.bg
+                attrs := cell.attrs
+
+                if attrs.bit_and(ATTR_DIM) != 0 { fg = dim_rgba8(fg) }
+                if attrs.bit_and(ATTR_INVERSE) != 0 {
+                    tmp := fg; fg = bg; bg = tmp
+                }
+                if attrs.bit_and(ATTR_HIDDEN) != 0 { fg = bg }
+                if self.selection.contains(abs_r, x) { bg = self.selection_bg }
+
+                mut flags: u32 = 0
+                if attrs.bit_and(ATTR_BOLD) != 0 { flags = flags.bit_or(st.CELL_FLAG_BOLD) }
+                if attrs.bit_and(ATTR_ITALIC) != 0 { flags = flags.bit_or(st.CELL_FLAG_ITALIC) }
+                if attrs.bit_and(ATTR_UNDERLINE) != 0 { flags = flags.bit_or(st.CELL_FLAG_UNDERLINE) }
+                if attrs.bit_and(ATTR_STRIKE) != 0 { flags = flags.bit_or(st.CELL_FLAG_STRIKETHROUGH) }
+
+                if show_cursor && view_y == self.cursor_row && x == self.cursor_col {
+                    match self.cursor_style {
+                        .Block => { flags = flags.bit_or(st.CELL_FLAG_CURSOR_BLOCK) },
+                        .Bar => { flags = flags.bit_or(st.CELL_FLAG_CURSOR_BAR) },
+                        .Underline => { flags = flags.bit_or(st.CELL_FLAG_CURSOR_UNDER) },
+                    }
+                }
+
+                gbox := if cell.cp > 32 && i32(cell.cp) < glyph_table.len {
+                    glyph_table[i32(cell.cp)]
+                } else {
+                    TermGlyphBox::empty()
+                }
+                self.scratch_cells.push(st.CellGridEntry {
+                    fg_rgba: fg,
+                    bg_rgba: bg,
+                    flags: flags,
+                    pad: 0,
+                    uv_rect: gbox.uv_rect,
+                    glyph_rect: gbox.glyph_rect,
+                })
+            }
+        }
+        dst.push_cell_grid(origin, cell_w, cell_h, u32(self.cols), u32(self.rows), &self.scratch_cells)
+    }
+
+    // --- Keyboard & Paste VT100 Encoding ---
+
+    pub fn encode_paste(&self, text: string) -> []u8 {
+        mut out: []u8 = []
+        if self.bracketed_paste {
+            bytes.append_utf8(&mut out, "\x1b[200~")
+            bytes.append_utf8(&mut out, text)
+            bytes.append_utf8(&mut out, "\x1b[201~")
+        } else {
+            bytes.append_utf8(&mut out, text)
+        }
+        out
+    }
+
+    pub fn encode_key(&self, key: input.KeyCode, mods: input.Modifiers, text: string) -> []u8 {
+        mut out: []u8 = []
+        // Ctrl+letter (A..Z -> 1..26)
+        if mods.ctrl() && text.len == 1 {
+            b := text[0]
+            if b >= b'a' && b <= b'z' {
+                out.push(b - b'a' + 1)
+                return out
+            }
+            if b >= b'A' && b <= b'Z' {
+                out.push(b - b'A' + 1)
+                return out
+            }
+        }
+        prefix := if self.app_cursor_keys { "\x1bO" } else { "\x1b[" }
+        match key {
+            .Return => { out.push(0x0d) },
+            .Tab => {
+                if mods.shift() { bytes.append_utf8(&mut out, "\x1b[Z") }
+                else { out.push(0x09) }
+            },
+            .Backspace => { out.push(0x7f) },
+            .Escape => { out.push(0x1b) },
+            .Delete => { bytes.append_utf8(&mut out, "\x1b[3~") },
+            .Up => { bytes.append_utf8(&mut out, prefix + "A") },
+            .Down => { bytes.append_utf8(&mut out, prefix + "B") },
+            .Right => { bytes.append_utf8(&mut out, prefix + "C") },
+            .Left => { bytes.append_utf8(&mut out, prefix + "D") },
+            .Home => { bytes.append_utf8(&mut out, "\x1b[H") },
+            .End => { bytes.append_utf8(&mut out, "\x1b[F") },
+            .PageUp => { bytes.append_utf8(&mut out, "\x1b[5~") },
+            .PageDown => { bytes.append_utf8(&mut out, "\x1b[6~") },
+            _ => {
+                if text.len > 0 {
+                    if mods.alt() { out.push(0x1b) }
+                    bytes.append_utf8(&mut out, text)
+                }
+            },
+        }
+        out
+    }
+}
+
+// --- Unit Tests ---
+
+fn test_glyph_resolver(cp: u32) -> TermGlyphBox {
+    _ := cp
+    TermGlyphBox {
+        uv_rect: [0.0, 0.0, 0.1, 0.1],
+        glyph_rect: [1.0, 1.0, 7.0, 14.0],
+    }
+}
+
+@test
+fn test_terminal_ansi_truecolor_altscreen_search_and_emit() {
+    mut term := TerminalState::new_with_scrollback(40, 10, 1000)
+
+    // Title OSC + TrueColor + bold/underline + cursor movement
+    term.feed_str("\x1b]0;Skal Pro\x07")
+    assert(term.title() == "Skal Pro")
+
+    term.feed_str("\x1b[1;4;38;2;255;128;64;48;5;21mHello\x1b[0m World\r\n")
+    assert(term.row_text(0) == "Hello World")
+    c0 := term.grid[0].cells[0]
+    assert(c0.cp == u32(b'H'))
+    assert(c0.fg == pack_rgba8(255, 128, 64, 255))
+    assert(c0.attrs.bit_and(ATTR_BOLD) != 0)
+    assert(c0.attrs.bit_and(ATTR_UNDERLINE) != 0)
+
+    // Push lines into scrollback and search
+    for i in 0..25 {
+        term.feed_str(f"log line {i} needle_token\r\n")
+    }
+    assert(term.scrollback_len() >= 15)
+    found := term.search_scrollback("NEEDLE_TOKEN", false)
+    assert(found.len == 25)
+
+    // Mouse text selection on top active row
+    term.begin_selection(0, 0)
+    term.update_selection(0, 7)
+    sel := term.selected_text()
+    assert(sel.len > 0)
+
+    // Alternate screen preserves primary buffer
+    term.feed_str("\x1b[?1049hALT SCREEN")
+    assert(term.in_alt_screen())
+    assert(term.row_text(0) == "ALT SCREEN")
+    term.feed_str("\x1b[?1049l")
+    assert(!term.in_alt_screen())
+
+    // Bracketed paste mode
+    term.feed_str("\x1b[?2004h")
+    assert(term.bracketed_paste())
+    pasted := term.encode_paste("abc")
+    assert(pasted.len == 15)
+
+    // Emit into GpuScene
+    mut gpu := scene.GpuScene::new(800.0, 400.0, 2.0)
+    term.emit_cell_grid(&mut gpu, geom.Vec2::new(10.0, 10.0), 9.0, 18.0, test_glyph_resolver)
+    assert(gpu.cell_grids.len == 1)
+    assert(gpu.cells.len == 400)
+}
+
+@test
+fn test_pty_session_live_macos_command() {
+    // Spawn a real interactive /bin/sh in a PTY, write a command into stdin, and read output
+    mut pty := match PtySession::spawn("/bin/sh", [], "", 80, 24) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(pty.pid() > 0)
+    assert(pty.resize(100, 30))
+
+    match pty.write_str("echo STILRENT_PTY_OK; exit 0\n") {
+        .Ok(n) => assert(n > 0),
+        .Err(_) => { assert(false); pty.close(); return },
+    }
+
+    mut term := TerminalState::new(100, 30)
+    mut tries: i32 = 0
+    while tries < 300 {
+        mut chunk: []u8 = []
+        mut got: i32 = 0
+        match pty.read_nonblocking(&mut chunk, 4096) {
+            .Ok(n) => {
+                got = n
+                if n > 0 {
+                    term.feed(&chunk)
+                }
+            },
+            .Err(_) => break,
+        }
+        if term.search_scrollback("STILRENT_PTY_OK", true).len >= 1 && pty.poll_exit() != .None {
+            break
+        }
+        if got == 0 {
+            sys.sleep_ms(5)
+        }
+        tries += 1
+    }
+    pty.close()
+    matches := term.search_scrollback("STILRENT_PTY_OK", true)
+    assert(matches.len >= 1)
+}

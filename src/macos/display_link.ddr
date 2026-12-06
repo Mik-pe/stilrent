@@ -1,0 +1,330 @@
+// Thread-safe WakeHandle (0% idle CPU main-loop wakeup via libdispatch + NSEvent)
+// and 120Hz ProMotion CVDisplayLink frame-pacing hook (lazily loaded CoreVideo).
+
+capability unsafe
+
+import .frameworks as fw
+import ..objc as objc
+import std.ffi as ffi
+
+// NSEventTypeApplicationDefined = 15; custom subtype tag for Stilrent wake events.
+pub const NSEVENT_TYPE_APP_DEFINED: usize = 15
+pub const STILRENT_WAKE_SUBTYPE: i16 = 0x5354 // 'ST'
+pub const STILRENT_WAKE_DATA1_USER: isize = 1
+pub const STILRENT_WAKE_DATA1_VSYNC: isize = 2
+
+// Heap-allocated 5x i64 atomic wake state shared safely between MacApp, background threads,
+// CVDisplayLink's high-priority callback thread, and main-queue dispatch trampolines.
+const WAKE_SLOT_REFCOUNT: isize    = 0
+const WAKE_SLOT_ALIVE: isize       = 1
+const WAKE_SLOT_PENDING: isize     = 2
+const WAKE_SLOT_FRAME_TICKS: isize = 3
+const WAKE_SLOT_APP_ADDR: isize    = 4
+const WAKE_SLOT_COUNT: usize       = 5
+
+@thread_safe
+unsafe fn wake_slots_retain(slots: *mut i64) {
+    if slots.is_null() { return }
+    _ := fw.atomic_fetch_add_i64(slots.offset(WAKE_SLOT_REFCOUNT), 1)
+}
+
+@thread_safe
+unsafe fn wake_slots_release(slots: *mut i64) {
+    if slots.is_null() { return }
+    prev := fw.atomic_fetch_add_i64(slots.offset(WAKE_SLOT_REFCOUNT), -1)
+    if prev == 1 {
+        fw.free(slots.cast<ffi.c_void>())
+    }
+}
+
+// Executed on the macOS main dispatch queue; posts an NSEventTypeApplicationDefined
+// event at the front of NSApp's queue so a sleeping nextEventMatchingMask: wakes immediately.
+extern "C" fn wake_main_trampoline(ctx: *mut ffi.c_void) {
+    unsafe {
+        if ctx.is_null() { return }
+        slots := ctx.cast<i64>()
+        // Clear pending before posting so concurrent wakes during drain don't get lost.
+        fw.atomic_store_i64(slots.offset(WAKE_SLOT_PENDING), 0)
+
+        if fw.atomic_load_i64(slots.offset(WAKE_SLOT_ALIVE)) != 0 {
+            app_addr := usize(fw.atomic_load_i64(slots.offset(WAKE_SLOT_APP_ADDR)))
+            if app_addr != 0 {
+                pool := objc.pool_push()
+                defer { objc.pool_pop(pool) }
+
+                ev_cls := objc.cls(c"NSEvent")
+                if !ev_cls.is_null() {
+                    ev := objc.msg_other_event(
+                        ev_cls,
+                        objc.sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+                        NSEVENT_TYPE_APP_DEFINED,
+                        objc.CGPoint { x: 0.0, y: 0.0 },
+                        0,
+                        0.0,
+                        0,
+                        ffi.null_mut<ffi.c_void>(),
+                        STILRENT_WAKE_SUBTYPE,
+                        STILRENT_WAKE_DATA1_USER,
+                        0,
+                    )
+                    if !ev.is_null() {
+                        app := ffi.from_addr_mut<ffi.c_void>(app_addr)
+                        objc.msg_post_event(app, objc.sel(c"postEvent:atStart:"), ev, 1)
+                    }
+                }
+            }
+        }
+        wake_slots_release(slots)
+    }
+}
+
+// Thread-safe handle that wakes the macOS UI event loop immediately from any worker thread.
+// Coalesces bursts of wake() calls via an atomic pending flag so the event queue never floods.
+@resource(dispose)
+pub opaque struct WakeHandle {
+    slots: *mut i64,
+}
+
+unsafe impl Sendable for WakeHandle {}
+
+impl WakeHandle {
+    pub unsafe fn create(app: objc.Id) -> Self {
+        raw := fw.calloc(WAKE_SLOT_COUNT, size_of(i64)).cast<i64>()
+        if !raw.is_null() {
+            raw.offset(WAKE_SLOT_REFCOUNT).write(1)
+            raw.offset(WAKE_SLOT_ALIVE).write(1)
+            raw.offset(WAKE_SLOT_PENDING).write(0)
+            raw.offset(WAKE_SLOT_FRAME_TICKS).write(0)
+            raw.offset(WAKE_SLOT_APP_ADDR).write(i64(app.addr()))
+        }
+        Self { slots: raw }
+    }
+
+    @thread_safe
+    pub fn clone_handle(&self) -> Self {
+        unsafe {
+            wake_slots_retain(self.slots)
+            Self { slots: self.slots }
+        }
+    }
+
+    // Wakes the main AppKit event loop immediately (thread-safe, lock-free, coalesced).
+    @thread_safe
+    pub fn wake(&self) {
+        if !target_is("macos") { return }
+        unsafe {
+            wake_raw_slots(self.slots)
+        }
+    }
+
+    // Marks the wake handle as dead when MacApp shuts down so in-flight wakes become no-ops.
+    pub fn invalidate(&self) {
+        unsafe {
+            if !self.slots.is_null() {
+                fw.atomic_store_i64(self.slots.offset(WAKE_SLOT_ALIVE), 0)
+            }
+        }
+    }
+
+    // Clears pending flag after the main loop has drained events.
+    pub fn clear_pending(&self) {
+        unsafe {
+            if !self.slots.is_null() {
+                fw.atomic_store_i64(self.slots.offset(WAKE_SLOT_PENDING), 0)
+            }
+        }
+    }
+
+    // Returns total CVDisplayLink vsync ticks observed so far.
+    @thread_safe
+    pub fn frame_ticks(&self) -> i64 {
+        unsafe {
+            if self.slots.is_null() { return 0 }
+            fw.atomic_load_i64(self.slots.offset(WAKE_SLOT_FRAME_TICKS))
+        }
+    }
+
+    // Raw slot pointer for foreign-thread / DisplayLink callbacks (internal use).
+    pub fn raw_slots(&self) -> *mut i64 {
+        self.slots
+    }
+
+    fn dispose(&mut self) {
+        unsafe {
+            if !self.slots.is_null() {
+                p := self.slots
+                self.slots = ffi.null_mut<i64>()
+                wake_slots_release(p)
+            }
+        }
+    }
+}
+
+// Lock-free wake helper callable from raw C/pthread workers holding `raw_slots()`.
+@thread_safe
+pub unsafe fn wake_raw_slots(slots: *mut i64) {
+    if !target_is("macos") || slots.is_null() { return }
+    if fw.atomic_load_i64(slots.offset(WAKE_SLOT_ALIVE)) == 0 { return }
+    // Coalesce: only enqueue a main-queue dispatch if not already pending.
+    if fw.atomic_cas_i64(slots.offset(WAKE_SLOT_PENDING), 0, 1) == 0 {
+        wake_slots_retain(slots)
+        fw.dispatch_async_f(
+            fw.dispatch_main_queue(),
+            slots.cast<ffi.c_void>(),
+            wake_main_trampoline,
+        )
+    }
+}
+
+// CVDisplayLink callback invoked on CoreVideo's real-time display-sync thread.
+// Increments frame_ticks and coalesces a main-queue wakeup via WakeShared slots.
+extern "C" fn on_cv_display_link_output(
+    _link: fw.CVDisplayLinkRef,
+    _in_now: *const fw.CVTimeStamp,
+    _in_output_time: *const fw.CVTimeStamp,
+    _flags_in: u64,
+    _flags_out: *mut u64,
+    user_info: *mut ffi.c_void,
+) -> i32 {
+    unsafe {
+        if !user_info.is_null() {
+            slots := user_info.cast<i64>()
+            if fw.atomic_load_i64(slots.offset(WAKE_SLOT_ALIVE)) != 0 {
+                _ := fw.atomic_fetch_add_i64(slots.offset(WAKE_SLOT_FRAME_TICKS), 1)
+                wake_raw_slots(slots)
+            }
+        }
+    }
+    0 // kCVReturnSuccess
+}
+
+// ProMotion (up to 120Hz) frame-pacing CVDisplayLink wrapper.
+// Stop when idle for 0% CPU; start during animations/scroll/video/GPU compute.
+@resource(dispose)
+pub opaque struct DisplayLink {
+    link: fw.CVDisplayLinkRef,
+    cv: fw.CoreVideoFns,
+    wake: WakeHandle,
+    running: bool,
+}
+
+impl DisplayLink {
+    pub fn new(cv: fw.CoreVideoFns, move wake: WakeHandle) -> Result<Self, string> {
+        if !target_is("macos") {
+            return .Err("CVDisplayLink is only available on macOS")
+        }
+        if !cv.available {
+            return .Err("CoreVideo framework was not loaded")
+        }
+        create_fn := match cv.create_active {
+            .Some(f) => f,
+            .None => { return .Err("missing CVDisplayLinkCreateWithActiveCGDisplays") },
+        }
+        set_cb_fn := match cv.set_callback {
+            .Some(f) => f,
+            .None => { return .Err("missing CVDisplayLinkSetOutputCallback") },
+        }
+        unsafe {
+            mut raw_link := ffi.null_mut<ffi.c_void>()
+            rc := create_fn(addr_of(&mut raw_link))
+            if rc != 0 || raw_link.is_null() {
+                return .Err(f"CVDisplayLinkCreateWithActiveCGDisplays failed (rc={rc})")
+            }
+            // Retain shared state for callback lifetime (released in dispose after stop+release).
+            slots := wake.raw_slots()
+            wake_slots_retain(slots)
+            cb_rc := set_cb_fn(raw_link, on_cv_display_link_output, slots.cast<ffi.c_void>())
+            if cb_rc != 0 {
+                wake_slots_release(slots)
+                match cv.release {
+                    .Some(rel) => { rel(raw_link) },
+                    .None => {},
+                }
+                return .Err(f"CVDisplayLinkSetOutputCallback failed (rc={cb_rc})")
+            }
+            .Ok(Self {
+                link: raw_link,
+                cv: cv,
+                wake: move wake,
+                running: false,
+            })
+        }
+    }
+
+    pub fn start(&mut self) -> bool {
+        if self.link.is_null() || self.running { return self.running }
+        match self.cv.start {
+            .Some(f) => {
+                rc := unsafe { f(self.link) }
+                if rc == 0 {
+                    self.running = true
+                    return true
+                }
+                false
+            },
+            .None => false,
+        }
+    }
+
+    pub fn stop(&mut self) -> bool {
+        if self.link.is_null() || !self.running { return true }
+        match self.cv.stop {
+            .Some(f) => {
+                _ := unsafe { f(self.link) }
+                self.running = false
+                true
+            },
+            .None => false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        if self.link.is_null() { return false }
+        match self.cv.is_running {
+            .Some(f) => unsafe { f(self.link) != 0 },
+            .None => self.running,
+        }
+    }
+
+    // Binds the display link to a specific CGDirectDisplayID (e.g. from window.display_id()).
+    pub fn set_display(&self, display_id: u32) -> bool {
+        if self.link.is_null() || display_id == 0 { return false }
+        match self.cv.set_display {
+            .Some(f) => unsafe { f(self.link, display_id) == 0 },
+            .None => false,
+        }
+    }
+
+    // Queries nominal output refresh rate in Hz (e.g., 120.0 on ProMotion, 60.0 on standard).
+    pub fn refresh_rate_hz(&self) -> f64 {
+        if self.link.is_null() { return 60.0 }
+        match self.cv.refresh_period {
+            .Some(f) => {
+                period := unsafe { f(self.link) }
+                // kCVTimeIsIndefinite = 1 << 0
+                if period.flags.bit_and(1) != 0 || period.time_value <= 0 || period.time_scale <= 0 {
+                    return 60.0
+                }
+                f64(period.time_scale) / f64(period.time_value)
+            },
+            .None => 60.0,
+        }
+    }
+
+    pub fn frame_ticks(&self) -> i64 {
+        self.wake.frame_ticks()
+    }
+
+    fn dispose(&mut self) {
+        if !self.link.is_null() {
+            _ := self.stop()
+            match self.cv.release {
+                .Some(rel) => unsafe { rel(self.link) },
+                .None => {},
+            }
+            self.link = ffi.null_mut<ffi.c_void>()
+            // Release the extra retain taken when setting the output callback.
+            unsafe { wake_slots_release(self.wake.raw_slots()) }
+        }
+    }
+}

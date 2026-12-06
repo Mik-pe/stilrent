@@ -1,0 +1,628 @@
+// Industrial Piece-Table UTF-8 TextBuffer with O(log P) byte/line indexing,
+// UTF-8 boundary helpers, word/bracket navigation, and atomic coalescing undo/redo.
+
+import std.bytes as bytes
+
+pub struct Piece {
+    is_add: bool,
+    start: i32,
+    len: i32,
+    lf_count: i32,
+}
+
+pub struct EditOp {
+    pos: i32,
+    deleted: string,
+    inserted: string,
+}
+
+pub struct UndoTransaction {
+    ops: []EditOp,
+    timestamp_ms: i64,
+    coalesce_kind: i32, // 0=none, 1=insert, 2=delete
+}
+
+fn count_lfs(buf: &[]u8, start: i32, count: i32) -> i32 {
+    mut n := 0
+    for i in 0..count {
+        if buf[start + i] == u8(10) { n += 1 }
+    }
+    n
+}
+
+fn is_utf8_cont(b: u8) -> bool {
+    b.bit_and(u8(0xc0)) == u8(0x80)
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= u8(97) && b <= u8(122)) ||
+        (b >= u8(65) && b <= u8(90)) ||
+        (b >= u8(48) && b <= u8(57)) ||
+        b == u8(95) ||
+        b >= u8(128)
+}
+
+pub struct TextBuffer {
+    orig_buf: []u8,
+    add_buf: []u8,
+    pieces: []Piece,
+    // Prefix sums of piece byte offsets and LF counts (length == pieces.len + 1)
+    piece_byte_starts: []i32,
+    piece_lf_starts: []i32,
+    total_bytes: i32,
+    total_lfs: i32,
+    version: u64,
+
+    // Transactional coalescing undo/redo
+    undo_stack: []UndoTransaction,
+    redo_stack: []UndoTransaction,
+    in_tx: bool,
+    current_tx_ops: []EditOp,
+    max_undo: i32,
+}
+
+impl TextBuffer {
+    pub fn empty() -> Self {
+        mut b := Self {
+            orig_buf: [],
+            add_buf: [],
+            pieces: [],
+            piece_byte_starts: [0],
+            piece_lf_starts: [0],
+            total_bytes: 0,
+            total_lfs: 0,
+            version: 1,
+            undo_stack: [],
+            redo_stack: [],
+            in_tx: false,
+            current_tx_ops: [],
+            max_undo: 512,
+        }
+        b.rebuild_index()
+        b
+    }
+
+    pub fn from_str(text: string) -> Self {
+        mut b := Self::empty()
+        if text.len > 0 {
+            bytes.append_utf8(&mut b.orig_buf, text)
+            lfs := count_lfs(&b.orig_buf, 0, b.orig_buf.len)
+            b.pieces.push(Piece {
+                is_add: false,
+                start: 0,
+                len: b.orig_buf.len,
+                lf_count: lfs,
+            })
+            b.rebuild_index()
+        }
+        b
+    }
+
+    pub fn len(&self) -> i32 { self.total_bytes }
+    pub fn is_empty(&self) -> bool { self.total_bytes == 0 }
+    pub fn line_count(&self) -> i32 { self.total_lfs + 1 }
+    pub fn piece_count(&self) -> i32 { self.pieces.len }
+    pub fn version(&self) -> u64 { self.version }
+    pub fn can_undo(&self) -> bool { self.undo_stack.len > 0 }
+    pub fn can_redo(&self) -> bool { self.redo_stack.len > 0 }
+
+    fn rebuild_index(&mut self) {
+        self.piece_byte_starts.clear()
+        self.piece_lf_starts.clear()
+        self.piece_byte_starts.reserve(self.pieces.len + 1)
+        self.piece_lf_starts.reserve(self.pieces.len + 1)
+        mut b_acc := 0
+        mut lf_acc := 0
+        self.piece_byte_starts.push(0)
+        self.piece_lf_starts.push(0)
+        for i in 0..self.pieces.len {
+            b_acc += self.pieces[i].len
+            lf_acc += self.pieces[i].lf_count
+            self.piece_byte_starts.push(b_acc)
+            self.piece_lf_starts.push(lf_acc)
+        }
+        self.total_bytes = b_acc
+        self.total_lfs = lf_acc
+    }
+
+    fn piece_byte(&self, p: Piece, local_off: i32) -> u8 {
+        if p.is_add { self.add_buf[p.start + local_off] }
+        else { self.orig_buf[p.start + local_off] }
+    }
+
+    // Binary search piece containing `byte_pos` (clamped to [0, total_bytes])
+    fn find_piece_for_byte(&self, byte_pos: i32) -> i32 {
+        n := self.pieces.len
+        if n == 0 { return -1 }
+        if byte_pos >= self.total_bytes { return n - 1 }
+        if byte_pos <= 0 { return 0 }
+        mut lo := 0
+        mut hi := n - 1
+        while lo < hi {
+            mid := lo + (hi - lo) / 2
+            if self.piece_byte_starts[mid + 1] <= byte_pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+
+    pub fn byte_at(&self, pos: i32) -> u8 {
+        if pos < 0 || pos >= self.total_bytes { return u8(0) }
+        pi := self.find_piece_for_byte(pos)
+        if pi < 0 { return u8(0) }
+        local := pos - self.piece_byte_starts[pi]
+        self.piece_byte(self.pieces[pi], local)
+    }
+
+    pub fn clamp_pos(&self, pos: i32) -> i32 {
+        if pos < 0 { return 0 }
+        if pos > self.total_bytes { return self.total_bytes }
+        pos
+    }
+
+    pub fn snap_char_boundary(&self, pos: i32) -> i32 {
+        mut p := self.clamp_pos(pos)
+        while p > 0 && p < self.total_bytes && is_utf8_cont(self.byte_at(p)) {
+            p -= 1
+        }
+        p
+    }
+
+    pub fn prev_char_boundary(&self, pos: i32) -> i32 {
+        mut p := self.clamp_pos(pos)
+        if p <= 0 { return 0 }
+        p -= 1
+        while p > 0 && is_utf8_cont(self.byte_at(p)) {
+            p -= 1
+        }
+        p
+    }
+
+    pub fn next_char_boundary(&self, pos: i32) -> i32 {
+        mut p := self.clamp_pos(pos)
+        if p >= self.total_bytes { return self.total_bytes }
+        p += 1
+        while p < self.total_bytes && is_utf8_cont(self.byte_at(p)) {
+            p += 1
+        }
+        p
+    }
+
+    // Internal raw insert without undo recording
+    fn apply_insert_raw(&mut self, byte_pos_in: i32, text: string) {
+        if text.len == 0 { return }
+        byte_pos := self.clamp_pos(byte_pos_in)
+        add_start := self.add_buf.len
+        bytes.append_utf8(&mut self.add_buf, text)
+        ins_len := self.add_buf.len - add_start
+        ins_lfs := count_lfs(&self.add_buf, add_start, ins_len)
+
+        if self.pieces.len == 0 {
+            self.pieces.push(Piece { is_add: true, start: add_start, len: ins_len, lf_count: ins_lfs })
+            self.rebuild_index()
+            self.version += 1
+            return
+        }
+
+        // Fast path: sequential typing at end of last add_buf piece -> coalesce in O(1)
+        if byte_pos == self.total_bytes {
+            last_i := self.pieces.len - 1
+            lp := self.pieces[last_i]
+            if lp.is_add && lp.start + lp.len == add_start {
+                self.pieces[last_i].len += ins_len
+                self.pieces[last_i].lf_count += ins_lfs
+                self.piece_byte_starts[self.pieces.len] += ins_len
+                self.piece_lf_starts[self.pieces.len] += ins_lfs
+                self.total_bytes += ins_len
+                self.total_lfs += ins_lfs
+                self.version += 1
+                return
+            }
+            self.pieces.push(Piece { is_add: true, start: add_start, len: ins_len, lf_count: ins_lfs })
+            self.rebuild_index()
+            self.version += 1
+            return
+        }
+
+        pi := self.find_piece_for_byte(byte_pos)
+        p_start := self.piece_byte_starts[pi]
+        local := byte_pos - p_start
+
+        // Coalesce if inserting right at boundary after a contiguous add_buf piece
+        if local == 0 && pi > 0 {
+            prev := self.pieces[pi - 1]
+            if prev.is_add && prev.start + prev.len == add_start {
+                self.pieces[pi - 1].len += ins_len
+                self.pieces[pi - 1].lf_count += ins_lfs
+                self.rebuild_index()
+                self.version += 1
+                return
+            }
+        }
+
+        new_piece := Piece { is_add: true, start: add_start, len: ins_len, lf_count: ins_lfs }
+        mut next_pieces: []Piece = []
+        next_pieces.reserve(self.pieces.len + 2)
+        for i in 0..pi { next_pieces.push(self.pieces[i]) }
+
+        p := self.pieces[pi]
+        if local == 0 {
+            next_pieces.push(new_piece)
+            next_pieces.push(p)
+        } else if local >= p.len {
+            next_pieces.push(p)
+            next_pieces.push(new_piece)
+        } else {
+            left_lfs := if p.is_add { count_lfs(&self.add_buf, p.start, local) }
+                else { count_lfs(&self.orig_buf, p.start, local) }
+            right_lfs := p.lf_count - left_lfs
+            next_pieces.push(Piece { is_add: p.is_add, start: p.start, len: local, lf_count: left_lfs })
+            next_pieces.push(new_piece)
+            next_pieces.push(Piece { is_add: p.is_add, start: p.start + local, len: p.len - local, lf_count: right_lfs })
+        }
+
+        for i in (pi + 1)..self.pieces.len { next_pieces.push(self.pieces[i]) }
+        self.pieces = move next_pieces
+        self.rebuild_index()
+        self.version += 1
+    }
+
+    // Internal raw delete without undo recording
+    fn apply_delete_raw(&mut self, start_in: i32, end_in: i32) {
+        start := self.clamp_pos(start_in)
+        end := self.clamp_pos(end_in)
+        if end <= start || self.pieces.len == 0 { return }
+
+        mut next_pieces: []Piece = []
+        next_pieces.reserve(self.pieces.len + 1)
+        for i in 0..self.pieces.len {
+            ps := self.piece_byte_starts[i]
+            pe := self.piece_byte_starts[i + 1]
+            p := self.pieces[i]
+            if pe <= start || ps >= end {
+                // Entirely outside deleted range
+                next_pieces.push(p)
+            } else {
+                // Keep left prefix before `start`
+                if start > ps {
+                    keep_left := start - ps
+                    llf := if p.is_add { count_lfs(&self.add_buf, p.start, keep_left) }
+                        else { count_lfs(&self.orig_buf, p.start, keep_left) }
+                    next_pieces.push(Piece { is_add: p.is_add, start: p.start, len: keep_left, lf_count: llf })
+                }
+                // Keep right suffix after `end`
+                if end < pe {
+                    drop_len := end - ps
+                    keep_right := pe - end
+                    rlf := if p.is_add { count_lfs(&self.add_buf, p.start + drop_len, keep_right) }
+                        else { count_lfs(&self.orig_buf, p.start + drop_len, keep_right) }
+                    next_pieces.push(Piece { is_add: p.is_add, start: p.start + drop_len, len: keep_right, lf_count: rlf })
+                }
+            }
+        }
+        self.pieces = move next_pieces
+        self.rebuild_index()
+        self.version += 1
+    }
+
+    pub fn begin_transaction(&mut self) {
+        if !self.in_tx {
+            self.in_tx = true
+            self.current_tx_ops.clear()
+        }
+    }
+
+    pub fn commit_transaction(&mut self, timestamp_ms: i64) {
+        if !self.in_tx { return }
+        self.in_tx = false
+        if self.current_tx_ops.len == 0 { return }
+        ops := replace(&mut self.current_tx_ops, [])
+        self.redo_stack.clear()
+        self.undo_stack.push(UndoTransaction {
+            ops: move ops,
+            timestamp_ms: timestamp_ms,
+            coalesce_kind: 0,
+        })
+        if self.undo_stack.len > self.max_undo {
+            _ := self.undo_stack.remove(0)
+        }
+    }
+
+    fn record_op(&mut self, pos: i32, move deleted: string, move inserted: string, timestamp_ms: i64, kind: i32) {
+        op := EditOp { pos: pos, deleted: move deleted, inserted: move inserted }
+        if self.in_tx {
+            self.current_tx_ops.push(move op)
+            return
+        }
+        self.redo_stack.clear()
+        // Coalesce rapid single-kind typing or backspacing within 400ms
+        if kind != 0 && self.undo_stack.len > 0 {
+            last_i := self.undo_stack.len - 1
+            if self.undo_stack[last_i].coalesce_kind == kind &&
+                timestamp_ms > 0 &&
+                timestamp_ms - self.undo_stack[last_i].timestamp_ms <= 400 {
+                self.undo_stack[last_i].ops.push(move op)
+                self.undo_stack[last_i].timestamp_ms = timestamp_ms
+                return
+            }
+        }
+        mut ops: []EditOp = []
+        ops.push(move op)
+        self.undo_stack.push(UndoTransaction {
+            ops: move ops,
+            timestamp_ms: timestamp_ms,
+            coalesce_kind: kind,
+        })
+        if self.undo_stack.len > self.max_undo {
+            _ := self.undo_stack.remove(0)
+        }
+    }
+
+    pub fn insert(&mut self, byte_pos: i32, text: string, timestamp_ms: i64) {
+        if text.len == 0 { return }
+        p := self.clamp_pos(byte_pos)
+        self.apply_insert_raw(p, text.clone())
+        kind := if text.len <= 4 && text != "\n" { 1 } else { 0 }
+        self.record_op(p, "", text.clone(), timestamp_ms, kind)
+    }
+
+    pub fn delete(&mut self, start_in: i32, end_in: i32, timestamp_ms: i64) {
+        start := self.clamp_pos(start_in)
+        end := self.clamp_pos(end_in)
+        if end <= start { return }
+        deleted := self.slice(start, end)
+        self.apply_delete_raw(start, end)
+        kind := if end - start <= 4 { 2 } else { 0 }
+        self.record_op(start, move deleted, "", timestamp_ms, kind)
+    }
+
+    pub fn replace_range(&mut self, start_in: i32, end_in: i32, text: string, timestamp_ms: i64) {
+        start := self.clamp_pos(start_in)
+        end := self.clamp_pos(end_in)
+        if end <= start && text.len == 0 { return }
+        deleted := if end > start { self.slice(start, end) } else { "" }
+        if end > start { self.apply_delete_raw(start, end) }
+        if text.len > 0 { self.apply_insert_raw(start, text.clone()) }
+        self.record_op(start, move deleted, text.clone(), timestamp_ms, 0)
+    }
+
+    pub fn undo(&mut self) -> Option<i32> {
+        if self.undo_stack.len == 0 { return .None }
+        tx := self.undo_stack.pop()
+        mut last_pos := 0
+        mut i := tx.ops.len - 1
+        while i >= 0 {
+            op := &tx.ops[i]
+            if op.inserted.len > 0 {
+                self.apply_delete_raw(op.pos, op.pos + op.inserted.len)
+            }
+            if op.deleted.len > 0 {
+                self.apply_insert_raw(op.pos, op.deleted.clone())
+            }
+            last_pos = op.pos + op.deleted.len
+            i -= 1
+        }
+        self.redo_stack.push(move tx)
+        .Some(last_pos)
+    }
+
+    pub fn redo(&mut self) -> Option<i32> {
+        if self.redo_stack.len == 0 { return .None }
+        tx := self.redo_stack.pop()
+        mut last_pos := 0
+        for i in 0..tx.ops.len {
+            op := &tx.ops[i]
+            if op.deleted.len > 0 {
+                self.apply_delete_raw(op.pos, op.pos + op.deleted.len)
+            }
+            if op.inserted.len > 0 {
+                self.apply_insert_raw(op.pos, op.inserted.clone())
+            }
+            last_pos = op.pos + op.inserted.len
+        }
+        self.undo_stack.push(move tx)
+        .Some(last_pos)
+    }
+
+    pub fn slice_bytes(&self, start_in: i32, end_in: i32) -> []u8 {
+        start := self.clamp_pos(start_in)
+        end := self.clamp_pos(end_in)
+        mut out: []u8 = []
+        if end <= start || self.pieces.len == 0 { return out }
+        out.reserve(end - start)
+        mut pi := self.find_piece_for_byte(start)
+        while pi >= 0 && pi < self.pieces.len {
+            ps := self.piece_byte_starts[pi]
+            if ps >= end { break }
+            pe := self.piece_byte_starts[pi + 1]
+            p := self.pieces[pi]
+            from := if start > ps { start - ps } else { 0 }
+            to := if end < pe { end - ps } else { p.len }
+            if to > from {
+                if p.is_add {
+                    bytes.extend_range(&mut out, &self.add_buf, p.start + from, p.start + to)
+                } else {
+                    bytes.extend_range(&mut out, &self.orig_buf, p.start + from, p.start + to)
+                }
+            }
+            pi += 1
+        }
+        out
+    }
+
+    pub fn slice(&self, start: i32, end: i32) -> string {
+        raw := self.slice_bytes(start, end)
+        bytes.decode(&raw).unwrap_or_default()
+    }
+
+    pub fn to_string(&self) -> string {
+        self.slice(0, self.total_bytes)
+    }
+
+    // Returns byte offset of the start of 0-based `line` in O(log P + piece_len).
+    pub fn line_start_byte(&self, line: i32) -> i32 {
+        if line <= 0 || self.pieces.len == 0 { return 0 }
+        if line > self.total_lfs { return self.total_bytes }
+        // Find the `line`-th LF (1-based) via binary search over piece_lf_starts
+        target_lf := line
+        mut lo := 0
+        mut hi := self.pieces.len - 1
+        while lo < hi {
+            mid := lo + (hi - lo) / 2
+            if self.piece_lf_starts[mid + 1] < target_lf {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        mut seen := self.piece_lf_starts[lo]
+        p := self.pieces[lo]
+        base_byte := self.piece_byte_starts[lo]
+        for j in 0..p.len {
+            if self.piece_byte(p, j) == u8(10) {
+                seen += 1
+                if seen == target_lf {
+                    return base_byte + j + 1
+                }
+            }
+        }
+        self.total_bytes
+    }
+
+    // Returns byte offset of end of `line` (excluding trailing '\n' and '\r')
+    pub fn line_end_byte(&self, line: i32) -> i32 {
+        if line < 0 { return 0 }
+        if line >= self.total_lfs { return self.total_bytes }
+        mut end := self.line_start_byte(line + 1) - 1
+        if end > 0 && self.byte_at(end - 1) == u8(13) {
+            end -= 1
+        }
+        end
+    }
+
+    pub fn line_text(&self, line: i32) -> string {
+        if line < 0 || line >= self.line_count() { return "" }
+        s := self.line_start_byte(line)
+        e := self.line_end_byte(line)
+        self.slice(s, e)
+    }
+
+    pub fn byte_to_line_col(&self, byte_pos_in: i32) -> (i32, i32) {
+        pos := self.clamp_pos(byte_pos_in)
+        if self.pieces.len == 0 || pos == 0 { return (0, 0) }
+        pi := self.find_piece_for_byte(pos)
+        mut line := self.piece_lf_starts[pi]
+        ps := self.piece_byte_starts[pi]
+        local := pos - ps
+        p := self.pieces[pi]
+        limit := if local < p.len { local } else { p.len }
+        for j in 0..limit {
+            if self.piece_byte(p, j) == u8(10) {
+                line += 1
+            }
+        }
+        ls := self.line_start_byte(line)
+        (line, pos - ls)
+    }
+
+    pub fn line_col_to_byte(&self, line_in: i32, col_in: i32) -> i32 {
+        max_line := self.line_count() - 1
+        line := if line_in < 0 { 0 } else if line_in > max_line { max_line } else { line_in }
+        s := self.line_start_byte(line)
+        e := self.line_end_byte(line)
+        col := if col_in < 0 { 0 } else { col_in }
+        target := if s + col > e { e } else { s + col }
+        self.snap_char_boundary(target)
+    }
+
+    pub fn word_bounds_at(&self, pos_in: i32) -> (i32, i32) {
+        pos := self.clamp_pos(pos_in)
+        if self.total_bytes == 0 { return (0, 0) }
+        probe := if pos >= self.total_bytes { self.total_bytes - 1 } else { pos }
+        want_word := is_word_byte(self.byte_at(probe))
+        mut s := probe
+        while s > 0 && is_word_byte(self.byte_at(s - 1)) == want_word && self.byte_at(s - 1) != u8(10) {
+            s -= 1
+        }
+        mut e := probe + 1
+        while e < self.total_bytes && is_word_byte(self.byte_at(e)) == want_word && self.byte_at(e) != u8(10) {
+            e += 1
+        }
+        (s, e)
+    }
+
+    pub fn prev_word_boundary(&self, pos_in: i32) -> i32 {
+        mut p := self.clamp_pos(pos_in)
+        if p <= 0 { return 0 }
+        p -= 1
+        while p > 0 && !is_word_byte(self.byte_at(p)) {
+            if self.byte_at(p) == u8(10) { return p }
+            p -= 1
+        }
+        while p > 0 && is_word_byte(self.byte_at(p - 1)) {
+            p -= 1
+        }
+        self.snap_char_boundary(p)
+    }
+
+    pub fn next_word_boundary(&self, pos_in: i32) -> i32 {
+        mut p := self.clamp_pos(pos_in)
+        if p >= self.total_bytes { return self.total_bytes }
+        while p < self.total_bytes && is_word_byte(self.byte_at(p)) {
+            p += 1
+        }
+        while p < self.total_bytes && !is_word_byte(self.byte_at(p)) {
+            if self.byte_at(p) == u8(10) { return p + 1 }
+            p += 1
+        }
+        self.snap_char_boundary(p)
+    }
+
+    pub fn find_matching_bracket(&self, pos_in: i32) -> Option<i32> {
+        if self.total_bytes == 0 { return .None }
+        mut p := self.clamp_pos(pos_in)
+        mut ch := if p < self.total_bytes { self.byte_at(p) } else { u8(0) }
+        mut is_open := ch == u8(40) || ch == u8(91) || ch == u8(123)
+        mut is_close := ch == u8(41) || ch == u8(93) || ch == u8(125)
+        if !is_open && !is_close && p > 0 {
+            p -= 1
+            ch = self.byte_at(p)
+            is_open = ch == u8(40) || ch == u8(91) || ch == u8(123)
+            is_close = ch == u8(41) || ch == u8(93) || ch == u8(125)
+        }
+        if !is_open && !is_close { return .None }
+
+        if is_open {
+            target := if ch == u8(40) { u8(41) } else if ch == u8(91) { u8(93) } else { u8(125) }
+            mut depth := 0
+            mut i := p
+            while i < self.total_bytes {
+                b := self.byte_at(i)
+                if b == ch { depth += 1 }
+                else if b == target {
+                    depth -= 1
+                    if depth == 0 { return .Some(i) }
+                }
+                i += 1
+            }
+            return .None
+        }
+
+        target := if ch == u8(41) { u8(40) } else if ch == u8(93) { u8(91) } else { u8(123) }
+        mut depth := 0
+        mut i := p
+        while i >= 0 {
+            b := self.byte_at(i)
+            if b == ch { depth += 1 }
+            else if b == target {
+                depth -= 1
+                if depth == 0 { return .Some(i) }
+            }
+            i -= 1
+        }
+        .None
+    }
+}

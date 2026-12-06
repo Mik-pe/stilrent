@@ -1,0 +1,509 @@
+// Rich Markdown & Obsidian [[wikilink]] Parser for Stilrent:
+// Supports H1..H6 headings, fenced code blocks w/ language tag, blockquotes, Obsidian callouts
+// (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`), task checklists
+// (`- [x]` / `- [ ]`), bullet & numbered lists, GFM tables, horizontal rules, inline spans
+// (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[text](url)`, `[[wikilink]]`), and backlinks.
+
+@derive(Eq, Hash, Display)
+pub enum InlineKind {
+    Text,
+    Bold,
+    Italic,
+    Code,
+    Strike,
+    Link,
+    WikiLink,
+}
+
+pub struct InlineSpan {
+    kind: InlineKind,
+    text: string,
+    target: string, // URL for Link, note target for WikiLink
+}
+
+@derive(Eq, Hash, Display)
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+pub struct HeadingEntry {
+    level: i32,
+    text: string,
+}
+
+pub enum MdBlock {
+    Heading(i32, []InlineSpan),
+    Paragraph([]InlineSpan),
+    CodeBlock(string, string),                 // (language, body)
+    Blockquote([]InlineSpan),
+    Callout(CalloutKind, string, []InlineSpan), // (kind, title, body)
+    ListItem(bool, i32, []InlineSpan),          // (ordered, number, spans)
+    TaskItem(bool, []InlineSpan),               // (checked, spans)
+    Table([]string, [][]string),                // (headers, rows)
+    HorizontalRule,
+}
+
+pub struct MarkdownDoc {
+    blocks: []MdBlock,
+    wikilinks: []string,
+    headings: []HeadingEntry,
+}
+
+fn is_ws(b: u8) -> bool { b == 32 || b == 9 }
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+fn trim_str(s: &str) -> string {
+    bytes := s.as_bytes()
+    mut a: i32 = 0
+    mut b := bytes.len
+    while a < b && (is_ws(bytes[a]) || bytes[a] == 13) { a += 1 }
+    while b > a && (is_ws(bytes[b - 1]) || bytes[b - 1] == 13) { b -= 1 }
+    s[a..b].to_string()
+}
+
+fn starts_with(s: &str, prefix: &str) -> bool {
+    sb := s.as_bytes()
+    pb := prefix.as_bytes()
+    if sb.len < pb.len { return false }
+    for i in 0..pb.len {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+fn find_substr_from(s: &str, needle: &str, from: i32) -> i32 {
+    sb := s.as_bytes()
+    nb := needle.as_bytes()
+    if nb.len == 0 || from + nb.len > sb.len { return -1 }
+    limit := sb.len - nb.len + 1
+    for i in from..limit {
+        mut ok := true
+        for j in 0..nb.len {
+            if sb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return i }
+    }
+    -1
+}
+
+fn find_byte_from(bytes: &[]u8, target: u8, from: i32) -> i32 {
+    for i in from..bytes.len {
+        if bytes[i] == target { return i }
+    }
+    -1
+}
+
+fn push_unique_wikilink(links: &mut []string, target: string) {
+    if target.len == 0 { return }
+    for i in 0..links.len {
+        if links[i] == target { return }
+    }
+    links.push(target.clone())
+}
+
+fn spans_plain_text(spans: &[]InlineSpan) -> string {
+    mut out := ""
+    for i in 0..spans.len {
+        out = out + spans[i].text.clone()
+    }
+    out
+}
+
+pub fn parse_inline(src: &str, wikilinks: &mut []string) -> []InlineSpan {
+    mut spans: []InlineSpan = []
+    bytes := src.as_bytes()
+    n := bytes.len
+    mut i: i32 = 0
+    mut plain_start: i32 = 0
+
+    while i < n {
+        b := bytes[i]
+
+        // Inline code: `...`
+        if b == 96 {
+            end := find_byte_from(bytes, 96, i + 1)
+            if end > i {
+                if i > plain_start {
+                    spans.push(InlineSpan { kind: .Text, text: src[plain_start..i].to_string(), target: "" })
+                }
+                spans.push(InlineSpan { kind: .Code, text: src[(i + 1)..end].to_string(), target: "" })
+                i = end + 1
+                plain_start = i
+                continue
+            }
+        }
+
+        // Bold: **...**
+        if b == 42 && i + 1 < n && bytes[i + 1] == 42 {
+            end := find_substr_from(src, "**", i + 2)
+            if end > i + 1 {
+                if i > plain_start {
+                    spans.push(InlineSpan { kind: .Text, text: src[plain_start..i].to_string(), target: "" })
+                }
+                spans.push(InlineSpan { kind: .Bold, text: src[(i + 2)..end].to_string(), target: "" })
+                i = end + 2
+                plain_start = i
+                continue
+            }
+        }
+
+        // Italic: *...*
+        if b == 42 {
+            end := find_byte_from(bytes, 42, i + 1)
+            if end > i + 1 {
+                if i > plain_start {
+                    spans.push(InlineSpan { kind: .Text, text: src[plain_start..i].to_string(), target: "" })
+                }
+                spans.push(InlineSpan { kind: .Italic, text: src[(i + 1)..end].to_string(), target: "" })
+                i = end + 1
+                plain_start = i
+                continue
+            }
+        }
+
+        // Strikethrough: ~~...~~
+        if b == 126 && i + 1 < n && bytes[i + 1] == 126 {
+            end := find_substr_from(src, "~~", i + 2)
+            if end > i + 1 {
+                if i > plain_start {
+                    spans.push(InlineSpan { kind: .Text, text: src[plain_start..i].to_string(), target: "" })
+                }
+                spans.push(InlineSpan { kind: .Strike, text: src[(i + 2)..end].to_string(), target: "" })
+                i = end + 2
+                plain_start = i
+                continue
+            }
+        }
+
+        // Obsidian WikiLink: [[target]] or [[target|alias]]
+        if b == 91 && i + 1 < n && bytes[i + 1] == 91 {
+            end := find_substr_from(src, "]]", i + 2)
+            if end > i + 1 {
+                if i > plain_start {
+                    spans.push(InlineSpan { kind: .Text, text: src[plain_start..i].to_string(), target: "" })
+                }
+                inner := &src[(i + 2)..end]
+                pipe := find_byte_from(inner.as_bytes(), 124, 0)
+                target := if pipe >= 0 { trim_str(&inner[0..pipe]) } else { trim_str(inner) }
+                label := if pipe >= 0 { trim_str(&inner[(pipe + 1)..inner.len]) } else { target.clone() }
+                push_unique_wikilink(wikilinks, target.clone())
+                spans.push(InlineSpan { kind: .WikiLink, text: label, target: target })
+                i = end + 2
+                plain_start = i
+                continue
+            }
+        }
+
+        // Standard Markdown Link: [label](url)
+        if b == 91 {
+            close_br := find_byte_from(bytes, 93, i + 1)
+            if close_br > i && close_br + 1 < n && bytes[close_br + 1] == 40 {
+                close_par := find_byte_from(bytes, 41, close_br + 2)
+                if close_par > close_br + 1 {
+                    if i > plain_start {
+                        spans.push(InlineSpan { kind: .Text, text: src[plain_start..i].to_string(), target: "" })
+                    }
+                    label := src[(i + 1)..close_br].to_string()
+                    url := src[(close_br + 2)..close_par].to_string()
+                    spans.push(InlineSpan { kind: .Link, text: label, target: url })
+                    i = close_par + 1
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+
+        i += 1
+    }
+
+    if plain_start < n {
+        spans.push(InlineSpan { kind: .Text, text: src[plain_start..n].to_string(), target: "" })
+    }
+    spans
+}
+
+fn split_lines(src: &str) -> []string {
+    mut out: []string = []
+    bytes := src.as_bytes()
+    mut start: i32 = 0
+    for i in 0..bytes.len {
+        if bytes[i] == 10 {
+            mut end := i
+            if end > start && bytes[end - 1] == 13 { end -= 1 }
+            out.push(src[start..end].to_string())
+            start = i + 1
+        }
+    }
+    if start <= bytes.len {
+        mut end := bytes.len
+        if end > start && bytes[end - 1] == 13 { end -= 1 }
+        out.push(src[start..end].to_string())
+    }
+    out
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    bytes := trimmed.as_bytes()
+    if bytes.len < 3 { return false }
+    ch := bytes[0]
+    if ch != 45 && ch != 42 && ch != 95 { return false } // '-', '*', '_'
+    mut count: i32 = 0
+    for i in 0..bytes.len {
+        if bytes[i] == ch {
+            count += 1
+        } else if !is_ws(bytes[i]) {
+            return false
+        }
+    }
+    count >= 3
+}
+
+fn split_table_row(line: &str) -> []string {
+    t := trim_str(line)
+    tb := t.as_str().as_bytes()
+    mut start: i32 = 0
+    mut end := tb.len
+    if start < end && tb[start] == 124 { start += 1 }
+    if end > start && tb[end - 1] == 124 { end -= 1 }
+
+    mut cells: []string = []
+    mut cur := start
+    for i in start..end {
+        if tb[i] == 124 {
+            cells.push(trim_str(&t.as_str()[cur..i]))
+            cur = i + 1
+        }
+    }
+    cells.push(trim_str(&t.as_str()[cur..end]))
+    cells
+}
+
+fn is_table_separator(line: &str) -> bool {
+    t := trim_str(line)
+    tb := t.as_str().as_bytes()
+    if tb.len < 3 { return false }
+    mut has_dash := false
+    mut has_pipe := false
+    for i in 0..tb.len {
+        b := tb[i]
+        if b == 45 {
+            has_dash = true
+        } else if b == 124 {
+            has_pipe = true
+        } else if b != 58 && !is_ws(b) {
+            return false
+        }
+    }
+    has_dash && has_pipe
+}
+
+fn parse_callout_tag(s: &str) -> Option<(CalloutKind, string)> {
+    t := trim_str(s)
+    ts := t.as_str()
+    if !starts_with(ts, "[!") { return .None }
+    close := find_byte_from(ts.as_bytes(), 93, 2)
+    if close <= 2 { return .None }
+    tag := &ts[2..close]
+    rest := if close + 1 < ts.len { trim_str(&ts[(close + 1)..ts.len]) } else { "" }
+    if tag == "NOTE" || tag == "note" { return .Some((.Note, if rest.len > 0 { rest } else { "Note" })) }
+    if tag == "TIP" || tag == "tip" { return .Some((.Tip, if rest.len > 0 { rest } else { "Tip" })) }
+    if tag == "IMPORTANT" || tag == "important" { return .Some((.Important, if rest.len > 0 { rest } else { "Important" })) }
+    if tag == "WARNING" || tag == "warning" { return .Some((.Warning, if rest.len > 0 { rest } else { "Warning" })) }
+    if tag == "CAUTION" || tag == "caution" { return .Some((.Caution, if rest.len > 0 { rest } else { "Caution" })) }
+    .None
+}
+
+fn parse_ordered_prefix(trimmed: &str) -> Option<(i32, i32)> {
+    bytes := trimmed.as_bytes()
+    mut i: i32 = 0
+    mut num: i32 = 0
+    while i < bytes.len && is_digit(bytes[i]) {
+        num = num * 10 + i32(bytes[i] - 48)
+        i += 1
+    }
+    if i > 0 && i + 1 < bytes.len && bytes[i] == 46 && is_ws(bytes[i + 1]) {
+        return .Some((num, i + 2))
+    }
+    .None
+}
+
+pub fn parse_markdown(src: &str) -> MarkdownDoc {
+    lines := split_lines(src)
+    mut blocks: []MdBlock = []
+    mut wikilinks: []string = []
+    mut headings: []HeadingEntry = []
+
+    mut i: i32 = 0
+    while i < lines.len {
+        raw := lines[i].as_str()
+        trimmed := trim_str(raw)
+        ts := trimmed.as_str()
+
+        // Blank line
+        if ts.len == 0 {
+            i += 1
+            continue
+        }
+
+        // Fenced code block: ```lang
+        if starts_with(ts, "```") {
+            lang := trim_str(&ts[3..ts.len])
+            mut body := ""
+            i += 1
+            mut first := true
+            while i < lines.len {
+                lt := trim_str(lines[i].as_str())
+                if starts_with(lt.as_str(), "```") {
+                    i += 1
+                    break
+                }
+                if !first { body = body + "\n" }
+                body = body + lines[i].clone()
+                first = false
+                i += 1
+            }
+            blocks.push(MdBlock.CodeBlock(lang, body))
+            continue
+        }
+
+        // Heading: # .. ######
+        if starts_with(ts, "#") {
+            tb := ts.as_bytes()
+            mut level: i32 = 0
+            while level < tb.len && level < 6 && tb[level] == 35 {
+                level += 1
+            }
+            if level > 0 && (level == tb.len || is_ws(tb[level])) {
+                rest := if level < tb.len { trim_str(&ts[level..tb.len]) } else { "" }
+                spans := parse_inline(rest.as_str(), &mut wikilinks)
+                headings.push(HeadingEntry { level: level, text: spans_plain_text(&spans) })
+                blocks.push(MdBlock.Heading(level, move spans))
+                i += 1
+                continue
+            }
+        }
+
+        // Horizontal rule
+        if is_horizontal_rule(ts) {
+            blocks.push(MdBlock.HorizontalRule)
+            i += 1
+            continue
+        }
+
+        // GFM Table: current line has '|' and next line is separator `|---|---|`
+        if i + 1 < lines.len && find_byte_from(ts.as_bytes(), 124, 0) >= 0 && is_table_separator(lines[i + 1].as_str()) {
+            headers := split_table_row(ts)
+            mut rows: [][]string = []
+            i += 2
+            while i < lines.len {
+                rt := trim_str(lines[i].as_str())
+                if rt.len == 0 || find_byte_from(rt.as_str().as_bytes(), 124, 0) < 0 {
+                    break
+                }
+                rows.push(split_table_row(rt.as_str()))
+                i += 1
+            }
+            blocks.push(MdBlock.Table(move headers, move rows))
+            continue
+        }
+
+        // Blockquote / Obsidian Callout
+        if starts_with(ts, ">") {
+            first_content := trim_str(&ts[1..ts.len])
+            match parse_callout_tag(first_content.as_str()) {
+                .Some((ckind, title)) => {
+                    mut body := ""
+                    i += 1
+                    mut first := true
+                    while i < lines.len {
+                        lt := trim_str(lines[i].as_str())
+                        if !starts_with(lt.as_str(), ">") { break }
+                        piece := trim_str(&lt.as_str()[1..lt.len])
+                        if !first { body = body + " " }
+                        body = body + piece
+                        first = false
+                        i += 1
+                    }
+                    spans := parse_inline(body.as_str(), &mut wikilinks)
+                    blocks.push(MdBlock.Callout(ckind, title, move spans))
+                    continue
+                }
+                .None => {
+                    mut body := first_content
+                    i += 1
+                    while i < lines.len {
+                        lt := trim_str(lines[i].as_str())
+                        if !starts_with(lt.as_str(), ">") { break }
+                        piece := trim_str(&lt.as_str()[1..lt.len])
+                        if piece.len > 0 {
+                            if body.len > 0 { body = body + " " }
+                            body = body + piece
+                        }
+                        i += 1
+                    }
+                    spans := parse_inline(body.as_str(), &mut wikilinks)
+                    blocks.push(MdBlock.Blockquote(move spans))
+                    continue
+                }
+            }
+        }
+
+        // Task checklist: `- [x] ...` or `- [ ] ...`
+        if starts_with(ts, "- [x] ") || starts_with(ts, "- [X] ") || starts_with(ts, "- [ ] ") {
+            checked := ts.as_bytes()[3] != 32
+            spans := parse_inline(&ts[6..ts.len], &mut wikilinks)
+            blocks.push(MdBlock.TaskItem(checked, move spans))
+            i += 1
+            continue
+        }
+
+        // Unordered list item: `- `, `* `, `+ `
+        if starts_with(ts, "- ") || starts_with(ts, "* ") || starts_with(ts, "+ ") {
+            spans := parse_inline(&ts[2..ts.len], &mut wikilinks)
+            blocks.push(MdBlock.ListItem(false, 0, move spans))
+            i += 1
+            continue
+        }
+
+        // Ordered list item: `1. `
+        match parse_ordered_prefix(ts) {
+            .Some((num, offset)) => {
+                spans := parse_inline(&ts[offset..ts.len], &mut wikilinks)
+                blocks.push(MdBlock.ListItem(true, num, move spans))
+                i += 1
+                continue
+            }
+            .None => {}
+        }
+
+        // Paragraph: join consecutive non-special lines
+        mut para := trimmed.clone()
+        i += 1
+        while i < lines.len {
+            nt := trim_str(lines[i].as_str())
+            ns := nt.as_str()
+            if ns.len == 0 || starts_with(ns, "#") || starts_with(ns, "```") ||
+                starts_with(ns, ">") || starts_with(ns, "- ") || starts_with(ns, "* ") ||
+                starts_with(ns, "+ ") || is_horizontal_rule(ns) || parse_ordered_prefix(ns).is_some() {
+                break
+            }
+            para = para + " " + nt
+            i += 1
+        }
+        spans := parse_inline(para.as_str(), &mut wikilinks)
+        blocks.push(MdBlock.Paragraph(move spans))
+    }
+
+    MarkdownDoc {
+        blocks: move blocks,
+        wikilinks: move wikilinks,
+        headings: move headings,
+    }
+}

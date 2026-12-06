@@ -1,0 +1,1366 @@
+// Stilrent Dockable Pro Workspace Shell — Core Tree Model, Solver & JSON Serialization.
+// Zero unsafe, flat arena-indexed split tree, collapsible Left/Right/Bottom sidebars,
+// multi-tab leaves, sash dragging, and full JSON round-trip persistence.
+
+import ..core.geom as geom
+import std.bytes as bytes
+import std.json as json
+
+pub const INVALID_PANE: i32 = -1
+pub const MIN_SPLIT_RATIO: f32 = 0.05
+pub const MAX_SPLIT_RATIO: f32 = 0.95
+pub const DEFAULT_SASH_THICKNESS: f32 = 4.0
+pub const DEFAULT_TABBAR_HEIGHT: f32 = 34.0
+
+@derive(Eq, Hash, Display)
+pub enum SplitAxis {
+    Horizontal, // First on left, second on right (vertical divider bar)
+    Vertical,   // First on top, second on bottom (horizontal divider bar)
+}
+
+@derive(Eq, Hash, Display)
+pub enum SidebarSide {
+    Left,
+    Right,
+    Bottom,
+}
+
+@derive(Eq, Display)
+pub struct DockTab {
+    id: u64,
+    title: string,
+    icon: string,
+    kind: string,
+    dirty: bool,
+    closable: bool,
+}
+
+impl DockTab {
+    pub fn new(id: u64, title: string) -> Self {
+        Self {
+            id: id,
+            title: title.clone(),
+            icon: "",
+            kind: "",
+            dirty: false,
+            closable: true,
+        }
+    }
+
+    pub fn with_icon(move mut self, icon: string) -> Self {
+        self.icon = icon.clone()
+        self
+    }
+
+    pub fn with_kind(move mut self, kind: string) -> Self {
+        self.kind = kind.clone()
+        self
+    }
+
+    pub fn with_dirty(move mut self, dirty: bool) -> Self {
+        self.dirty = dirty
+        self
+    }
+
+    pub fn with_closable(move mut self, closable: bool) -> Self {
+        self.closable = closable
+        self
+    }
+
+    pub fn clone_tab(&self) -> Self {
+        Self {
+            id: self.id,
+            title: self.title.clone(),
+            icon: self.icon.clone(),
+            kind: self.kind.clone(),
+            dirty: self.dirty,
+            closable: self.closable,
+        }
+    }
+}
+
+pub struct TabGroup {
+    tabs: []DockTab,
+    active: i32,
+}
+
+impl TabGroup {
+    pub fn empty() -> Self {
+        Self { tabs: [], active: -1 }
+    }
+
+    pub fn single(move tab: DockTab) -> Self {
+        mut ts: []DockTab = []
+        ts.push(move tab)
+        Self { tabs: move ts, active: 0 }
+    }
+
+    pub fn active_tab(&self) -> Option<&DockTab> {
+        if self.active >= 0 && self.active < self.tabs.len {
+            return .Some(&self.tabs[self.active])
+        }
+        .None
+    }
+
+    pub fn active_tab_id(&self) -> u64 {
+        if self.active >= 0 && self.active < self.tabs.len {
+            return self.tabs[self.active].id
+        }
+        0
+    }
+}
+
+pub enum DockNodeKind {
+    Empty,
+    Leaf(TabGroup),
+    Split(SplitAxis, f32, i32, i32), // axis, ratio [0.05..0.95], first, second
+}
+
+pub struct DockNode {
+    id: i32,
+    parent: i32,
+    kind: DockNodeKind,
+}
+
+pub struct SidebarState {
+    enabled: bool,
+    open: bool,
+    size: f32,
+    min_size: f32,
+    max_size: f32,
+    title: string,
+    tabs: []DockTab,
+    active_tab: i32,
+}
+
+impl SidebarState {
+    pub fn disabled(default_size: f32, min_size: f32, max_size: f32, title: string) -> Self {
+        Self {
+            enabled: false,
+            open: false,
+            size: default_size,
+            min_size: min_size,
+            max_size: max_size,
+            title: title.clone(),
+            tabs: [],
+            active_tab: -1,
+        }
+    }
+
+    pub fn clamped_size(&self, raw: f32) -> f32 {
+        mut v := raw
+        if v < self.min_size { v = self.min_size }
+        if v > self.max_size { v = self.max_size }
+        v
+    }
+}
+
+pub struct PaneRect {
+    pane_id: i32,
+    rect: geom.Rect,
+    tabbar_rect: geom.Rect,
+    content_rect: geom.Rect,
+    focused: bool,
+}
+
+@derive(Eq, Hash, Display)
+pub enum SashKind {
+    Split(i32),           // node_id of Split node
+    Sidebar(SidebarSide), // sidebar resize sash
+}
+
+pub struct SashRect {
+    kind: SashKind,
+    axis: SplitAxis,
+    rect: geom.Rect,
+    parent_rect: geom.Rect,
+}
+
+pub struct DockLayout {
+    viewport: geom.Rect,
+    center_rect: geom.Rect,
+    panes: []PaneRect,
+    sashes: []SashRect,
+    has_left: bool,
+    left_rect: geom.Rect,
+    has_right: bool,
+    right_rect: geom.Rect,
+    has_bottom: bool,
+    bottom_rect: geom.Rect,
+}
+
+impl DockLayout {
+    pub fn pane_rect(&self, pane_id: i32) -> Option<geom.Rect> {
+        for i in 0..self.panes.len {
+            if self.panes[i].pane_id == pane_id {
+                return .Some(self.panes[i].rect)
+            }
+        }
+        .None
+    }
+
+    pub fn content_rect(&self, pane_id: i32) -> Option<geom.Rect> {
+        for i in 0..self.panes.len {
+            if self.panes[i].pane_id == pane_id {
+                return .Some(self.panes[i].content_rect)
+            }
+        }
+        .None
+    }
+
+    pub fn hit_pane(&self, pos: geom.Vec2) -> i32 {
+        for i in 0..self.panes.len {
+            if self.panes[i].rect.contains(pos) {
+                return self.panes[i].pane_id
+            }
+        }
+        INVALID_PANE
+    }
+
+    pub fn hit_sash(&self, pos: geom.Vec2, slop: f32) -> Option<SashRect> {
+        for i in 0..self.sashes.len {
+            expanded := self.sashes[i].rect.expand(slop)
+            if expanded.contains(pos) {
+                return .Some(self.sashes[i])
+            }
+        }
+        .None
+    }
+}
+
+pub fn clamp_ratio(r: f32) -> f32 {
+    if r < MIN_SPLIT_RATIO { return MIN_SPLIT_RATIO }
+    if r > MAX_SPLIT_RATIO { return MAX_SPLIT_RATIO }
+    r
+}
+
+pub struct DockTree {
+    nodes: []DockNode,
+    root: i32,
+    focused_pane: i32,
+    next_tab_id: u64,
+    sash_thickness: f32,
+    tabbar_height: f32,
+    left: SidebarState,
+    right: SidebarState,
+    bottom: SidebarState,
+}
+
+impl DockTree {
+    pub fn new() -> Self {
+        mut nodes: []DockNode = []
+        nodes.push(DockNode {
+            id: 0,
+            parent: INVALID_PANE,
+            kind: .Leaf(TabGroup::empty()),
+        })
+        Self {
+            nodes: move nodes,
+            root: 0,
+            focused_pane: 0,
+            next_tab_id: 1,
+            sash_thickness: DEFAULT_SASH_THICKNESS,
+            tabbar_height: DEFAULT_TABBAR_HEIGHT,
+            left: SidebarState::disabled(240.0, 140.0, 520.0, "Explorer"),
+            right: SidebarState::disabled(280.0, 160.0, 560.0, "Inspector"),
+            bottom: SidebarState::disabled(200.0, 100.0, 480.0, "Panel"),
+        }
+    }
+
+    pub fn with_initial_tab(move tab: DockTab) -> Self {
+        mut tree := Self::new()
+        if tab.id >= tree.next_tab_id {
+            tree.next_tab_id = tab.id + 1
+        }
+        _ := tree.add_tab(0, move tab)
+        tree
+    }
+
+    pub fn alloc_tab_id(&mut self) -> u64 {
+        id := self.next_tab_id
+        self.next_tab_id += 1
+        id
+    }
+
+    pub fn root_id(&self) -> i32 { self.root }
+    pub fn focused_pane(&self) -> i32 { self.focused_pane }
+    pub fn sash_thickness(&self) -> f32 { self.sash_thickness }
+    pub fn tabbar_height(&self) -> f32 { self.tabbar_height }
+
+    pub fn set_metrics(&mut self, sash_thickness: f32, tabbar_height: f32) {
+        if sash_thickness >= 1.0 { self.sash_thickness = sash_thickness }
+        if tabbar_height >= 0.0 { self.tabbar_height = tabbar_height }
+    }
+
+    fn alloc_node(&mut self, parent: i32, move kind: DockNodeKind) -> i32 {
+        for i in 0..self.nodes.len {
+            match &self.nodes[i].kind {
+                .Empty => {
+                    self.nodes[i].parent = parent
+                    self.nodes[i].kind = move kind
+                    return i
+                },
+                _ => {},
+            }
+        }
+        id := self.nodes.len
+        self.nodes.push(DockNode {
+            id: id,
+            parent: parent,
+            kind: move kind,
+        })
+        id
+    }
+
+    pub fn is_leaf(&self, pane_id: i32) -> bool {
+        if pane_id < 0 || pane_id >= self.nodes.len { return false }
+        match &self.nodes[pane_id].kind {
+            .Leaf(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_split(&self, node_id: i32) -> bool {
+        if node_id < 0 || node_id >= self.nodes.len { return false }
+        match &self.nodes[node_id].kind {
+            .Split(_, _, _, _) => true,
+            _ => false,
+        }
+    }
+
+    pub fn leaf_ids(&self) -> []i32 {
+        mut out: []i32 = []
+        self.collect_leaves(self.root, &mut out)
+        out
+    }
+
+    fn collect_leaves(&self, node_id: i32, out: &mut []i32) {
+        if node_id < 0 || node_id >= self.nodes.len { return }
+        match &self.nodes[node_id].kind {
+            .Leaf(_) => { out.push(node_id) },
+            .Split(_, _, a, b) => {
+                self.collect_leaves(a, out)
+                self.collect_leaves(b, out)
+            },
+            .Empty => {},
+        }
+    }
+
+    pub fn leaf_count(&self) -> i32 {
+        self.leaf_ids().len
+    }
+
+    pub fn tab_group(&self, pane_id: i32) -> Option<&TabGroup> {
+        if pane_id < 0 || pane_id >= self.nodes.len { return .None }
+        match &self.nodes[pane_id].kind {
+            .Leaf(group) => .Some(group),
+            _ => .None,
+        }
+    }
+
+    pub fn focus_pane(&mut self, pane_id: i32) -> bool {
+        if !self.is_leaf(pane_id) { return false }
+        self.focused_pane = pane_id
+        true
+    }
+
+    pub fn focus_next_pane(&mut self) -> i32 {
+        leaves := self.leaf_ids()
+        if leaves.len == 0 { return INVALID_PANE }
+        for i in 0..leaves.len {
+            if leaves[i] == self.focused_pane {
+                next := leaves[(i + 1) % leaves.len]
+                self.focused_pane = next
+                return next
+            }
+        }
+        self.focused_pane = leaves[0]
+        leaves[0]
+    }
+
+    pub fn add_tab(&mut self, pane_id: i32, move tab: DockTab) -> bool {
+        if pane_id < 0 || pane_id >= self.nodes.len { return false }
+        if tab.id >= self.next_tab_id {
+            self.next_tab_id = tab.id + 1
+        }
+        match &mut self.nodes[pane_id].kind {
+            .Leaf(group) => {
+                group.tabs.push(move tab)
+                group.active = group.tabs.len - 1
+                self.focused_pane = pane_id
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub fn activate_tab(&mut self, pane_id: i32, tab_index: i32) -> bool {
+        if pane_id < 0 || pane_id >= self.nodes.len { return false }
+        match &mut self.nodes[pane_id].kind {
+            .Leaf(group) => {
+                if tab_index < 0 || tab_index >= group.tabs.len { return false }
+                group.active = tab_index
+                self.focused_pane = pane_id
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub fn activate_tab_by_id(&mut self, tab_id: u64) -> bool {
+        for i in 0..self.nodes.len {
+            match &mut self.nodes[i].kind {
+                .Leaf(group) => {
+                    for t in 0..group.tabs.len {
+                        if group.tabs[t].id == tab_id {
+                            group.active = t
+                            self.focused_pane = i
+                            return true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        false
+    }
+
+    pub fn set_tab_dirty(&mut self, tab_id: u64, dirty: bool) -> bool {
+        for i in 0..self.nodes.len {
+            match &mut self.nodes[i].kind {
+                .Leaf(group) => {
+                    for t in 0..group.tabs.len {
+                        if group.tabs[t].id == tab_id {
+                            group.tabs[t].dirty = dirty
+                            return true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        false
+    }
+
+    pub fn set_tab_title(&mut self, tab_id: u64, title: string) -> bool {
+        for i in 0..self.nodes.len {
+            match &mut self.nodes[i].kind {
+                .Leaf(group) => {
+                    for t in 0..group.tabs.len {
+                        if group.tabs[t].id == tab_id {
+                            group.tabs[t].title = title.clone()
+                            return true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        false
+    }
+
+    pub fn reorder_tab(&mut self, pane_id: i32, from_idx: i32, to_idx: i32) -> bool {
+        if pane_id < 0 || pane_id >= self.nodes.len { return false }
+        match &mut self.nodes[pane_id].kind {
+            .Leaf(group) => {
+                n := group.tabs.len
+                if from_idx < 0 || from_idx >= n || to_idx < 0 || to_idx >= n || from_idx == to_idx {
+                    return false
+                }
+                tab := group.tabs.remove(from_idx)
+                mut rebuilt: []DockTab = []
+                rebuilt.reserve(n)
+                for i in 0..to_idx {
+                    rebuilt.push(group.tabs[i].clone_tab())
+                }
+                rebuilt.push(move tab)
+                for i in to_idx..group.tabs.len {
+                    rebuilt.push(group.tabs[i].clone_tab())
+                }
+                group.tabs = move rebuilt
+                if group.active == from_idx {
+                    group.active = to_idx
+                } else if from_idx < group.active && to_idx >= group.active {
+                    group.active -= 1
+                } else if from_idx > group.active && to_idx <= group.active {
+                    group.active += 1
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub fn close_tab(&mut self, pane_id: i32, tab_index: i32) -> bool {
+        if pane_id < 0 || pane_id >= self.nodes.len { return false }
+        mut should_collapse := false
+        mut closed := false
+        match &mut self.nodes[pane_id].kind {
+            .Leaf(group) => {
+                if tab_index < 0 || tab_index >= group.tabs.len { return false }
+                if !group.tabs[tab_index].closable { return false }
+                _ := group.tabs.remove(tab_index)
+                closed = true
+                if group.tabs.len == 0 {
+                    group.active = -1
+                    should_collapse = true
+                } else if group.active >= group.tabs.len {
+                    group.active = group.tabs.len - 1
+                } else if group.active > tab_index {
+                    group.active -= 1
+                }
+            },
+            _ => { return false },
+        }
+        if should_collapse && pane_id != self.root {
+            _ := self.close_pane(pane_id)
+        }
+        closed
+    }
+
+    pub fn move_tab(&mut self, from_pane: i32, tab_index: i32, to_pane: i32, insert_index: i32) -> bool {
+        if !self.is_leaf(from_pane) || !self.is_leaf(to_pane) { return false }
+        if from_pane == to_pane {
+            return self.reorder_tab(from_pane, tab_index, insert_index)
+        }
+        mut extracted: Option<DockTab> = .None
+        mut collapse_src := false
+        match &mut self.nodes[from_pane].kind {
+            .Leaf(src) => {
+                if tab_index < 0 || tab_index >= src.tabs.len { return false }
+                tab := src.tabs.remove(tab_index)
+                extracted = .Some(move tab)
+                if src.tabs.len == 0 {
+                    src.active = -1
+                    collapse_src = true
+                } else if src.active >= src.tabs.len {
+                    src.active = src.tabs.len - 1
+                } else if src.active > tab_index {
+                    src.active -= 1
+                }
+            },
+            _ => { return false },
+        }
+        tab_val := match move extracted {
+            .Some(t) => t,
+            .None => { return false },
+        }
+        match &mut self.nodes[to_pane].kind {
+            .Leaf(dst) => {
+                pos := if insert_index < 0 || insert_index > dst.tabs.len { dst.tabs.len } else { insert_index }
+                mut rebuilt: []DockTab = []
+                rebuilt.reserve(dst.tabs.len + 1)
+                for i in 0..pos {
+                    rebuilt.push(dst.tabs[i].clone_tab())
+                }
+                rebuilt.push(move tab_val)
+                for i in pos..dst.tabs.len {
+                    rebuilt.push(dst.tabs[i].clone_tab())
+                }
+                dst.tabs = move rebuilt
+                dst.active = pos
+            },
+            _ => { return false },
+        }
+        self.focused_pane = to_pane
+        if collapse_src && from_pane != self.root {
+            _ := self.close_pane(from_pane)
+        }
+        true
+    }
+
+    // Splits `pane_id` along `axis`, moving its existing TabGroup to the first child
+    // and creating a new sibling leaf with `initial_tab` as the second child.
+    // Returns the newly created sibling leaf pane_id (or INVALID_PANE on error).
+    pub fn split_pane(&mut self, pane_id: i32, axis: SplitAxis, ratio: f32, move initial_tab: DockTab) -> i32 {
+        if !self.is_leaf(pane_id) { return INVALID_PANE }
+        if initial_tab.id >= self.next_tab_id {
+            self.next_tab_id = initial_tab.id + 1
+        }
+        r := clamp_ratio(ratio)
+
+        // Extract current leaf TabGroup into a freshly allocated first child node,
+        // turning `pane_id` itself into the Split container (keeps parent links intact!).
+        mut old_tabs: []DockTab = []
+        mut old_active: i32 = -1
+        match &mut self.nodes[pane_id].kind {
+            .Leaf(group) => {
+                for i in 0..group.tabs.len {
+                    old_tabs.push(group.tabs[i].clone_tab())
+                }
+                old_active = group.active
+            },
+            _ => { return INVALID_PANE },
+        }
+
+        first_id := self.alloc_node(pane_id, .Leaf(TabGroup { tabs: move old_tabs, active: old_active }))
+        second_id := self.alloc_node(pane_id, .Leaf(TabGroup::single(move initial_tab)))
+
+        self.nodes[pane_id].kind = .Split(axis, r, first_id, second_id)
+        self.focused_pane = second_id
+        second_id
+    }
+
+    pub fn split_horizontal(&mut self, pane_id: i32, ratio: f32, move tab: DockTab) -> i32 {
+        self.split_pane(pane_id, .Horizontal, ratio, move tab)
+    }
+
+    pub fn split_vertical(&mut self, pane_id: i32, ratio: f32, move tab: DockTab) -> i32 {
+        self.split_pane(pane_id, .Vertical, ratio, move tab)
+    }
+
+    // Closes a leaf pane and promotes its sibling to replace their parent split node.
+    pub fn close_pane(&mut self, pane_id: i32) -> bool {
+        if !self.is_leaf(pane_id) { return false }
+        if pane_id == self.root {
+            // Cannot delete the sole root pane; clear its tabs instead.
+            match &mut self.nodes[pane_id].kind {
+                .Leaf(group) => {
+                    group.tabs.clear()
+                    group.active = -1
+                },
+                _ => {},
+            }
+            return true
+        }
+
+        parent_id := self.nodes[pane_id].parent
+        if parent_id < 0 || parent_id >= self.nodes.len { return false }
+
+        sibling_id := match &self.nodes[parent_id].kind {
+            .Split(_, _, a, b) => if a == pane_id { b } else { a },
+            _ => { return false },
+        }
+
+        grandparent_id := self.nodes[parent_id].parent
+        self.nodes[sibling_id].parent = grandparent_id
+
+        if grandparent_id == INVALID_PANE {
+            self.root = sibling_id
+        } else {
+            match &mut self.nodes[grandparent_id].kind {
+                .Split(_, _, a, b) => {
+                    if a == parent_id {
+                        a = sibling_id
+                    } else if b == parent_id {
+                        b = sibling_id
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        self.nodes[pane_id].kind = .Empty
+        self.nodes[pane_id].parent = INVALID_PANE
+        self.nodes[parent_id].kind = .Empty
+        self.nodes[parent_id].parent = INVALID_PANE
+
+        if self.focused_pane == pane_id || !self.is_leaf(self.focused_pane) {
+            leaves := self.leaf_ids()
+            self.focused_pane = if leaves.len > 0 { leaves[0] } else { INVALID_PANE }
+        }
+        true
+    }
+
+    pub fn set_split_ratio(&mut self, split_id: i32, ratio: f32) -> bool {
+        if split_id < 0 || split_id >= self.nodes.len { return false }
+        clamped := clamp_ratio(ratio)
+        match &mut self.nodes[split_id].kind {
+            .Split(_, r, _, _) => {
+                r = clamped
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub fn split_ratio(&self, split_id: i32) -> Option<f32> {
+        if split_id < 0 || split_id >= self.nodes.len { return .None }
+        match &self.nodes[split_id].kind {
+            .Split(_, r, _, _) => .Some(r),
+            _ => .None,
+        }
+    }
+
+    // Applies a live pointer drag on any split sash or sidebar resize divider.
+    pub fn apply_sash_drag(&mut self, sash: SashRect, pointer: geom.Vec2) -> bool {
+        match sash.kind {
+            .Split(split_id) => {
+                match sash.axis {
+                    .Horizontal => {
+                        if sash.parent_rect.w <= 1.0 { return false }
+                        r := (pointer.x - sash.parent_rect.x) / sash.parent_rect.w
+                        self.set_split_ratio(split_id, r)
+                    },
+                    .Vertical => {
+                        if sash.parent_rect.h <= 1.0 { return false }
+                        r := (pointer.y - sash.parent_rect.y) / sash.parent_rect.h
+                        self.set_split_ratio(split_id, r)
+                    },
+                }
+            },
+            .Sidebar(side) => {
+                match side {
+                    .Left => {
+                        w := pointer.x - sash.parent_rect.x
+                        self.set_sidebar_size(.Left, w)
+                    },
+                    .Right => {
+                        w := sash.parent_rect.right() - pointer.x
+                        self.set_sidebar_size(.Right, w)
+                    },
+                    .Bottom => {
+                        h := sash.parent_rect.bottom() - pointer.y
+                        self.set_sidebar_size(.Bottom, h)
+                    },
+                }
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Collapsible Sidebars & Drawers (Left / Right / Bottom)
+    // -----------------------------------------------------------------------
+
+    fn sidebar_mut(&mut self, side: SidebarSide) -> &mut SidebarState {
+        if side == .Left { return &mut self.left }
+        if side == .Right { return &mut self.right }
+        &mut self.bottom
+    }
+
+    pub fn configure_sidebar(
+        &mut self,
+        side: SidebarSide,
+        title: string,
+        size: f32,
+        min_size: f32,
+        max_size: f32,
+        open: bool,
+    ) {
+        s := self.sidebar_mut(side)
+        s.enabled = true
+        s.title = title.clone()
+        s.min_size = min_size
+        s.max_size = max_size
+        s.size = s.clamped_size(size)
+        s.open = open
+    }
+
+    pub fn toggle_sidebar(&mut self, side: SidebarSide) -> bool {
+        s := self.sidebar_mut(side)
+        if !s.enabled { s.enabled = true }
+        s.open = !s.open
+        s.open
+    }
+
+    pub fn set_sidebar_open(&mut self, side: SidebarSide, open: bool) {
+        s := self.sidebar_mut(side)
+        if open && !s.enabled { s.enabled = true }
+        s.open = open
+    }
+
+    pub fn set_sidebar_size(&mut self, side: SidebarSide, size: f32) -> bool {
+        s := self.sidebar_mut(side)
+        if !s.enabled { return false }
+        s.size = s.clamped_size(size)
+        true
+    }
+
+    pub fn sidebar(&self, side: SidebarSide) -> &SidebarState {
+        if side == .Left { return &self.left }
+        if side == .Right { return &self.right }
+        &self.bottom
+    }
+
+    pub fn add_sidebar_tab(&mut self, side: SidebarSide, move tab: DockTab) {
+        if tab.id >= self.next_tab_id {
+            self.next_tab_id = tab.id + 1
+        }
+        s := self.sidebar_mut(side)
+        s.enabled = true
+        s.tabs.push(move tab)
+        s.active_tab = s.tabs.len - 1
+    }
+
+    pub fn set_sidebar_active_tab(&mut self, side: SidebarSide, idx: i32) -> bool {
+        s := self.sidebar_mut(side)
+        if idx < 0 || idx >= s.tabs.len { return false }
+        s.active_tab = idx
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic Layout Solver
+    // -----------------------------------------------------------------------
+
+    pub fn solve_rects(&self, viewport: geom.Rect) -> DockLayout {
+        mut panes: []PaneRect = []
+        mut sashes: []SashRect = []
+        sash := self.sash_thickness
+
+        mut x := viewport.x
+        mut y := viewport.y
+        mut w := viewport.w
+        mut h := viewport.h
+
+        mut has_left := false
+        mut left_rect := geom.Rect::zero()
+        mut has_right := false
+        mut right_rect := geom.Rect::zero()
+        mut has_bottom := false
+        mut bottom_rect := geom.Rect::zero()
+
+        // 1. Left sidebar (full height)
+        if self.left.enabled && self.left.open && w > 0.0 && h > 0.0 {
+            max_w := (w - sash) * 0.75
+            mut lw := self.left.size
+            if lw > max_w { lw = if max_w > 0.0 { max_w } else { 0.0 } }
+            left_rect = geom.Rect::new(x, y, lw, h)
+            has_left = true
+            sashes.push(SashRect {
+                kind: .Sidebar(.Left),
+                axis: .Horizontal,
+                rect: geom.Rect::new(x + lw, y, sash, h),
+                parent_rect: viewport,
+            })
+            x += lw + sash
+            w = if w > lw + sash { w - lw - sash } else { 0.0 }
+        }
+
+        // 2. Right sidebar (full height)
+        if self.right.enabled && self.right.open && w > 0.0 && h > 0.0 {
+            max_w := (w - sash) * 0.75
+            mut rw := self.right.size
+            if rw > max_w { rw = if max_w > 0.0 { max_w } else { 0.0 } }
+            rx := x + w - rw
+            right_rect = geom.Rect::new(rx, y, rw, h)
+            has_right = true
+            sashes.push(SashRect {
+                kind: .Sidebar(.Right),
+                axis: .Horizontal,
+                rect: geom.Rect::new(rx - sash, y, sash, h),
+                parent_rect: viewport,
+            })
+            w = if w > rw + sash { w - rw - sash } else { 0.0 }
+        }
+
+        // 3. Bottom drawer (spans center column between Left and Right sidebars)
+        center_column := geom.Rect::new(x, y, w, h)
+        if self.bottom.enabled && self.bottom.open && w > 0.0 && h > 0.0 {
+            max_h := (h - sash) * 0.75
+            mut bh := self.bottom.size
+            if bh > max_h { bh = if max_h > 0.0 { max_h } else { 0.0 } }
+            by := y + h - bh
+            bottom_rect = geom.Rect::new(x, by, w, bh)
+            has_bottom = true
+            sashes.push(SashRect {
+                kind: .Sidebar(.Bottom),
+                axis: .Vertical,
+                rect: geom.Rect::new(x, by - sash, w, sash),
+                parent_rect: center_column,
+            })
+            h = if h > bh + sash { h - bh - sash } else { 0.0 }
+        }
+
+        center_rect := geom.Rect::new(x, y, w, h)
+        self.solve_node(self.root, center_rect, &mut panes, &mut sashes)
+
+        DockLayout {
+            viewport: viewport,
+            center_rect: center_rect,
+            panes: move panes,
+            sashes: move sashes,
+            has_left: has_left,
+            left_rect: left_rect,
+            has_right: has_right,
+            right_rect: right_rect,
+            has_bottom: has_bottom,
+            bottom_rect: bottom_rect,
+        }
+    }
+
+    fn solve_node(
+        &self,
+        node_id: i32,
+        rect: geom.Rect,
+        panes: &mut []PaneRect,
+        sashes: &mut []SashRect,
+    ) {
+        if node_id < 0 || node_id >= self.nodes.len { return }
+        match &self.nodes[node_id].kind {
+            .Leaf(_) => {
+                tb_h := if self.tabbar_height < rect.h { self.tabbar_height } else { rect.h }
+                tabbar := geom.Rect::new(rect.x, rect.y, rect.w, tb_h)
+                content := geom.Rect::new(
+                    rect.x,
+                    rect.y + tb_h,
+                    rect.w,
+                    if rect.h > tb_h { rect.h - tb_h } else { 0.0 },
+                )
+                panes.push(PaneRect {
+                    pane_id: node_id,
+                    rect: rect,
+                    tabbar_rect: tabbar,
+                    content_rect: content,
+                    focused: node_id == self.focused_pane,
+                })
+            },
+            .Split(axis, ratio, first, second) => {
+                sash := self.sash_thickness
+                r := clamp_ratio(ratio)
+                match axis {
+                    .Horizontal => {
+                        avail := if rect.w > sash { rect.w - sash } else { 0.0 }
+                        w1 := (avail * r).round()
+                        w2 := if avail > w1 { avail - w1 } else { 0.0 }
+                        r1 := geom.Rect::new(rect.x, rect.y, w1, rect.h)
+                        sr := geom.Rect::new(rect.x + w1, rect.y, sash, rect.h)
+                        r2 := geom.Rect::new(rect.x + w1 + sash, rect.y, w2, rect.h)
+                        sashes.push(SashRect {
+                            kind: .Split(node_id),
+                            axis: .Horizontal,
+                            rect: sr,
+                            parent_rect: rect,
+                        })
+                        self.solve_node(first, r1, panes, sashes)
+                        self.solve_node(second, r2, panes, sashes)
+                    },
+                    .Vertical => {
+                        avail := if rect.h > sash { rect.h - sash } else { 0.0 }
+                        h1 := (avail * r).round()
+                        h2 := if avail > h1 { avail - h1 } else { 0.0 }
+                        r1 := geom.Rect::new(rect.x, rect.y, rect.w, h1)
+                        sr := geom.Rect::new(rect.x, rect.y + h1, rect.w, sash)
+                        r2 := geom.Rect::new(rect.x, rect.y + h1 + sash, rect.w, h2)
+                        sashes.push(SashRect {
+                            kind: .Split(node_id),
+                            axis: .Vertical,
+                            rect: sr,
+                            parent_rect: rect,
+                        })
+                        self.solve_node(first, r1, panes, sashes)
+                        self.solve_node(second, r2, panes, sashes)
+                    },
+                }
+            },
+            .Empty => {},
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // JSON Serialization & Deserialization
+    // -----------------------------------------------------------------------
+
+    pub fn to_json(&self) -> string {
+        mut out: []u8 = []
+        bytes.append_utf8(&mut out, "{\"focused\":")
+        json.write_i64(&mut out, i64(self.focused_pane))
+        bytes.append_utf8(&mut out, ",\"sash\":")
+        _ := json.write_f64(&mut out, f64(self.sash_thickness))
+        bytes.append_utf8(&mut out, ",\"tabbar\":")
+        _ := json.write_f64(&mut out, f64(self.tabbar_height))
+        bytes.append_utf8(&mut out, ",\"left\":")
+        write_sidebar_json(&mut out, &self.left)
+        bytes.append_utf8(&mut out, ",\"right\":")
+        write_sidebar_json(&mut out, &self.right)
+        bytes.append_utf8(&mut out, ",\"bottom\":")
+        write_sidebar_json(&mut out, &self.bottom)
+        bytes.append_utf8(&mut out, ",\"root\":")
+        self.write_node_json(&mut out, self.root)
+        out.push(b'}')
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    fn write_node_json(&self, out: &mut []u8, node_id: i32) {
+        if node_id < 0 || node_id >= self.nodes.len {
+            json.write_null(out)
+            return
+        }
+        match &self.nodes[node_id].kind {
+            .Leaf(group) => {
+                bytes.append_utf8(out, "{\"type\":\"leaf\",\"id\":")
+                json.write_i64(out, i64(node_id))
+                bytes.append_utf8(out, ",\"active\":")
+                json.write_i64(out, i64(group.active))
+                bytes.append_utf8(out, ",\"tabs\":")
+                write_tabs_json(out, &group.tabs)
+                out.push(b'}')
+            },
+            .Split(axis, ratio, first, second) => {
+                bytes.append_utf8(out, "{\"type\":\"split\",\"axis\":")
+                match axis {
+                    .Horizontal => { json.write_str(out, "h") },
+                    .Vertical => { json.write_str(out, "v") },
+                }
+                bytes.append_utf8(out, ",\"ratio\":")
+                _ := json.write_f64(out, f64(ratio))
+                bytes.append_utf8(out, ",\"first\":")
+                self.write_node_json(out, first)
+                bytes.append_utf8(out, ",\"second\":")
+                self.write_node_json(out, second)
+                out.push(b'}')
+            },
+            .Empty => {
+                json.write_null(out)
+            },
+        }
+    }
+
+    pub fn from_json(text: string) -> Result<Self, string> {
+        doc := match json.Doc::parse(text) {
+            .Ok(d) => d,
+            .Err(e) => { return .Err(f"invalid dock JSON: {e}") },
+        }
+        if doc.kind(doc.root) != .Object {
+            return .Err("dock JSON root must be an object")
+        }
+
+        mut tree := Self {
+            nodes: [],
+            root: INVALID_PANE,
+            focused_pane: INVALID_PANE,
+            next_tab_id: 1,
+            sash_thickness: DEFAULT_SASH_THICKNESS,
+            tabbar_height: DEFAULT_TABBAR_HEIGHT,
+            left: SidebarState::disabled(240.0, 140.0, 520.0, "Explorer"),
+            right: SidebarState::disabled(280.0, 160.0, 560.0, "Inspector"),
+            bottom: SidebarState::disabled(200.0, 100.0, 480.0, "Panel"),
+        }
+
+        match doc.as_f64(doc.field(doc.root, "sash")) {
+            .Some(v) => { if v >= 1.0 { tree.sash_thickness = f32(v) } },
+            .None => {},
+        }
+        match doc.as_f64(doc.field(doc.root, "tabbar")) {
+            .Some(v) => { if v >= 0.0 { tree.tabbar_height = f32(v) } },
+            .None => {},
+        }
+
+        left_n := doc.field(doc.root, "left")
+        if left_n >= 0 { parse_sidebar_json(&doc, left_n, &mut tree.left, &mut tree.next_tab_id) }
+        right_n := doc.field(doc.root, "right")
+        if right_n >= 0 { parse_sidebar_json(&doc, right_n, &mut tree.right, &mut tree.next_tab_id) }
+        bottom_n := doc.field(doc.root, "bottom")
+        if bottom_n >= 0 { parse_sidebar_json(&doc, bottom_n, &mut tree.bottom, &mut tree.next_tab_id) }
+
+        wanted_focused := match doc.as_i64(doc.field(doc.root, "focused")) {
+            .Some(v) => i32(v),
+            .None => INVALID_PANE,
+        }
+
+        root_node := doc.field(doc.root, "root")
+        if root_node < 0 {
+            return .Err("dock JSON missing 'root' field")
+        }
+        root_id := tree.parse_node_json(&doc, root_node, INVALID_PANE, wanted_focused)?
+        tree.root = root_id
+
+        if !tree.is_leaf(tree.focused_pane) {
+            leaves := tree.leaf_ids()
+            tree.focused_pane = if leaves.len > 0 { leaves[0] } else { INVALID_PANE }
+        }
+        .Ok(move tree)
+    }
+
+    fn parse_node_json(
+        &mut self,
+        doc: &json.Doc,
+        jnode: i32,
+        parent: i32,
+        wanted_focused: i32,
+    ) -> Result<i32, string> {
+        if doc.kind(jnode) != .Object {
+            return .Err("dock node must be a JSON object")
+        }
+        kind_s := match doc.as_str(doc.field(jnode, "type")) {
+            .Some(s) => s,
+            .None => { return .Err("dock node missing 'type'") },
+        }
+
+        if kind_s == "leaf" {
+            mut tabs: []DockTab = []
+            tabs_n := doc.field(jnode, "tabs")
+            if tabs_n >= 0 {
+                parse_tabs_json(doc, tabs_n, &mut tabs, &mut self.next_tab_id)
+            }
+            mut active := match doc.as_i64(doc.field(jnode, "active")) {
+                .Some(v) => i32(v),
+                .None => if tabs.len > 0 { 0 } else { -1 },
+            }
+            if tabs.len == 0 {
+                active = -1
+            } else if active < 0 || active >= tabs.len {
+                active = 0
+            }
+            id := self.alloc_node(parent, .Leaf(TabGroup { tabs: move tabs, active: active }))
+            match doc.as_i64(doc.field(jnode, "id")) {
+                .Some(orig_id) => {
+                    if i32(orig_id) == wanted_focused {
+                        self.focused_pane = id
+                    }
+                },
+                .None => {},
+            }
+            return .Ok(id)
+        }
+
+        if kind_s == "split" {
+            axis_s := doc.as_str(doc.field(jnode, "axis")).unwrap_or("h")
+            axis := if axis_s == "v" { SplitAxis.Vertical } else { SplitAxis.Horizontal }
+            ratio := match doc.as_f64(doc.field(jnode, "ratio")) {
+                .Some(v) => clamp_ratio(f32(v)),
+                .None => 0.5,
+            }
+            split_id := self.alloc_node(parent, .Split(axis, ratio, INVALID_PANE, INVALID_PANE))
+            first_j := doc.field(jnode, "first")
+            second_j := doc.field(jnode, "second")
+            if first_j < 0 || second_j < 0 {
+                return .Err("split node missing 'first' or 'second'")
+            }
+            first_id := self.parse_node_json(doc, first_j, split_id, wanted_focused)?
+            second_id := self.parse_node_json(doc, second_j, split_id, wanted_focused)?
+            self.nodes[split_id].kind = .Split(axis, ratio, first_id, second_id)
+            return .Ok(split_id)
+        }
+
+        .Err("unknown dock node type: " + kind_s)
+    }
+}
+
+fn write_tabs_json(out: &mut []u8, tabs: &[]DockTab) {
+    out.push(b'[')
+    for i in 0..tabs.len {
+        if i > 0 { out.push(b',') }
+        t := &tabs[i]
+        bytes.append_utf8(out, "{\"id\":")
+        json.write_u64(out, t.id)
+        bytes.append_utf8(out, ",\"title\":")
+        json.write_str(out, t.title.clone())
+        bytes.append_utf8(out, ",\"icon\":")
+        json.write_str(out, t.icon.clone())
+        bytes.append_utf8(out, ",\"kind\":")
+        json.write_str(out, t.kind.clone())
+        bytes.append_utf8(out, ",\"dirty\":")
+        json.write_bool(out, t.dirty)
+        bytes.append_utf8(out, ",\"closable\":")
+        json.write_bool(out, t.closable)
+        out.push(b'}')
+    }
+    out.push(b']')
+}
+
+fn write_sidebar_json(out: &mut []u8, s: &SidebarState) {
+    bytes.append_utf8(out, "{\"enabled\":")
+    json.write_bool(out, s.enabled)
+    bytes.append_utf8(out, ",\"open\":")
+    json.write_bool(out, s.open)
+    bytes.append_utf8(out, ",\"size\":")
+    _ := json.write_f64(out, f64(s.size))
+    bytes.append_utf8(out, ",\"min\":")
+    _ := json.write_f64(out, f64(s.min_size))
+    bytes.append_utf8(out, ",\"max\":")
+    _ := json.write_f64(out, f64(s.max_size))
+    bytes.append_utf8(out, ",\"title\":")
+    json.write_str(out, s.title.clone())
+    bytes.append_utf8(out, ",\"active\":")
+    json.write_i64(out, i64(s.active_tab))
+    bytes.append_utf8(out, ",\"tabs\":")
+    write_tabs_json(out, &s.tabs)
+    out.push(b'}')
+}
+
+fn parse_tabs_json(doc: &json.Doc, arr: i32, out: &mut []DockTab, next_id: &mut u64) {
+    if doc.kind(arr) != .Array { return }
+    n := doc.count(arr)
+    for i in 0..n {
+        item := doc.at(arr, i)
+        if doc.kind(item) != .Object { continue }
+        id := match doc.as_u64(doc.field(item, "id")) {
+            .Some(v) => v,
+            .None => {
+                v := next_id
+                next_id += 1
+                v
+            },
+        }
+        if id >= next_id { next_id = id + 1 }
+        title := doc.as_str(doc.field(item, "title")).unwrap_or("")
+        icon := doc.as_str(doc.field(item, "icon")).unwrap_or("")
+        kind := doc.as_str(doc.field(item, "kind")).unwrap_or("")
+        dirty := doc.as_bool(doc.field(item, "dirty")).unwrap_or(false)
+        closable := doc.as_bool(doc.field(item, "closable")).unwrap_or(true)
+        out.push(DockTab {
+            id: id,
+            title: title,
+            icon: icon,
+            kind: kind,
+            dirty: dirty,
+            closable: closable,
+        })
+    }
+}
+
+fn parse_sidebar_json(doc: &json.Doc, obj: i32, s: &mut SidebarState, next_id: &mut u64) {
+    if doc.kind(obj) != .Object { return }
+    s.enabled = doc.as_bool(doc.field(obj, "enabled")).unwrap_or(false)
+    s.open = doc.as_bool(doc.field(obj, "open")).unwrap_or(false)
+    match doc.as_f64(doc.field(obj, "min")) {
+        .Some(v) => { s.min_size = f32(v) },
+        .None => {},
+    }
+    match doc.as_f64(doc.field(obj, "max")) {
+        .Some(v) => { s.max_size = f32(v) },
+        .None => {},
+    }
+    match doc.as_f64(doc.field(obj, "size")) {
+        .Some(v) => { s.size = s.clamped_size(f32(v)) },
+        .None => {},
+    }
+    match doc.as_str(doc.field(obj, "title")) {
+        .Some(t) => { s.title = t },
+        .None => {},
+    }
+    s.tabs.clear()
+    tabs_n := doc.field(obj, "tabs")
+    if tabs_n >= 0 {
+        parse_tabs_json(doc, tabs_n, &mut s.tabs, next_id)
+    }
+    mut active := match doc.as_i64(doc.field(obj, "active")) {
+        .Some(v) => i32(v),
+        .None => if s.tabs.len > 0 { 0 } else { -1 },
+    }
+    if s.tabs.len == 0 { active = -1 }
+    else if active < 0 || active >= s.tabs.len { active = 0 }
+    s.active_tab = active
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+@test
+fn test_dock_split_close_and_rect_solver() {
+    mut tree := DockTree::with_initial_tab(DockTab::new(1, "main.ddr").with_kind("editor"))
+    assert(tree.leaf_count() == 1)
+    assert(tree.focused_pane() == 0)
+
+    // Split horizontally: root(0) becomes Split(first=1, second=2)
+    right_pane := tree.split_horizontal(0, 0.6, DockTab::new(2, "preview.md").with_dirty(true))
+    assert(tree.leaf_count() == 2)
+    assert(tree.focused_pane() == right_pane)
+
+    // Split right pane vertically -> 3 leaves total
+    bottom_right := tree.split_vertical(right_pane, 0.5, DockTab::new(3, "terminal").with_kind("terminal"))
+    assert(tree.leaf_count() == 3)
+    assert(tree.focused_pane() == bottom_right)
+
+    // Configure sidebars (Left open 200px, Bottom open 150px, Right closed)
+    tree.configure_sidebar(.Left, "Files", 200.0, 120.0, 400.0, true)
+    tree.configure_sidebar(.Bottom, "Output", 150.0, 80.0, 360.0, true)
+    tree.configure_sidebar(.Right, "Outline", 240.0, 140.0, 400.0, false)
+
+    vp := geom.Rect::new(0.0, 0.0, 1200.0, 800.0)
+    layout := tree.solve_rects(vp)
+    assert(layout.has_left)
+    assert(!layout.has_right)
+    assert(layout.has_bottom)
+    assert(layout.left_rect.w == 200.0)
+    assert(layout.left_rect.h == 800.0)
+    assert(layout.bottom_rect.x == 204.0)
+    assert(layout.bottom_rect.h == 150.0)
+    assert(layout.panes.len == 3)
+    // 2 sidebar sashes (Left, Bottom) + 2 split sashes = 4 sashes
+    assert(layout.sashes.len == 4)
+
+    // Verify zero overlap between solved panes and positive dimensions
+    for i in 0..layout.panes.len {
+        assert(layout.panes[i].rect.w > 0.0)
+        assert(layout.panes[i].rect.h > 0.0)
+        assert(layout.panes[i].content_rect.h > 0.0)
+        for j in (i + 1)..layout.panes.len {
+            assert(!layout.panes[i].rect.intersects(layout.panes[j].rect))
+        }
+    }
+
+    // Drag Left sidebar sash to x=280 -> left sidebar resizes to 280px
+    assert(tree.apply_sash_drag(layout.sashes[0], geom.Vec2::new(280.0, 400.0)))
+    assert(tree.sidebar(.Left).size == 280.0)
+
+    // Drag first split sash to ratio clamped within [0.05..0.95]
+    assert(tree.apply_sash_drag(layout.sashes[2], geom.Vec2::new(204.0, 100.0)))
+    match tree.split_ratio(0) {
+        .Some(r) => { assert(r >= MIN_SPLIT_RATIO && r <= MAX_SPLIT_RATIO) },
+        .None => { assert(false) },
+    }
+
+    // Close bottom-right pane -> collapses back to 2 leaves cleanly
+    assert(tree.close_pane(bottom_right))
+    assert(tree.leaf_count() == 2)
+    assert(tree.is_leaf(tree.focused_pane()))
+}
+
+@test
+fn test_dock_tabs_reorder_move_and_json_roundtrip() {
+    mut tree := DockTree::with_initial_tab(DockTab::new(10, "a.ddr"))
+    assert(tree.add_tab(0, DockTab::new(11, "b.ddr").with_dirty(true)))
+    assert(tree.add_tab(0, DockTab::new(12, "c.ddr")))
+
+    // Reorder tab 2 ("c.ddr") to index 0
+    assert(tree.reorder_tab(0, 2, 0))
+    match tree.tab_group(0) {
+        .Some(g) => {
+            assert(g.tabs.len == 3)
+            assert(g.tabs[0].title == "c.ddr")
+            assert(g.tabs[1].title == "a.ddr")
+            assert(g.tabs[2].title == "b.ddr")
+            assert(g.active == 0)
+        },
+        .None => { assert(false) },
+    }
+
+    // Split and move "b.ddr" from left pane into right pane
+    right_id := tree.split_horizontal(0, 0.5, DockTab::new(13, "d.ddr"))
+    leaves := tree.leaf_ids()
+    left_id := leaves[0]
+    assert(tree.move_tab(left_id, 2, right_id, 0))
+    match tree.tab_group(right_id) {
+        .Some(g) => {
+            assert(g.tabs.len == 2)
+            assert(g.tabs[0].title == "b.ddr")
+            assert(g.tabs[1].title == "d.ddr")
+            assert(g.active == 0)
+        },
+        .None => { assert(false) },
+    }
+
+    // Configure sidebar with a tab and round-trip entire tree through JSON!
+    tree.configure_sidebar(.Left, "Explorer", 260.0, 150.0, 480.0, true)
+    tree.add_sidebar_tab(.Left, DockTab::new(20, "Files").with_icon("F"))
+
+    raw_json := tree.to_json()
+    restored := match DockTree::from_json(raw_json) {
+        .Ok(t) => t,
+        .Err(e) => {
+            print(f"JSON roundtrip failed: {e}")
+            assert(false)
+            return
+        },
+    }
+
+    assert(restored.leaf_count() == 2)
+    assert(restored.sidebar(.Left).enabled)
+    assert(restored.sidebar(.Left).open)
+    assert(restored.sidebar(.Left).size == 260.0)
+    assert(restored.sidebar(.Left).tabs.len == 1)
+    assert(restored.sidebar(.Left).tabs[0].title == "Files")
+    r_leaves := restored.leaf_ids()
+    match restored.tab_group(r_leaves[1]) {
+        .Some(g) => {
+            assert(g.tabs.len == 2)
+            assert(g.tabs[0].title == "b.ddr")
+            assert(g.tabs[0].dirty)
+            assert(g.tabs[1].title == "d.ddr")
+        },
+        .None => { assert(false) },
+    }
+}

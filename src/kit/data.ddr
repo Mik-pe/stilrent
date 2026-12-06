@@ -1,0 +1,596 @@
+// Pro data & visualization widgets for Stilrent:
+// TreeView, VirtualTable, CodeEditorView (rendering edit.CodeEditorState with syntax,
+// multi-cursors, diagnostics, git gutter & minimap), Sparkline, BarChart, Histogram, and TreemapTile.
+
+import ..core.color as color
+import ..core.geom as geom
+import ..edit.editor as edit_ed
+import ..edit.syntax as syn
+import ..runtime.node as ui
+import ..style.theme as theme
+import .controls as ctrl
+
+// --- TreeView ---
+
+pub struct TreeRow {
+    id: u64,
+    depth: i32,
+    label: string,
+    icon: string,
+    badge: string,
+    badge_tone: ctrl.BadgeTone,
+    has_children: bool,
+    expanded: bool,
+    selected: bool,
+}
+
+impl TreeRow {
+    pub fn leaf(id: u64, depth: i32, label: string, icon: string, selected: bool) -> Self {
+        Self {
+            id: id,
+            depth: depth,
+            label: label.clone(),
+            icon: icon.clone(),
+            badge: "",
+            badge_tone: .Neutral,
+            has_children: false,
+            expanded: false,
+            selected: selected,
+        }
+    }
+
+    pub fn branch(id: u64, depth: i32, label: string, icon: string, expanded: bool, selected: bool) -> Self {
+        Self {
+            id: id,
+            depth: depth,
+            label: label.clone(),
+            icon: icon.clone(),
+            badge: "",
+            badge_tone: .Neutral,
+            has_children: true,
+            expanded: expanded,
+            selected: selected,
+        }
+    }
+}
+
+pub fn tree_view(
+    th: &theme.Theme,
+    rows: &[]TreeRow,
+    scroll_id: u64,
+    row_base_click_id: u64,
+    toggle_base_click_id: u64,
+) -> ui.Node {
+    mut list := ui.scroll_y(scroll_id).flex_1().w_pct(100.0).p(4.0).gap(1.0)
+    for i in 0..rows.len {
+        r := &rows[i]
+        bg := if r.selected { th.bg_selected } else { color.Color::transparent() }
+        fg := if r.selected { th.text_primary } else { th.text_secondary }
+
+        mut row := ui.row()
+            .w_pct(100.0)
+            .h(25.0)
+            .px_py(6.0, 2.0)
+            .gap(4.0)
+            .items(.Center)
+            .rounded(th.radius_sm)
+            .bg(bg)
+            .hover_bg(if r.selected { th.bg_selected } else { th.bg_hover })
+            .cursor(.Pointer)
+            .on_click(row_base_click_id + r.id)
+
+        // Vertical indent guides per depth level
+        for _ in 0..r.depth {
+            row.push_child(
+                ui.row()
+                    .w(14.0)
+                    .h(25.0)
+                    .justify(.Center)
+                    .child(ui.div().w(1.0).h(25.0).bg(th.border_subtle))
+            )
+        }
+
+        // Disclosure chevron
+        if r.has_children {
+            chev := if r.expanded { "▾" } else { "▸" }
+            row.push_child(
+                ui.div()
+                    .w(14.0)
+                    .h(18.0)
+                    .items(.Center)
+                    .justify(.Center)
+                    .rounded(3.0)
+                    .hover_bg(th.bg_active)
+                    .on_click(toggle_base_click_id + r.id)
+                    .child(ui.text(chev).font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+            )
+        } else {
+            row.push_child(ui.div().w(14.0).h(1.0))
+        }
+
+        if r.icon.len > 0 {
+            row.push_child(ui.text(r.icon.clone()).font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+        }
+        row.push_child(ui.text(r.label.clone()).font_size(th.font_size_sm).text_color(fg).ellipsis().flex_1())
+        if r.badge.len > 0 {
+            row.push_child(ctrl.badge(th, r.badge.clone(), r.badge_tone))
+        }
+        list.push_child(move row)
+    }
+    list
+}
+
+// --- VirtualTable (sticky sortable header + O(visible) striped rows) ---
+
+@derive(Eq, Hash, Display)
+pub enum SortDir {
+    None,
+    Asc,
+    Desc,
+}
+
+pub struct TableColumn {
+    title: string,
+    width: f32, // <= 0 means flex_1
+    align_right: bool,
+    sortable: bool,
+    sort_dir: SortDir,
+}
+
+impl TableColumn {
+    pub fn new(title: string, width: f32) -> Self {
+        Self { title: title.clone(), width: width, align_right: false, sortable: true, sort_dir: .None }
+    }
+
+    pub fn numeric(title: string, width: f32) -> Self {
+        Self { title: title.clone(), width: width, align_right: true, sortable: true, sort_dir: .None }
+    }
+}
+
+pub struct TableRowData {
+    id: u64,
+    cells: []string,
+    selected: bool,
+}
+
+pub fn virtual_table(
+    th: &theme.Theme,
+    cols: &[]TableColumn,
+    visible_rows: &[]TableRowData,
+    first_visible_idx: i32,
+    total_rows: i32,
+    row_height: f32,
+    scroll_id: u64,
+    header_base_click_id: u64,
+    row_base_click_id: u64,
+) -> ui.Node {
+    rh := if row_height >= 20.0 { row_height } else { 28.0 }
+
+    // Sticky header row
+    mut hdr := ui.row()
+        .w_pct(100.0)
+        .h(30.0)
+        .px_py(8.0, 4.0)
+        .gap(8.0)
+        .items(.Center)
+        .bg(th.bg_elevated)
+        .border(1.0, th.border_default)
+
+    for ci in 0..cols.len {
+        c := &cols[ci]
+        ind := match c.sort_dir {
+            .None => "",
+            .Asc => " ▲",
+            .Desc => " ▼",
+        }
+        mut cell := ui.row()
+            .gap(4.0)
+            .items(.Center)
+            .justify(if c.align_right { .End } else { .Start })
+            .child(ui.text(c.title.clone() + ind).font_size(th.font_size_xs).bold().text_color(th.text_secondary).no_wrap())
+        if c.width > 0.0 {
+            cell = cell.w(c.width)
+        } else {
+            cell = cell.flex_1()
+        }
+        if c.sortable && header_base_click_id != 0 {
+            cell = cell.cursor(.Pointer).on_click(header_base_click_id + u64(ci))
+        }
+        hdr.push_child(move cell)
+    }
+
+    // Virtualized body with top/bottom spacer heights
+    top_pad := f32(if first_visible_idx > 0 { first_visible_idx } else { 0 }) * rh
+    rem_rows := total_rows - first_visible_idx - visible_rows.len
+    bot_pad := f32(if rem_rows > 0 { rem_rows } else { 0 }) * rh
+
+    mut body := ui.scroll_y(scroll_id).flex_1().w_pct(100.0)
+    if top_pad > 0.0 {
+        body.push_child(ui.div().w_pct(100.0).h(top_pad))
+    }
+
+    for ri in 0..visible_rows.len {
+        r := &visible_rows[ri]
+        global_i := first_visible_idx + ri
+        stripe := global_i % 2 == 1
+        bg := if r.selected {
+            th.bg_selected
+        } else if stripe {
+            th.bg_surface.with_alpha(0.55)
+        } else {
+            color.Color::transparent()
+        }
+
+        mut row := ui.row()
+            .w_pct(100.0)
+            .h(rh)
+            .px_py(8.0, 2.0)
+            .gap(8.0)
+            .items(.Center)
+            .bg(bg)
+            .border(1.0, th.border_subtle.with_alpha(0.5))
+            .hover_bg(if r.selected { th.bg_selected } else { th.bg_hover })
+            .cursor(.Pointer)
+            .on_click(row_base_click_id + r.id)
+
+        for ci in 0..cols.len {
+            c := &cols[ci]
+            txt := if ci < r.cells.len { r.cells[ci].clone() } else { "" }
+            mut cell := ui.row()
+                .items(.Center)
+                .justify(if c.align_right { .End } else { .Start })
+                .clip_content()
+            if c.align_right {
+                cell.push_child(ui.text(txt).font_size(th.font_size_sm).mono().text_color(th.text_primary).ellipsis())
+            } else {
+                cell.push_child(ui.text(txt).font_size(th.font_size_sm).text_color(th.text_primary).ellipsis())
+            }
+            if c.width > 0.0 {
+                cell = cell.w(c.width)
+            } else {
+                cell = cell.flex_1()
+            }
+            row.push_child(move cell)
+        }
+        body.push_child(move row)
+    }
+
+    if bot_pad > 0.0 {
+        body.push_child(ui.div().w_pct(100.0).h(bot_pad))
+    }
+
+    ui.col()
+        .flex_1()
+        .w_pct(100.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_default)
+        .rounded(th.radius_md)
+        .clip_rounded(th.radius_md)
+        .child(move hdr)
+        .child(move body)
+}
+
+// --- CodeEditorView (renders edit.CodeEditorState with syntax, multi-cursors, gutter, diagnostics, minimap) ---
+
+pub fn code_editor_view(
+    th: &theme.Theme,
+    ed: &mut edit_ed.CodeEditorState,
+    width: f32,
+    height: f32,
+    focus_id: u64,
+    scroll_id: u64,
+    show_minimap: bool,
+) -> ui.Node {
+    w := if width > 120.0 { width } else { 640.0 }
+    h := if height > 80.0 { height } else { 400.0 }
+    ed.set_viewport(w, h)
+    ed.sync_syntax()
+
+    minimap_w: f32 = if show_minimap && w > 260.0 { 76.0 } else { 0.0 }
+    code_w := w - minimap_w
+    gutter_w := ed.gutter_width
+    lh := ed.line_height
+    cw := ed.char_width
+    (start_l, end_l) := ed.visible_line_range()
+    primary := ed.cursors.primary_cursor()
+    (primary_line, _) := ed.buffer.byte_to_line_col(primary.head)
+
+    mut ops: []ui.CanvasOp = []
+    // Background & gutter surface
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, w, h), th.bg_base))
+    ops.push(.FillRect(geom.Rect::new(0.0, 0.0, gutter_w, h), th.bg_surface))
+    ops.push(.Line(geom.Vec2::new(gutter_w, 0.0), geom.Vec2::new(gutter_w, h), 1.0, th.border_subtle))
+
+    // Clip text region
+    mut visual_row: i32 = 0
+    for line in start_l..(end_l + 1) {
+        if ed.is_line_hidden(line) { continue }
+        y := f32(visual_row) * lh - (ed.scroll_y - f32(start_l) * lh)
+        if y > h { break }
+        if y + lh < 0.0 {
+            visual_row += 1
+            continue
+        }
+
+        // Active line highlight
+        if line == primary_line {
+            ops.push(.FillRect(geom.Rect::new(gutter_w, y, code_w - gutter_w, lh), th.bg_elevated.with_alpha(0.65)))
+        }
+
+        // Git diff gutter bar (left edge of gutter)
+        gc := ed.git_change_for_line(line)
+        match gc {
+            .Added => ops.push(.FillRect(geom.Rect::new(2.0, y + 1.0, 3.0, lh - 2.0), th.success)),
+            .Modified => ops.push(.FillRect(geom.Rect::new(2.0, y + 1.0, 3.0, lh - 2.0), th.info)),
+            .Deleted => ops.push(.FillRect(geom.Rect::new(2.0, y + lh - 3.0, 5.0, 3.0), th.danger)),
+            .None => {},
+        }
+
+        // Line number in gutter
+        num_str := f"{line + 1}"
+        num_c := if line == primary_line { th.text_primary } else { th.text_muted }
+        ops.push(.Text(geom.Vec2::new(10.0, y + 2.0), num_str, th.font_size_mono - 1.0, 4, num_c))
+
+        // Render selections intersecting this line
+        line_start_b := ed.buffer.line_start_byte(line)
+        line_txt := ed.buffer.line_text(line)
+        line_end_b := line_start_b + line_txt.len
+        for ci in 0..ed.cursors.cursors.len {
+            c := ed.cursors.cursors[ci]
+            if !c.is_empty() {
+                s0 := c.start()
+                s1 := c.end()
+                if s1 > line_start_b && s0 <= line_end_b {
+                    col0 := if s0 > line_start_b { s0 - line_start_b } else { 0 }
+                    col1 := if s1 < line_end_b { s1 - line_start_b } else { line_txt.len + 1 }
+                    sx := gutter_w + 8.0 + f32(col0) * cw - ed.scroll_x
+                    sw := f32(if col1 > col0 { col1 - col0 } else { 1 }) * cw
+                    ops.push(.FillRoundedRect(geom.Rect::new(sx, y + 1.0, sw, lh - 2.0), geom.CornerRadii::all(2.0), th.bg_selected))
+                }
+            }
+        }
+
+        // Syntax-highlighted tokens
+        spans := ed.highlighter.spans_for_line(line)
+        if spans.len == 0 {
+            if line_txt.len > 0 {
+                ops.push(.Text(
+                    geom.Vec2::new(gutter_w + 8.0 - ed.scroll_x, y + 2.0),
+                    line_txt.clone(),
+                    th.font_size_mono,
+                    4,
+                    th.text_primary,
+                ))
+            }
+        } else {
+            for si in 0..spans.len {
+                sp := spans[si]
+                s0 := if sp.start < 0 { 0 } else if sp.start > line_txt.len { line_txt.len } else { sp.start }
+                s1 := if sp.end < s0 { s0 } else if sp.end > line_txt.len { line_txt.len } else { sp.end }
+                if s1 > s0 {
+                    seg := line_txt[s0..s1]
+                    tc := syn.token_color(sp.kind, th)
+                    ops.push(.Text(
+                        geom.Vec2::new(gutter_w + 8.0 + f32(s0) * cw - ed.scroll_x, y + 2.0),
+                        seg,
+                        th.font_size_mono,
+                        4,
+                        tc,
+                    ))
+                }
+            }
+        }
+
+        // Diagnostic underlines/squiggles
+        for di in 0..ed.diagnostics.len {
+            d := &ed.diagnostics[di]
+            if d.line == line {
+                dc := match d.severity {
+                    .Error => th.danger,
+                    .Warning => th.warning,
+                    .Info => th.info,
+                    .Hint => th.text_muted,
+                }
+                x0 := gutter_w + 8.0 + f32(d.col_start) * cw - ed.scroll_x
+                len_cols := if d.col_end > d.col_start { d.col_end - d.col_start } else { 2 }
+                x1 := x0 + f32(len_cols) * cw
+                ops.push(.Line(geom.Vec2::new(x0, y + lh - 2.0), geom.Vec2::new(x1, y + lh - 2.0), 1.75, dc))
+            }
+        }
+
+        // Multi-cursor carets
+        for ci in 0..ed.cursors.cursors.len {
+            c := ed.cursors.cursors[ci]
+            (cl, cc) := ed.buffer.byte_to_line_col(c.head)
+            if cl == line {
+                cx := gutter_w + 8.0 + f32(cc) * cw - ed.scroll_x
+                ops.push(.FillRect(geom.Rect::new(cx, y + 1.5, 2.0, lh - 3.0), th.accent))
+            }
+        }
+
+        visual_row += 1
+    }
+
+    // Minimap panel on right
+    if minimap_w > 0.0 {
+        mx := code_w
+        ops.push(.FillRect(geom.Rect::new(mx, 0.0, minimap_w, h), th.bg_surface.with_alpha(0.9)))
+        ops.push(.Line(geom.Vec2::new(mx, 0.0), geom.Vec2::new(mx, h), 1.0, th.border_subtle))
+        max_mm := i32(h / 3.0)
+        mm_lines := ed.minimap_summary(0, max_mm)
+        for mi in 0..mm_lines.len {
+            ml := mm_lines[mi]
+            my := f32(mi) * 3.0 + 4.0
+            if ml.length_cols > 0 {
+                ix := mx + 6.0 + f32(if ml.indent_cols > 20 { 20 } else { ml.indent_cols }) * 0.8
+                bw := f32(if ml.length_cols > 72 { 72 } else { ml.length_cols }) * 0.8
+                bc := if ml.has_error {
+                    th.danger
+                } else if ml.has_warning {
+                    th.warning
+                } else {
+                    th.text_muted.with_alpha(0.45)
+                }
+                ops.push(.FillRect(geom.Rect::new(ix, my, bw, 1.8), bc))
+            }
+        }
+        // Visible viewport slider thumb on minimap
+        total_lines := ed.buffer.line_count()
+        if total_lines > 0 {
+            vy0 := f32(start_l) * 3.0 + 2.0
+            vh := f32(end_l - start_l + 1) * 3.0
+            ops.push(.FillRoundedRect(
+                geom.Rect::new(mx + 2.0, vy0, minimap_w - 4.0, vh),
+                geom.CornerRadii::all(3.0),
+                th.accent.with_alpha(0.18),
+            ))
+        }
+    }
+
+    ui.canvas(move ops)
+        .size(w, h)
+        .cursor(.IBeam)
+        .on_click(focus_id)
+        .on_scroll(scroll_id)
+        .focusable(focus_id, 0)
+        .clip_content()
+}
+
+// --- Data Visualization Helpers: Sparkline, BarChart, Histogram, TreemapTile ---
+
+pub fn sparkline(
+    th: &theme.Theme,
+    values: &[]f32,
+    width: f32,
+    height: f32,
+    stroke_color: color.Color,
+    show_baseline: bool,
+) -> ui.Node {
+    w := if width >= 24.0 { width } else { 120.0 }
+    h := if height >= 12.0 { height } else { 32.0 }
+    mut ops: []ui.CanvasOp = []
+    if show_baseline {
+        ops.push(.Line(geom.Vec2::new(0.0, h - 1.0), geom.Vec2::new(w, h - 1.0), 1.0, th.border_subtle))
+    }
+    if values.len >= 2 {
+        mut mn := values[0]
+        mut mx := values[0]
+        for i in 1..values.len {
+            if values[i] < mn { mn = values[i] }
+            if values[i] > mx { mx = values[i] }
+        }
+        span := if mx - mn > 1e-5 { mx - mn } else { 1.0 }
+        pad_y: f32 = 3.0
+        usable_h := h - pad_y * 2.0
+        dx := w / f32(values.len - 1)
+        for i in 0..(values.len - 1) {
+            t0 := (values[i] - mn) / span
+            t1 := (values[i + 1] - mn) / span
+            p0 := geom.Vec2::new(f32(i) * dx, pad_y + usable_h * (1.0 - t0))
+            p1 := geom.Vec2::new(f32(i + 1) * dx, pad_y + usable_h * (1.0 - t1))
+            ops.push(.Line(p0, p1, 1.75, stroke_color))
+        }
+        // Highlight latest point
+        last_t := (values[values.len - 1] - mn) / span
+        ops.push(.FillCircle(geom.Vec2::new(w - 2.0, pad_y + usable_h * (1.0 - last_t)), 2.5, stroke_color))
+    }
+    ui.canvas(move ops).size(w, h)
+}
+
+pub fn bar_chart(
+    th: &theme.Theme,
+    values: &[]f32,
+    width: f32,
+    height: f32,
+    bar_color: color.Color,
+) -> ui.Node {
+    w := if width >= 40.0 { width } else { 200.0 }
+    h := if height >= 24.0 { height } else { 80.0 }
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, w, h), geom.CornerRadii::all(th.radius_sm), th.bg_surface))
+    if values.len > 0 {
+        mut mx: f32 = 0.0001
+        for i in 0..values.len {
+            if values[i] > mx { mx = values[i] }
+        }
+        gap: f32 = 3.0
+        pad: f32 = 6.0
+        usable_w := w - pad * 2.0
+        usable_h := h - pad * 2.0
+        bw := (usable_w - gap * f32(values.len - 1)) / f32(values.len)
+        for i in 0..values.len {
+            v := if values[i] > 0.0 { values[i] } else { 0.0 }
+            bh := (v / mx) * usable_h
+            bx := pad + f32(i) * (bw + gap)
+            by := h - pad - bh
+            if bh > 0.5 && bw > 0.5 {
+                ops.push(.FillRoundedRect(geom.Rect::new(bx, by, bw, bh), geom.CornerRadii::new(3.0, 3.0, 0.0, 0.0), bar_color))
+            }
+        }
+    }
+    ui.canvas(move ops).size(w, h)
+}
+
+pub fn histogram(
+    th: &theme.Theme,
+    buckets: &[]f32,
+    width: f32,
+    height: f32,
+    bar_color: color.Color,
+) -> ui.Node {
+    w := if width >= 40.0 { width } else { 220.0 }
+    h := if height >= 24.0 { height } else { 72.0 }
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, w, h), geom.CornerRadii::all(th.radius_sm), th.bg_base))
+    ops.push(.StrokeRoundedRect(geom.Rect::new(0.0, 0.0, w, h), geom.CornerRadii::all(th.radius_sm), 1.0, th.border_subtle))
+    if buckets.len > 0 {
+        mut mx: f32 = 0.0001
+        for i in 0..buckets.len {
+            if buckets[i] > mx { mx = buckets[i] }
+        }
+        pad: f32 = 4.0
+        bw := (w - pad * 2.0) / f32(buckets.len)
+        uh := h - pad * 2.0
+        for i in 0..buckets.len {
+            v := if buckets[i] > 0.0 { buckets[i] } else { 0.0 }
+            bh := (v / mx) * uh
+            if bh > 0.5 {
+                ops.push(.FillRect(geom.Rect::new(pad + f32(i) * bw, h - pad - bh, if bw > 1.0 { bw - 0.5 } else { bw }, bh), bar_color))
+            }
+        }
+    }
+    ui.canvas(move ops).size(w, h)
+}
+
+pub fn treemap_tile(
+    th: &theme.Theme,
+    rect: geom.Rect,
+    label: string,
+    sublabel: string,
+    tile_color: color.Color,
+    selected: bool,
+    click_id: u64,
+) -> ui.Node {
+    bc := if selected { color.Color::white() } else { th.bg_base.with_alpha(0.75) }
+    mut tile := ui.col()
+        .absolute()
+        .inset_px(rect.y, 0.0, 0.0, rect.x)
+        .size(rect.w, rect.h)
+        .p(4.0)
+        .gap(1.0)
+        .rounded(3.0)
+        .bg(tile_color)
+        .border(if selected { 2.0 } else { 1.0 }, bc)
+        .hover_bg(tile_color.lighten(0.12))
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .clip_content()
+
+    if rect.w >= 36.0 && rect.h >= 18.0 {
+        tile.push_child(ui.text(label).font_size(th.font_size_xs).bold().text_color(color.Color::white()).ellipsis())
+    }
+    if rect.w >= 48.0 && rect.h >= 34.0 && sublabel.len > 0 {
+        tile.push_child(ui.text(sublabel).font_size(th.font_size_xs - 1.0).mono().text_color(color.Color::rgba(1.0, 1.0, 1.0, 0.8)).ellipsis())
+    }
+    tile
+}

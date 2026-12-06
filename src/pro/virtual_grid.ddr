@@ -1,0 +1,1204 @@
+// VirtualGrid2D — O(visible) 2D virtualized table/sheet/hex grid engine.
+// Supports 100,000+ variable-height rows x 1,000+ columns AND 100M+ uniform virtual rows,
+// frozen header rows/columns, prefix-sum + binary-search coordinate lookup,
+// live column/row divider drag resizing, rectangular cell-range selection,
+// active cell + keyboard navigation, scroll-to-cell, and inline edit overlay rects.
+
+import ..core.geom as geom
+import ..core.input as input
+
+// --- Coordinates & Selection ---
+
+@derive(Eq, Hash, Display)
+pub struct CellCoord {
+    row: i64,
+    col: i32,
+}
+
+impl CellCoord {
+    pub fn new(row: i64, col: i32) -> Self {
+        Self { row: row, col: col }
+    }
+
+    pub fn zero() -> Self {
+        Self { row: 0, col: 0 }
+    }
+}
+
+@derive(Eq, Display)
+pub struct CellRange {
+    anchor: CellCoord,
+    head: CellCoord,
+}
+
+impl CellRange {
+    pub fn single(row: i64, col: i32) -> Self {
+        c := CellCoord { row: row, col: col }
+        Self { anchor: c, head: c }
+    }
+
+    pub fn new(anchor: CellCoord, head: CellCoord) -> Self {
+        Self { anchor: anchor, head: head }
+    }
+
+    pub fn min_row(&self) -> i64 {
+        if self.anchor.row < self.head.row { self.anchor.row } else { self.head.row }
+    }
+
+    pub fn max_row(&self) -> i64 {
+        if self.anchor.row > self.head.row { self.anchor.row } else { self.head.row }
+    }
+
+    pub fn min_col(&self) -> i32 {
+        if self.anchor.col < self.head.col { self.anchor.col } else { self.head.col }
+    }
+
+    pub fn max_col(&self) -> i32 {
+        if self.anchor.col > self.head.col { self.anchor.col } else { self.head.col }
+    }
+
+    pub fn normalized(&self) -> (CellCoord, CellCoord) {
+        (
+            CellCoord { row: self.min_row(), col: self.min_col() },
+            CellCoord { row: self.max_row(), col: self.max_col() },
+        )
+    }
+
+    pub fn contains(&self, row: i64, col: i32) -> bool {
+        row >= self.min_row() && row <= self.max_row() &&
+            col >= self.min_col() && col <= self.max_col()
+    }
+
+    pub fn row_span(&self) -> i64 {
+        self.max_row() - self.min_row() + 1
+    }
+
+    pub fn col_span(&self) -> i32 {
+        self.max_col() - self.min_col() + 1
+    }
+
+    pub fn is_single(&self) -> bool {
+        self.anchor.row == self.head.row && self.anchor.col == self.head.col
+    }
+}
+
+// --- Visible Range & Hit Testing ---
+
+pub struct VisibleRange {
+    // Scrollable (non-frozen) half-open ranges [start, end)
+    row_start: i64,
+    row_end: i64,
+    col_start: i32,
+    col_end: i32,
+    // Frozen header counts [0, frozen_*)
+    frozen_rows: i32,
+    frozen_cols: i32,
+}
+
+impl VisibleRange {
+    pub fn visible_row_count(&self) -> i64 {
+        scrollable := if self.row_end > self.row_start { self.row_end - self.row_start } else { 0 }
+        i64(self.frozen_rows) + scrollable
+    }
+
+    pub fn visible_col_count(&self) -> i32 {
+        scrollable := if self.col_end > self.col_start { self.col_end - self.col_start } else { 0 }
+        self.frozen_cols + scrollable
+    }
+}
+
+@derive(Eq, Display)
+pub enum GridHit {
+    Outside,
+    CornerHeader,
+    ColHeader(i32),
+    ColDivider(i32),
+    RowHeader(i64),
+    RowDivider(i64),
+    Cell(i64, i32),
+}
+
+// --- Column / Row Divider Drag Resize State ---
+
+pub struct ColResizeDrag {
+    active: bool,
+    col: i32,
+    start_x: f32,
+    initial_width: f32,
+}
+
+impl ColResizeDrag {
+    pub fn idle() -> Self {
+        Self { active: false, col: -1, start_x: 0.0, initial_width: 0.0 }
+    }
+}
+
+pub struct RowResizeDrag {
+    active: bool,
+    row: i64,
+    start_y: f32,
+    initial_height: f32,
+}
+
+impl RowResizeDrag {
+    pub fn idle() -> Self {
+        Self { active: false, row: -1, start_y: 0.0, initial_height: 0.0 }
+    }
+}
+
+// --- Inline Cell Edit Overlay ---
+
+pub struct InlineEditOverlay {
+    active: bool,
+    cell: CellCoord,
+    rect: geom.Rect,
+}
+
+impl InlineEditOverlay {
+    pub fn inactive() -> Self {
+        Self { active: false, cell: CellCoord::zero(), rect: geom.Rect::zero() }
+    }
+}
+
+// Sparse height override for huge (> dense limit) virtual grids (e.g. 100M+ rows)
+struct SparseRowOverride {
+    row: i64,
+    height: f32,
+}
+
+const DENSE_ROW_LIMIT: i64 = 2000000
+
+// --- VirtualGrid2D ---
+
+pub struct VirtualGrid2D {
+    row_count: i64,
+    col_count: i32,
+    default_row_height: f32,
+    default_col_width: f32,
+    min_col_width: f32,
+    max_col_width: f32,
+    min_row_height: f32,
+    max_row_height: f32,
+
+    // Optional visual header gutters (in logical px, e.g. spreadsheet A/B/C and 1/2/3 gutters)
+    col_header_height: f32,
+    row_header_width: f32,
+
+    // Frozen data rows & columns (always visible at top/left of data region)
+    frozen_rows: i32,
+    frozen_cols: i32,
+
+    // Viewport dimensions (logical px)
+    viewport_w: f32,
+    viewport_h: f32,
+
+    // Scroll offsets in content coordinates (f64 to support 100M+ rows accurately)
+    scroll_x: f64,
+    scroll_y: f64,
+
+    // Column widths + prefix sums (length col_count and col_count + 1 when allocated)
+    col_widths: []f32,
+    col_prefix: []f64,
+    col_prefix_dirty: bool,
+
+    // Row heights + prefix sums (dense when custom heights used and row_count <= DENSE_ROW_LIMIT)
+    row_heights: []f32,
+    row_prefix: []f64,
+    row_prefix_dirty: bool,
+    // Sparse sorted overrides used if row_count > DENSE_ROW_LIMIT
+    sparse_rows: []SparseRowOverride,
+
+    // Active cell & rectangular selection
+    active_cell: CellCoord,
+    selection: CellRange,
+    selecting: bool,
+
+    // Divider drag resizing
+    divider_hit_slop: f32,
+    col_resize: ColResizeDrag,
+    row_resize: RowResizeDrag,
+
+    // Inline editor overlay
+    inline_edit: InlineEditOverlay,
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+impl VirtualGrid2D {
+    pub fn new(row_count: i64, col_count: i32, default_col_width: f32, default_row_height: f32) -> Self {
+        rc := if row_count < 0 { i64(0) } else { row_count }
+        cc := if col_count < 0 { 0 } else { col_count }
+        cw := if default_col_width > 4.0 { default_col_width } else { 80.0 }
+        rh := if default_row_height > 4.0 { default_row_height } else { 24.0 }
+        Self {
+            row_count: rc,
+            col_count: cc,
+            default_row_height: rh,
+            default_col_width: cw,
+            min_col_width: 24.0,
+            max_col_width: 1200.0,
+            min_row_height: 14.0,
+            max_row_height: 400.0,
+            col_header_height: 0.0,
+            row_header_width: 0.0,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            col_widths: [],
+            col_prefix: [],
+            col_prefix_dirty: false,
+            row_heights: [],
+            row_prefix: [],
+            row_prefix_dirty: false,
+            sparse_rows: [],
+            active_cell: CellCoord::zero(),
+            selection: CellRange::single(0, 0),
+            selecting: false,
+            divider_hit_slop: 4.0,
+            col_resize: ColResizeDrag::idle(),
+            row_resize: RowResizeDrag::idle(),
+            inline_edit: InlineEditOverlay::inactive(),
+        }
+    }
+
+    // --- Configuration ---
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        self.viewport_w = if w > 0.0 { w } else { 0.0 }
+        self.viewport_h = if h > 0.0 { h } else { 0.0 }
+        self.clamp_scroll()
+        if self.inline_edit.active {
+            self.inline_edit.rect = self.compute_inline_edit_rect(self.inline_edit.cell)
+        }
+    }
+
+    pub fn set_headers(&mut self, row_header_width: f32, col_header_height: f32) {
+        self.row_header_width = if row_header_width > 0.0 { row_header_width } else { 0.0 }
+        self.col_header_height = if col_header_height > 0.0 { col_header_height } else { 0.0 }
+        self.clamp_scroll()
+    }
+
+    pub fn set_frozen(&mut self, frozen_rows: i32, frozen_cols: i32) {
+        max_fr := if self.row_count < i64(frozen_rows) { i32(self.row_count) } else { frozen_rows }
+        max_fc := if self.col_count < frozen_cols { self.col_count } else { frozen_cols }
+        self.frozen_rows = if max_fr > 0 { max_fr } else { 0 }
+        self.frozen_cols = if max_fc > 0 { max_fc } else { 0 }
+        self.clamp_scroll()
+    }
+
+    pub fn set_dimensions(&mut self, row_count: i64, col_count: i32) {
+        self.row_count = if row_count < 0 { i64(0) } else { row_count }
+        self.col_count = if col_count < 0 { 0 } else { col_count }
+        // Adjust dense arrays if allocated
+        if self.col_widths.len > 0 {
+            if self.col_widths.len > self.col_count {
+                while self.col_widths.len > self.col_count {
+                    _ := self.col_widths.pop()
+                }
+            } else {
+                while self.col_widths.len < self.col_count {
+                    self.col_widths.push(self.default_col_width)
+                }
+            }
+            self.col_prefix_dirty = true
+        }
+        if self.row_heights.len > 0 {
+            if self.row_count > DENSE_ROW_LIMIT {
+                self.row_heights.clear()
+                self.row_prefix.clear()
+                self.row_prefix_dirty = false
+            } else {
+                target := i32(self.row_count)
+                if self.row_heights.len > target {
+                    while self.row_heights.len > target {
+                        _ := self.row_heights.pop()
+                    }
+                } else {
+                    while self.row_heights.len < target {
+                        self.row_heights.push(self.default_row_height)
+                    }
+                }
+                self.row_prefix_dirty = true
+            }
+        }
+        if i64(self.frozen_rows) > self.row_count {
+            self.frozen_rows = i32(self.row_count)
+        }
+        if self.frozen_cols > self.col_count {
+            self.frozen_cols = self.col_count
+        }
+        if self.row_count > 0 && self.col_count > 0 {
+            self.active_cell.row = clamp_i64(self.active_cell.row, 0, self.row_count - 1)
+            self.active_cell.col = clamp_i32(self.active_cell.col, 0, self.col_count - 1)
+            self.selection.anchor.row = clamp_i64(self.selection.anchor.row, 0, self.row_count - 1)
+            self.selection.anchor.col = clamp_i32(self.selection.anchor.col, 0, self.col_count - 1)
+            self.selection.head.row = clamp_i64(self.selection.head.row, 0, self.row_count - 1)
+            self.selection.head.col = clamp_i32(self.selection.head.col, 0, self.col_count - 1)
+        }
+        self.clamp_scroll()
+    }
+
+    pub fn set_col_width_limits(&mut self, min_w: f32, max_w: f32) {
+        self.min_col_width = if min_w > 4.0 { min_w } else { 4.0 }
+        self.max_col_width = if max_w > self.min_col_width { max_w } else { self.min_col_width }
+    }
+
+    pub fn set_row_height_limits(&mut self, min_h: f32, max_h: f32) {
+        self.min_row_height = if min_h > 4.0 { min_h } else { 4.0 }
+        self.max_row_height = if max_h > self.min_row_height { max_h } else { self.min_row_height }
+    }
+
+    // --- Prefix-sum Maintenance (O(1) uniform, O(N) lazy rebuild, O(log N) lookup) ---
+
+    fn ensure_col_widths_allocated(&mut self) {
+        if self.col_widths.len == self.col_count { return }
+        self.col_widths.clear()
+        self.col_widths.reserve(self.col_count)
+        for _ in 0..self.col_count {
+            self.col_widths.push(self.default_col_width)
+        }
+        self.col_prefix_dirty = true
+    }
+
+    pub fn rebuild_col_prefix(&mut self) {
+        if self.col_widths.len == 0 {
+            self.col_prefix.clear()
+            self.col_prefix_dirty = false
+            return
+        }
+        self.col_prefix.clear()
+        self.col_prefix.reserve(self.col_count + 1)
+        mut acc: f64 = 0.0
+        self.col_prefix.push(0.0)
+        for i in 0..self.col_count {
+            acc += f64(self.col_widths[i])
+            self.col_prefix.push(acc)
+        }
+        self.col_prefix_dirty = false
+    }
+
+    fn ensure_row_heights_allocated(&mut self) {
+        if self.row_count > DENSE_ROW_LIMIT { return }
+        target := i32(self.row_count)
+        if self.row_heights.len == target { return }
+        self.row_heights.clear()
+        self.row_heights.reserve(target)
+        for _ in 0..target {
+            self.row_heights.push(self.default_row_height)
+        }
+        self.row_prefix_dirty = true
+    }
+
+    pub fn rebuild_row_prefix(&mut self) {
+        if self.row_heights.len == 0 {
+            self.row_prefix.clear()
+            self.row_prefix_dirty = false
+            return
+        }
+        n := self.row_heights.len
+        self.row_prefix.clear()
+        self.row_prefix.reserve(n + 1)
+        mut acc: f64 = 0.0
+        self.row_prefix.push(0.0)
+        for i in 0..n {
+            acc += f64(self.row_heights[i])
+            self.row_prefix.push(acc)
+        }
+        self.row_prefix_dirty = false
+    }
+
+    pub fn flush_layout(&mut self) {
+        if self.col_prefix_dirty {
+            self.rebuild_col_prefix()
+        }
+        if self.row_prefix_dirty {
+            self.rebuild_row_prefix()
+        }
+    }
+
+    pub fn set_col_width(&mut self, col: i32, width: f32) {
+        if col < 0 || col >= self.col_count { return }
+        w := clamp_f32(width, self.min_col_width, self.max_col_width)
+        self.ensure_col_widths_allocated()
+        old := self.col_widths[col]
+        if (old - w).abs() < 1e-4 { return }
+        self.col_widths[col] = w
+        // Fast incremental prefix update when prefix already exists, else mark dirty
+        if !self.col_prefix_dirty && self.col_prefix.len == self.col_count + 1 {
+            delta := f64(w) - f64(old)
+            for i in (col + 1)..(self.col_count + 1) {
+                self.col_prefix[i] = self.col_prefix[i] + delta
+            }
+        } else {
+            self.col_prefix_dirty = true
+        }
+        self.clamp_scroll()
+        if self.inline_edit.active {
+            self.inline_edit.rect = self.compute_inline_edit_rect(self.inline_edit.cell)
+        }
+    }
+
+    pub fn set_col_widths(&mut self, widths: &[]f32) {
+        self.ensure_col_widths_allocated()
+        n := if widths.len < self.col_count { widths.len } else { self.col_count }
+        for i in 0..n {
+            self.col_widths[i] = clamp_f32(widths[i], self.min_col_width, self.max_col_width)
+        }
+        self.rebuild_col_prefix()
+        self.clamp_scroll()
+    }
+
+    pub fn set_row_height(&mut self, row: i64, height: f32) {
+        if row < 0 || row >= self.row_count { return }
+        h := clamp_f32(height, self.min_row_height, self.max_row_height)
+        if self.row_count <= DENSE_ROW_LIMIT {
+            self.ensure_row_heights_allocated()
+            idx := i32(row)
+            old := self.row_heights[idx]
+            if (old - h).abs() < 1e-4 { return }
+            self.row_heights[idx] = h
+            self.row_prefix_dirty = true
+        } else {
+            // Insert or update in sorted sparse_rows
+            mut pos: i32 = 0
+            while pos < self.sparse_rows.len && self.sparse_rows[pos].row < row {
+                pos += 1
+            }
+            if pos < self.sparse_rows.len && self.sparse_rows[pos].row == row {
+                self.sparse_rows[pos].height = h
+            } else {
+                self.sparse_rows.push(SparseRowOverride { row: row, height: h })
+                mut j := self.sparse_rows.len - 1
+                while j > pos {
+                    self.sparse_rows[j] = self.sparse_rows[j - 1]
+                    j -= 1
+                }
+                self.sparse_rows[pos] = SparseRowOverride { row: row, height: h }
+            }
+        }
+        self.clamp_scroll()
+        if self.inline_edit.active {
+            self.inline_edit.rect = self.compute_inline_edit_rect(self.inline_edit.cell)
+        }
+    }
+
+    // --- Coordinate & Metric Queries ---
+
+    pub fn col_width(&self, col: i32) -> f32 {
+        if col < 0 || col >= self.col_count { return 0.0 }
+        if self.col_widths.len == self.col_count {
+            return self.col_widths[col]
+        }
+        self.default_col_width
+    }
+
+    pub fn col_left(&self, col: i32) -> f64 {
+        if col <= 0 { return 0.0 }
+        c := if col > self.col_count { self.col_count } else { col }
+        if !self.col_prefix_dirty && self.col_prefix.len == self.col_count + 1 {
+            return self.col_prefix[c]
+        }
+        if self.col_widths.len == self.col_count {
+            mut acc: f64 = 0.0
+            for i in 0..c {
+                acc += f64(self.col_widths[i])
+            }
+            return acc
+        }
+        f64(c) * f64(self.default_col_width)
+    }
+
+    pub fn total_width(&self) -> f64 {
+        self.col_left(self.col_count)
+    }
+
+    pub fn frozen_width(&self) -> f64 {
+        self.col_left(self.frozen_cols)
+    }
+
+    pub fn row_height(&self, row: i64) -> f32 {
+        if row < 0 || row >= self.row_count { return 0.0 }
+        if self.row_heights.len > 0 && row < i64(self.row_heights.len) {
+            return self.row_heights[i32(row)]
+        }
+        if self.sparse_rows.len > 0 {
+            mut lo: i32 = 0
+            mut hi: i32 = self.sparse_rows.len - 1
+            while lo <= hi {
+                mid := lo + (hi - lo) / 2
+                r := self.sparse_rows[mid].row
+                if r == row { return self.sparse_rows[mid].height }
+                if r < row { lo = mid + 1 } else { hi = mid - 1 }
+            }
+        }
+        self.default_row_height
+    }
+
+    pub fn row_top(&self, row: i64) -> f64 {
+        if row <= 0 { return 0.0 }
+        r := if row > self.row_count { self.row_count } else { row }
+        if !self.row_prefix_dirty && self.row_prefix.len > 0 && r < i64(self.row_prefix.len) {
+            return self.row_prefix[i32(r)]
+        }
+        if self.row_heights.len > 0 {
+            n := if r > i64(self.row_heights.len) { self.row_heights.len } else { i32(r) }
+            mut acc: f64 = 0.0
+            for i in 0..n {
+                acc += f64(self.row_heights[i])
+            }
+            return acc
+        }
+        mut base := f64(r) * f64(self.default_row_height)
+        for i in 0..self.sparse_rows.len {
+            if self.sparse_rows[i].row < r {
+                base += f64(self.sparse_rows[i].height) - f64(self.default_row_height)
+            } else {
+                break
+            }
+        }
+        base
+    }
+
+    pub fn total_height(&self) -> f64 {
+        self.row_top(self.row_count)
+    }
+
+    pub fn frozen_height(&self) -> f64 {
+        self.row_top(i64(self.frozen_rows))
+    }
+
+    // Binary search for column containing content-x (returns [0, col_count])
+    pub fn col_at_content_x(&self, x: f64) -> i32 {
+        if self.col_count <= 0 || x <= 0.0 { return 0 }
+        if !self.col_prefix_dirty && self.col_prefix.len == self.col_count + 1 {
+            if x >= self.col_prefix[self.col_count] { return self.col_count }
+            mut lo: i32 = 0
+            mut hi: i32 = self.col_count - 1
+            while lo < hi {
+                mid := lo + (hi - lo) / 2
+                if self.col_prefix[mid + 1] <= x {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo
+        }
+        if self.col_widths.len == self.col_count {
+            mut acc: f64 = 0.0
+            for i in 0..self.col_count {
+                acc += f64(self.col_widths[i])
+                if acc > x { return i }
+            }
+            return self.col_count
+        }
+        c := i32(x / f64(self.default_col_width))
+        if c >= self.col_count { self.col_count } else { c }
+    }
+
+    // Binary search for row containing content-y (returns [0, row_count])
+    pub fn row_at_content_y(&self, y: f64) -> i64 {
+        if self.row_count <= 0 || y <= 0.0 { return 0 }
+        if !self.row_prefix_dirty && self.row_prefix.len > 0 {
+            n := self.row_prefix.len - 1
+            if y >= self.row_prefix[n] { return i64(n) }
+            mut lo: i32 = 0
+            mut hi: i32 = n - 1
+            while lo < hi {
+                mid := lo + (hi - lo) / 2
+                if self.row_prefix[mid + 1] <= y {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return i64(lo)
+        }
+        if self.row_heights.len > 0 {
+            mut acc: f64 = 0.0
+            for i in 0..self.row_heights.len {
+                acc += f64(self.row_heights[i])
+                if acc > y { return i64(i) }
+            }
+            return self.row_count
+        }
+        if self.sparse_rows.len == 0 {
+            r := i64(y / f64(self.default_row_height))
+            return if r >= self.row_count { self.row_count } else { r }
+        }
+        // Binary search over [0, row_count) using row_top
+        mut lo: i64 = 0
+        mut hi: i64 = self.row_count
+        while lo < hi {
+            mid := lo + (hi - lo) / 2
+            if self.row_top(mid + 1) <= y {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+
+    // --- Scrolling ---
+
+    pub fn max_scroll_x(&self) -> f64 {
+        scrollable_vp := f64(self.viewport_w - self.row_header_width) - self.frozen_width()
+        scrollable_content := self.total_width() - self.frozen_width()
+        m := scrollable_content - scrollable_vp
+        if m > 0.0 { m } else { 0.0 }
+    }
+
+    pub fn max_scroll_y(&self) -> f64 {
+        scrollable_vp := f64(self.viewport_h - self.col_header_height) - self.frozen_height()
+        scrollable_content := self.total_height() - self.frozen_height()
+        m := scrollable_content - scrollable_vp
+        if m > 0.0 { m } else { 0.0 }
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        self.scroll_x = clamp_f64(self.scroll_x, 0.0, self.max_scroll_x())
+        self.scroll_y = clamp_f64(self.scroll_y, 0.0, self.max_scroll_y())
+    }
+
+    pub fn set_scroll(&mut self, sx: f64, sy: f64) {
+        self.scroll_x = sx
+        self.scroll_y = sy
+        self.clamp_scroll()
+        if self.inline_edit.active {
+            self.inline_edit.rect = self.compute_inline_edit_rect(self.inline_edit.cell)
+        }
+    }
+
+    pub fn scroll_by(&mut self, dx: f64, dy: f64) {
+        self.set_scroll(self.scroll_x + dx, self.scroll_y + dy)
+    }
+
+    // --- O(visible) Visible Range ---
+
+    pub fn visible_range(&mut self) -> VisibleRange {
+        self.flush_layout()
+        fh := self.frozen_height()
+        fw := self.frozen_width()
+
+        vp_scroll_h := f64(self.viewport_h - self.col_header_height) - fh
+        vp_scroll_w := f64(self.viewport_w - self.row_header_width) - fw
+
+        mut row_start := i64(self.frozen_rows)
+        mut row_end := i64(self.frozen_rows)
+        if vp_scroll_h > 0.0 && self.row_count > i64(self.frozen_rows) {
+            y0 := fh + self.scroll_y
+            y1 := y0 + vp_scroll_h
+            rs := self.row_at_content_y(y0)
+            row_start = if rs < i64(self.frozen_rows) { i64(self.frozen_rows) } else { rs }
+            re := self.row_at_content_y(y1) + 1
+            row_end = if re > self.row_count { self.row_count } else { re }
+            if row_end < row_start { row_end = row_start }
+        }
+
+        mut col_start := self.frozen_cols
+        mut col_end := self.frozen_cols
+        if vp_scroll_w > 0.0 && self.col_count > self.frozen_cols {
+            x0 := fw + self.scroll_x
+            x1 := x0 + vp_scroll_w
+            cs := self.col_at_content_x(x0)
+            col_start = if cs < self.frozen_cols { self.frozen_cols } else { cs }
+            ce := self.col_at_content_x(x1) + 1
+            col_end = if ce > self.col_count { self.col_count } else { ce }
+            if col_end < col_start { col_end = col_start }
+        }
+
+        VisibleRange {
+            row_start: row_start,
+            row_end: row_end,
+            col_start: col_start,
+            col_end: col_end,
+            frozen_rows: self.frozen_rows,
+            frozen_cols: self.frozen_cols,
+        }
+    }
+
+    // Viewport-local Rect for cell (row, col), respecting frozen panes & headers
+    pub fn cell_rect(&self, row: i64, col: i32) -> geom.Rect {
+        w := self.col_width(col)
+        h := self.row_height(row)
+        cx := self.col_left(col)
+        ry := self.row_top(row)
+
+        sx := if col < self.frozen_cols {
+            f64(self.row_header_width) + cx
+        } else {
+            f64(self.row_header_width) + cx - self.scroll_x
+        }
+        sy := if row < i64(self.frozen_rows) {
+            f64(self.col_header_height) + ry
+        } else {
+            f64(self.col_header_height) + ry - self.scroll_y
+        }
+        geom.Rect::new(f32(sx), f32(sy), w, h)
+    }
+
+    pub fn col_header_rect(&self, col: i32) -> geom.Rect {
+        w := self.col_width(col)
+        cx := self.col_left(col)
+        sx := if col < self.frozen_cols {
+            f64(self.row_header_width) + cx
+        } else {
+            f64(self.row_header_width) + cx - self.scroll_x
+        }
+        geom.Rect::new(f32(sx), 0.0, w, self.col_header_height)
+    }
+
+    pub fn row_header_rect(&self, row: i64) -> geom.Rect {
+        h := self.row_height(row)
+        ry := self.row_top(row)
+        sy := if row < i64(self.frozen_rows) {
+            f64(self.col_header_height) + ry
+        } else {
+            f64(self.col_header_height) + ry - self.scroll_y
+        }
+        geom.Rect::new(0.0, f32(sy), self.row_header_width, h)
+    }
+
+    // --- Hit Testing ---
+
+    fn screen_x_to_col(&self, px: f32) -> i32 {
+        rel := f64(px - self.row_header_width)
+        if rel < 0.0 { return -1 }
+        fw := self.frozen_width()
+        content_x := if rel < fw { rel } else { rel + self.scroll_x }
+        c := self.col_at_content_x(content_x)
+        if c >= self.col_count { -1 } else { c }
+    }
+
+    fn screen_y_to_row(&self, py: f32) -> i64 {
+        rel := f64(py - self.col_header_height)
+        if rel < 0.0 { return -1 }
+        fh := self.frozen_height()
+        content_y := if rel < fh { rel } else { rel + self.scroll_y }
+        r := self.row_at_content_y(content_y)
+        if r >= self.row_count { -1 } else { r }
+    }
+
+    pub fn hit_test(&mut self, pt: geom.Vec2) -> GridHit {
+        self.flush_layout()
+        if pt.x < 0.0 || pt.y < 0.0 || pt.x >= self.viewport_w || pt.y >= self.viewport_h {
+            return .Outside
+        }
+        in_row_hdr := pt.x < self.row_header_width
+        in_col_hdr := pt.y < self.col_header_height
+
+        if in_row_hdr && in_col_hdr {
+            return .CornerHeader
+        }
+        if in_col_hdr {
+            c := self.screen_x_to_col(pt.x)
+            if c < 0 { return .Outside }
+            // Check right edge of c and left edge (divider of c - 1)
+            r := self.col_header_rect(c)
+            if (r.right() - pt.x).abs() <= self.divider_hit_slop {
+                return .ColDivider(c)
+            }
+            if c > 0 && (pt.x - r.x).abs() <= self.divider_hit_slop {
+                return .ColDivider(c - 1)
+            }
+            return .ColHeader(c)
+        }
+        if in_row_hdr {
+            row := self.screen_y_to_row(pt.y)
+            if row < 0 { return .Outside }
+            r := self.row_header_rect(row)
+            if (r.bottom() - pt.y).abs() <= self.divider_hit_slop {
+                return .RowDivider(row)
+            }
+            if row > 0 && (pt.y - r.y).abs() <= self.divider_hit_slop {
+                return .RowDivider(row - 1)
+            }
+            return .RowHeader(row)
+        }
+
+        row := self.screen_y_to_row(pt.y)
+        col := self.screen_x_to_col(pt.x)
+        if row < 0 || col < 0 { return .Outside }
+        .Cell(row, col)
+    }
+
+    // --- Live Divider Resizing ---
+
+    pub fn begin_col_resize(&mut self, col: i32, pointer_x: f32) -> bool {
+        if col < 0 || col >= self.col_count { return false }
+        self.col_resize = ColResizeDrag {
+            active: true,
+            col: col,
+            start_x: pointer_x,
+            initial_width: self.col_width(col),
+        }
+        true
+    }
+
+    pub fn update_col_resize(&mut self, pointer_x: f32) -> f32 {
+        if !self.col_resize.active { return 0.0 }
+        dx := pointer_x - self.col_resize.start_x
+        new_w := clamp_f32(self.col_resize.initial_width + dx, self.min_col_width, self.max_col_width)
+        self.set_col_width(self.col_resize.col, new_w)
+        new_w
+    }
+
+    pub fn end_col_resize(&mut self) {
+        self.col_resize = ColResizeDrag::idle()
+    }
+
+    pub fn cancel_col_resize(&mut self) {
+        if self.col_resize.active {
+            c := self.col_resize.col
+            w := self.col_resize.initial_width
+            self.col_resize = ColResizeDrag::idle()
+            self.set_col_width(c, w)
+        }
+    }
+
+    pub fn begin_row_resize(&mut self, row: i64, pointer_y: f32) -> bool {
+        if row < 0 || row >= self.row_count { return false }
+        self.row_resize = RowResizeDrag {
+            active: true,
+            row: row,
+            start_y: pointer_y,
+            initial_height: self.row_height(row),
+        }
+        true
+    }
+
+    pub fn update_row_resize(&mut self, pointer_y: f32) -> f32 {
+        if !self.row_resize.active { return 0.0 }
+        dy := pointer_y - self.row_resize.start_y
+        new_h := clamp_f32(self.row_resize.initial_height + dy, self.min_row_height, self.max_row_height)
+        self.set_row_height(self.row_resize.row, new_h)
+        new_h
+    }
+
+    pub fn end_row_resize(&mut self) {
+        self.row_resize = RowResizeDrag::idle()
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        self.col_resize.active || self.row_resize.active
+    }
+
+    // --- Selection & Scroll-To-Cell ---
+
+    pub fn select_cell(&mut self, row: i64, col: i32, extend: bool) {
+        if self.row_count <= 0 || self.col_count <= 0 { return }
+        r := clamp_i64(row, 0, self.row_count - 1)
+        c := clamp_i32(col, 0, self.col_count - 1)
+        self.active_cell = CellCoord::new(r, c)
+        if extend {
+            self.selection.head = CellCoord::new(r, c)
+        } else {
+            self.selection = CellRange::single(r, c)
+        }
+    }
+
+    pub fn begin_range_select(&mut self, row: i64, col: i32, extend: bool) {
+        self.select_cell(row, col, extend)
+        self.selecting = true
+    }
+
+    pub fn update_range_select(&mut self, row: i64, col: i32) {
+        if !self.selecting || self.row_count <= 0 || self.col_count <= 0 { return }
+        r := clamp_i64(row, 0, self.row_count - 1)
+        c := clamp_i32(col, 0, self.col_count - 1)
+        self.selection.head = CellCoord::new(r, c)
+    }
+
+    pub fn end_range_select(&mut self) {
+        self.selecting = false
+    }
+
+    pub fn select_row(&mut self, row: i64, extend: bool) {
+        if self.row_count <= 0 || self.col_count <= 0 { return }
+        r := clamp_i64(row, 0, self.row_count - 1)
+        if extend {
+            self.selection.head = CellCoord::new(r, self.col_count - 1)
+        } else {
+            self.active_cell = CellCoord::new(r, 0)
+            self.selection = CellRange::new(CellCoord::new(r, 0), CellCoord::new(r, self.col_count - 1))
+        }
+    }
+
+    pub fn select_col(&mut self, col: i32, extend: bool) {
+        if self.row_count <= 0 || self.col_count <= 0 { return }
+        c := clamp_i32(col, 0, self.col_count - 1)
+        if extend {
+            self.selection.head = CellCoord::new(self.row_count - 1, c)
+        } else {
+            self.active_cell = CellCoord::new(0, c)
+            self.selection = CellRange::new(CellCoord::new(0, c), CellCoord::new(self.row_count - 1, c))
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        if self.row_count <= 0 || self.col_count <= 0 { return }
+        self.selection = CellRange::new(
+            CellCoord::new(0, 0),
+            CellCoord::new(self.row_count - 1, self.col_count - 1),
+        )
+    }
+
+    pub fn scroll_to_cell(&mut self, row: i64, col: i32) {
+        self.flush_layout()
+        if self.row_count <= 0 || self.col_count <= 0 { return }
+        r := clamp_i64(row, 0, self.row_count - 1)
+        c := clamp_i32(col, 0, self.col_count - 1)
+
+        if c >= self.frozen_cols {
+            fw := self.frozen_width()
+            vp_w := f64(self.viewport_w - self.row_header_width) - fw
+            if vp_w > 0.0 {
+                c_left := self.col_left(c) - fw
+                c_right := c_left + f64(self.col_width(c))
+                if c_left < self.scroll_x {
+                    self.scroll_x = c_left
+                } else if c_right > self.scroll_x + vp_w {
+                    self.scroll_x = c_right - vp_w
+                }
+            }
+        }
+
+        if r >= i64(self.frozen_rows) {
+            fh := self.frozen_height()
+            vp_h := f64(self.viewport_h - self.col_header_height) - fh
+            if vp_h > 0.0 {
+                r_top := self.row_top(r) - fh
+                r_bot := r_top + f64(self.row_height(r))
+                if r_top < self.scroll_y {
+                    self.scroll_y = r_top
+                } else if r_bot > self.scroll_y + vp_h {
+                    self.scroll_y = r_bot - vp_h
+                }
+            }
+        }
+        self.clamp_scroll()
+    }
+
+    // Keyboard navigation: returns true if key was handled
+    pub fn navigate(&mut self, key: input.KeyCode, mods: input.Modifiers) -> bool {
+        if self.row_count <= 0 || self.col_count <= 0 { return false }
+        extend := mods.shift()
+        jump := mods.cmd() || mods.ctrl()
+
+        // Base coordinate moves head when extending, active_cell otherwise
+        base := if extend { self.selection.head } else { self.active_cell }
+        mut nr := base.row
+        mut nc := base.col
+
+        // Approximate page rows from viewport height
+        vp_h := self.viewport_h - self.col_header_height - f32(self.frozen_height())
+        page_rows_f := if self.default_row_height > 0.0 { vp_h / self.default_row_height } else { 20.0 }
+        page_rows := if page_rows_f >= 1.0 { i64(page_rows_f) } else { 1 }
+
+        mut handled := true
+        match key {
+            .Up => {
+                nr = if jump { 0 } else { nr - 1 }
+            },
+            .Down => {
+                nr = if jump { self.row_count - 1 } else { nr + 1 }
+            },
+            .Left => {
+                nc = if jump { 0 } else { nc - 1 }
+            },
+            .Right => {
+                nc = if jump { self.col_count - 1 } else { nc + 1 }
+            },
+            .Tab => {
+                if extend {
+                    if nc > 0 {
+                        nc -= 1
+                    } else if nr > 0 {
+                        nr -= 1
+                        nc = self.col_count - 1
+                    }
+                } else {
+                    if nc + 1 < self.col_count {
+                        nc += 1
+                    } else if nr + 1 < self.row_count {
+                        nr += 1
+                        nc = 0
+                    }
+                }
+                self.select_cell(nr, nc, false)
+                self.scroll_to_cell(self.active_cell.row, self.active_cell.col)
+                return true
+            },
+            .Return => {
+                nr = if extend { nr - 1 } else { nr + 1 }
+                self.select_cell(nr, nc, false)
+                self.scroll_to_cell(self.active_cell.row, self.active_cell.col)
+                return true
+            },
+            .Home => {
+                nc = 0
+                if jump { nr = 0 }
+            },
+            .End => {
+                nc = self.col_count - 1
+                if jump { nr = self.row_count - 1 }
+            },
+            .PageUp => {
+                nr -= page_rows
+            },
+            .PageDown => {
+                nr += page_rows
+            },
+            _ => {
+                handled = false
+            },
+        }
+
+        if !handled { return false }
+        nr = clamp_i64(nr, 0, self.row_count - 1)
+        nc = clamp_i32(nc, 0, self.col_count - 1)
+
+        if extend {
+            self.selection.head = CellCoord::new(nr, nc)
+            self.scroll_to_cell(nr, nc)
+        } else {
+            self.select_cell(nr, nc, false)
+            self.scroll_to_cell(nr, nc)
+        }
+        true
+    }
+
+    // --- Inline Cell Edit Overlay ---
+
+    pub fn compute_inline_edit_rect(&self, cell: CellCoord) -> geom.Rect {
+        raw := self.cell_rect(cell.row, cell.col)
+        // Clip against appropriate quadrant of viewport
+        min_x := if cell.col < self.frozen_cols {
+            self.row_header_width
+        } else {
+            self.row_header_width + f32(self.frozen_width())
+        }
+        min_y := if cell.row < i64(self.frozen_rows) {
+            self.col_header_height
+        } else {
+            self.col_header_height + f32(self.frozen_height())
+        }
+        clip := geom.Rect::from_min_max(min_x, min_y, self.viewport_w, self.viewport_h)
+        raw.intersect(clip)
+    }
+
+    pub fn begin_inline_edit(&mut self, row: i64, col: i32) -> geom.Rect {
+        if self.row_count <= 0 || self.col_count <= 0 { return geom.Rect::zero() }
+        r := clamp_i64(row, 0, self.row_count - 1)
+        c := clamp_i32(col, 0, self.col_count - 1)
+        self.select_cell(r, c, false)
+        self.scroll_to_cell(r, c)
+        rect := self.compute_inline_edit_rect(CellCoord::new(r, c))
+        self.inline_edit = InlineEditOverlay {
+            active: true,
+            cell: CellCoord::new(r, c),
+            rect: rect,
+        }
+        rect
+    }
+
+    pub fn end_inline_edit(&mut self) {
+        self.inline_edit = InlineEditOverlay::inactive()
+    }
+
+    pub fn inline_edit_rect(&self) -> Option<geom.Rect> {
+        if !self.inline_edit.active { return .None }
+        .Some(self.inline_edit.rect)
+    }
+}
+
+// --- Unit Tests ---
+
+@test
+fn test_virtual_grid_100k_and_100m_scale() {
+    // 100,000 rows x 1,000 cols spreadsheet with frozen header row & col
+    mut sheet := VirtualGrid2D::new(100000, 1000, 100.0, 24.0)
+    sheet.set_viewport(1280.0, 720.0)
+    sheet.set_headers(48.0, 28.0)
+    sheet.set_frozen(1, 2)
+    sheet.set_col_width(0, 140.0)
+    sheet.set_col_width(5, 220.0)
+    sheet.set_row_height(10, 60.0)
+
+    sheet.set_scroll(5000.0, 1200000.0)
+    vis := sheet.visible_range()
+    assert(vis.frozen_rows == 1)
+    assert(vis.frozen_cols == 2)
+    assert(vis.row_end > vis.row_start)
+    assert(vis.row_end - vis.row_start < 40)
+    assert(vis.col_end > vis.col_start)
+    assert(vis.col_end - vis.col_start < 20)
+
+    // 100,000,000 virtual rows for Hex viewer (O(1) memory & lookup)
+    mut hex := VirtualGrid2D::new(100000000, 18, 28.0, 20.0)
+    hex.set_viewport(1000.0, 600.0)
+    hex.scroll_to_cell(50000000, 0)
+    hvis := hex.visible_range()
+    assert(hvis.row_start <= 50000000 && hvis.row_end > 50000000)
+    assert(hvis.row_end - hvis.row_start <= 35)
+}
+
+@test
+fn test_virtual_grid_resize_selection_navigation_and_edit() {
+    mut g := VirtualGrid2D::new(500, 50, 100.0, 25.0)
+    g.set_viewport(800.0, 400.0)
+    g.set_headers(40.0, 30.0)
+    g.set_frozen(1, 1)
+
+    // Hit test divider at right edge of col 0 (40 + 100 = 140)
+    hit := g.hit_test(geom.Vec2::new(139.0, 15.0))
+    assert(hit == .ColDivider(0))
+
+    assert(g.begin_col_resize(0, 140.0))
+    w := g.update_col_resize(200.0)
+    assert((w - 160.0).abs() < 0.01)
+    g.end_col_resize()
+    assert((g.col_width(0) - 160.0).abs() < 0.01)
+
+    // Navigation & shift selection
+    g.select_cell(2, 2, false)
+    assert(g.navigate(.Down, input.Modifiers::none()))
+    assert(g.active_cell == CellCoord::new(3, 2))
+    assert(g.navigate(.Right, input.Modifiers::none().with_shift()))
+    assert(g.selection.contains(3, 2))
+    assert(g.selection.contains(3, 3))
+    assert(g.selection.col_span() == 2)
+
+    // Inline edit rect
+    er := g.begin_inline_edit(100, 20)
+    assert(er.w > 0.0 && er.h > 0.0)
+    assert(g.inline_edit.active)
+    g.end_inline_edit()
+    assert(!g.inline_edit.active)
+}

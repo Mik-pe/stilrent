@@ -1,0 +1,809 @@
+// Arena-based LayoutTree with dirty-bit propagation, intrinsic caching, and Flex/Grid dispatch.
+
+import ..core.geom as geom
+import ..core.id as id
+import ..style.style as st
+import .flexbox as flexbox
+import .grid as grid
+
+pub const UNCONSTRAINED: f32 = 1.0e30
+pub const UNCONSTRAINED_THRESHOLD: f32 = 1.0e29
+
+pub fn is_constrained(v: f32) -> bool {
+    v >= 0.0 && v < UNCONSTRAINED_THRESHOLD
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    mut r := v
+    if r < lo { r = lo }
+    if r > hi { r = hi }
+    r
+}
+
+pub fn resolve_length(len: st.Length, basis: f32) -> Option<f32> {
+    match len {
+        .Auto => .None,
+        .Px(v) => .Some(v),
+        .Pct(p) => {
+            if is_constrained(basis) {
+                .Some(basis * (p * 0.01))
+            } else {
+                .None
+            }
+        }
+        .Fr(_) => .None,
+    }
+}
+
+pub fn resolve_min(len: st.Length, basis: f32) -> f32 {
+    match resolve_length(len, basis) {
+        .Some(v) => max_f32(0.0, v),
+        .None => 0.0,
+    }
+}
+
+pub fn resolve_max(len: st.Length, basis: f32) -> f32 {
+    match resolve_length(len, basis) {
+        .Some(v) => max_f32(0.0, v),
+        .None => UNCONSTRAINED,
+    }
+}
+
+pub fn clamp_axis(value: f32, min_len: st.Length, max_len: st.Length, basis: f32) -> f32 {
+    lo := resolve_min(min_len, basis)
+    hi := resolve_max(max_len, basis)
+    mut r := value
+    if r > hi { r = hi }
+    if r < lo { r = lo }
+    max_f32(0.0, r)
+}
+
+fn length_eq(a: st.Length, b: st.Length) -> bool {
+    match a {
+        .Auto => match b { .Auto => true, _ => false },
+        .Px(x) => match b { .Px(y) => x == y, _ => false },
+        .Pct(x) => match b { .Pct(y) => x == y, _ => false },
+        .Fr(x) => match b { .Fr(y) => x == y, _ => false },
+    }
+}
+
+fn grid_track_eq(a: st.GridTrack, b: st.GridTrack) -> bool {
+    match a {
+        .Auto => match b { .Auto => true, _ => false },
+        .Px(x) => match b { .Px(y) => x == y, _ => false },
+        .Pct(x) => match b { .Pct(y) => x == y, _ => false },
+        .Fr(x) => match b { .Fr(y) => x == y, _ => false },
+    }
+}
+
+fn edges_eq(a: geom.Edges, b: geom.Edges) -> bool {
+    a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.left == b.left
+}
+
+// Returns true when all layout-affecting style fields match.
+// Visual-only changes (bg, border_color, corner_radii, opacity, squircle, cursor, extras_id)
+// do NOT invalidate layout or intrinsic caches.
+pub fn same_layout_style(a: &st.Style, b: &st.Style) -> bool {
+    if a.display != b.display ||
+        a.flex_direction != b.flex_direction ||
+        a.flex_wrap != b.flex_wrap ||
+        a.justify_content != b.justify_content ||
+        a.align_items != b.align_items ||
+        a.align_self != b.align_self ||
+        a.position != b.position ||
+        a.overflow_x != b.overflow_x ||
+        a.overflow_y != b.overflow_y {
+        return false
+    }
+    if !length_eq(a.width, b.width) ||
+        !length_eq(a.height, b.height) ||
+        !length_eq(a.min_width, b.min_width) ||
+        !length_eq(a.min_height, b.min_height) ||
+        !length_eq(a.max_width, b.max_width) ||
+        !length_eq(a.max_height, b.max_height) ||
+        !length_eq(a.flex_basis, b.flex_basis) {
+        return false
+    }
+    if a.flex_grow != b.flex_grow ||
+        a.flex_shrink != b.flex_shrink ||
+        a.row_gap != b.row_gap ||
+        a.col_gap != b.col_gap ||
+        a.aspect_ratio != b.aspect_ratio {
+        return false
+    }
+    if !edges_eq(a.padding, b.padding) ||
+        !edges_eq(a.margin, b.margin) ||
+        !edges_eq(a.border_width, b.border_width) {
+        return false
+    }
+    if !length_eq(a.inset_top, b.inset_top) ||
+        !length_eq(a.inset_right, b.inset_right) ||
+        !length_eq(a.inset_bottom, b.inset_bottom) ||
+        !length_eq(a.inset_left, b.inset_left) {
+        return false
+    }
+    if a.grid_col_count != b.grid_col_count ||
+        a.grid_row_count != b.grid_row_count ||
+        a.grid_col_start != b.grid_col_start ||
+        a.grid_col_span != b.grid_col_span ||
+        a.grid_row_start != b.grid_row_start ||
+        a.grid_row_span != b.grid_row_span {
+        return false
+    }
+    for i in 0..a.grid_col_count {
+        if !grid_track_eq(a.grid_cols[i], b.grid_cols[i]) { return false }
+    }
+    for i in 0..a.grid_row_count {
+        if !grid_track_eq(a.grid_rows[i], b.grid_rows[i]) { return false }
+    }
+    true
+}
+
+pub struct LayoutNode {
+    style: st.Style,
+    parent: id.NodeId,
+    children: []id.NodeId,
+
+    // Computed layout outputs
+    local_rect: geom.Rect,  // relative to parent border-box origin
+    layout_rect: geom.Rect, // absolute root-space border-box (pixel-snapped)
+    content_size: geom.Size,
+    scroll_offset: geom.Vec2,
+
+    // Optional leaf intrinsic size (e.g. text paragraph, image, icon)
+    intrinsic_size: geom.Size,
+    has_intrinsic: bool,
+    baseline: f32, // baseline distance from top of border-box (-1.0 = auto/bottom)
+
+    // Caching & dirty tracking
+    dirty: bool,
+    has_cached_layout: bool,
+    cached_rect: geom.Rect,
+    cached_scale: f32,
+
+    min_content_dirty: bool,
+    max_content_dirty: bool,
+    cached_min_content: geom.Size,
+    cached_max_content: geom.Size,
+
+    alive: bool,
+    generation: u32,
+}
+
+impl LayoutNode {
+    fn create(style: st.Style, generation: u32) -> Self {
+        Self {
+            style: style,
+            parent: id.NodeId::invalid(),
+            children: [],
+            local_rect: geom.Rect::zero(),
+            layout_rect: geom.Rect::zero(),
+            content_size: geom.Size::zero(),
+            scroll_offset: geom.Vec2::zero(),
+            intrinsic_size: geom.Size::zero(),
+            has_intrinsic: false,
+            baseline: -1.0,
+            dirty: true,
+            has_cached_layout: false,
+            cached_rect: geom.Rect::zero(),
+            cached_scale: 0.0,
+            min_content_dirty: true,
+            max_content_dirty: true,
+            cached_min_content: geom.Size::zero(),
+            cached_max_content: geom.Size::zero(),
+            alive: true,
+            generation: generation,
+        }
+    }
+}
+
+pub struct LayoutTree {
+    nodes: []LayoutNode,
+    free_list: []i32,
+    layout_passes: u64,
+    cache_hits: u64,
+}
+
+impl LayoutTree {
+    pub fn new() -> Self {
+        Self {
+            nodes: [],
+            free_list: [],
+            layout_passes: 0,
+            cache_hits: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear()
+        self.free_list.clear()
+        self.layout_passes = 0
+        self.cache_hits = 0
+    }
+
+    pub fn node_count(&self) -> i32 {
+        self.nodes.len - self.free_list.len
+    }
+
+    pub fn is_alive(&self, node: id.NodeId) -> bool {
+        if !node.is_valid() { return false }
+        idx := node.index()
+        if idx < 0 || idx >= self.nodes.len { return false }
+        self.nodes[idx].alive
+    }
+
+    pub fn add_node(&mut self, style: st.Style) -> id.NodeId {
+        if self.free_list.len > 0 {
+            last := self.free_list.len - 1
+            idx := self.free_list[last]
+            _ := self.free_list.pop()
+            gen := self.nodes[idx].generation.wrapping_add(1)
+            self.nodes[idx] = LayoutNode::create(style, gen)
+            return id.NodeId::from_i32(idx)
+        }
+        idx := self.nodes.len
+        self.nodes.push(LayoutNode::create(style, 1))
+        id.NodeId::from_i32(idx)
+    }
+
+    pub fn add_leaf(&mut self, style: st.Style, intrinsic: geom.Size) -> id.NodeId {
+        nid := self.add_node(style)
+        idx := nid.index()
+        self.nodes[idx].intrinsic_size = intrinsic
+        self.nodes[idx].has_intrinsic = true
+        nid
+    }
+
+    pub fn add_leaf_with_baseline(&mut self, style: st.Style, intrinsic: geom.Size, baseline: f32) -> id.NodeId {
+        nid := self.add_leaf(style, intrinsic)
+        idx := nid.index()
+        self.nodes[idx].baseline = baseline
+        nid
+    }
+
+    pub fn remove_node(&mut self, node: id.NodeId) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        parent := self.nodes[idx].parent
+        if self.is_alive(parent) {
+            self.remove_child(parent, node)
+        }
+        // Detach children
+        for i in 0..self.nodes[idx].children.len {
+            cid := self.nodes[idx].children[i]
+            if self.is_alive(cid) {
+                self.nodes[cid.index()].parent = id.NodeId::invalid()
+            }
+        }
+        self.nodes[idx].children.clear()
+        self.nodes[idx].parent = id.NodeId::invalid()
+        self.nodes[idx].alive = false
+        self.free_list.push(idx)
+    }
+
+    pub fn append_child(&mut self, parent: id.NodeId, child: id.NodeId) {
+        if !self.is_alive(parent) || !self.is_alive(child) { return }
+        if parent == child { return }
+        old_parent := self.nodes[child.index()].parent
+        if self.is_alive(old_parent) {
+            self.remove_child(old_parent, child)
+        }
+        self.nodes[child.index()].parent = parent
+        self.nodes[parent.index()].children.push(child)
+        self.mark_dirty(parent)
+    }
+
+    pub fn insert_child(&mut self, parent: id.NodeId, index: i32, child: id.NodeId) {
+        if !self.is_alive(parent) || !self.is_alive(child) { return }
+        if parent == child { return }
+        old_parent := self.nodes[child.index()].parent
+        if self.is_alive(old_parent) {
+            self.remove_child(old_parent, child)
+        }
+        self.nodes[child.index()].parent = parent
+        pidx := parent.index()
+        clamped := if index < 0 { 0 } else if index > self.nodes[pidx].children.len { self.nodes[pidx].children.len } else { index }
+        self.nodes[pidx].children.push(child)
+        // Shift right into target slot
+        mut pos := self.nodes[pidx].children.len - 1
+        while pos > clamped {
+            self.nodes[pidx].children[pos] = self.nodes[pidx].children[pos - 1]
+            pos -= 1
+        }
+        self.nodes[pidx].children[clamped] = child
+        self.mark_dirty(parent)
+    }
+
+    pub fn remove_child(&mut self, parent: id.NodeId, child: id.NodeId) {
+        if !self.is_alive(parent) { return }
+        pidx := parent.index()
+        mut found: i32 = -1
+        for i in 0..self.nodes[pidx].children.len {
+            if self.nodes[pidx].children[i] == child {
+                found = i
+                break
+            }
+        }
+        if found >= 0 {
+            _ := self.nodes[pidx].children.remove(found)
+            if self.is_alive(child) {
+                self.nodes[child.index()].parent = id.NodeId::invalid()
+            }
+            self.mark_dirty(parent)
+        }
+    }
+
+    pub fn clear_children(&mut self, parent: id.NodeId) {
+        if !self.is_alive(parent) { return }
+        pidx := parent.index()
+        if self.nodes[pidx].children.len == 0 { return }
+        for i in 0..self.nodes[pidx].children.len {
+            cid := self.nodes[pidx].children[i]
+            if self.is_alive(cid) {
+                self.nodes[cid.index()].parent = id.NodeId::invalid()
+            }
+        }
+        self.nodes[pidx].children.clear()
+        self.mark_dirty(parent)
+    }
+
+    pub fn set_style(&mut self, node: id.NodeId, style: st.Style) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        layout_same := same_layout_style(&self.nodes[idx].style, &style)
+        self.nodes[idx].style = style
+        if !layout_same {
+            self.mark_dirty(node)
+        }
+    }
+
+    pub fn set_intrinsic(&mut self, node: id.NodeId, size: geom.Size, baseline: f32) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        changed := !self.nodes[idx].has_intrinsic ||
+            self.nodes[idx].intrinsic_size.w != size.w ||
+            self.nodes[idx].intrinsic_size.h != size.h ||
+            self.nodes[idx].baseline != baseline
+        self.nodes[idx].intrinsic_size = size
+        self.nodes[idx].has_intrinsic = true
+        self.nodes[idx].baseline = baseline
+        if changed {
+            self.mark_dirty(node)
+        }
+    }
+
+    pub fn clear_intrinsic(&mut self, node: id.NodeId) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        if self.nodes[idx].has_intrinsic {
+            self.nodes[idx].has_intrinsic = false
+            self.nodes[idx].intrinsic_size = geom.Size::zero()
+            self.nodes[idx].baseline = -1.0
+            self.mark_dirty(node)
+        }
+    }
+
+    pub fn set_scroll_offset(&mut self, node: id.NodeId, offset: geom.Vec2) {
+        if !self.is_alive(node) { return }
+        ms := self.max_scroll(node)
+        cx := clamp_f32(offset.x, 0.0, ms.x)
+        cy := clamp_f32(offset.y, 0.0, ms.y)
+        self.nodes[node.index()].scroll_offset = geom.Vec2::new(cx, cy)
+    }
+
+    pub fn scroll_offset(&self, node: id.NodeId) -> geom.Vec2 {
+        if !self.is_alive(node) { return geom.Vec2::zero() }
+        self.nodes[node.index()].scroll_offset
+    }
+
+    pub fn max_scroll(&self, node: id.NodeId) -> geom.Vec2 {
+        if !self.is_alive(node) { return geom.Vec2::zero() }
+        n := &self.nodes[node.index()]
+        inner_w := max_f32(0.0, n.layout_rect.w - n.style.border_width.horizontal())
+        inner_h := max_f32(0.0, n.layout_rect.h - n.style.border_width.vertical())
+        mx := max_f32(0.0, n.content_size.w - inner_w)
+        my := max_f32(0.0, n.content_size.h - inner_h)
+        geom.Vec2::new(mx, my)
+    }
+
+    pub fn mark_dirty(&mut self, node: id.NodeId) {
+        mut cur := node
+        while self.is_alive(cur) {
+            idx := cur.index()
+            self.nodes[idx].dirty = true
+            self.nodes[idx].min_content_dirty = true
+            self.nodes[idx].max_content_dirty = true
+            self.nodes[idx].has_cached_layout = false
+            cur = self.nodes[idx].parent
+        }
+    }
+
+    pub fn is_dirty(&self, node: id.NodeId) -> bool {
+        if !self.is_alive(node) { return false }
+        self.nodes[node.index()].dirty
+    }
+
+    pub fn style(&self, node: id.NodeId) -> st.Style {
+        if !self.is_alive(node) { return st.Style::default() }
+        self.nodes[node.index()].style
+    }
+
+    pub fn parent(&self, node: id.NodeId) -> id.NodeId {
+        if !self.is_alive(node) { return id.NodeId::invalid() }
+        self.nodes[node.index()].parent
+    }
+
+    pub fn child_count(&self, node: id.NodeId) -> i32 {
+        if !self.is_alive(node) { return 0 }
+        self.nodes[node.index()].children.len
+    }
+
+    pub fn child_at(&self, node: id.NodeId, index: i32) -> id.NodeId {
+        if !self.is_alive(node) { return id.NodeId::invalid() }
+        idx := node.index()
+        if index < 0 || index >= self.nodes[idx].children.len { return id.NodeId::invalid() }
+        self.nodes[idx].children[index]
+    }
+
+    pub fn layout_rect(&self, node: id.NodeId) -> geom.Rect {
+        if !self.is_alive(node) { return geom.Rect::zero() }
+        self.nodes[node.index()].layout_rect
+    }
+
+    pub fn local_rect(&self, node: id.NodeId) -> geom.Rect {
+        if !self.is_alive(node) { return geom.Rect::zero() }
+        self.nodes[node.index()].local_rect
+    }
+
+    pub fn content_size(&self, node: id.NodeId) -> geom.Size {
+        if !self.is_alive(node) { return geom.Size::zero() }
+        self.nodes[node.index()].content_size
+    }
+
+    pub fn node_baseline(&self, node: id.NodeId, box_height: f32) -> f32 {
+        if !self.is_alive(node) { return box_height }
+        n := &self.nodes[node.index()]
+        if n.baseline >= 0.0 {
+            return n.style.padding.top + n.style.border_width.top + n.baseline
+        }
+        box_height
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.layout_passes, self.cache_hits)
+    }
+
+    // --- Intrinsic sizing (cached per node) ---
+
+    pub fn measure_intrinsic(&mut self, node: id.NodeId, avail_w: f32, avail_h: f32) -> geom.Size {
+        if !self.is_alive(node) { return geom.Size::zero() }
+        idx := node.index()
+        style := self.nodes[idx].style
+        if style.display == .None {
+            return geom.Size::zero()
+        }
+
+        // Fast path: explicit width & height
+        ew := resolve_length(style.width, avail_w)
+        eh := resolve_length(style.height, avail_h)
+        if ew.is_some() && eh.is_some() {
+            w := clamp_axis(ew.unwrap(), style.min_width, style.max_width, avail_w)
+            h := clamp_axis(eh.unwrap(), style.min_height, style.max_height, avail_h)
+            return geom.Size::new(w, h)
+        }
+
+        pad_h := style.padding.horizontal() + style.border_width.horizontal()
+        pad_v := style.padding.vertical() + style.border_width.vertical()
+
+        // Leaf with explicit intrinsic size
+        if self.nodes[idx].has_intrinsic && self.nodes[idx].children.len == 0 {
+            iw := self.nodes[idx].intrinsic_size.w + pad_h
+            ih := self.nodes[idx].intrinsic_size.h + pad_v
+            mut w := match ew { .Some(v) => v, .None => iw }
+            mut h := match eh { .Some(v) => v, .None => ih }
+            if style.aspect_ratio > 0.0 {
+                if ew.is_some() && eh.is_none() {
+                    h = w / style.aspect_ratio
+                } else if eh.is_some() && ew.is_none() {
+                    w = h * style.aspect_ratio
+                }
+            }
+            return geom.Size::new(
+                clamp_axis(w, style.min_width, style.max_width, avail_w),
+                clamp_axis(h, style.min_height, style.max_height, avail_h),
+            )
+        }
+
+        // Empty leaf without intrinsic size
+        if self.nodes[idx].children.len == 0 {
+            mut w := match ew { .Some(v) => v, .None => pad_h }
+            mut h := match eh { .Some(v) => v, .None => pad_v }
+            if style.aspect_ratio > 0.0 {
+                if ew.is_some() && eh.is_none() {
+                    h = w / style.aspect_ratio
+                } else if eh.is_some() && ew.is_none() {
+                    w = h * style.aspect_ratio
+                }
+            }
+            return geom.Size::new(
+                clamp_axis(w, style.min_width, style.max_width, avail_w),
+                clamp_axis(h, style.min_height, style.max_height, avail_h),
+            )
+        }
+
+        // Check unconstrained cached max_content if both axes unconstrained
+        if !is_constrained(avail_w) && !is_constrained(avail_h) && !self.nodes[idx].max_content_dirty {
+            return self.nodes[idx].cached_max_content
+        }
+
+        inner_avail_w := match ew {
+            .Some(v) => max_f32(0.0, clamp_axis(v, style.min_width, style.max_width, avail_w) - pad_h),
+            .None => if is_constrained(avail_w) { max_f32(0.0, avail_w - pad_h) } else { UNCONSTRAINED },
+        }
+        inner_avail_h := match eh {
+            .Some(v) => max_f32(0.0, clamp_axis(v, style.min_height, style.max_height, avail_h) - pad_v),
+            .None => if is_constrained(avail_h) { max_f32(0.0, avail_h - pad_v) } else { UNCONSTRAINED },
+        }
+
+        content := match style.display {
+            .Grid => grid.measure_grid_content(self, node, inner_avail_w, inner_avail_h),
+            _ => flexbox.measure_flex_content(self, node, inner_avail_w, inner_avail_h),
+        }
+
+        mut w := match ew { .Some(v) => v, .None => content.w + pad_h }
+        mut h := match eh { .Some(v) => v, .None => content.h + pad_v }
+        if style.aspect_ratio > 0.0 {
+            if ew.is_some() && eh.is_none() {
+                h = w / style.aspect_ratio
+            } else if eh.is_some() && ew.is_none() {
+                w = h * style.aspect_ratio
+            }
+        }
+        result := geom.Size::new(
+            clamp_axis(w, style.min_width, style.max_width, avail_w),
+            clamp_axis(h, style.min_height, style.max_height, avail_h),
+        )
+        if !is_constrained(avail_w) && !is_constrained(avail_h) {
+            self.nodes[idx].cached_max_content = result
+            self.nodes[idx].max_content_dirty = false
+        }
+        result
+    }
+
+    pub fn measure_min_content(&mut self, node: id.NodeId) -> geom.Size {
+        if !self.is_alive(node) { return geom.Size::zero() }
+        idx := node.index()
+        if !self.nodes[idx].min_content_dirty {
+            return self.nodes[idx].cached_min_content
+        }
+        s := self.measure_intrinsic(node, 0.0, 0.0)
+        self.nodes[idx].cached_min_content = s
+        self.nodes[idx].min_content_dirty = false
+        s
+    }
+
+    pub fn measure_max_content(&mut self, node: id.NodeId) -> geom.Size {
+        self.measure_intrinsic(node, UNCONSTRAINED, UNCONSTRAINED)
+    }
+
+    // --- Main layout entry point ---
+
+    pub fn compute_layout(&mut self, root: id.NodeId, available: geom.Size, scale: f32) {
+        if !self.is_alive(root) { return }
+        eff_scale := if scale > 0.0 { scale } else { 1.0 }
+        idx := root.index()
+        style := self.nodes[idx].style
+
+        if style.display == .None {
+            self.zero_subtree(root)
+            return
+        }
+
+        rw := match resolve_length(style.width, available.w) {
+            .Some(v) => clamp_axis(v, style.min_width, style.max_width, available.w),
+            .None => clamp_axis(available.w, style.min_width, style.max_width, available.w),
+        }
+        rh := match resolve_length(style.height, available.h) {
+            .Some(v) => clamp_axis(v, style.min_height, style.max_height, available.h),
+            .None => clamp_axis(available.h, style.min_height, style.max_height, available.h),
+        }
+        root_rect := geom.Rect::new(0.0, 0.0, rw, rh)
+        self.layout_node_at(root, root_rect, 0.0, 0.0, eff_scale)
+    }
+
+    pub fn zero_subtree(&mut self, node: id.NodeId) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        self.nodes[idx].local_rect = geom.Rect::zero()
+        self.nodes[idx].layout_rect = geom.Rect::zero()
+        self.nodes[idx].content_size = geom.Size::zero()
+        self.nodes[idx].dirty = false
+        self.nodes[idx].has_cached_layout = true
+        self.nodes[idx].cached_rect = geom.Rect::zero()
+        child_count := self.nodes[idx].children.len
+        for i in 0..child_count {
+            cid := self.nodes[idx].children[i]
+            self.zero_subtree(cid)
+        }
+    }
+
+    pub fn layout_node_at(&mut self, node: id.NodeId, local: geom.Rect, parent_abs_x: f32, parent_abs_y: f32, scale: f32) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        style := self.nodes[idx].style
+
+        if style.display == .None {
+            self.zero_subtree(node)
+            return
+        }
+
+        abs_raw := geom.Rect::new(parent_abs_x + local.x, parent_abs_y + local.y, local.w, local.h)
+        snapped := abs_raw.snap_pixel(scale)
+
+        // O(1) subtree cache hit when clean, same size, same scale, and same absolute position
+        if !self.nodes[idx].dirty &&
+            self.nodes[idx].has_cached_layout &&
+            self.nodes[idx].cached_scale == scale &&
+            (self.nodes[idx].cached_rect.w - local.w).abs() < 0.001 &&
+            (self.nodes[idx].cached_rect.h - local.h).abs() < 0.001 &&
+            (self.nodes[idx].layout_rect.x - snapped.x).abs() < 0.001 &&
+            (self.nodes[idx].layout_rect.y - snapped.y).abs() < 0.001 {
+            self.cache_hits = self.cache_hits.wrapping_add(1)
+            return
+        }
+
+        // If clean and only translated (same size & scale), shift subtree in O(subtree) without re-solving flex/grid
+        if !self.nodes[idx].dirty &&
+            self.nodes[idx].has_cached_layout &&
+            self.nodes[idx].cached_scale == scale &&
+            (self.nodes[idx].cached_rect.w - local.w).abs() < 0.001 &&
+            (self.nodes[idx].cached_rect.h - local.h).abs() < 0.001 {
+            dx := snapped.x - self.nodes[idx].layout_rect.x
+            dy := snapped.y - self.nodes[idx].layout_rect.y
+            self.nodes[idx].local_rect = local
+            self.shift_subtree(node, dx, dy, scale)
+            self.cache_hits = self.cache_hits.wrapping_add(1)
+            return
+        }
+
+        self.layout_passes = self.layout_passes.wrapping_add(1)
+        self.nodes[idx].local_rect = local
+        self.nodes[idx].layout_rect = snapped
+        self.nodes[idx].cached_rect = local
+        self.nodes[idx].cached_scale = scale
+
+        if self.nodes[idx].children.len == 0 {
+            pad_h := style.padding.horizontal() + style.border_width.horizontal()
+            pad_v := style.padding.vertical() + style.border_width.vertical()
+            if self.nodes[idx].has_intrinsic {
+                self.nodes[idx].content_size = geom.Size::new(
+                    self.nodes[idx].intrinsic_size.w + pad_h,
+                    self.nodes[idx].intrinsic_size.h + pad_v,
+                )
+            } else {
+                self.nodes[idx].content_size = geom.Size::new(local.w, local.h)
+            }
+            self.nodes[idx].dirty = false
+            self.nodes[idx].has_cached_layout = true
+            return
+        }
+
+        content := match style.display {
+            .Grid => grid.layout_grid_children(self, node, local, abs_raw.x, abs_raw.y, scale),
+            _ => flexbox.layout_flex_children(self, node, local, abs_raw.x, abs_raw.y, scale),
+        }
+
+        // Position::Absolute children relative to this container's padding box
+        self.layout_absolute_children(node, local, abs_raw.x, abs_raw.y, scale)
+
+        self.nodes[idx].content_size = content
+        // Clamp existing scroll offset to updated bounds
+        ms := self.max_scroll(node)
+        cur_scroll := self.nodes[idx].scroll_offset
+        self.nodes[idx].scroll_offset = geom.Vec2::new(
+            clamp_f32(cur_scroll.x, 0.0, ms.x),
+            clamp_f32(cur_scroll.y, 0.0, ms.y),
+        )
+        self.nodes[idx].dirty = false
+        self.nodes[idx].has_cached_layout = true
+    }
+
+    fn shift_subtree(&mut self, node: id.NodeId, dx: f32, dy: f32, scale: f32) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        self.nodes[idx].layout_rect = self.nodes[idx].layout_rect.translate(dx, dy).snap_pixel(scale)
+        count := self.nodes[idx].children.len
+        for i in 0..count {
+            cid := self.nodes[idx].children[i]
+            self.shift_subtree(cid, dx, dy, scale)
+        }
+    }
+
+    pub fn layout_absolute_children(&mut self, parent: id.NodeId, parent_local: geom.Rect, parent_abs_x: f32, parent_abs_y: f32, scale: f32) {
+        pidx := parent.index()
+        pstyle := self.nodes[pidx].style
+        // Containing block is the parent's padding box (inside border)
+        cb_x := pstyle.border_width.left
+        cb_y := pstyle.border_width.top
+        cb_w := max_f32(0.0, parent_local.w - pstyle.border_width.horizontal())
+        cb_h := max_f32(0.0, parent_local.h - pstyle.border_width.vertical())
+
+        count := self.nodes[pidx].children.len
+        for i in 0..count {
+            cid := self.nodes[pidx].children[i]
+            if !self.is_alive(cid) { continue }
+            cstyle := self.nodes[cid.index()].style
+            if cstyle.display == .None {
+                self.zero_subtree(cid)
+                continue
+            }
+            if cstyle.position != .Absolute { continue }
+
+            left := resolve_length(cstyle.inset_left, cb_w)
+            right := resolve_length(cstyle.inset_right, cb_w)
+            top := resolve_length(cstyle.inset_top, cb_h)
+            bottom := resolve_length(cstyle.inset_bottom, cb_h)
+
+            ew := resolve_length(cstyle.width, cb_w)
+            eh := resolve_length(cstyle.height, cb_h)
+
+            intrinsic := self.measure_intrinsic(cid, cb_w, cb_h)
+
+            mut w := match ew {
+                .Some(v) => v,
+                .None => {
+                    if left.is_some() && right.is_some() {
+                        max_f32(0.0, cb_w - left.unwrap() - right.unwrap() - cstyle.margin.horizontal())
+                    } else {
+                        intrinsic.w
+                    }
+                }
+            }
+            mut h := match eh {
+                .Some(v) => v,
+                .None => {
+                    if top.is_some() && bottom.is_some() {
+                        max_f32(0.0, cb_h - top.unwrap() - bottom.unwrap() - cstyle.margin.vertical())
+                    } else {
+                        intrinsic.h
+                    }
+                }
+            }
+            if cstyle.aspect_ratio > 0.0 {
+                if ew.is_some() && eh.is_none() && !(top.is_some() && bottom.is_some()) {
+                    h = w / cstyle.aspect_ratio
+                } else if eh.is_some() && ew.is_none() && !(left.is_some() && right.is_some()) {
+                    w = h * cstyle.aspect_ratio
+                }
+            }
+            w = clamp_axis(w, cstyle.min_width, cstyle.max_width, cb_w)
+            h = clamp_axis(h, cstyle.min_height, cstyle.max_height, cb_h)
+
+            x := match left {
+                .Some(l) => cb_x + l + cstyle.margin.left,
+                .None => match right {
+                    .Some(r) => cb_x + cb_w - r - cstyle.margin.right - w,
+                    .None => cb_x + pstyle.padding.left + cstyle.margin.left,
+                },
+            }
+            y := match top {
+                .Some(t) => cb_y + t + cstyle.margin.top,
+                .None => match bottom {
+                    .Some(b) => cb_y + cb_h - b - cstyle.margin.bottom - h,
+                    .None => cb_y + pstyle.padding.top + cstyle.margin.top,
+                },
+            }
+
+            child_local := geom.Rect::new(x, y, w, h)
+            self.layout_node_at(cid, child_local, parent_abs_x, parent_abs_y, scale)
+        }
+    }
+}

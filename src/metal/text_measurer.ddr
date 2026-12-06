@@ -1,0 +1,126 @@
+capability unsafe
+
+import ..layout.text_setter as ts
+import .coretext as ct
+import std.ffi as ffi
+
+fn resolve_family_id(spec: ts.FontSpec) -> u32 {
+    base := spec.font_id.raw
+    if base == ct.FONT_UI_REGULAR {
+        if spec.weight >= 600 && spec.italic { return ct.FONT_UI_BOLD_ITALIC }
+        if spec.weight >= 600 { return ct.FONT_UI_BOLD }
+        if spec.italic { return ct.FONT_UI_ITALIC }
+        return ct.FONT_UI_REGULAR
+    }
+    if base == ct.FONT_MONO_REGULAR && spec.weight >= 600 {
+        return ct.FONT_MONO_BOLD
+    }
+    base
+}
+
+fn decode_utf8_str_next(text: &str, pos: &mut i32) -> u32 {
+    if pos >= text.len { return 0 }
+    b0 := u32(text[pos])
+    pos += 1
+    if b0 < 0x80 { return b0 }
+    if b0.bit_and(0xe0) == 0xc0 && pos < text.len {
+        b1 := u32(text[pos]).bit_and(0x3f)
+        pos += 1
+        return b0.bit_and(0x1f).shl(6).bit_or(b1)
+    }
+    if b0.bit_and(0xf0) == 0xe0 && pos + 1 < text.len {
+        b1 := u32(text[pos]).bit_and(0x3f)
+        b2 := u32(text[pos + 1]).bit_and(0x3f)
+        pos += 2
+        return b0.bit_and(0x0f).shl(12).bit_or(b1.shl(6)).bit_or(b2)
+    }
+    if b0.bit_and(0xf8) == 0xf0 && pos + 2 < text.len {
+        b1 := u32(text[pos]).bit_and(0x3f)
+        b2 := u32(text[pos + 1]).bit_and(0x3f)
+        b3 := u32(text[pos + 2]).bit_and(0x3f)
+        pos += 3
+        return b0.bit_and(0x07).shl(18).bit_or(b1.shl(12)).bit_or(b2.shl(6)).bit_or(b3)
+    }
+    0xfffd
+}
+
+fn coretext_measure_fn(ctx: usize, text: &str, spec: ts.FontSpec) -> f32 {
+    if text.len == 0 { return 0.0 }
+    if ctx == 0 {
+        return f32(text.len) * spec.size * 0.55
+    }
+    family := resolve_family_id(spec)
+    mut dummy_owner: i32 = 0
+    unsafe {
+        p := ffi.from_addr_mut<ct.FontSystem>(ctx)
+        match p.as_mut(&mut dummy_owner) {
+            .Some(fonts) => {
+                mut width: f32 = 0.0
+                mut count: i32 = 0
+                mut pos: i32 = 0
+                while pos < text.len {
+                    cp := decode_utf8_str_next(text, &mut pos)
+                    if cp == 0 { break }
+                    (_gid, adv) := fonts.lookup_glyph_and_advance(family, spec.size, cp)
+                    width += adv
+                    count += 1
+                }
+                if count > 1 && spec.letter_spacing != 0.0 {
+                    width += f32(count - 1) * spec.letter_spacing
+                }
+                width
+            },
+            .None => f32(text.len) * spec.size * 0.55,
+        }
+    }
+}
+
+fn coretext_metrics_fn(ctx: usize, spec: ts.FontSpec) -> ts.TextFontMetrics {
+    if ctx == 0 {
+        return ts.TextFontMetrics::default_for_size(spec.size)
+    }
+    family := resolve_family_id(spec)
+    mut dummy_owner: i32 = 0
+    unsafe {
+        p := ffi.from_addr_mut<ct.FontSystem>(ctx)
+        match p.as_mut(&mut dummy_owner) {
+            .Some(fonts) => {
+                m := fonts.metrics(family, spec.size)
+                ts.TextFontMetrics {
+                    ascent: m.ascent,
+                    descent: m.descent,
+                    line_height: m.line_height,
+                }
+            },
+            .None => ts.TextFontMetrics::default_for_size(spec.size),
+        }
+    }
+}
+
+// Create a CoreText-backed layout TextMeasurer. Caller must keep `fonts` alive and at a stable
+// address for the duration of any layout/measurement calls using the returned TextMeasurer.
+pub fn make_text_measurer(fonts: *mut ct.FontSystem) -> ts.TextMeasurer {
+    ts.TextMeasurer {
+        ctx: fonts.addr(),
+        measure_fn: coretext_measure_fn,
+        metrics_fn: coretext_metrics_fn,
+    }
+}
+
+@test
+fn test_coretext_text_measurer_bridge() {
+    mut fonts := ct.FontSystem::new()
+    defer { fonts.dispose() }
+    m := unsafe { make_text_measurer(addr_of(&mut fonts)) }
+    w_narrow := m.measure("iiii", ts.FontSpec::ui(16.0))
+    w_wide := m.measure("WWWW", ts.FontSpec::ui(16.0))
+    assert(w_narrow > 0.0 && w_wide > w_narrow * 1.5)
+
+    // Monospace font should give equal widths for 'i' and 'W'
+    mw_i := m.measure("iiii", ts.FontSpec::mono(14.0))
+    mw_w := m.measure("WWWW", ts.FontSpec::mono(14.0))
+    assert((mw_i - mw_w).abs() < 0.5)
+
+    fm := m.metrics(ts.FontSpec::ui(16.0))
+    assert(fm.ascent > 8.0 && fm.descent > 1.0 && fm.line_height >= 16.0)
+}

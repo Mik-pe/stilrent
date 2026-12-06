@@ -1,0 +1,237 @@
+// HeadlessApp: Zero-AppKit offscreen Metal test & automation driver for Stilrent apps!
+// Provides Retina PNG snapshots, pixel queries, DOM JSON dumps, layout invariant checks,
+// scripted pointer/drag/scroll/keyboard events, VirtualClock stepping, and frame timing telemetry.
+
+capability filesystem
+
+import ..core.clock as clock
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..core.png as png
+import ..metal.renderer as mren
+import ..scene.scene as sc
+import .interaction as inter
+import .keymap as km
+import .node as ui
+import .pipeline as pipe
+import .reconciler as rec
+
+pub struct FrameTimings {
+    frame_us: f64,
+    gpu_us: f64,
+    instance_count: i32,
+    node_count: i32,
+}
+
+pub struct HeadlessApp {
+    renderer: mren.MetalRenderer,
+    pipeline: pipe.FramePipeline,
+    surface: rec.SurfaceTree,
+    interaction: inter.InteractionState,
+    keymap: km.Keymap,
+    clock: clock.VirtualClock,
+    scene: sc.GpuScene,
+    clear_color: color.Color,
+    contexts: []string,
+
+    width: f32,
+    height: f32,
+    scale: f32,
+    last_rgba: []u8,
+    last_pixel_w: i32,
+    last_pixel_h: i32,
+    frame_count: u64,
+    last_timings: FrameTimings,
+}
+
+fn noop_paint_hook(_id: u64, _rect: geom.Rect, _sc: &mut sc.GpuScene) {}
+
+impl HeadlessApp {
+    pub fn new(width: f32, height: f32, scale: f32) -> Result<Self, string> {
+        renderer := mren.MetalRenderer::new()?
+        s := if scale > 0.0 { scale } else { 2.0 }
+        .Ok(Self {
+            renderer: move renderer,
+            pipeline: pipe.FramePipeline::new(),
+            surface: rec.SurfaceTree::new(),
+            interaction: inter.InteractionState::new(),
+            keymap: km.Keymap::with_defaults(),
+            clock: clock.VirtualClock::zero(),
+            scene: sc.GpuScene::new(width, height, s),
+            clear_color: color.Color::hex(0x111317),
+            contexts: [],
+            width: width,
+            height: height,
+            scale: s,
+            last_rgba: [],
+            last_pixel_w: 0,
+            last_pixel_h: 0,
+            frame_count: 0,
+            last_timings: FrameTimings { frame_us: 0.0, gpu_us: 0.0, instance_count: 0, node_count: 0 },
+        })
+    }
+
+    pub fn dispose(&mut self) {
+        self.renderer.dispose()
+    }
+
+    pub fn set_clear_color(&mut self, c: color.Color) { self.clear_color = c }
+    pub fn set_contexts(&mut self, move ctxs: []string) { self.contexts = move ctxs }
+    pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
+        self.width = width
+        self.height = height
+        if scale > 0.0 { self.scale = scale }
+    }
+
+    pub fn now_ms(&self) -> f64 { self.clock.now_ms() }
+    pub fn frame_count(&self) -> u64 { self.frame_count }
+    pub fn last_timings(&self) -> FrameTimings { self.last_timings }
+
+    pub fn advance_ms(&mut self, delta_ms: f64) {
+        self.clock.advance_ms(delta_ms)
+        _ := self.surface.motion.step(self.clock.now_ms())
+        _ := self.surface.step_scroll_glide(f32(delta_ms * 0.001))
+    }
+
+    pub fn render_frame(&mut self, root: &ui.Node) -> Result<(), string> {
+        mut hook := fn(id: u64, r: geom.Rect, s: &mut sc.GpuScene) { noop_paint_hook(id, r, s) }
+        self.render_frame_with_hook(root, &mut hook)
+    }
+
+    pub fn render_frame_with_hook(
+        &mut self,
+        root: &ui.Node,
+        hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) -> Result<(), string> {
+        t0 := clock.monotonic_ns()
+        self.pipeline.run_frame(
+            root,
+            self.width,
+            self.height,
+            self.scale,
+            f32(self.clock.now_secs()),
+            &mut self.surface,
+            &mut self.interaction,
+            &mut self.renderer,
+            &mut self.scene,
+            hook,
+        )
+        t1 := clock.monotonic_ns()
+        (pw, ph) := self.renderer.render_headless_rgba(&mut self.scene, self.clear_color, &mut self.last_rgba)?
+        t2 := clock.monotonic_ns()
+        self.last_pixel_w = pw
+        self.last_pixel_h = ph
+        self.frame_count += 1
+        self.last_timings = FrameTimings {
+            frame_us: f64(t1 - t0) / 1000.0,
+            gpu_us: f64(t2 - t1) / 1000.0,
+            instance_count: self.scene.instance_count(),
+            node_count: self.pipeline.node_count(),
+        }
+        .Ok
+    }
+
+    pub fn rect_of(&self, key: string) -> Option<geom.Rect> {
+        self.surface.rect_of_key(key)
+    }
+
+    pub fn assert_layout_invariants(&self) -> Result<(), string> {
+        self.pipeline.check_layout_invariants()
+    }
+
+    pub fn dump_tree_json(&self) -> string {
+        self.pipeline.dump_tree_json()
+    }
+
+    @requires(filesystem)
+    pub fn snapshot_png(&self, path: string) -> Result<(i32, i32), string> {
+        if self.last_pixel_w <= 0 || self.last_pixel_h <= 0 || self.last_rgba.len == 0 {
+            return .Err("snapshot_png called before render_frame")
+        }
+        png.write_rgba_file(path, self.last_pixel_w, self.last_pixel_h, &self.last_rgba)?
+        .Ok((self.last_pixel_w, self.last_pixel_h))
+    }
+
+    // Physical pixel query (0 <= px < pixel_w, 0 <= py < pixel_h) -> (r, g, b, a)
+    pub fn pixel_at(&self, px: i32, py: i32) -> (u8, u8, u8, u8) {
+        if px < 0 || py < 0 || px >= self.last_pixel_w || py >= self.last_pixel_h {
+            return (u8(0), u8(0), u8(0), u8(0))
+        }
+        off := (py * self.last_pixel_w + px) * 4
+        (self.last_rgba[off], self.last_rgba[off + 1], self.last_rgba[off + 2], self.last_rgba[off + 3])
+    }
+
+    pub fn dispatch_input(&mut self, ev: &input.InputEvent) -> []ui.UiEvent {
+        mut out: []ui.UiEvent = []
+        // Intercept KeyDown through Keymap first
+        match ev {
+            .KeyDown(code, vk, _, mods, _) => {
+                match self.keymap.dispatch(&self.contexts, code, vk, mods, self.clock.now_ms()) {
+                    .Some(action) => { out.push(.Action(move action)) },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+        self.interaction.process_input(ev, &mut self.surface, self.clock.now_ms(), &mut out)
+        out
+    }
+
+    pub fn move_mouse(&mut self, x: f32, y: f32) -> []ui.UiEvent {
+        ev := input.InputEvent.MouseMove(x, y, input.Modifiers::none())
+        self.dispatch_input(&ev)
+    }
+
+    pub fn click_at(&mut self, x: f32, y: f32) -> []ui.UiEvent {
+        mut out: []ui.UiEvent = []
+        m := input.InputEvent.MouseMove(x, y, input.Modifiers::none())
+        d := input.InputEvent.MouseDown(x, y, .Left, 1, input.Modifiers::none())
+        u := input.InputEvent.MouseUp(x, y, .Left, input.Modifiers::none())
+        for e in move self.dispatch_input(&m) { out.push(move e) }
+        for e in move self.dispatch_input(&d) { out.push(move e) }
+        for e in move self.dispatch_input(&u) { out.push(move e) }
+        out
+    }
+
+    pub fn click_id(&mut self, key: string) -> Result<[]ui.UiEvent, string> {
+        match self.rect_of(key.clone()) {
+            .Some(r) => {
+                c := r.center()
+                .Ok(self.click_at(c.x, c.y))
+            },
+            .None => .Err(f"click_id: element '{key}' not found in layout"),
+        }
+    }
+
+    pub fn drag(&mut self, from: geom.Vec2, to: geom.Vec2, steps: i32) -> []ui.UiEvent {
+        mut out: []ui.UiEvent = []
+        n := if steps > 0 { steps } else { 4 }
+        d := input.InputEvent.MouseDown(from.x, from.y, .Left, 1, input.Modifiers::none())
+        for e in move self.dispatch_input(&d) { out.push(move e) }
+        for i in 1..=n {
+            t := f32(i) / f32(n)
+            p := from.lerp(to, t)
+            mv := input.InputEvent.MouseMove(p.x, p.y, input.Modifiers::none())
+            for e in move self.dispatch_input(&mv) { out.push(move e) }
+        }
+        u := input.InputEvent.MouseUp(to.x, to.y, .Left, input.Modifiers::none())
+        for e in move self.dispatch_input(&u) { out.push(move e) }
+        out
+    }
+
+    pub fn scroll_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> []ui.UiEvent {
+        ev := input.InputEvent.Scroll(x, y, dx, dy, true, .Changed, input.Modifiers::none())
+        self.dispatch_input(&ev)
+    }
+
+    pub fn key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers) -> []ui.UiEvent {
+        ev := input.InputEvent.KeyDown(code, vk, false, mods, "")
+        self.dispatch_input(&ev)
+    }
+
+    pub fn type_text(&mut self, text: string) -> []ui.UiEvent {
+        ev := input.InputEvent.TextInput(text.clone())
+        self.dispatch_input(&ev)
+    }
+}

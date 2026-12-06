@@ -1,0 +1,226 @@
+capability unsafe
+
+import ..objc as objc
+import .ffi as mffi
+import std.ffi as ffi
+
+struct TextureSlot {
+    id: u32,
+    texture: objc.Id,
+    width: i32,
+    height: i32,
+    owned: bool,
+}
+
+pub struct ImageCache {
+    device: objc.Id,
+    slots: []TextureSlot,
+    next_id: u32,
+    fallback_white: objc.Id,
+}
+
+impl ImageCache {
+    pub fn new(device: objc.Id) -> Result<Self, string> {
+        unsafe {
+            white := mffi.new_texture_2d(
+                device,
+                mffi.MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                1,
+                1,
+                mffi.MTL_TEXTURE_USAGE_SHADER_READ,
+                mffi.MTL_STORAGE_MODE_SHARED,
+            )
+            if white.is_null() {
+                return .Err("failed to create fallback 1x1 white texture")
+            }
+            mut px: [u8; 4] = [255, 255, 255, 255]
+            mffi.upload_texture_region(white, 0, 0, 1, 1, addr_of(&px[0]).cast<ffi.c_void>(), 4)
+            .Ok(Self {
+                device: objc.retain(device),
+                slots: [],
+                next_id: 1,
+                fallback_white: white,
+            })
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            for i in 0..self.slots.len {
+                if self.slots[i].owned && !self.slots[i].texture.is_null() {
+                    objc.release(self.slots[i].texture)
+                }
+            }
+            objc.release(self.fallback_white)
+            objc.release(self.device)
+        }
+        self.slots.clear()
+        self.fallback_white = ffi.null_mut<ffi.c_void>()
+        self.device = ffi.null_mut<ffi.c_void>()
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        id := self.next_id
+        self.next_id += 1
+        id
+    }
+
+    pub fn upload_rgba8(&mut self, width: i32, height: i32, rgba: &[]u8) -> Result<u32, string> {
+        self.upload_with_format(mffi.MTL_PIXEL_FORMAT_RGBA8_UNORM, width, height, rgba)
+    }
+
+    pub fn upload_bgra8(&mut self, width: i32, height: i32, bgra: &[]u8) -> Result<u32, string> {
+        self.upload_with_format(mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, width, height, bgra)
+    }
+
+    fn upload_with_format(&mut self, fmt: usize, width: i32, height: i32, data: &[]u8) -> Result<u32, string> {
+        if width <= 0 || height <= 0 || data.len < width * height * 4 {
+            return .Err("invalid image dimensions or buffer length")
+        }
+        unsafe {
+            tex := mffi.new_texture_2d(
+                self.device,
+                fmt,
+                width,
+                height,
+                mffi.MTL_TEXTURE_USAGE_SHADER_READ,
+                mffi.MTL_STORAGE_MODE_SHARED,
+            )
+            if tex.is_null() {
+                return .Err("failed to allocate MTLTexture for image")
+            }
+            mffi.upload_texture_region(
+                tex,
+                0,
+                0,
+                width,
+                height,
+                addr_of(&data[0]).cast<ffi.c_void>(),
+                usize(width * 4),
+            )
+            id := self.alloc_id()
+            self.slots.push(TextureSlot {
+                id: id,
+                texture: tex,
+                width: width,
+                height: height,
+                owned: true,
+            })
+            .Ok(id)
+        }
+    }
+
+    pub fn update_rgba8(&mut self, id: u32, width: i32, height: i32, rgba: &[]u8) -> bool {
+        if width <= 0 || height <= 0 || rgba.len < width * height * 4 {
+            return false
+        }
+        for i in 0..self.slots.len {
+            if self.slots[i].id == id {
+                unsafe {
+                    if self.slots[i].width == width && self.slots[i].height == height && self.slots[i].owned {
+                        mffi.upload_texture_region(
+                            self.slots[i].texture,
+                            0,
+                            0,
+                            width,
+                            height,
+                            addr_of(&rgba[0]).cast<ffi.c_void>(),
+                            usize(width * 4),
+                        )
+                        return true
+                    }
+                    // Dimensions changed: reallocate
+                    tex := mffi.new_texture_2d(
+                        self.device,
+                        mffi.MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                        width,
+                        height,
+                        mffi.MTL_TEXTURE_USAGE_SHADER_READ,
+                        mffi.MTL_STORAGE_MODE_SHARED,
+                    )
+                    if tex.is_null() { return false }
+                    mffi.upload_texture_region(
+                        tex,
+                        0,
+                        0,
+                        width,
+                        height,
+                        addr_of(&rgba[0]).cast<ffi.c_void>(),
+                        usize(width * 4),
+                    )
+                    if self.slots[i].owned {
+                        objc.release(self.slots[i].texture)
+                    }
+                    self.slots[i].texture = tex
+                    self.slots[i].width = width
+                    self.slots[i].height = height
+                    self.slots[i].owned = true
+                    return true
+                }
+            }
+        }
+        false
+    }
+
+    // Register an app-owned external MTLTexture (e.g. 3D viewport, compute target, multi-layer canvas)
+    pub fn register_external(&mut self, texture: objc.Id, width: i32, height: i32) -> u32 {
+        id := self.alloc_id()
+        self.slots.push(TextureSlot {
+            id: id,
+            texture: texture,
+            width: width,
+            height: height,
+            owned: false,
+        })
+        id
+    }
+
+    pub fn update_external(&mut self, id: u32, texture: objc.Id, width: i32, height: i32) -> bool {
+        for i in 0..self.slots.len {
+            if self.slots[i].id == id {
+                if self.slots[i].owned {
+                    unsafe { objc.release(self.slots[i].texture) }
+                }
+                self.slots[i].texture = texture
+                self.slots[i].width = width
+                self.slots[i].height = height
+                self.slots[i].owned = false
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn remove(&mut self, id: u32) -> bool {
+        for i in 0..self.slots.len {
+            if self.slots[i].id == id {
+                if self.slots[i].owned {
+                    unsafe { objc.release(self.slots[i].texture) }
+                }
+                last := self.slots.len - 1
+                if i != last {
+                    self.slots[i] = self.slots[last]
+                }
+                _ := self.slots.pop()
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn lookup(&self, id: u32) -> objc.Id {
+        if id == 0 { return self.fallback_white }
+        for i in 0..self.slots.len {
+            if self.slots[i].id == id {
+                if !self.slots[i].texture.is_null() {
+                    return self.slots[i].texture
+                }
+            }
+        }
+        self.fallback_white
+    }
+
+    pub fn fallback(&self) -> objc.Id {
+        self.fallback_white
+    }
+}

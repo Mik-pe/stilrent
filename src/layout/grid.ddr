@@ -1,0 +1,515 @@
+// Full CSS Grid layout solver for Stilrent (`LayoutTree`).
+// Supports Px, Pct, Fr, and Auto tracks, explicit 1-based col/row placement + spans,
+// automatic occupancy-grid placement, implicit extra rows, row/col gaps, and cell alignment.
+
+import ..core.geom as geom
+import ..core.id as id
+import ..style.style as st
+import .arena as arena
+
+struct GridPlacement {
+    node_id: id.NodeId,
+    col: i32,      // 0-based
+    row: i32,      // 0-based
+    col_span: i32, // >= 1
+    row_span: i32, // >= 1
+}
+
+struct GridLayoutPlan {
+    num_cols: i32,
+    num_rows: i32,
+    items: []GridPlacement,
+}
+
+fn col_track_at(style: &st.Style, col: i32) -> st.GridTrack {
+    if style.grid_col_count <= 0 { return .Fr(1.0) }
+    if col >= 0 && col < style.grid_col_count {
+        return style.grid_cols[col]
+    }
+    .Auto
+}
+
+fn row_track_at(style: &st.Style, row: i32) -> st.GridTrack {
+    if row >= 0 && row < style.grid_row_count {
+        return style.grid_rows[row]
+    }
+    .Auto
+}
+
+fn ensure_occupancy(occ: &mut []bool, needed: i32) {
+    while occ.len < needed {
+        occ.push(false)
+    }
+}
+
+fn rect_is_free(occ: &[]bool, num_cols: i32, row: i32, col: i32, row_span: i32, col_span: i32) -> bool {
+    if col < 0 || col + col_span > num_cols { return false }
+    for r in row..(row + row_span) {
+        for c in col..(col + col_span) {
+            idx := r * num_cols + c
+            if idx < occ.len && occ[idx] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn mark_occupied(occ: &mut []bool, num_cols: i32, row: i32, col: i32, row_span: i32, col_span: i32) {
+    max_idx := (row + row_span) * num_cols
+    ensure_occupancy(occ, max_idx)
+    for r in row..(row + row_span) {
+        for c in col..(col + col_span) {
+            occ[r * num_cols + c] = true
+        }
+    }
+}
+
+// Place explicit items first, then auto-place remaining flow children into first free cells.
+fn place_grid_children(tree: &arena.LayoutTree, parent: id.NodeId, pstyle: &st.Style) -> GridLayoutPlan {
+    num_cols := if pstyle.grid_col_count > 0 { pstyle.grid_col_count } else { 1 }
+    mut num_rows := pstyle.grid_row_count
+
+    mut flow_ids: []id.NodeId = []
+    count := tree.child_count(parent)
+    for i in 0..count {
+        cid := tree.child_at(parent, i)
+        if !tree.is_alive(cid) { continue }
+        cs := tree.style(cid)
+        if cs.display == .None || cs.position == .Absolute { continue }
+        flow_ids.push(cid)
+    }
+
+    mut occ: []bool = []
+    mut placed: []GridPlacement = []
+    mut auto_indices: []i32 = []
+
+    // Pass 1: explicitly positioned children (both row_start > 0 and col_start > 0, or either)
+    for i in 0..flow_ids.len {
+        cid := flow_ids[i]
+        cs := tree.style(cid)
+        cspan := if cs.grid_col_span > 1 {
+            if cs.grid_col_span > num_cols { num_cols } else { cs.grid_col_span }
+        } else { 1 }
+        rspan := if cs.grid_row_span > 1 { cs.grid_row_span } else { 1 }
+
+        if cs.grid_col_start > 0 && cs.grid_row_start > 0 {
+            mut c := cs.grid_col_start - 1
+            if c + cspan > num_cols { c = num_cols - cspan }
+            if c < 0 { c = 0 }
+            r := cs.grid_row_start - 1
+            mark_occupied(&mut occ, num_cols, r, c, rspan, cspan)
+            if r + rspan > num_rows { num_rows = r + rspan }
+            placed.push(GridPlacement { node_id: cid, col: c, row: r, col_span: cspan, row_span: rspan })
+        } else {
+            auto_indices.push(i)
+        }
+    }
+
+    // Pass 2: auto-place remaining children (honoring partial col_start or row_start if given)
+    for k in 0..auto_indices.len {
+        cid := flow_ids[auto_indices[k]]
+        cs := tree.style(cid)
+        cspan := if cs.grid_col_span > 1 {
+            if cs.grid_col_span > num_cols { num_cols } else { cs.grid_col_span }
+        } else { 1 }
+        rspan := if cs.grid_row_span > 1 { cs.grid_row_span } else { 1 }
+
+        mut chosen_r: i32 = 0
+        mut chosen_c: i32 = 0
+        mut found := false
+
+        if cs.grid_col_start > 0 {
+            // Fixed column, find earliest free row
+            mut fixed_c := cs.grid_col_start - 1
+            if fixed_c + cspan > num_cols { fixed_c = num_cols - cspan }
+            if fixed_c < 0 { fixed_c = 0 }
+            mut r: i32 = 0
+            while !found {
+                if rect_is_free(&occ, num_cols, r, fixed_c, rspan, cspan) {
+                    chosen_r = r
+                    chosen_c = fixed_c
+                    found = true
+                } else {
+                    r += 1
+                }
+            }
+        } else if cs.grid_row_start > 0 {
+            // Fixed row, find earliest free column in that row (fallback next rows if full)
+            mut r := cs.grid_row_start - 1
+            while !found {
+                for c in 0..(num_cols - cspan + 1) {
+                    if rect_is_free(&occ, num_cols, r, c, rspan, cspan) {
+                        chosen_r = r
+                        chosen_c = c
+                        found = true
+                        break
+                    }
+                }
+                if !found { r += 1 }
+            }
+        } else {
+            // Fully automatic row-major dense-ish placement
+            mut r: i32 = 0
+            while !found {
+                for c in 0..(num_cols - cspan + 1) {
+                    if rect_is_free(&occ, num_cols, r, c, rspan, cspan) {
+                        chosen_r = r
+                        chosen_c = c
+                        found = true
+                        break
+                    }
+                }
+                if !found { r += 1 }
+            }
+        }
+
+        mark_occupied(&mut occ, num_cols, chosen_r, chosen_c, rspan, cspan)
+        if chosen_r + rspan > num_rows { num_rows = chosen_r + rspan }
+        placed.push(GridPlacement { node_id: cid, col: chosen_c, row: chosen_r, col_span: cspan, row_span: rspan })
+    }
+
+    GridLayoutPlan {
+        num_cols: num_cols,
+        num_rows: num_rows,
+        items: move placed,
+    }
+}
+
+fn span_size(tracks: &[]f32, start: i32, span: i32, gap: f32) -> f32 {
+    mut end := start + span
+    if end > tracks.len { end = tracks.len }
+    mut sum: f32 = 0.0
+    for i in start..end {
+        sum += tracks[i]
+    }
+    count := end - start
+    if count > 1 {
+        sum += f32(count - 1) * gap
+    }
+    sum
+}
+
+fn resolve_col_tracks(
+    tree: &mut arena.LayoutTree,
+    pstyle: &st.Style,
+    plan: &GridLayoutPlan,
+    avail_w: f32,
+) -> []f32 {
+    num_cols := plan.num_cols
+    mut cols: []f32 = []
+    for c in 0..num_cols {
+        t := col_track_at(pstyle, c)
+        w := match t {
+            .Px(v) => arena.max_f32(0.0, v),
+            .Pct(p) => if arena.is_constrained(avail_w) { arena.max_f32(0.0, avail_w * (p * 0.01)) } else { 0.0 },
+            .Auto => 0.0,
+            .Fr(_) => 0.0,
+        }
+        cols.push(w)
+    }
+
+    // Measure Auto tracks from single-column items first
+    for i in 0..plan.items.len {
+        it := plan.items[i]
+        if it.col_span == 1 {
+            t := col_track_at(pstyle, it.col)
+            is_auto := match t { .Auto => true, _ => false }
+            if is_auto {
+                cs := tree.style(it.node_id)
+                intrinsic := tree.measure_intrinsic(it.node_id, arena.UNCONSTRAINED, arena.UNCONSTRAINED)
+                need := intrinsic.w + cs.margin.horizontal()
+                if need > cols[it.col] { cols[it.col] = need }
+            }
+        }
+    }
+
+    // Expand spanned Auto tracks if a multi-column item needs more width
+    for i in 0..plan.items.len {
+        it := plan.items[i]
+        if it.col_span > 1 {
+            mut auto_count: i32 = 0
+            for c in it.col..(it.col + it.col_span) {
+                if match col_track_at(pstyle, c) { .Auto => true, _ => false } {
+                    auto_count += 1
+                }
+            }
+            if auto_count > 0 {
+                cs := tree.style(it.node_id)
+                intrinsic := tree.measure_intrinsic(it.node_id, arena.UNCONSTRAINED, arena.UNCONSTRAINED)
+                need := intrinsic.w + cs.margin.horizontal()
+                have := span_size(&cols, it.col, it.col_span, pstyle.col_gap)
+                if need > have {
+                    add := (need - have) / f32(auto_count)
+                    for c in it.col..(it.col + it.col_span) {
+                        if match col_track_at(pstyle, c) { .Auto => true, _ => false } {
+                            cols[c] += add
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Distribute remaining available width across Fr tracks
+    mut total_fr: f32 = 0.0
+    mut fixed_sum: f32 = 0.0
+    for c in 0..num_cols {
+        match col_track_at(pstyle, c) {
+            .Fr(f) => { total_fr += arena.max_f32(0.0, f) }
+            _ => { fixed_sum += cols[c] }
+        }
+    }
+
+    gaps := if num_cols > 1 { f32(num_cols - 1) * pstyle.col_gap } else { 0.0 }
+    if total_fr > 0.0 {
+        if arena.is_constrained(avail_w) {
+            rem := arena.max_f32(0.0, avail_w - gaps - fixed_sum)
+            unit := rem / total_fr
+            for c in 0..num_cols {
+                match col_track_at(pstyle, c) {
+                    .Fr(f) => { cols[c] = unit * arena.max_f32(0.0, f) }
+                    _ => {}
+                }
+            }
+        } else {
+            // Unconstrained: size Fr columns to hold their intrinsic items
+            for i in 0..plan.items.len {
+                it := plan.items[i]
+                if it.col_span == 1 {
+                    if match col_track_at(pstyle, it.col) { .Fr(_) => true, _ => false } {
+                        cs := tree.style(it.node_id)
+                        intrinsic := tree.measure_intrinsic(it.node_id, arena.UNCONSTRAINED, arena.UNCONSTRAINED)
+                        need := intrinsic.w + cs.margin.horizontal()
+                        if need > cols[it.col] { cols[it.col] = need }
+                    }
+                }
+            }
+        }
+    }
+    cols
+}
+
+fn resolve_row_tracks(
+    tree: &mut arena.LayoutTree,
+    pstyle: &st.Style,
+    plan: &GridLayoutPlan,
+    cols: &[]f32,
+    avail_h: f32,
+) -> []f32 {
+    num_rows := plan.num_rows
+    mut rows: []f32 = []
+    for r in 0..num_rows {
+        t := row_track_at(pstyle, r)
+        h := match t {
+            .Px(v) => arena.max_f32(0.0, v),
+            .Pct(p) => if arena.is_constrained(avail_h) { arena.max_f32(0.0, avail_h * (p * 0.01)) } else { 0.0 },
+            .Auto => 0.0,
+            .Fr(_) => 0.0,
+        }
+        rows.push(h)
+    }
+
+    // Measure Auto rows (and Fr rows as minimum floor when unconstrained) using resolved cell widths
+    for i in 0..plan.items.len {
+        it := plan.items[i]
+        if it.row_span == 1 {
+            t := row_track_at(pstyle, it.row)
+            needs_measure := match t {
+                .Auto => true,
+                .Fr(_) => !arena.is_constrained(avail_h),
+                _ => false,
+            }
+            if needs_measure {
+                cell_w := span_size(cols, it.col, it.col_span, pstyle.col_gap)
+                cs := tree.style(it.node_id)
+                intrinsic := tree.measure_intrinsic(it.node_id, arena.max_f32(0.0, cell_w - cs.margin.horizontal()), arena.UNCONSTRAINED)
+                need := intrinsic.h + cs.margin.vertical()
+                if need > rows[it.row] { rows[it.row] = need }
+            }
+        }
+    }
+
+    // Expand spanned Auto rows if needed
+    for i in 0..plan.items.len {
+        it := plan.items[i]
+        if it.row_span > 1 {
+            mut auto_count: i32 = 0
+            for r in it.row..(it.row + it.row_span) {
+                if match row_track_at(pstyle, r) { .Auto => true, _ => false } {
+                    auto_count += 1
+                }
+            }
+            if auto_count > 0 {
+                cell_w := span_size(cols, it.col, it.col_span, pstyle.col_gap)
+                cs := tree.style(it.node_id)
+                intrinsic := tree.measure_intrinsic(it.node_id, arena.max_f32(0.0, cell_w - cs.margin.horizontal()), arena.UNCONSTRAINED)
+                need := intrinsic.h + cs.margin.vertical()
+                have := span_size(&rows, it.row, it.row_span, pstyle.row_gap)
+                if need > have {
+                    add := (need - have) / f32(auto_count)
+                    for r in it.row..(it.row + it.row_span) {
+                        if match row_track_at(pstyle, r) { .Auto => true, _ => false } {
+                            rows[r] += add
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Distribute remaining available height across Fr rows
+    mut total_fr: f32 = 0.0
+    mut fixed_sum: f32 = 0.0
+    for r in 0..num_rows {
+        match row_track_at(pstyle, r) {
+            .Fr(f) => { total_fr += arena.max_f32(0.0, f) }
+            _ => { fixed_sum += rows[r] }
+        }
+    }
+    gaps := if num_rows > 1 { f32(num_rows - 1) * pstyle.row_gap } else { 0.0 }
+    if total_fr > 0.0 && arena.is_constrained(avail_h) {
+        rem := arena.max_f32(0.0, avail_h - gaps - fixed_sum)
+        unit := rem / total_fr
+        for r in 0..num_rows {
+            match row_track_at(pstyle, r) {
+                .Fr(f) => { rows[r] = unit * arena.max_f32(0.0, f) }
+                _ => {}
+            }
+        }
+    }
+    rows
+}
+
+pub fn measure_grid_content(tree: &mut arena.LayoutTree, parent: id.NodeId, avail_w: f32, avail_h: f32) -> geom.Size {
+    pstyle := tree.style(parent)
+    plan := place_grid_children(tree, parent, &pstyle)
+    if plan.items.len == 0 { return geom.Size::zero() }
+    cols := resolve_col_tracks(tree, &pstyle, &plan, avail_w)
+    rows := resolve_row_tracks(tree, &pstyle, &plan, &cols, avail_h)
+    w := span_size(&cols, 0, cols.len, pstyle.col_gap)
+    h := span_size(&rows, 0, rows.len, pstyle.row_gap)
+    geom.Size::new(w, h)
+}
+
+pub fn layout_grid_children(
+    tree: &mut arena.LayoutTree,
+    parent: id.NodeId,
+    parent_local: geom.Rect,
+    parent_abs_x: f32,
+    parent_abs_y: f32,
+    scale: f32,
+) -> geom.Size {
+    pstyle := tree.style(parent)
+    pad_left := pstyle.border_width.left + pstyle.padding.left
+    pad_top := pstyle.border_width.top + pstyle.padding.top
+    pad_right := pstyle.border_width.right + pstyle.padding.right
+    pad_bottom := pstyle.border_width.bottom + pstyle.padding.bottom
+
+    inner_w := arena.max_f32(0.0, parent_local.w - pad_left - pad_right)
+    inner_h := arena.max_f32(0.0, parent_local.h - pad_top - pad_bottom)
+
+    // Zero Display::None children
+    child_count := tree.child_count(parent)
+    for i in 0..child_count {
+        cid := tree.child_at(parent, i)
+        if tree.is_alive(cid) && tree.style(cid).display == .None {
+            tree.zero_subtree(cid)
+        }
+    }
+
+    plan := place_grid_children(tree, parent, &pstyle)
+    if plan.items.len == 0 {
+        return geom.Size::new(pstyle.padding.horizontal(), pstyle.padding.vertical())
+    }
+
+    cols := resolve_col_tracks(tree, &pstyle, &plan, inner_w)
+    rows := resolve_row_tracks(tree, &pstyle, &plan, &cols, inner_h)
+
+    // Precompute track start offsets
+    mut col_x: []f32 = []
+    mut cx: f32 = 0.0
+    for c in 0..cols.len {
+        col_x.push(cx)
+        cx += cols[c] + pstyle.col_gap
+    }
+    mut row_y: []f32 = []
+    mut ry: f32 = 0.0
+    for r in 0..rows.len {
+        row_y.push(ry)
+        ry += rows[r] + pstyle.row_gap
+    }
+
+    for i in 0..plan.items.len {
+        it := plan.items[i]
+        cs := tree.style(it.node_id)
+
+        cell_x := pad_left + col_x[it.col]
+        cell_y := pad_top + row_y[it.row]
+        cell_w := span_size(&cols, it.col, it.col_span, pstyle.col_gap)
+        cell_h := span_size(&rows, it.row, it.row_span, pstyle.row_gap)
+
+        avail_cw := arena.max_f32(0.0, cell_w - cs.margin.horizontal())
+        avail_ch := arena.max_f32(0.0, cell_h - cs.margin.vertical())
+
+        ew := arena.resolve_length(cs.width, avail_cw)
+        eh := arena.resolve_length(cs.height, avail_ch)
+
+        align_v := match cs.align_self {
+            .Auto => pstyle.align_items,
+            .Start => .Start,
+            .Center => .Center,
+            .End => .End,
+            .Stretch => .Stretch,
+            .Baseline => .Start,
+        }
+
+        // Default grid stretch behavior when explicit size is Auto
+        intrinsic := if (ew.is_none() && pstyle.justify_content != .Start && pstyle.justify_content != .SpaceBetween) ||
+            (eh.is_none() && align_v != .Stretch) {
+            tree.measure_intrinsic(it.node_id, avail_cw, avail_ch)
+        } else {
+            geom.Size::zero()
+        }
+
+        mut w := match ew {
+            .Some(v) => v,
+            .None => match pstyle.justify_content {
+                .Center | .End => arena.min_f32(intrinsic.w, avail_cw),
+                _ => avail_cw,
+            },
+        }
+        mut h := match eh {
+            .Some(v) => v,
+            .None => if align_v == .Stretch { avail_ch } else { intrinsic.h },
+        }
+
+        if cs.aspect_ratio > 0.0 {
+            if ew.is_some() && eh.is_none() {
+                h = w / cs.aspect_ratio
+            } else if eh.is_some() && ew.is_none() {
+                w = h * cs.aspect_ratio
+            }
+        }
+        w = arena.clamp_axis(w, cs.min_width, cs.max_width, avail_cw)
+        h = arena.clamp_axis(h, cs.min_height, cs.max_height, avail_ch)
+
+        ox := match pstyle.justify_content {
+            .Center => cs.margin.left + (avail_cw - w) * 0.5,
+            .End => cs.margin.left + (avail_cw - w),
+            _ => cs.margin.left,
+        }
+        oy := match align_v {
+            .Center => cs.margin.top + (avail_ch - h) * 0.5,
+            .End => cs.margin.top + (avail_ch - h),
+            _ => cs.margin.top,
+        }
+
+        child_local := geom.Rect::new(cell_x + ox, cell_y + oy, w, h)
+        tree.layout_node_at(it.node_id, child_local, parent_abs_x, parent_abs_y, scale)
+    }
+
+    content_w := span_size(&cols, 0, cols.len, pstyle.col_gap) + pstyle.padding.horizontal()
+    content_h := span_size(&rows, 0, rows.len, pstyle.row_gap) + pstyle.padding.vertical()
+    geom.Size::new(content_w, content_h)
+}

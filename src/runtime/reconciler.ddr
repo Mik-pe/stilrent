@@ -1,0 +1,195 @@
+// Retained SurfaceTree reconciler preserving scroll offsets, interaction states, rects, and MotionBank tracks.
+
+import ..core.geom as geom
+import ..core.id as id
+import ..reactive.spring as spring
+import std.map as map
+
+pub struct RetainedState {
+    stable_key: u64,
+    key_name: string,
+    scroll_offset: geom.Vec2,
+    scroll_velocity: geom.Vec2,
+    content_size: geom.Size,
+    last_rect: geom.Rect,
+    generation: u64,
+}
+
+pub struct SurfaceTree {
+    entries: map.Map<u64, RetainedState>,
+    key_rects: map.Map<u64, geom.Rect>,
+    motion: spring.MotionBank,
+    generation: u64,
+}
+
+impl SurfaceTree {
+    pub fn new() -> Self {
+        Self {
+            entries: map.Map<u64, RetainedState>::new(),
+            key_rects: map.Map<u64, geom.Rect>::new(),
+            motion: spring.MotionBank::new(),
+            generation: 0,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.generation += 1
+        self.key_rects.clear()
+    }
+
+    // Compute a stable key from explicit key_hash or (parent_key, sibling_idx)
+    pub fn compute_key(&self, parent_key: u64, sibling_idx: i32, explicit_key_hash: u64) -> u64 {
+        if explicit_key_hash != 0 {
+            return id.hash_combine(parent_key, explicit_key_hash)
+        }
+        id.hash_combine(parent_key, id.hash_u64(u64(sibling_idx + 1)))
+    }
+
+    pub fn touch(&mut self, stable_key: u64, key_name: string) {
+        if self.entries.contains(stable_key) {
+            mut st := self.entries.get(stable_key).unwrap()
+            st.generation = self.generation
+            if key_name.len > 0 { st.key_name = key_name.clone() }
+            self.entries.put(stable_key, move st)
+        } else {
+            self.entries.put(stable_key, RetainedState {
+                stable_key: stable_key,
+                key_name: key_name.clone(),
+                scroll_offset: geom.Vec2::zero(),
+                scroll_velocity: geom.Vec2::zero(),
+                content_size: geom.Size::zero(),
+                last_rect: geom.Rect::zero(),
+                generation: self.generation,
+            })
+        }
+    }
+
+    pub fn record_layout(&mut self, stable_key: u64, explicit_key_hash: u64, rect: geom.Rect, content_size: geom.Size) {
+        if explicit_key_hash != 0 {
+            self.key_rects.put(explicit_key_hash, rect)
+        }
+        if self.entries.contains(stable_key) {
+            mut st := self.entries.get(stable_key).unwrap()
+            st.last_rect = rect
+            st.content_size = content_size
+            // Clamp scroll offset to valid bounds
+            max_x := if content_size.w > rect.w { content_size.w - rect.w } else { 0.0 }
+            max_y := if content_size.h > rect.h { content_size.h - rect.h } else { 0.0 }
+            if st.scroll_offset.x < 0.0 { st.scroll_offset.x = 0.0 }
+            else if st.scroll_offset.x > max_x { st.scroll_offset.x = max_x }
+            if st.scroll_offset.y < 0.0 { st.scroll_offset.y = 0.0 }
+            else if st.scroll_offset.y > max_y { st.scroll_offset.y = max_y }
+            self.entries.put(stable_key, move st)
+        }
+    }
+
+    pub fn scroll_offset(&self, stable_key: u64) -> geom.Vec2 {
+        match self.entries.get(stable_key) {
+            .Some(st) => st.scroll_offset,
+            .None => geom.Vec2::zero(),
+        }
+    }
+
+    pub fn set_scroll_offset(&mut self, stable_key: u64, offset: geom.Vec2) -> geom.Vec2 {
+        match self.entries.get(stable_key) {
+            .Some(mut st) => {
+                max_x := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
+                max_y := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
+                mut nx := offset.x
+                mut ny := offset.y
+                if nx < 0.0 { nx = 0.0 } else if nx > max_x { nx = max_x }
+                if ny < 0.0 { ny = 0.0 } else if ny > max_y { ny = max_y }
+                st.scroll_offset = geom.Vec2::new(nx, ny)
+                res := st.scroll_offset
+                self.entries.put(stable_key, move st)
+                res
+            },
+            .None => geom.Vec2::zero(),
+        }
+    }
+
+    pub fn apply_scroll_delta(&mut self, stable_key: u64, dx: f32, dy: f32, set_vel: bool) -> geom.Vec2 {
+        match self.entries.get(stable_key) {
+            .Some(mut st) => {
+                max_x := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
+                max_y := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
+                mut nx := st.scroll_offset.x - dx
+                mut ny := st.scroll_offset.y - dy
+                if nx < 0.0 { nx = 0.0 } else if nx > max_x { nx = max_x }
+                if ny < 0.0 { ny = 0.0 } else if ny > max_y { ny = max_y }
+                st.scroll_offset = geom.Vec2::new(nx, ny)
+                if set_vel {
+                    st.scroll_velocity = geom.Vec2::new(dx * 12.0, dy * 12.0)
+                }
+                res := st.scroll_offset
+                self.entries.put(stable_key, move st)
+                res
+            },
+            .None => geom.Vec2::zero(),
+        }
+    }
+
+    // Advance scroll-glide momentum decay; returns true if any scroll view is still gliding.
+    pub fn step_scroll_glide(&mut self, dt_secs: f32) -> bool {
+        if dt_secs <= 0.0 { return false }
+        keys := self.entries.keys()
+        mut active := false
+        d_raw := dt_secs * 8.0
+        decay: f32 = 1.0 - (if d_raw > 0.9 { 0.9 } else { d_raw })
+        for i in 0..keys.len {
+            k := keys[i]
+            match self.entries.get(k) {
+                .Some(mut st) => {
+                    if st.scroll_velocity.len_sq() > 4.0 {
+                        dx := st.scroll_velocity.x * dt_secs
+                        dy := st.scroll_velocity.y * dt_secs
+                        max_x := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
+                        max_y := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
+                        mut nx := st.scroll_offset.x - dx
+                        mut ny := st.scroll_offset.y - dy
+                        if nx <= 0.0 || nx >= max_x { st.scroll_velocity.x = 0.0 }
+                        if ny <= 0.0 || ny >= max_y { st.scroll_velocity.y = 0.0 }
+                        if nx < 0.0 { nx = 0.0 } else if nx > max_x { nx = max_x }
+                        if ny < 0.0 { ny = 0.0 } else if ny > max_y { ny = max_y }
+                        st.scroll_offset = geom.Vec2::new(nx, ny)
+                        st.scroll_velocity = st.scroll_velocity.scale(decay)
+                        if st.scroll_velocity.len_sq() <= 4.0 {
+                            st.scroll_velocity = geom.Vec2::zero()
+                        } else {
+                            active = true
+                        }
+                        self.entries.put(k, move st)
+                    }
+                },
+                .None => {},
+            }
+        }
+        active
+    }
+
+    pub fn rect_of_key(&self, key: string) -> Option<geom.Rect> {
+        h := id.hash_string(key)
+        self.key_rects.get(h)
+    }
+
+    pub fn rect_of_key_hash(&self, key_hash: u64) -> Option<geom.Rect> {
+        self.key_rects.get(key_hash)
+    }
+
+    pub fn end_frame_prune(&mut self) {
+        keys := self.entries.keys()
+        for i in 0..keys.len {
+            k := keys[i]
+            match self.entries.get(k) {
+                .Some(st) => {
+                    if st.generation != self.generation {
+                        _ := self.entries.remove(k)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    pub fn entry_count(&self) -> i32 { self.entries.len() }
+}

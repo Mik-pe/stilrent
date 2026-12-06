@@ -1,0 +1,318 @@
+// Instant Find & Replace engine (atomic Replace-All) + Fuzzy Scorer for Cmd+P / Command Palette.
+
+import .buffer as buf
+
+pub struct SearchOptions {
+    case_sensitive: bool,
+    whole_word: bool,
+}
+
+impl SearchOptions {
+    pub fn default() -> Self {
+        Self { case_sensitive: false, whole_word: false }
+    }
+}
+
+@derive(Eq, Display)
+pub struct SearchMatch {
+    start: i32,
+    end: i32,
+    line: i32,
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= u8(65) && b <= u8(90) { return b + u8(32) }
+    b
+}
+
+fn is_upper_ascii(b: u8) -> bool { b >= u8(65) && b <= u8(90) }
+fn is_lower_ascii(b: u8) -> bool { b >= u8(97) && b <= u8(122) }
+
+fn is_separator_byte(b: u8) -> bool {
+    b == u8(47) || b == u8(92) || b == u8(95) || b == u8(45) || b == u8(46) || b == u8(32)
+}
+
+pub struct SearchState {
+    query: string,
+    options: SearchOptions,
+    matches: []SearchMatch,
+    current_index: i32,
+}
+
+impl SearchState {
+    pub fn new() -> Self {
+        Self {
+            query: "",
+            options: SearchOptions::default(),
+            matches: [],
+            current_index: -1,
+        }
+    }
+
+    pub fn match_count(&self) -> i32 { self.matches.len }
+    pub fn current_index(&self) -> i32 { self.current_index }
+
+    pub fn clear(&mut self) {
+        self.query = ""
+        self.matches.clear()
+        self.current_index = -1
+    }
+
+    pub fn find_all(&mut self, b: &buf.TextBuffer, query: string, opts: SearchOptions) -> i32 {
+        self.query = query.clone()
+        self.options = opts
+        self.matches.clear()
+        self.current_index = -1
+        if query.len == 0 || b.len() < query.len { return 0 }
+
+        hay := b.slice_bytes(0, b.len())
+        qlen := query.len
+        mut qbytes: []u8 = []
+        qbytes.reserve(qlen)
+        for k in 0..qlen {
+            qb := query[k]
+            qbytes.push(if opts.case_sensitive { qb } else { ascii_lower_byte(qb) })
+        }
+
+        mut line := 0
+        mut i := 0
+        limit := hay.len - qlen
+        while i <= limit {
+            mut matched := true
+            for k in 0..qlen {
+                hb := if opts.case_sensitive { hay[i + k] } else { ascii_lower_byte(hay[i + k]) }
+                if hb != qbytes[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched && opts.whole_word {
+                left_ok := i == 0 || !buf.is_word_byte(hay[i - 1])
+                right_ok := i + qlen >= hay.len || !buf.is_word_byte(hay[i + qlen])
+                if !left_ok || !right_ok { matched = false }
+            }
+            if matched {
+                self.matches.push(SearchMatch { start: i, end: i + qlen, line: line })
+                // Advance non-overlapping, counting any newlines inside the matched slice
+                for k in 0..qlen {
+                    if hay[i + k] == u8(10) { line += 1 }
+                }
+                i += qlen
+            } else {
+                if hay[i] == u8(10) { line += 1 }
+                i += 1
+            }
+        }
+        if self.matches.len > 0 { self.current_index = 0 }
+        self.matches.len
+    }
+
+    pub fn next_match(&mut self, from_byte: i32) -> Option<SearchMatch> {
+        if self.matches.len == 0 { return .None }
+        for i in 0..self.matches.len {
+            if self.matches[i].start >= from_byte {
+                self.current_index = i
+                return .Some(self.matches[i])
+            }
+        }
+        self.current_index = 0
+        .Some(self.matches[0])
+    }
+
+    pub fn prev_match(&mut self, from_byte: i32) -> Option<SearchMatch> {
+        if self.matches.len == 0 { return .None }
+        mut i := self.matches.len - 1
+        while i >= 0 {
+            if self.matches[i].start < from_byte {
+                self.current_index = i
+                return .Some(self.matches[i])
+            }
+            i -= 1
+        }
+        self.current_index = self.matches.len - 1
+        .Some(self.matches[self.current_index])
+    }
+
+    pub fn replace_current(&mut self, b: &mut buf.TextBuffer, replacement: string, now_ms: i64) -> bool {
+        if self.current_index < 0 || self.current_index >= self.matches.len { return false }
+        m := self.matches[self.current_index]
+        b.replace_range(m.start, m.end, replacement, now_ms)
+        q := self.query.clone()
+        opts := self.options
+        _ := self.find_all(&b, move q, opts)
+        true
+    }
+
+    // Replaces all matches in reverse order inside ONE atomic undo transaction.
+    pub fn replace_all(&mut self, b: &mut buf.TextBuffer, replacement: string, now_ms: i64) -> i32 {
+        count := self.matches.len
+        if count == 0 { return 0 }
+        b.begin_transaction()
+        mut i := count - 1
+        while i >= 0 {
+            m := self.matches[i]
+            b.replace_range(m.start, m.end, replacement.clone(), now_ms)
+            i -= 1
+        }
+        b.commit_transaction(now_ms)
+        self.matches.clear()
+        self.current_index = -1
+        count
+    }
+
+    pub fn has_match_on_line(&self, line: i32) -> bool {
+        for i in 0..self.matches.len {
+            if self.matches[i].line == line { return true }
+            if self.matches[i].line > line { return false }
+        }
+        false
+    }
+}
+
+// --- Fuzzy Scorer (for Cmd+P File Finder & Cmd+Shift+P Command Palette) ---
+
+pub struct FuzzyMatch {
+    score: i32,
+    matched_indices: []i32,
+}
+
+// Optimal O(P * C) dynamic-programming fuzzy subsequence scorer (fzy/Zed-style).
+// Finds the highest-scoring alignment rewarding path/word/camelCase boundaries & consecutive runs.
+pub fn fuzzy_score(pattern: string, candidate: string) -> Option<FuzzyMatch> {
+    plen := pattern.len
+    clen := candidate.len
+    if plen == 0 {
+        return .Some(FuzzyMatch { score: 0, matched_indices: [] })
+    }
+    if plen > clen { return .None }
+
+    // Quick subsequence pre-check in O(C)
+    mut qi := 0
+    for ci in 0..clen {
+        if qi < plen && ascii_lower_byte(pattern[qi]) == ascii_lower_byte(candidate[ci]) {
+            qi += 1
+        }
+    }
+    if qi < plen { return .None }
+
+    // Precompute per-position boundary bonus in candidate
+    mut bonus: []i32 = []
+    bonus.reserve(clen)
+    for ci in 0..clen {
+        mut b := 0
+        if ci == 0 {
+            b = 24
+        } else {
+            prev := candidate[ci - 1]
+            cur := candidate[ci]
+            if prev == u8(47) || prev == u8(92) { b = 26 }
+            else if is_separator_byte(prev) { b = 20 }
+            else if is_lower_ascii(prev) && is_upper_ascii(cur) { b = 22 }
+        }
+        bonus.push(b)
+    }
+
+    // DP tables (flattened plen * clen):
+    // match_dp[p*clen + c] = best score ending with pattern[p] matched at candidate[c]
+    // best_dp[p*clen + c]  = best score matching pattern[0..=p] within candidate[0..=c]
+    neg_inf := -1_000_000_000
+    total := plen * clen
+    mut match_dp: []i32 = []
+    mut best_dp: []i32 = []
+    mut prev_pos: []i32 = []
+    match_dp.reserve(total)
+    best_dp.reserve(total)
+    prev_pos.reserve(total)
+    for _ in 0..total {
+        match_dp.push(neg_inf)
+        best_dp.push(neg_inf)
+        prev_pos.push(-1)
+    }
+
+    for pi in 0..plen {
+        pb := pattern[pi]
+        pbl := ascii_lower_byte(pb)
+        row := pi * clen
+        prev_row := (pi - 1) * clen
+        mut running_best := neg_inf
+        for ci in 0..clen {
+            cb := candidate[ci]
+            mut m_score := neg_inf
+            if pbl == ascii_lower_byte(cb) {
+                base := 10 + bonus[ci] + (if pb == cb { 2 } else { 0 })
+                if pi == 0 {
+                    // Slight penalty for starting deep in the string unless at boundary
+                    m_score = base - (if bonus[ci] > 0 { 0 } else { ci })
+                    prev_pos[row + ci] = -1
+                } else if ci > 0 {
+                    // Option A: consecutive match from (pi - 1, ci - 1)
+                    mut best_cand := neg_inf
+                    mut best_prev := -1
+                    consec := match_dp[prev_row + ci - 1]
+                    if consec > neg_inf / 2 {
+                        cand := consec + base + 18
+                        if cand > best_cand {
+                            best_cand = cand
+                            best_prev = ci - 1
+                        }
+                    }
+                    // Option B: non-consecutive jump from best match at any earlier k < ci
+                    if best_dp[prev_row + ci - 1] > neg_inf / 2 {
+                        // Scan backward for exact predecessor index to record backpointer
+                        mut k := ci - 1
+                        while k >= pi - 1 {
+                            mk := match_dp[prev_row + k]
+                            if mk > neg_inf / 2 {
+                                gap := ci - k - 1
+                                pen := if gap > 16 { 16 } else { gap }
+                                cand := mk + base - pen
+                                if cand > best_cand {
+                                    best_cand = cand
+                                    best_prev = k
+                                }
+                            }
+                            k -= 1
+                        }
+                    }
+                    m_score = best_cand
+                    prev_pos[row + ci] = best_prev
+                }
+            }
+            match_dp[row + ci] = m_score
+            if m_score > running_best { running_best = m_score }
+            best_dp[row + ci] = running_best
+        }
+    }
+
+    // Find best ending column on last pattern row
+    last_row := (plen - 1) * clen
+    mut best_score := neg_inf
+    mut end_c := -1
+    for ci in (plen - 1)..clen {
+        if match_dp[last_row + ci] > best_score {
+            best_score = match_dp[last_row + ci]
+            end_c = ci
+        }
+    }
+    if end_c < 0 || best_score <= neg_inf / 2 { return .None }
+
+    // Reconstruct matched indices
+    mut rev: []i32 = []
+    rev.reserve(plen)
+    mut cur_c := end_c
+    mut p := plen - 1
+    while p >= 0 {
+        rev.push(cur_c)
+        cur_c = prev_pos[p * clen + cur_c]
+        p -= 1
+    }
+    mut indices: []i32 = []
+    indices.reserve(plen)
+    mut ri := rev.len - 1
+    while ri >= 0 {
+        indices.push(rev[ri])
+        ri -= 1
+    }
+    best_score -= (clen - plen) / 4
+    .Some(FuzzyMatch { score: best_score, matched_indices: move indices })
+}
