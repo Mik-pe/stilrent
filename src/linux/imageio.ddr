@@ -1,0 +1,196 @@
+// Pure-Dunder Linux native image decoder (libpng16 + libturbojpeg + libwebp via std.dl).
+// Zero C shims, zero static link dependencies; decodes PNG, JPEG, and WebP to straight RGBA8.
+
+capability unsafe
+
+import std.bytes as bytes
+import std.dl as dl
+import std.ffi as ffi
+
+const PNG_IMAGE_VERSION: u32 = 1
+const PNG_FORMAT_RGBA: u32 = 3
+const TJPF_RGBA: i32 = 7
+
+// Exact x86_64/arm64-linux libpng16 `png_image` layout (104 bytes)
+@repr(C)
+struct PngImage {
+    opaque: *mut ffi.c_void,
+    version: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    colormap_entries: u32,
+    warning_or_error: u32,
+    message: [u8; 64],
+}
+
+type FnPngBeginReadMem = extern "C" fn(*mut PngImage, *const ffi.c_void, usize) -> i32
+type FnPngFinishRead = extern "C" fn(*mut PngImage, *const ffi.c_void, *mut ffi.c_void, i32, *mut ffi.c_void) -> i32
+type FnPngFree = extern "C" fn(*mut PngImage)
+
+type FnTjInitDecompress = extern "C" fn() -> *mut ffi.c_void
+type FnTjDecompressHeader3 = extern "C" fn(*mut ffi.c_void, *const u8, usize, *mut i32, *mut i32, *mut i32, *mut i32) -> i32
+type FnTjDecompress2 = extern "C" fn(*mut ffi.c_void, *const u8, usize, *mut u8, i32, i32, i32, i32, i32) -> i32
+type FnTjDestroy = extern "C" fn(*mut ffi.c_void) -> i32
+
+type FnWebPDecodeRGBA = extern "C" fn(*const u8, usize, *mut i32, *mut i32) -> *mut u8
+type FnWebPFree = extern "C" fn(*mut ffi.c_void)
+
+fn decode_png_linux(data: &[]u8) -> Result<(i32, i32, []u8), string> {
+    unsafe {
+        lib := dl.Library::open_first(&["libpng16.so.16", "libpng.so"], .Now)?
+        p_begin := match lib.try_symbol("png_image_begin_read_from_memory") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing png_image_begin_read_from_memory"),
+        }
+        p_finish := match lib.try_symbol("png_image_finish_read") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing png_image_finish_read"),
+        }
+        p_free := match lib.try_symbol("png_image_free") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing png_image_free"),
+        }
+        f_begin: FnPngBeginReadMem = ffi_fn(p_begin)
+        f_finish: FnPngFinishRead = ffi_fn(p_finish)
+        f_free: FnPngFree = ffi_fn(p_free)
+
+        mut img: PngImage = ffi.zeroed<PngImage>()
+        img.version = PNG_IMAGE_VERSION
+        if f_begin(addr_of(&mut img), addr_of(&data[0]).cast<ffi.c_void>(), usize(data.len)) == 0 {
+            f_free(addr_of(&mut img))
+            return .Err("imageio-linux: png_image_begin_read_from_memory failed")
+        }
+        w := i32(img.width)
+        h := i32(img.height)
+        if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            f_free(addr_of(&mut img))
+            return .Err(f"imageio-linux: invalid PNG dimensions {w}x{h}")
+        }
+        img.format = PNG_FORMAT_RGBA
+        mut rgba: []u8 = []
+        bytes.pad(&mut rgba, w * h * 4)
+        ok := f_finish(
+            addr_of(&mut img),
+            ffi.null<ffi.c_void>(),
+            addr_of(&mut rgba[0]).cast<ffi.c_void>(),
+            0,
+            ffi.null_mut<ffi.c_void>(),
+        )
+        f_free(addr_of(&mut img))
+        if ok == 0 {
+            return .Err("imageio-linux: png_image_finish_read failed")
+        }
+        .Ok((w, h, move rgba))
+    }
+}
+
+fn decode_jpeg_linux(data: &[]u8) -> Result<(i32, i32, []u8), string> {
+    unsafe {
+        lib := dl.Library::open_first(&["libturbojpeg.so.0", "libturbojpeg.so"], .Now)?
+        p_init := match lib.try_symbol("tjInitDecompress") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing tjInitDecompress"),
+        }
+        p_hdr := match lib.try_symbol("tjDecompressHeader3") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing tjDecompressHeader3"),
+        }
+        p_dec := match lib.try_symbol("tjDecompress2") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing tjDecompress2"),
+        }
+        p_dest := match lib.try_symbol("tjDestroy") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing tjDestroy"),
+        }
+        f_init: FnTjInitDecompress = ffi_fn(p_init)
+        f_hdr: FnTjDecompressHeader3 = ffi_fn(p_hdr)
+        f_dec: FnTjDecompress2 = ffi_fn(p_dec)
+        f_dest: FnTjDestroy = ffi_fn(p_dest)
+
+        h_tj := f_init()
+        if h_tj.is_null() {
+            return .Err("imageio-linux: tjInitDecompress failed")
+        }
+        defer { _ := f_dest(h_tj) }
+
+        mut w: i32 = 0
+        mut h: i32 = 0
+        mut subsamp: i32 = 0
+        mut colorspace: i32 = 0
+        rc_h := f_hdr(
+            h_tj,
+            addr_of(&data[0]),
+            usize(data.len),
+            addr_of(&mut w),
+            addr_of(&mut h),
+            addr_of(&mut subsamp),
+            addr_of(&mut colorspace),
+        )
+        if rc_h != 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            return .Err(f"imageio-linux: invalid JPEG header ({w}x{h})")
+        }
+        mut rgba: []u8 = []
+        bytes.pad(&mut rgba, w * h * 4)
+        rc_d := f_dec(
+            h_tj,
+            addr_of(&data[0]),
+            usize(data.len),
+            addr_of(&mut rgba[0]),
+            w,
+            0,
+            h,
+            TJPF_RGBA,
+            0,
+        )
+        if rc_d != 0 {
+            return .Err("imageio-linux: tjDecompress2 failed")
+        }
+        .Ok((w, h, move rgba))
+    }
+}
+
+fn decode_webp_linux(data: &[]u8) -> Result<(i32, i32, []u8), string> {
+    unsafe {
+        lib := dl.Library::open_first(&["libwebp.so.7", "libwebp.so"], .Now)?
+        p_dec := match lib.try_symbol("WebPDecodeRGBA") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing WebPDecodeRGBA"),
+        }
+        p_free := match lib.try_symbol("WebPFree") {
+            .Some(p) => p, .None => return .Err("imageio-linux: missing WebPFree"),
+        }
+        f_dec: FnWebPDecodeRGBA = ffi_fn(p_dec)
+        f_free: FnWebPFree = ffi_fn(p_free)
+
+        mut w: i32 = 0
+        mut h: i32 = 0
+        out_ptr := f_dec(addr_of(&data[0]), usize(data.len), addr_of(&mut w), addr_of(&mut h))
+        if out_ptr.is_null() || w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            if !out_ptr.is_null() { f_free(out_ptr.cast<ffi.c_void>()) }
+            return .Err("imageio-linux: WebPDecodeRGBA failed")
+        }
+        defer { f_free(out_ptr.cast<ffi.c_void>()) }
+        total := w * h * 4
+        mut rgba: []u8 = []
+        rgba.reserve(total)
+        for i in 0..total {
+            rgba.push(out_ptr.add(usize(i)).read())
+        }
+        .Ok((w, h, move rgba))
+    }
+}
+
+pub fn decode_bytes_linux(data: &[]u8) -> Result<(i32, i32, []u8), string> {
+    if data.len < 4 {
+        return .Err("imageio-linux: data too short")
+    }
+    // PNG magic: 89 50 4E 47
+    if data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 {
+        return decode_png_linux(data)
+    }
+    // JPEG magic: FF D8
+    if data[0] == 0xFF && data[1] == 0xD8 {
+        return decode_jpeg_linux(data)
+    }
+    // WebP magic: RIFF....WEBP
+    if data.len >= 12 && data[0] == b'R' && data[1] == b'I' && data[2] == b'F' && data[3] == b'F' &&
+        data[8] == b'W' && data[9] == b'E' && data[10] == b'B' && data[11] == b'P' {
+        return decode_webp_linux(data)
+    }
+    .Err("imageio-linux: unsupported image format (expected PNG, JPEG, or WebP)")
+}

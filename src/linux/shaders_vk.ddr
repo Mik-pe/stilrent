@@ -1,0 +1,877 @@
+// 1:1 Vulkan 1.3 GLSL 450 port of src/metal/shaders.metal for Stilrent's Linux Vulkan backend.
+// Compiled to SPIR-V at startup via libshaderc_shared.so.1; uses Vulkan top-down NDC (-1..+1)
+// and push constants matching Metal's setVertexBytes/setFragmentBytes 1:1.
+
+pub const SDF_VERT_GLSL: string = r#"""
+#version 450
+
+const uint SDF_KIND_DROP_SHADOW     = 10u;
+const uint SDF_FLAG_LINEAR_GRADIENT = 1u;
+const uint SDF_FLAG_RADIAL_GRADIENT = 2u;
+const uint SDF_FLAG_BORDER_GRADIENT = 4u;
+const uint SDF_FLAG_DROP_SHADOW     = 8u;
+
+struct SdfInstance {
+    vec4 bounds;
+    vec4 radii;
+    vec4 fill_color;
+    vec4 border_color;
+    vec4 clip_rect;
+    vec4 uv_or_aux;
+    vec4 params;
+    uint kind;
+    uint flags;
+    uint extra_offset;
+    uint extra_count;
+    uint texture_id;
+    int  z_layer;
+    uint pad0;
+    uint pad1;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer InstancesBuf {
+    SdfInstance instances[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ExtrasBuf {
+    vec4 extras[];
+};
+
+layout(push_constant) uniform SceneUniforms {
+    float viewport_w;
+    float viewport_h;
+    float scale_factor;
+    float time_secs;
+    float backdrop_w;
+    float backdrop_h;
+    uint  u_flags;
+    uint  u_pad;
+} u;
+
+layout(location = 0) out vec2 v_logical_pos;
+layout(location = 1) out vec2 v_local_uv;
+layout(location = 2) flat out uint v_inst_id;
+
+void main() {
+    uint vid = uint(gl_VertexIndex);
+    uint iid = uint(gl_InstanceIndex);
+    SdfInstance inst = instances[iid];
+    vec4 b = inst.bounds;
+
+    float pad_l = 2.0;
+    float pad_r = 2.0;
+    float pad_t = 2.0;
+    float pad_b = 2.0;
+
+    if (inst.kind == SDF_KIND_DROP_SHADOW) {
+        vec4 sh = inst.uv_or_aux;
+        float rad = sh.z * 3.0 + max(sh.w, 0.0) + 3.0;
+        pad_l = max(pad_l, rad - sh.x);
+        pad_r = max(pad_r, rad + sh.x);
+        pad_t = max(pad_t, rad - sh.y);
+        pad_b = max(pad_b, rad + sh.y);
+    } else if ((inst.flags & SDF_FLAG_DROP_SHADOW) != 0u) {
+        uint cur = inst.extra_offset;
+        if ((inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u) {
+            uint cnt = uint(extras[cur].z);
+            cur += 1u + cnt * 2u;
+        }
+        if ((inst.flags & SDF_FLAG_RADIAL_GRADIENT) != 0u) {
+            uint cnt = uint(extras[cur].w);
+            cur += 1u + cnt * 2u;
+        }
+        if ((inst.flags & SDF_FLAG_BORDER_GRADIENT) != 0u) {
+            cur += 3u;
+        }
+        vec4 sh = extras[cur];
+        float rad = sh.z * 3.0 + max(sh.w, 0.0) + 3.0;
+        pad_l = max(pad_l, rad - sh.x);
+        pad_r = max(pad_r, rad + sh.x);
+        pad_t = max(pad_t, rad - sh.y);
+        pad_b = max(pad_b, rad + sh.y);
+    }
+
+    float x0 = b.x - pad_l;
+    float y0 = b.y - pad_t;
+    float x1 = b.x + b.z + pad_r;
+    float y1 = b.y + b.w + pad_b;
+
+    vec2 corner = vec2((vid & 1u) != 0u ? x1 : x0, (vid & 2u) != 0u ? y1 : y0);
+    // Vulkan NDC: x = -1..+1 (left..right), y = -1..+1 (top..bottom)
+    vec2 ndc = vec2(
+        (corner.x / max(u.viewport_w, 1.0)) * 2.0 - 1.0,
+        (corner.y / max(u.viewport_h, 1.0)) * 2.0 - 1.0
+    );
+
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_logical_pos = corner;
+    v_local_uv = (corner - b.xy) / max(b.zw, vec2(1e-4));
+    v_inst_id = iid;
+}
+"""#
+
+pub const SDF_FRAG_GLSL: string = r#"""
+#version 450
+
+const uint SDF_KIND_ROUNDED_RECT   = 0u;
+const uint SDF_KIND_SQUIRCLE       = 1u;
+const uint SDF_KIND_CIRCLE         = 2u;
+const uint SDF_KIND_LINE           = 3u;
+const uint SDF_KIND_CUBIC_BEZIER   = 4u;
+const uint SDF_KIND_GLYPH_QUAD     = 5u;
+const uint SDF_KIND_IMAGE_QUAD     = 6u;
+const uint SDF_KIND_GLASS_RECT     = 7u;
+const uint SDF_KIND_TEXTURE_TARGET = 8u;
+const uint SDF_KIND_CELL_GRID      = 9u;
+const uint SDF_KIND_DROP_SHADOW    = 10u;
+const uint SDF_KIND_AREA_SLICE     = 11u;
+const uint SDF_KIND_ARC            = 12u;
+
+const uint SDF_FLAG_LINEAR_GRADIENT = 1u;
+const uint SDF_FLAG_RADIAL_GRADIENT = 2u;
+const uint SDF_FLAG_BORDER_GRADIENT = 4u;
+const uint SDF_FLAG_DROP_SHADOW     = 8u;
+const uint SDF_FLAG_INNER_SHADOW    = 16u;
+const uint SDF_FLAG_GLASS           = 32u;
+const uint SDF_FLAG_PATTERN         = 64u;
+const uint SDF_FLAG_EDGE_FADE       = 128u;
+const uint SDF_FLAG_DASHED          = 256u;
+
+struct SdfInstance {
+    vec4 bounds;
+    vec4 radii;
+    vec4 fill_color;
+    vec4 border_color;
+    vec4 clip_rect;
+    vec4 uv_or_aux;
+    vec4 params;
+    uint kind;
+    uint flags;
+    uint extra_offset;
+    uint extra_count;
+    uint texture_id;
+    int  z_layer;
+    uint pad0;
+    uint pad1;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer InstancesBuf {
+    SdfInstance instances[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ExtrasBuf {
+    vec4 extras[];
+};
+
+layout(set = 0, binding = 2) uniform sampler2D u_glyph_atlas;
+layout(set = 0, binding = 3) uniform sampler2D u_image_tex;
+layout(set = 0, binding = 4) uniform sampler2D u_backdrop_tex;
+
+layout(push_constant) uniform SceneUniforms {
+    float viewport_w;
+    float viewport_h;
+    float scale_factor;
+    float time_secs;
+    float backdrop_w;
+    float backdrop_h;
+    uint  u_flags;
+    uint  u_pad;
+} u;
+
+layout(location = 0) in vec2 v_logical_pos;
+layout(location = 1) in vec2 v_local_uv;
+layout(location = 2) flat in uint v_inst_id;
+
+layout(location = 0) out vec4 frag_color;
+
+float select_corner_radius(vec2 p, vec4 radii) {
+    vec2 top_or_bot = (p.y < 0.0) ? radii.xy : radii.wz;
+    return (p.x < 0.0) ? top_or_bot.x : top_or_bot.y;
+}
+
+float sd_rounded_box(vec2 p, vec2 half_size, vec4 radii) {
+    float r = select_corner_radius(p, radii);
+    r = clamp(r, 0.0, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - half_size + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float sd_squircle(vec2 p, vec2 half_size, vec4 radii, float exp_n) {
+    float n = clamp(exp_n, 2.0, 8.0);
+    float r = select_corner_radius(p, radii);
+    r = clamp(r, 0.0, min(half_size.x, half_size.y));
+    if (r <= 0.001) {
+        vec2 q = abs(p) - half_size;
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    }
+    vec2 inner = half_size - vec2(r);
+    vec2 q = abs(p) - inner;
+    if (q.x > 0.0 && q.y > 0.0) {
+        vec2 u_v = q / r;
+        float lp = pow(pow(u_v.x, n) + pow(u_v.y, n), 1.0 / n);
+        return (lp - 1.0) * r;
+    }
+    return max(q.x, q.y) - r;
+}
+
+float sd_segment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float denom = max(dot(ba, ba), 1e-6);
+    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+vec2 eval_cubic_bezier(vec2 p0, vec2 p1, vec2 p2, vec2 p3, float t) {
+    float om = 1.0 - t;
+    float u2 = om * om;
+    float t2 = t * t;
+    return u2 * om * p0 + 3.0 * u2 * t * p1 + 3.0 * om * t2 * p2 + t2 * t * p3;
+}
+
+float sd_cubic_bezier(vec2 p, vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
+    const int STEPS = 20;
+    float min_d = 1e9;
+    float best_t = 0.0;
+    vec2 prev = p0;
+    for (int i = 1; i <= STEPS; i++) {
+        float t = float(i) / float(STEPS);
+        vec2 cur = eval_cubic_bezier(p0, p1, p2, p3, t);
+        float d = sd_segment(p, prev, cur);
+        if (d < min_d) {
+            min_d = d;
+            best_t = (float(i) - 0.5) / float(STEPS);
+        }
+        prev = cur;
+    }
+    float dt = 0.5 / float(STEPS);
+    for (int r = 0; r < 2; r++) {
+        float t_lo = max(0.0, best_t - dt);
+        float t_hi = min(1.0, best_t + dt);
+        vec2 a = eval_cubic_bezier(p0, p1, p2, p3, t_lo);
+        vec2 m = eval_cubic_bezier(p0, p1, p2, p3, best_t);
+        vec2 b = eval_cubic_bezier(p0, p1, p2, p3, t_hi);
+        float d0 = sd_segment(p, a, m);
+        float d1 = sd_segment(p, m, b);
+        if (d0 < d1) {
+            min_d = min(min_d, d0);
+            best_t = 0.5 * (t_lo + best_t);
+        } else {
+            min_d = min(min_d, d1);
+            best_t = 0.5 * (best_t + t_hi);
+        }
+        dt *= 0.5;
+    }
+    return min_d;
+}
+
+vec4 sample_gradient_stops(uint stop_base, uint stop_count, float t) {
+    if (stop_count == 0u) return vec4(1.0);
+    vec4 prev_c = extras[stop_base];
+    float prev_t = extras[stop_base + 1u].x;
+    if (t <= prev_t || stop_count == 1u) return prev_c;
+    for (uint i = 1u; i < stop_count; i++) {
+        vec4 cur_c = extras[stop_base + i * 2u];
+        float cur_t = extras[stop_base + i * 2u + 1u].x;
+        if (t <= cur_t) {
+            float span = max(cur_t - prev_t, 1e-5);
+            return mix(prev_c, cur_c, clamp((t - prev_t) / span, 0.0, 1.0));
+        }
+        prev_c = cur_c;
+        prev_t = cur_t;
+    }
+    return prev_c;
+}
+
+float bayer_4x4(uvec2 px) {
+    const float m[16] = float[16](
+        0.0/16.0,  8.0/16.0,  2.0/16.0, 10.0/16.0,
+       12.0/16.0,  4.0/16.0, 14.0/16.0,  6.0/16.0,
+        3.0/16.0, 11.0/16.0,  1.0/16.0,  9.0/16.0,
+       15.0/16.0,  7.0/16.0, 13.0/16.0,  5.0/16.0
+    );
+    return m[(px.y & 3u) * 4u + (px.x & 3u)];
+}
+
+vec4 blend_over_premul(vec4 src, vec4 dst) {
+    return src + dst * (1.0 - src.a);
+}
+
+void main() {
+    SdfInstance inst = instances[v_inst_id];
+    float aa = 0.75 / max(u.scale_factor, 1.0);
+    vec2 pos = v_logical_pos;
+
+    vec4 cr = inst.clip_rect;
+    vec2 clip_half = cr.zw * 0.5;
+    vec2 clip_p = pos - (cr.xy + clip_half);
+    float clip_r = inst.params.y;
+    float clip_d = sd_rounded_box(clip_p, clip_half, vec4(clip_r));
+    float clip_alpha = 1.0 - smoothstep(-aa, aa, clip_d);
+    if (clip_alpha <= 0.001) discard;
+
+    float opacity = inst.params.w * clip_alpha;
+    if (opacity <= 0.001) discard;
+
+    if (inst.kind == SDF_KIND_GLYPH_QUAD) {
+        if (v_local_uv.x < 0.0 || v_local_uv.x > 1.0 || v_local_uv.y < 0.0 || v_local_uv.y > 1.0) discard;
+        vec2 uv = mix(inst.uv_or_aux.xy, inst.uv_or_aux.zw, v_local_uv);
+        float cov = texture(u_glyph_atlas, uv).r;
+        float a = cov * inst.fill_color.a * opacity;
+        if (a <= 0.001) discard;
+        frag_color = vec4(inst.fill_color.rgb * a, a);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_IMAGE_QUAD || inst.kind == SDF_KIND_TEXTURE_TARGET) {
+        vec2 half_sz = inst.bounds.zw * 0.5;
+        vec2 p = pos - (inst.bounds.xy + half_sz);
+        float d = (inst.params.z > 2.01)
+            ? sd_squircle(p, half_sz, inst.radii, inst.params.z)
+            : sd_rounded_box(p, half_sz, inst.radii);
+        float mask = 1.0 - smoothstep(-aa, aa, d);
+        if (mask <= 0.001) discard;
+        vec2 uv = mix(inst.uv_or_aux.xy, inst.uv_or_aux.zw, clamp(v_local_uv, 0.0, 1.0));
+        vec4 tex_c = texture(u_image_tex, uv);
+        vec4 tinted = tex_c * inst.fill_color;
+        vec4 img_pm = vec4(tinted.rgb * tinted.a, tinted.a);
+        float bw = inst.params.x;
+        if (bw > 0.0 && inst.border_color.a > 0.0) {
+            float border_t = smoothstep(-bw - aa, -bw + aa, d);
+            vec4 bord_pm = vec4(inst.border_color.rgb * inst.border_color.a, inst.border_color.a);
+            float rim_t = (1.0 - border_t) * smoothstep(-bw - 1.5 - aa, -bw - aa, d);
+            vec4 rim_pm = vec4(vec3(1.0) * 0.14, 0.14) * rim_t;
+            vec4 base_pm = blend_over_premul(rim_pm, img_pm);
+            vec4 mixed = mix(base_pm, bord_pm, border_t);
+            frag_color = mixed * (mask * opacity);
+            return;
+        }
+        frag_color = img_pm * (mask * opacity);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_CIRCLE) {
+        vec2 half_sz = inst.bounds.zw * 0.5;
+        vec2 p = pos - (inst.bounds.xy + half_sz);
+        float rad = min(half_sz.x, half_sz.y);
+        float d = length(p) - rad;
+        float outer_a = 1.0 - smoothstep(-aa, aa, d);
+        if (outer_a <= 0.001) discard;
+        vec4 col = inst.fill_color;
+        float bw = inst.params.x;
+        if (bw > 0.0 && inst.border_color.a > 0.0) {
+            float border_t = smoothstep(-bw - aa, -bw + aa, d);
+            vec4 fill_pm = vec4(col.rgb * col.a, col.a);
+            vec4 bord_pm = vec4(inst.border_color.rgb * inst.border_color.a, inst.border_color.a);
+            vec4 mixed = mix(fill_pm, bord_pm, border_t);
+            frag_color = mixed * (outer_a * opacity);
+            return;
+        }
+        float a = col.a * outer_a * opacity;
+        frag_color = vec4(col.rgb * a, a);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_LINE) {
+        vec2 a_pt = inst.radii.xy;
+        vec2 b_pt = inst.radii.zw;
+        float d = sd_segment(pos, a_pt, b_pt) - inst.params.x * 0.5;
+        if ((inst.flags & SDF_FLAG_DASHED) != 0u) {
+            vec2 ba = b_pt - a_pt;
+            float seg_len = max(length(ba), 1e-4);
+            vec2 dir = ba / seg_len;
+            float along = dot(pos - a_pt, dir);
+            float dash_len = max(inst.uv_or_aux.x, 1.0);
+            float gap_len = max(inst.uv_or_aux.y, 1.0);
+            float period = dash_len + gap_len;
+            float phase = mod(max(along, 0.0), period);
+            float d_dash = (phase <= dash_len)
+                ? max(-phase, phase - dash_len)
+                : min(phase - dash_len, period - phase);
+            d = max(d, d_dash);
+        }
+        float mask = 1.0 - smoothstep(-aa, aa, d);
+        if (mask <= 0.001) discard;
+        float a = inst.fill_color.a * mask * opacity;
+        frag_color = vec4(inst.fill_color.rgb * a, a);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_AREA_SLICE) {
+        float x0 = inst.radii.x;
+        float y_top0 = inst.radii.y;
+        float x1 = inst.radii.z;
+        float y_top1 = inst.radii.w;
+        float y_bottom = inst.uv_or_aux.x;
+        if (pos.x < x0 || pos.x >= x1) discard;
+        float dx = max(x1 - x0, 1e-4);
+        float t = clamp((pos.x - x0) / dx, 0.0, 1.0);
+        float y_top = mix(y_top0, y_top1, t);
+        float slope = (y_top1 - y_top0) / dx;
+        float inv_norm = inversesqrt(1.0 + slope * slope);
+        float cov_top = 0.0;
+        float cov_bot = 0.0;
+        float grad_t = 0.0;
+        if (y_bottom >= y_top) {
+            float d_top = (y_top - pos.y) * inv_norm;
+            float d_bot = pos.y - y_bottom;
+            cov_top = 1.0 - smoothstep(-aa, aa, d_top);
+            cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
+            grad_t = clamp((pos.y - y_top) / max(y_bottom - y_top, 1.0), 0.0, 1.0);
+        } else {
+            float d_top = (pos.y - y_top) * inv_norm;
+            float d_bot = y_bottom - pos.y;
+            cov_top = 1.0 - smoothstep(-aa, aa, d_top);
+            cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
+            grad_t = clamp((y_top - pos.y) / max(y_top - y_bottom, 1.0), 0.0, 1.0);
+        }
+        float mask = cov_top * cov_bot;
+        if (mask <= 0.001) discard;
+        vec4 col = mix(inst.fill_color, inst.border_color, grad_t);
+        float a = col.a * mask * opacity;
+        if (a <= 0.001) discard;
+        frag_color = vec4(col.rgb * a, a);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_ARC) {
+        vec2 center = inst.radii.xy;
+        float radius = inst.radii.z;
+        float half_t = inst.radii.w * 0.5;
+        float start_rad = inst.uv_or_aux.x;
+        float end_rad = inst.uv_or_aux.y;
+        bool round_caps = inst.uv_or_aux.z > 0.5;
+        vec2 p = pos - center;
+        float sweep = abs(end_rad - start_rad);
+        float d = 0.0;
+        if (sweep >= 6.2825) {
+            d = abs(length(p) - radius) - half_t;
+        } else {
+            float mid = 0.5 * (start_rad + end_rad);
+            float half_sw = 0.5 * sweep;
+            float cm = cos(mid);
+            float sm = sin(mid);
+            vec2 q = vec2(p.x * cm + p.y * sm, abs(-p.x * sm + p.y * cm));
+            float ang = atan(q.y, q.x);
+            if (ang <= half_sw) {
+                d = abs(length(q) - radius) - half_t;
+            } else {
+                float cs = cos(half_sw);
+                float ss = sin(half_sw);
+                vec2 end_pt = vec2(cs, ss) * radius;
+                if (round_caps) {
+                    d = length(q - end_pt) - half_t;
+                } else {
+                    float d_rad = abs(length(q) - radius) - half_t;
+                    float d_cap = dot(q - end_pt, vec2(-ss, cs));
+                    d = max(d_rad, d_cap);
+                }
+            }
+        }
+        float mask = 1.0 - smoothstep(-aa, aa, d);
+        if (mask <= 0.001) discard;
+        float a = inst.fill_color.a * mask * opacity;
+        frag_color = vec4(inst.fill_color.rgb * a, a);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_CUBIC_BEZIER) {
+        float d = sd_cubic_bezier(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw) - inst.params.x * 0.5;
+        float mask = 1.0 - smoothstep(-aa, aa, d);
+        if (mask <= 0.001) discard;
+        float a = inst.fill_color.a * mask * opacity;
+        frag_color = vec4(inst.fill_color.rgb * a, a);
+        return;
+    }
+
+    if (inst.kind == SDF_KIND_DROP_SHADOW) {
+        vec2 half_sz = inst.bounds.zw * 0.5;
+        vec4 sh = inst.uv_or_aux;
+        vec2 p = pos - (inst.bounds.xy + half_sz + sh.xy);
+        vec2 exp_half = max(half_sz + vec2(sh.w), vec2(1.0));
+        float d = sd_rounded_box(p, exp_half, inst.radii + vec4(max(sh.w, 0.0)));
+        float blur = max(sh.z, 0.5);
+        float shadow_a = 1.0 - smoothstep(-blur * 0.65, blur * 1.65, d);
+        shadow_a = shadow_a * shadow_a * inst.fill_color.a * opacity;
+        if (shadow_a <= 0.001) discard;
+        frag_color = vec4(inst.fill_color.rgb * shadow_a, shadow_a);
+        return;
+    }
+
+    vec2 half_sz = inst.bounds.zw * 0.5;
+    vec2 p = pos - (inst.bounds.xy + half_sz);
+    bool use_squircle = (inst.kind == SDF_KIND_SQUIRCLE) || (inst.params.z > 2.01);
+    float d = use_squircle
+        ? sd_squircle(p, half_sz, inst.radii, inst.params.z)
+        : sd_rounded_box(p, half_sz, inst.radii);
+
+    vec4 fill_col = inst.fill_color;
+    vec4 border_col = inst.border_color;
+    vec4 drop_shadow_pm = vec4(0.0);
+    vec4 inner_shadow_pm = vec4(0.0);
+    bool has_glass = (inst.kind == SDF_KIND_GLASS_RECT) || ((inst.flags & SDF_FLAG_GLASS) != 0u);
+    vec4 glass_p0 = vec4(16.0, 1.4, 0.2, 0.0);
+    vec4 glass_tint = fill_col;
+    vec4 glass_rim = vec4(1.0, 1.0, 1.0, 0.35);
+    float edge_fade_a = 1.0;
+
+    uint cur = inst.extra_offset;
+    if ((inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u) {
+        vec4 hdr = extras[cur++];
+        uint cnt = uint(hdr.z);
+        vec2 dir = hdr.xy;
+        vec2 uv_c = clamp(v_local_uv, 0.0, 1.0) - vec2(0.5);
+        float proj = dot(uv_c, dir) + 0.5;
+        fill_col = sample_gradient_stops(cur, cnt, clamp(proj, 0.0, 1.0));
+        cur += cnt * 2u;
+    }
+    if ((inst.flags & SDF_FLAG_RADIAL_GRADIENT) != 0u) {
+        vec4 hdr = extras[cur++];
+        uint cnt = uint(hdr.w);
+        vec2 uv = clamp(v_local_uv, 0.0, 1.0);
+        float dist = length(uv - hdr.xy) / max(hdr.z, 1e-4);
+        fill_col = sample_gradient_stops(cur, cnt, clamp(dist, 0.0, 1.0));
+        cur += cnt * 2u;
+    }
+    if ((inst.flags & SDF_FLAG_BORDER_GRADIENT) != 0u) {
+        vec2 dir = extras[cur++].xy;
+        vec4 sc = extras[cur++];
+        vec4 ec = extras[cur++];
+        vec2 uv_c = clamp(v_local_uv, 0.0, 1.0) - vec2(0.5);
+        float proj = clamp(dot(uv_c, dir) + 0.5, 0.0, 1.0);
+        border_col = mix(sc, ec, proj);
+    }
+    if ((inst.flags & SDF_FLAG_DROP_SHADOW) != 0u) {
+        vec4 sh = extras[cur++];
+        vec4 sh_c = extras[cur++];
+        vec2 sp = p - sh.xy;
+        vec2 exp_half = max(half_sz + vec2(sh.w), vec2(1.0));
+        float sd_sh = use_squircle
+            ? sd_squircle(sp, exp_half, inst.radii + vec4(max(sh.w, 0.0)), inst.params.z)
+            : sd_rounded_box(sp, exp_half, inst.radii + vec4(max(sh.w, 0.0)));
+        float blur = max(sh.z, 0.5);
+        float sa = 1.0 - smoothstep(-blur * 0.5, blur * 1.65, sd_sh);
+        sa = sa * sa * sh_c.a;
+        drop_shadow_pm = vec4(sh_c.rgb * sa, sa);
+    }
+    if ((inst.flags & SDF_FLAG_INNER_SHADOW) != 0u) {
+        vec4 ish = extras[cur++];
+        vec4 ish_c = extras[cur++];
+        vec2 ip = p - ish.xy;
+        float sd_in = use_squircle
+            ? sd_squircle(ip, half_sz, inst.radii, inst.params.z)
+            : sd_rounded_box(ip, half_sz, inst.radii);
+        float blur = max(ish.z, 0.5);
+        float ia = smoothstep(-blur * 1.5, 0.5, sd_in) * ish_c.a;
+        inner_shadow_pm = vec4(ish_c.rgb * ia, ia);
+    }
+    if ((inst.flags & SDF_FLAG_GLASS) != 0u) {
+        glass_p0 = extras[cur++];
+        glass_tint = extras[cur++];
+        glass_rim = extras[cur++];
+    }
+    if ((inst.flags & SDF_FLAG_PATTERN) != 0u) {
+        vec4 pat = extras[cur++];
+        vec4 pat_c = extras[cur++];
+        float pkind = pat.x;
+        float pscale = max(pat.y, 1.0);
+        float pint = clamp(pat.z, 0.0, 1.0);
+        if (pkind > 0.5 && pkind < 1.5) {
+            float b = bayer_4x4(uvec2(pos * u.scale_factor));
+            float pat_mask = (b - 0.5) * 0.12 * pint;
+            fill_col.rgb = clamp(fill_col.rgb + vec3(pat_mask), 0.0, 1.0);
+        } else if (pkind >= 1.5 && pkind < 2.5) {
+            vec2 cell = fract(pos / pscale) - 0.5;
+            float dot_d = length(cell) * pscale - (pscale * 0.12);
+            float pat_mask = (1.0 - smoothstep(-aa, aa, dot_d)) * pint * pat_c.a;
+            fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+        } else if (pkind >= 2.5) {
+            vec2 g = abs(fract(pos / pscale + 0.5) - 0.5) * pscale;
+            float gd = min(g.x, g.y) - 0.5;
+            float pat_mask = (1.0 - smoothstep(-aa, aa, gd)) * pint * pat_c.a;
+            fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+        }
+    }
+    if ((inst.flags & SDF_FLAG_EDGE_FADE) != 0u) {
+        vec4 ef = extras[cur++];
+        vec2 loc = pos - inst.bounds.xy;
+        if (ef.x > 0.0) edge_fade_a *= clamp(loc.y / ef.x, 0.0, 1.0);
+        if (ef.y > 0.0) edge_fade_a *= clamp((inst.bounds.z - loc.x) / ef.y, 0.0, 1.0);
+        if (ef.z > 0.0) edge_fade_a *= clamp((inst.bounds.w - loc.y) / ef.z, 0.0, 1.0);
+        if (ef.w > 0.0) edge_fade_a *= clamp(loc.x / ef.w, 0.0, 1.0);
+    }
+
+    float shape_a = 1.0 - smoothstep(-aa, aa, d);
+    vec4 body_pm = vec4(0.0);
+
+    if (shape_a > 0.001) {
+        if (has_glass && u.backdrop_w > 0.0 && u.backdrop_h > 0.0) {
+            vec2 base_uv = pos / vec2(max(u.viewport_w, 1.0), max(u.viewport_h, 1.0));
+            vec2 n_grad = normalize(p / max(half_sz, vec2(1.0)) + vec2(1e-5));
+            float edge_band = smoothstep(-28.0, 0.0, d);
+            float refr_px = glass_p0.z * 14.0 * edge_band;
+            vec2 uv_off = (n_grad * refr_px) / vec2(max(u.viewport_w, 1.0), max(u.viewport_h, 1.0));
+
+            float disp = glass_p0.w * 4.0 * edge_band / max(u.viewport_w, 1.0);
+            vec3 bg;
+            if (disp > 0.0001) {
+                bg.r = texture(u_backdrop_tex, clamp(base_uv - uv_off + n_grad * disp, 0.002, 0.998)).r;
+                bg.g = texture(u_backdrop_tex, clamp(base_uv - uv_off, 0.002, 0.998)).g;
+                bg.b = texture(u_backdrop_tex, clamp(base_uv - uv_off - n_grad * disp, 0.002, 0.998)).b;
+            } else {
+                bg = texture(u_backdrop_tex, clamp(base_uv - uv_off, 0.002, 0.998)).rgb;
+            }
+            float luma = dot(bg, vec3(0.2126, 0.7152, 0.0722));
+            bg = clamp(mix(vec3(luma), bg, glass_p0.y), 0.0, 1.0);
+
+            vec3 tinted = mix(bg, glass_tint.rgb, clamp(glass_tint.a, 0.0, 1.0));
+            float rim_band = smoothstep(-2.5, -0.3, d) * (1.0 - smoothstep(-0.3, 0.5, d));
+            float top_bias = clamp(0.65 - 0.35 * (p.y / max(half_sz.y, 1.0)), 0.3, 1.0);
+            vec3 glass_rgb = clamp(tinted + glass_rim.rgb * (glass_rim.a * rim_band * top_bias), 0.0, 1.0);
+            body_pm = vec4(glass_rgb, 1.0);
+        } else {
+            body_pm = vec4(fill_col.rgb * fill_col.a, fill_col.a);
+        }
+
+        if (inner_shadow_pm.a > 0.001) {
+            body_pm = blend_over_premul(inner_shadow_pm, body_pm);
+        }
+
+        float bw = inst.params.x;
+        if (bw > 0.0 && border_col.a > 0.0) {
+            float border_t = smoothstep(-bw - aa, -bw + aa, d);
+            vec4 bord_pm = vec4(border_col.rgb * border_col.a, border_col.a);
+            body_pm = mix(body_pm, blend_over_premul(bord_pm, body_pm), border_t);
+        }
+
+        body_pm *= (shape_a * edge_fade_a);
+    }
+
+    vec4 result = blend_over_premul(body_pm, drop_shadow_pm) * opacity;
+    if (result.a <= 0.001) discard;
+    frag_color = result;
+}
+"""#
+
+pub const CELL_VERT_GLSL: string = r#"""
+#version 450
+
+layout(push_constant) uniform CellGridPush {
+    float origin_x;
+    float origin_y;
+    float cell_w;
+    float cell_h;
+    float clip_x;
+    float clip_y;
+    float clip_w;
+    float clip_h;
+    uint  cols;
+    uint  rows;
+    float viewport_w;
+    float viewport_h;
+    uint  first_cell;
+} u;
+
+layout(location = 0) out vec2 v_cell_local;
+layout(location = 1) out vec2 v_logical_pos;
+layout(location = 2) flat out uint v_cell_id;
+
+void main() {
+    uint vid = uint(gl_VertexIndex);
+    uint iid = uint(gl_InstanceIndex);
+    uint c_cols = max(u.cols, 1u);
+    uint col = iid % c_cols;
+    uint row = iid / c_cols;
+    float x0 = u.origin_x + float(col) * u.cell_w;
+    float y0 = u.origin_y + float(row) * u.cell_h;
+    float lx = (vid & 1u) != 0u ? u.cell_w : 0.0;
+    float ly = (vid & 2u) != 0u ? u.cell_h : 0.0;
+    vec2 pos = vec2(x0 + lx, y0 + ly);
+    vec2 ndc = vec2(
+        (pos.x / max(u.viewport_w, 1.0)) * 2.0 - 1.0,
+        (pos.y / max(u.viewport_h, 1.0)) * 2.0 - 1.0
+    );
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_cell_local = vec2(lx, ly);
+    v_logical_pos = pos;
+    v_cell_id = u.first_cell + iid;
+}
+"""#
+
+pub const CELL_FRAG_GLSL: string = r#"""
+#version 450
+
+const uint CELL_FLAG_BOLD          = 1u;
+const uint CELL_FLAG_UNDERLINE     = 4u;
+const uint CELL_FLAG_STRIKETHROUGH = 8u;
+const uint CELL_FLAG_CURSOR_BLOCK  = 16u;
+const uint CELL_FLAG_CURSOR_BAR    = 32u;
+const uint CELL_FLAG_CURSOR_UNDER  = 64u;
+
+struct CellGridEntry {
+    uint fg_rgba;
+    uint bg_rgba;
+    uint flags;
+    uint pad;
+    vec4 uv_rect;
+    vec4 glyph_rect;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer CellBuf {
+    CellGridEntry cells[];
+};
+
+layout(set = 0, binding = 1) uniform sampler2D u_glyph_atlas;
+
+layout(push_constant) uniform CellGridPush {
+    float origin_x;
+    float origin_y;
+    float cell_w;
+    float cell_h;
+    float clip_x;
+    float clip_y;
+    float clip_w;
+    float clip_h;
+    uint  cols;
+    uint  rows;
+    float viewport_w;
+    float viewport_h;
+    uint  first_cell;
+} u;
+
+layout(location = 0) in vec2 v_cell_local;
+layout(location = 1) in vec2 v_logical_pos;
+layout(location = 2) flat in uint v_cell_id;
+
+layout(location = 0) out vec4 frag_color;
+
+vec4 unpack_rgba8(uint packed) {
+    return vec4(
+        float(packed & 0xffu) / 255.0,
+        float((packed >> 8u) & 0xffu) / 255.0,
+        float((packed >> 16u) & 0xffu) / 255.0,
+        float((packed >> 24u) & 0xffu) / 255.0
+    );
+}
+
+vec4 blend_over_premul(vec4 src, vec4 dst) {
+    return src + dst * (1.0 - src.a);
+}
+
+void main() {
+    if (v_logical_pos.x < u.clip_x || v_logical_pos.y < u.clip_y ||
+        v_logical_pos.x > u.clip_x + u.clip_w || v_logical_pos.y > u.clip_y + u.clip_h) {
+        discard;
+    }
+
+    CellGridEntry c = cells[v_cell_id];
+    vec4 fg = unpack_rgba8(c.fg_rgba);
+    vec4 bg = unpack_rgba8(c.bg_rgba);
+
+    if ((c.flags & CELL_FLAG_CURSOR_BLOCK) != 0u) {
+        vec4 tmp = fg;
+        fg = bg;
+        bg = tmp;
+    }
+
+    vec4 out_pm = vec4(bg.rgb * bg.a, bg.a);
+
+    vec4 gr = c.glyph_rect;
+    if (gr.z > 0.0 && gr.w > 0.0) {
+        vec2 guv = (v_cell_local - gr.xy) / gr.zw;
+        if (guv.x >= 0.0 && guv.x <= 1.0 && guv.y >= 0.0 && guv.y <= 1.0) {
+            vec2 atlas_uv = mix(c.uv_rect.xy, c.uv_rect.zw, guv);
+            float cov = texture(u_glyph_atlas, atlas_uv).r;
+            if ((c.flags & CELL_FLAG_BOLD) != 0u) {
+                cov = clamp(cov * 1.25, 0.0, 1.0);
+            }
+            float ga = cov * fg.a;
+            out_pm = blend_over_premul(vec4(fg.rgb * ga, ga), out_pm);
+        }
+    }
+
+    if ((c.flags & CELL_FLAG_UNDERLINE) != 0u && v_cell_local.y >= u.cell_h - 2.0 && v_cell_local.y <= u.cell_h - 0.5) {
+        out_pm = blend_over_premul(vec4(fg.rgb * fg.a, fg.a), out_pm);
+    }
+    if ((c.flags & CELL_FLAG_STRIKETHROUGH) != 0u && abs(v_cell_local.y - u.cell_h * 0.5) <= 0.75) {
+        out_pm = blend_over_premul(vec4(fg.rgb * fg.a, fg.a), out_pm);
+    }
+    if ((c.flags & CELL_FLAG_CURSOR_BAR) != 0u && v_cell_local.x <= 2.0) {
+        out_pm = blend_over_premul(vec4(fg.rgb * fg.a, fg.a), out_pm);
+    }
+    if ((c.flags & CELL_FLAG_CURSOR_UNDER) != 0u && v_cell_local.y >= u.cell_h - 2.5) {
+        out_pm = blend_over_premul(vec4(fg.rgb * fg.a, fg.a), out_pm);
+    }
+
+    if (out_pm.a <= 0.001) discard;
+    frag_color = out_pm;
+}
+"""#
+
+pub const BACKDROP_REDUCE_COMP_GLSL: string = r#"""
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D u_dst;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dsz = imageSize(u_dst);
+    if (gid.x >= dsz.x || gid.y >= dsz.y) return;
+    ivec2 ssz = textureSize(u_src, 0) - ivec2(1);
+    ivec2 s = gid * 2;
+    vec4 c0 = texelFetch(u_src, min(s, ssz), 0);
+    vec4 c1 = texelFetch(u_src, min(s + ivec2(1, 0), ssz), 0);
+    vec4 c2 = texelFetch(u_src, min(s + ivec2(0, 1), ssz), 0);
+    vec4 c3 = texelFetch(u_src, min(s + ivec2(1, 1), ssz), 0);
+    imageStore(u_dst, gid, (c0 + c1 + c2 + c3) * 0.25);
+}
+"""#
+
+pub const BACKDROP_BLUR_H_COMP_GLSL: string = r#"""
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D u_dst;
+
+const float GAUSS_W[5] = float[5](0.204164, 0.180174, 0.123832, 0.066282, 0.027631);
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dsz = imageSize(u_dst);
+    if (gid.x >= dsz.x || gid.y >= dsz.y) return;
+    vec2 inv = vec2(1.0 / float(dsz.x), 1.0 / float(dsz.y));
+    vec2 uv = (vec2(gid) + 0.5) * inv;
+    vec4 sum = texture(u_src, uv) * GAUSS_W[0];
+    for (int i = 1; i < 5; i++) {
+        float off = float(i) * 1.5 * inv.x;
+        sum += texture(u_src, uv + vec2(off, 0.0)) * GAUSS_W[i];
+        sum += texture(u_src, uv - vec2(off, 0.0)) * GAUSS_W[i];
+    }
+    imageStore(u_dst, gid, sum);
+}
+"""#
+
+pub const BACKDROP_BLUR_V_COMP_GLSL: string = r#"""
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D u_dst;
+
+const float GAUSS_W[5] = float[5](0.204164, 0.180174, 0.123832, 0.066282, 0.027631);
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dsz = imageSize(u_dst);
+    if (gid.x >= dsz.x || gid.y >= dsz.y) return;
+    vec2 inv = vec2(1.0 / float(dsz.x), 1.0 / float(dsz.y));
+    vec2 uv = (vec2(gid) + 0.5) * inv;
+    vec4 sum = texture(u_src, uv) * GAUSS_W[0];
+    for (int i = 1; i < 5; i++) {
+        float off = float(i) * 1.5 * inv.y;
+        sum += texture(u_src, uv + vec2(0.0, off)) * GAUSS_W[i];
+        sum += texture(u_src, uv - vec2(0.0, off)) * GAUSS_W[i];
+    }
+    imageStore(u_dst, gid, sum);
+}
+"""#

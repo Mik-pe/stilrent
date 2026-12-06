@@ -9,6 +9,7 @@ import ..core.color as color
 import ..core.geom as geom
 import ..core.id as id
 import ..core.input as input
+import ..linux.sdl_window as linux_win
 import ..macos.app as mac_app
 import ..macos.display_link as dl
 import ..macos.window as mac_win
@@ -120,8 +121,9 @@ fn invoke_typed_live_resize<S>(typed_ctx_addr: usize, w: f32, h: f32, scale: f32
 }
 
 pub struct WindowedApp {
-    app: mac_app.MacApp,
-    window: mac_win.MacWindow,
+    app: Option<mac_app.MacApp>,
+    window: Option<mac_win.MacWindow>,
+    linux_host: Option<linux_win.LinuxWindowHost>,
     display_link: Option<dl.DisplayLink>,
     renderer: mren.MetalRenderer,
     pipeline: pipe.FramePipeline,
@@ -150,84 +152,270 @@ fn noop_window_hook(_id: u64, _rect: geom.Rect, _sc: &mut sc.GpuScene) {}
 
 impl WindowedApp {
     pub fn new(cfg: &WindowedConfig) -> Result<Self, string> {
-        mut renderer := mren.MetalRenderer::new()?
-        app := mac_app.MacApp::new(cfg.title.clone())?
+        if target_is("linux") {
+            mut renderer := mren.MetalRenderer::new()?
+            host := match linux_win.LinuxWindowHost::new(
+                cfg.title.clone(),
+                cfg.width,
+                cfg.height,
+                cfg.min_width,
+                cfg.min_height,
+                cfg.resizable,
+            ) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    renderer.dispose()
+                    return .Err(e)
+                },
+            }
+            sc_scale := host.scale()
+            lw := host.width()
+            lh := host.height()
+            now_ns := clock.monotonic_ns()
+            return .Ok(Self {
+                app: .None,
+                window: .None,
+                linux_host: .Some(move host),
+                display_link: .None,
+                renderer: move renderer,
+                pipeline: pipe.FramePipeline::new(),
+                surface: rec.SurfaceTree::new(),
+                interaction: inter.InteractionState::new(),
+                keymap: km.Keymap::with_defaults(),
+                scene: sc.GpuScene::new(lw, lh, sc_scale),
+                clear_color: cfg.clear_color,
+                contexts: [],
+                start_ns: now_ns,
+                last_frame_ms: 0.0,
+                frame_count: 0,
+                last_timings: pipe.FrameTimings::zero(),
+                raw_events_scratch: [],
+                ui_events_scratch: [],
+                continuous_redraw: false,
+                running: true,
+                dirty: true,
+            })
+        } else if target_is("macos") {
+            mut renderer := mren.MetalRenderer::new()?
+            app := mac_app.MacApp::new(cfg.title.clone())?
 
-        mut wcfg := mac_win.WindowConfig::default(cfg.title.clone(), cfg.width, cfg.height)
-            .with_min_size(cfg.min_width, cfg.min_height)
-            .with_resizable(cfg.resizable)
-            .with_framebuffer_only(true)
-        if cfg.unified_titlebar { wcfg = wcfg.with_unified_titlebar() }
-        if cfg.transparent_titlebar { wcfg = wcfg.with_transparent_titlebar(true) }
+            mut wcfg := mac_win.WindowConfig::default(cfg.title.clone(), cfg.width, cfg.height)
+                .with_min_size(cfg.min_width, cfg.min_height)
+                .with_resizable(cfg.resizable)
+                .with_framebuffer_only(true)
+            if cfg.unified_titlebar { wcfg = wcfg.with_unified_titlebar() }
+            if cfg.transparent_titlebar { wcfg = wcfg.with_transparent_titlebar(true) }
 
-        window := app.create_window(renderer.device(), &wcfg)?
-        window.set_dark_appearance(color_is_dark(cfg.clear_color))
-        window.center()
-        window.show()
-        app.activate()
+            window := app.create_window(renderer.device(), &wcfg)?
+            window.set_dark_appearance(color_is_dark(cfg.clear_color))
+            window.center()
+            window.show()
+            app.activate()
 
-        display_link := match app.create_display_link() {
-            .Ok(link) => {
-                _ := link.set_display(window.display_id())
-                // Keep DisplayLink stopped when idle (0% CPU); started automatically on dirty/animation
-                .Some(move link)
-            },
-            .Err(_) => .None,
+            display_link := match app.create_display_link() {
+                .Ok(link) => {
+                    _ := link.set_display(window.display_id())
+                    .Some(move link)
+                },
+                .Err(_) => .None,
+            }
+
+            now_ns := clock.monotonic_ns()
+            return .Ok(Self {
+                app: .Some(move app),
+                window: .Some(move window),
+                linux_host: .None,
+                display_link: move display_link,
+                renderer: move renderer,
+                pipeline: pipe.FramePipeline::new(),
+                surface: rec.SurfaceTree::new(),
+                interaction: inter.InteractionState::new(),
+                keymap: km.Keymap::with_defaults(),
+                scene: sc.GpuScene::new(cfg.width, cfg.height, 2.0),
+                clear_color: cfg.clear_color,
+                contexts: [],
+                start_ns: now_ns,
+                last_frame_ms: 0.0,
+                frame_count: 0,
+                last_timings: pipe.FrameTimings::zero(),
+                raw_events_scratch: [],
+                ui_events_scratch: [],
+                continuous_redraw: false,
+                running: true,
+                dirty: true,
+            })
         }
-
-        now_ns := clock.monotonic_ns()
-        .Ok(Self {
-            app: move app,
-            window: move window,
-            display_link: move display_link,
-            renderer: move renderer,
-            pipeline: pipe.FramePipeline::new(),
-            surface: rec.SurfaceTree::new(),
-            interaction: inter.InteractionState::new(),
-            keymap: km.Keymap::with_defaults(),
-            scene: sc.GpuScene::new(cfg.width, cfg.height, 2.0),
-            clear_color: cfg.clear_color,
-            contexts: [],
-            start_ns: now_ns,
-            last_frame_ms: 0.0,
-            frame_count: 0,
-            last_timings: pipe.FrameTimings::zero(),
-            raw_events_scratch: [],
-            ui_events_scratch: [],
-            continuous_redraw: false,
-            running: true,
-            dirty: true,
-        })
+        .Err("WindowedApp is only supported on macOS and Linux")
     }
 
     pub fn dispose(&mut self) {
-        match &mut self.display_link {
-            .Some(link) => { _ := link.stop() },
-            .None => {},
+        if target_is("linux") {
+            match &mut self.linux_host {
+                .Some(h) => h.dispose(),
+                .None => {},
+            }
+            self.linux_host = .None
+            self.renderer.dispose()
+            return
+        } else if target_is("macos") {
+            match &mut self.display_link {
+                .Some(link) => { _ := link.stop() },
+                .None => {},
+            }
+            match &mut self.window {
+                .Some(w) => w.close(),
+                .None => {},
+            }
+            self.renderer.dispose()
         }
-        self.window.close()
-        self.renderer.dispose()
     }
 
-    pub fn wake_handle(&self) -> dl.WakeHandle { self.app.wake_handle() }
-    pub fn is_dark_mode(&self) -> bool { self.app.is_dark_mode() }
-    pub fn set_dark_appearance(&self, dark: bool) { self.window.set_dark_appearance(dark) }
-    pub fn traffic_light_inset(&self) -> f32 { self.window.traffic_light_inset() }
-    pub fn window_size(&self) -> geom.Size { self.window.logical_size() }
-    pub fn is_in_live_resize(&self) -> bool { self.window.is_in_live_resize() }
-    pub fn clipboard_read(&self) -> Option<string> { self.app.clipboard_read() }
+    pub fn wake_handle(&self) -> dl.WakeHandle {
+        if target_is("macos") {
+            match &self.app {
+                .Some(a) => return a.wake_handle(),
+                .None => {},
+            }
+        }
+        dl.WakeHandle::linux()
+    }
+
+    pub fn is_dark_mode(&self) -> bool {
+        if target_is("linux") {
+            return match &self.linux_host {
+                .Some(h) => h.is_dark_mode(),
+                .None => true,
+            }
+        } else if target_is("macos") {
+            return match &self.app {
+                .Some(a) => a.is_dark_mode(),
+                .None => true,
+            }
+        }
+        true
+    }
+
+    pub fn set_dark_appearance(&self, dark: bool) {
+        if target_is("macos") {
+            match &self.window {
+                .Some(w) => w.set_dark_appearance(dark),
+                .None => {},
+            }
+        }
+    }
+
+    pub fn traffic_light_inset(&self) -> f32 {
+        if target_is("macos") {
+            return match &self.window {
+                .Some(w) => w.traffic_light_inset(),
+                .None => 0.0,
+            }
+        }
+        0.0
+    }
+
+    pub fn window_size(&self) -> geom.Size {
+        if target_is("linux") {
+            return match &self.linux_host {
+                .Some(h) => h.logical_size(),
+                .None => geom.Size::new(0.0, 0.0),
+            }
+        } else if target_is("macos") {
+            return match &self.window {
+                .Some(w) => w.logical_size(),
+                .None => geom.Size::new(0.0, 0.0),
+            }
+        }
+        geom.Size::new(0.0, 0.0)
+    }
+
+    pub fn width(&self) -> f32 { self.host_width() }
+    pub fn height(&self) -> f32 { self.host_height() }
+    pub fn scale(&self) -> f32 { self.host_scale() }
+
+    fn host_width(&self) -> f32 { self.window_size().w }
+    fn host_height(&self) -> f32 { self.window_size().h }
+    fn host_scale(&self) -> f32 {
+        if target_is("linux") {
+            return match &self.linux_host {
+                .Some(h) => h.scale(),
+                .None => 1.0,
+            }
+        } else if target_is("macos") {
+            return match &self.window {
+                .Some(w) => w.scale(),
+                .None => 2.0,
+            }
+        }
+        1.0
+    }
+
+    pub fn is_in_live_resize(&self) -> bool {
+        if target_is("macos") {
+            return match &self.window {
+                .Some(w) => w.is_in_live_resize(),
+                .None => false,
+            }
+        }
+        false
+    }
+
+    pub fn clipboard_read(&self) -> Option<string> {
+        if target_is("linux") {
+            return match &self.linux_host {
+                .Some(h) => h.clipboard_read(),
+                .None => .None,
+            }
+        } else if target_is("macos") {
+            return match &self.app {
+                .Some(a) => a.clipboard_read(),
+                .None => .None,
+            }
+        }
+        .None
+    }
+
     pub fn clipboard_text(&self) -> string {
-        match self.app.clipboard_read() {
+        match self.clipboard_read() {
             .Some(s) => s,
             .None => "",
         }
     }
-    pub fn clipboard_write(&self, text: string) -> bool { self.app.clipboard_write(text) }
-    pub fn clipboard_write_str(&self, text: &str) -> bool { self.app.clipboard_write(text.to_string()) }
-    pub fn set_title(&self, title: string) { self.window.set_title(title) }
+
+    pub fn clipboard_write(&self, text: string) -> bool {
+        if target_is("linux") {
+            return match &self.linux_host {
+                .Some(h) => h.clipboard_write(text),
+                .None => false,
+            }
+        } else if target_is("macos") {
+            return match &self.app {
+                .Some(a) => a.clipboard_write(text),
+                .None => false,
+            }
+        }
+        false
+    }
+
+    pub fn clipboard_write_str(&self, text: &str) -> bool { self.clipboard_write(text.to_string()) }
+
+    pub fn set_title(&self, title: string) {
+        if target_is("linux") {
+            match &self.linux_host {
+                .Some(h) => h.set_title(title),
+                .None => {},
+            }
+        } else if target_is("macos") {
+            match &self.window {
+                .Some(w) => w.set_title(title),
+                .None => {},
+            }
+        }
+    }
+
     pub fn set_clear_color(&mut self, c: color.Color) {
         self.clear_color = c
-        self.window.set_dark_appearance(color_is_dark(c))
+        self.set_dark_appearance(color_is_dark(c))
         self.dirty = true
     }
     pub fn set_contexts(&mut self, move ctxs: []string) { self.contexts = move ctxs }
@@ -256,7 +444,94 @@ impl WindowedApp {
     pub fn frame_count(&self) -> u64 { self.frame_count }
     pub fn last_timings(&self) -> FrameTimings { self.last_timings }
     pub fn quit(&mut self) { self.running = false }
-    pub fn is_running(&self) -> bool { self.running && !self.window.is_closed() }
+    pub fn is_running(&self) -> bool {
+        if !self.running { return false }
+        if target_is("linux") {
+            return match &self.linux_host {
+                .Some(h) => !h.is_closed(),
+                .None => false,
+            }
+        } else if target_is("macos") {
+            return match &self.window {
+                .Some(w) => !w.is_closed(),
+                .None => false,
+            }
+        }
+        false
+    }
+
+    fn host_should_quit(&mut self) -> bool {
+        if target_is("macos") {
+            return match &mut self.app {
+                .Some(a) => a.should_quit(),
+                .None => true,
+            }
+        }
+        false
+    }
+
+    fn wait_host_events(&mut self, timeout: f64) {
+        if target_is("linux") {
+            match &mut self.linux_host {
+                .Some(h) => h.wait_events(timeout, &mut self.raw_events_scratch),
+                .None => {},
+            }
+        } else if target_is("macos") {
+            match &mut self.app {
+                .Some(a) => {
+                    match &mut self.window {
+                        .Some(w) => a.wait_window_events(timeout, w, &mut self.raw_events_scratch),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    fn set_host_cursor(&mut self, kind: input.CursorKind) {
+        if target_is("linux") {
+            match &mut self.linux_host {
+                .Some(h) => h.set_cursor(kind),
+                .None => {},
+            }
+        } else if target_is("macos") {
+            match &mut self.window {
+                .Some(w) => w.set_cursor(kind),
+                .None => {},
+            }
+        }
+    }
+
+    fn present_scene(&mut self, override_pw: i32, override_ph: i32) -> Result<(), string> {
+        if target_is("linux") {
+            match &mut self.linux_host {
+                .Some(h) => {
+                    (pw0, ph0) := h.pixel_size()
+                    pw := if override_pw > 0 { override_pw } else { pw0 }
+                    ph := if override_ph > 0 { override_ph } else { ph0 }
+                    self.renderer.render_to_vk_swapchain(&mut self.scene, self.clear_color, &mut h.swapchain, pw, ph)?;
+                },
+                .None => {},
+            }
+            return .Ok(())
+        } else if target_is("macos") {
+            match &self.window {
+                .Some(w) => {
+                    drawable := w.next_drawable()
+                    if !drawable.is_null() {
+                        (pw0, ph0) := w.pixel_size()
+                        pw := if override_pw > 0 { override_pw } else { pw0 }
+                        ph := if override_ph > 0 { override_ph } else { ph0 }
+                        self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?;
+                    }
+                },
+                .None => {},
+            }
+            return .Ok(())
+        }
+        .Ok(())
+    }
 
     pub fn elapsed_ms(&self) -> f64 {
         f64(clock.monotonic_ns() - self.start_ns) / 1_000_000.0
@@ -265,15 +540,17 @@ impl WindowedApp {
     // Start CVDisplayLink for 120Hz ProMotion vsync during active animations/redraws;
     // stop cleanly when idle so AppKit wait_window_events sleeps at 0% CPU.
     fn sync_display_link(&mut self, active: bool) {
-        match &mut self.display_link {
-            .Some(link) => {
-                if active {
-                    if !link.is_running() { _ := link.start() }
-                } else {
-                    if link.is_running() { _ := link.stop() }
-                }
-            },
-            .None => {},
+        if target_is("macos") {
+            match &mut self.display_link {
+                .Some(link) => {
+                    if active {
+                        if !link.is_running() { _ := link.start() }
+                    } else {
+                        if link.is_running() { _ := link.stop() }
+                    }
+                },
+                .None => {},
+            }
         }
     }
 
@@ -281,7 +558,7 @@ impl WindowedApp {
     // without needing two simultaneous `&mut FnMut` closures capturing app state.
     pub fn pump_events(&mut self, out: &mut []ui.UiEvent) -> Result<bool, string> {
         out.clear()
-        if !self.is_running() || self.app.should_quit() {
+        if !self.is_running() || self.host_should_quit() {
             self.running = false
             return .Ok(false)
         }
@@ -289,10 +566,8 @@ impl WindowedApp {
         self.raw_events_scratch.clear()
         animating := self.continuous_redraw || self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
         self.sync_display_link(animating)
-        // When idle, sleep indefinitely (-1.0) at 0% CPU; wakes instantly on pointer/key/scroll/resize/WakeHandle!
-        // When animating, continuous_redraw, or dirty, wake at 120Hz ProMotion vsync (8ms ceiling).
         timeout := if animating { 0.008 } else { -1.0 }
-        self.app.wait_window_events(timeout, &mut self.window, &mut self.raw_events_scratch)
+        self.wait_host_events(timeout)
         if self.continuous_redraw { self.dirty = true }
 
         now_ms := self.elapsed_ms()
@@ -308,10 +583,10 @@ impl WindowedApp {
                     return .Ok(false)
                 },
                 .Resize(w, h) => {
-                    out.push(.Resize(geom.Size::new(w, h), self.window.scale()))
+                    out.push(.Resize(geom.Size::new(w, h), self.host_scale()))
                 },
                 .ScaleChange(s) => {
-                    out.push(.Resize(self.window.logical_size(), s))
+                    out.push(.Resize(self.window_size(), s))
                 },
                 .KeyDown(code, vk, _, mods, _) => {
                     match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
@@ -333,7 +608,7 @@ impl WindowedApp {
         if self.surface.motion.step(now_ms) { self.dirty = true }
         if self.surface.step_scroll_glide(dt_secs) { self.dirty = true }
         out.push(.Tick(now_ms))
-        self.window.set_cursor(self.interaction.active_cursor())
+        self.set_host_cursor(self.interaction.active_cursor())
         .Ok(true)
     }
 
@@ -368,7 +643,7 @@ impl WindowedApp {
         paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) -> Result<(), string> {
         if w <= 1.0 || h <= 1.0 { return .Ok }
-        eff_scale := if scale > 0.0 { scale } else { self.window.scale() }
+        eff_scale := if scale > 0.0 { scale } else { self.host_scale() }
         now_ms := self.elapsed_ms()
         self.last_frame_ms = now_ms
         self.dirty = false
@@ -386,12 +661,9 @@ impl WindowedApp {
             paint_hook,
         )
         t1 := clock.monotonic_ns()
-        drawable := self.window.next_drawable()
-        if !drawable.is_null() {
-            pw := i32((w * eff_scale).round())
-            ph := i32((h * eff_scale).round())
-            self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
-        }
+        pw := i32((w * eff_scale).round())
+        ph := i32((h * eff_scale).round())
+        self.present_scene(pw, ph)?
         t2 := clock.monotonic_ns()
         self.frame_count += 1
         frame_us := f64(t1 - t0) / 1000.0
@@ -445,24 +717,34 @@ impl WindowedApp {
         paint_hook: fn(&mut S, u64, geom.Rect, &mut sc.GpuScene),
         has_hook: bool,
     ) -> Result<bool, string> {
-        mut typed := TypedLiveResize<S> {
-            win_addr: unsafe { addr_of(&mut self).addr() },
-            state_addr: unsafe { addr_of(&mut state).addr() },
-            build_fn: on_resize_build,
-            hook_fn: paint_hook,
-            has_hook: has_hook,
+        if target_is("macos") {
+            mut typed := TypedLiveResize<S> {
+                win_addr: unsafe { addr_of(&mut self).addr() },
+                state_addr: unsafe { addr_of(&mut state).addr() },
+                build_fn: on_resize_build,
+                hook_fn: paint_hook,
+                has_hook: has_hook,
+            }
+            mut slot := LiveResizeSlot {
+                typed_ctx_addr: unsafe { addr_of(&mut typed).addr() },
+                invoke_fn: invoke_typed_live_resize<S>,
+            }
+            match &mut self.window {
+                .Some(w) => unsafe {
+                    w.set_live_resize_callback(
+                        windowed_live_resize_trampoline,
+                        addr_of(&mut slot).cast<ffi.c_void>(),
+                    )
+                },
+                .None => {},
+            }
+            res := self.pump_events(out)
+            match &mut self.window {
+                .Some(w) => w.clear_live_resize_callback(),
+                .None => {},
+            }
+            return res
         }
-        mut slot := LiveResizeSlot {
-            typed_ctx_addr: unsafe { addr_of(&mut typed).addr() },
-            invoke_fn: invoke_typed_live_resize<S>,
-        }
-        unsafe {
-            self.window.set_live_resize_callback(
-                windowed_live_resize_trampoline,
-                addr_of(&mut slot).cast<ffi.c_void>(),
-            )
-        }
-        defer { self.window.clear_live_resize_callback() }
         self.pump_events(out)
     }
 
@@ -481,8 +763,8 @@ impl WindowedApp {
                 on_event(&mut state, &events[i])
             }
             if self.needs_redraw() {
-                sz := self.window.logical_size()
-                tree := build_tree(&mut state, sz.w, sz.h, self.window.scale())
+                sz := self.window_size()
+                tree := build_tree(&mut state, sz.w, sz.h, self.host_scale())
                 self.render_tree(&tree)?
             }
         }
@@ -507,9 +789,9 @@ impl WindowedApp {
         t0 := clock.monotonic_ns()
         self.pipeline.run_frame(
             root,
-            self.window.width(),
-            self.window.height(),
-            self.window.scale(),
+            self.host_width(),
+            self.host_height(),
+            self.host_scale(),
             f32(now_ms * 0.001),
             &mut self.surface,
             &mut self.interaction,
@@ -518,11 +800,7 @@ impl WindowedApp {
             paint_hook,
         )
         t1 := clock.monotonic_ns()
-        drawable := self.window.next_drawable()
-        if !drawable.is_null() {
-            (pw, ph) := self.window.pixel_size()
-            self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
-        }
+        self.present_scene(0, 0)?
         t2 := clock.monotonic_ns()
         self.frame_count += 1
         frame_us := f64(t1 - t0) / 1000.0
@@ -563,7 +841,7 @@ impl WindowedApp {
         build_tree: &mut FnMut(f64) -> ui.Node,
         paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) -> Result<bool, string> {
-        if !self.is_running() || self.app.should_quit() {
+        if !self.is_running() || self.host_should_quit() {
             self.running = false
             return .Ok(false)
         }
@@ -573,7 +851,7 @@ impl WindowedApp {
         animating := self.continuous_redraw || self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
         self.sync_display_link(animating)
         timeout := if animating { 0.008 } else { -1.0 }
-        self.app.wait_window_events(timeout, &mut self.window, &mut self.raw_events_scratch)
+        self.wait_host_events(timeout)
         if self.continuous_redraw { self.dirty = true }
 
         now_ms := self.elapsed_ms()
@@ -589,10 +867,10 @@ impl WindowedApp {
                     return .Ok(false)
                 },
                 .Resize(w, h) => {
-                    self.ui_events_scratch.push(.Resize(geom.Size::new(w, h), self.window.scale()))
+                    self.ui_events_scratch.push(.Resize(geom.Size::new(w, h), self.host_scale()))
                 },
                 .ScaleChange(s) => {
-                    self.ui_events_scratch.push(.Resize(self.window.logical_size(), s))
+                    self.ui_events_scratch.push(.Resize(self.window_size(), s))
                 },
                 .KeyDown(code, vk, _, mods, _) => {
                     match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
@@ -619,7 +897,7 @@ impl WindowedApp {
             on_event(&self.ui_events_scratch[i])
         }
         on_event(&ui.UiEvent.Tick(now_ms))
-        self.window.set_cursor(self.interaction.active_cursor())
+        self.set_host_cursor(self.interaction.active_cursor())
 
         if self.dirty {
             self.dirty = false
@@ -627,9 +905,9 @@ impl WindowedApp {
             t0 := clock.monotonic_ns()
             self.pipeline.run_frame(
                 &root,
-                self.window.width(),
-                self.window.height(),
-                self.window.scale(),
+                self.host_width(),
+                self.host_height(),
+                self.host_scale(),
                 f32(now_ms * 0.001),
                 &mut self.surface,
                 &mut self.interaction,
@@ -638,11 +916,7 @@ impl WindowedApp {
                 paint_hook,
             )
             t1 := clock.monotonic_ns()
-            drawable := self.window.next_drawable()
-            if !drawable.is_null() {
-                (pw, ph) := self.window.pixel_size()
-                self.renderer.render_to_drawable(&mut self.scene, self.clear_color, drawable, pw, ph)?
-            }
+            self.present_scene(0, 0)?
             t2 := clock.monotonic_ns()
             self.frame_count += 1
             frame_us := f64(t1 - t0) / 1000.0

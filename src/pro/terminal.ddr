@@ -14,19 +14,31 @@ import std.bytes as bytes
 import std.ffi as ffi
 import std.sys as sys
 
-// --- macOS POSIX / PTY FFI ---
+// --- POSIX / PTY FFI (macOS + Linux) ---
 
 const F_GETFL: i32 = 3
 const F_SETFL: i32 = 4
-const O_NONBLOCK: i32 = 4
-const TIOCSCTTY: usize = 0x20007461
-const TIOCSWINSZ: usize = 0x80087467
 const WNOHANG: i32 = 1
 const SIGHUP: i32 = 1
 const SIGTERM: i32 = 15
 const SIGKILL: i32 = 9
 const EINTR: i32 = 4
-const EAGAIN: i32 = 35
+
+fn posix_o_nonblock() -> i32 {
+    if target_is("linux") { 0x800 } else { 4 }
+}
+
+fn posix_tiocsctty() -> usize {
+    if target_is("linux") { 0x540E } else { 0x20007461 }
+}
+
+fn posix_tiocswinsz() -> usize {
+    if target_is("linux") { 0x5414 } else { 0x80087467 }
+}
+
+fn posix_eagain() -> i32 {
+    if target_is("linux") { 11 } else { 35 }
+}
 
 @repr(C)
 struct Winsize {
@@ -46,6 +58,16 @@ extern "C" {
         termp: *mut ffi.c_void,
         winp: *const Winsize,
     ) -> i32
+    @link_name("posix_openpt")
+    fn c_posix_openpt(flags: i32) -> i32
+    @link_name("grantpt")
+    fn c_grantpt(fd: i32) -> i32
+    @link_name("unlockpt")
+    fn c_unlockpt(fd: i32) -> i32
+    @link_name("ptsname")
+    fn c_ptsname(fd: i32) -> *const ffi.c_char
+    @link_name("open")
+    fn c_open(path: *const ffi.c_char, oflag: i32, ...) -> i32
     @link_name("fork")
     fn c_fork() -> i32
     @link_name("setsid")
@@ -76,6 +98,48 @@ extern "C" {
     fn c_waitpid(pid: i32, status: *mut i32, options: i32) -> i32
     @link_name("getenv")
     fn c_getenv(name: *const ffi.c_char) -> *const ffi.c_char
+}
+
+unsafe fn open_pty_pair(master_out: &mut i32, slave_out: &mut i32, ws: *const Winsize) -> bool {
+    if target_is("linux") {
+        // POSIX 98 PTY in standard libc.so.6 (works on both glibc and musl)
+        // Linux: O_RDWR (2) | O_NOCTTY (0x100)
+        flags: i32 = 0x102
+        mfd := c_posix_openpt(flags)
+        if mfd < 0 { return false }
+        if c_grantpt(mfd) != 0 || c_unlockpt(mfd) != 0 {
+            _ := c_close(mfd)
+            return false
+        }
+        sname := c_ptsname(mfd)
+        if sname.is_null() {
+            _ := c_close(mfd)
+            return false
+        }
+        sfd := c_open(sname, flags)
+        if sfd < 0 {
+            _ := c_close(mfd)
+            return false
+        }
+        _ := c_ioctl(mfd, posix_tiocswinsz(), ws)
+        master_out = mfd
+        slave_out = sfd
+        true
+    } else {
+        mut mfd: i32 = -1
+        mut sfd: i32 = -1
+        r := c_openpty(
+            addr_of(&mut mfd),
+            addr_of(&mut sfd),
+            ffi.null_mut<ffi.c_char>(),
+            ffi.null_mut<ffi.c_void>(),
+            ws,
+        )
+        if r != 0 || mfd < 0 || sfd < 0 { return false }
+        master_out = mfd
+        slave_out = sfd
+        true
+    }
 }
 
 // --- PtySession: Live macOS PTY Process ---
@@ -114,7 +178,7 @@ pub fn default_shell() -> string {
         s := cstr_to_string(p)
         if s.len > 0 { return s }
     }
-    "/bin/zsh"
+    if target_is("linux") { "/bin/bash" } else { "/bin/zsh" }
 }
 
 impl PtySession {
@@ -167,14 +231,7 @@ impl PtySession {
         mut slave_fd: i32 = -1
 
         unsafe {
-            r := c_openpty(
-                addr_of(&mut master_fd),
-                addr_of(&mut slave_fd),
-                ffi.null_mut<ffi.c_char>(),
-                ffi.null_mut<ffi.c_void>(),
-                addr_of(&ws),
-            )
-            if r != 0 || master_fd < 0 || slave_fd < 0 {
+            if !open_pty_pair(&mut master_fd, &mut slave_fd, addr_of(&ws)) {
                 return .Err("openpty failed")
             }
 
@@ -189,7 +246,7 @@ impl PtySession {
                 // Child process: attach controlling terminal, wire stdio, exec shell
                 _ := c_close(master_fd)
                 _ := c_setsid()
-                _ := c_ioctl(slave_fd, TIOCSCTTY, i32(0))
+                _ := c_ioctl(slave_fd, posix_tiocsctty(), i32(0))
                 _ := c_dup2(slave_fd, 0)
                 _ := c_dup2(slave_fd, 1)
                 _ := c_dup2(slave_fd, 2)
@@ -210,7 +267,7 @@ impl PtySession {
             _ := c_close(slave_fd)
             fl := c_fcntl(master_fd, F_GETFL, i32(0))
             if fl >= 0 {
-                _ := c_fcntl(master_fd, F_SETFL, fl.bit_or(O_NONBLOCK))
+                _ := c_fcntl(master_fd, F_SETFL, fl.bit_or(posix_o_nonblock()))
             }
 
             // Keep pre-fork buffers alive until after fork() returns
@@ -269,8 +326,8 @@ impl PtySession {
                 break
             } else {
                 if err == EINTR { continue }
-                if err == EAGAIN { break }
-                // EIO (5) is normal on macOS when the slave side closes
+                if err == posix_eagain() { break }
+                // EIO (5) is normal on macOS and Linux when the slave side closes
                 if err == 5 {
                     _ := self.poll_exit()
                     break
@@ -297,7 +354,7 @@ impl PtySession {
                 written += i32(n)
             } else if n < 0 && err == EINTR {
                 continue
-            } else if n < 0 && err == EAGAIN {
+            } else if n < 0 && err == posix_eagain() {
                 break
             } else {
                 return .Err(f"PTY write error (errno={err})")
@@ -318,7 +375,7 @@ impl PtySession {
         self.rows = rows
         ws := Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
         unsafe {
-            c_ioctl(self.master_fd, TIOCSWINSZ, addr_of(&ws)) == 0
+            c_ioctl(self.master_fd, posix_tiocswinsz(), addr_of(&ws)) == 0
         }
     }
 

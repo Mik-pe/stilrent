@@ -158,6 +158,7 @@ if [[ "$SKIP_ROOT" -eq 0 ]]; then
         "src/runtime/tests.ddr"
         "src/audio/tests.ddr"
         "src/gpu3d/tests.ddr"
+        "src/rhi/tests.ddr"
         "src/metal/smoke_test.ddr"
         "src/layout/tests.ddr"
         "src/dock/model.ddr"

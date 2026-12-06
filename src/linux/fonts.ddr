@@ -1,0 +1,700 @@
+// Pure-Dunder Linux FontSystem backend via libfreetype.so.6 + libfontconfig.so.1 (std.dl).
+// Zero C shims, zero static link dependencies.
+
+capability unsafe
+
+import std.bytes as bytes
+import std.dl as dl
+import std.ffi as ffi
+
+const FT_LOAD_DEFAULT: i32 = 0
+const FT_LOAD_RENDER: i32 = 4
+
+// Verified LP64 offsets on x86_64-linux / arm64-linux (FreeType 2.13+):
+// FT_FaceRec: glyph at 152 (*mut c_void), size at 160 (*mut c_void)
+// FT_SizeRec: metrics at 24 -> ascender at +24 (total 48), descender at +32 (total 56), height at +40 (total 64)
+// FT_GlyphSlotRec: advance.x at 128 (i64), bitmap at 152 { rows: u32 (+0), width: u32 (+4), pitch: i32 (+8), buffer: *const u8 (+16), pixel_mode: u8 (+26) },
+//                  bitmap_left at 192 (i32), bitmap_top at 196 (i32)
+const FT_FACE_GLYPH_OFF: usize = 152
+const FT_FACE_SIZE_OFF: usize = 160
+const FT_SIZE_ASCENDER_OFF: usize = 48
+const FT_SIZE_DESCENDER_OFF: usize = 56
+const FT_SIZE_HEIGHT_OFF: usize = 64
+const FT_SLOT_ADVANCE_X_OFF: usize = 128
+const FT_SLOT_BITMAP_ROWS_OFF: usize = 152
+const FT_SLOT_BITMAP_WIDTH_OFF: usize = 156
+const FT_SLOT_BITMAP_PITCH_OFF: usize = 160
+const FT_SLOT_BITMAP_BUF_OFF: usize = 168
+const FT_SLOT_BITMAP_PIXEL_MODE_OFF: usize = 178
+const FT_SLOT_BITMAP_LEFT_OFF: usize = 192
+const FT_SLOT_BITMAP_TOP_OFF: usize = 196
+
+const FT_PIXEL_MODE_MONO: u8 = 1
+const FT_PIXEL_MODE_GRAY: u8 = 2
+const FT_PIXEL_MODE_BGRA: u8 = 7
+
+@repr(C)
+struct FcFontSet {
+    nfont: i32,
+    sfont: i32,
+    fonts: *const *mut ffi.c_void,
+}
+
+@repr(C)
+struct HbGlyphInfo {
+    codepoint: u32,
+    mask: u32,
+    cluster: u32,
+    var1: u32,
+    var2: u32,
+}
+
+@repr(C)
+struct HbGlyphPosition {
+    x_advance: i32,
+    y_advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+    var_: u32,
+}
+
+pub struct ShapedGlyph {
+    glyph_id: u32,
+    cluster: u32,
+    x_advance: f32,
+    y_advance: f32,
+    x_offset: f32,
+    y_offset: f32,
+}
+
+type FnFtInitFreeType = extern "C" fn(*mut *mut ffi.c_void) -> i32
+type FnFtDoneFreeType = extern "C" fn(*mut ffi.c_void) -> i32
+type FnFtNewFace = extern "C" fn(*mut ffi.c_void, *const ffi.c_char, i64, *mut *mut ffi.c_void) -> i32
+type FnFtDoneFace = extern "C" fn(*mut ffi.c_void) -> i32
+type FnFtSetCharSize = extern "C" fn(*mut ffi.c_void, i64, i64, u32, u32) -> i32
+type FnFtGetCharIndex = extern "C" fn(*mut ffi.c_void, u64) -> u32
+type FnFtLoadGlyph = extern "C" fn(*mut ffi.c_void, u32, i32) -> i32
+
+type FnFcInit = extern "C" fn() -> i32
+type FnFcNameParse = extern "C" fn(*const u8) -> *mut ffi.c_void
+type FnFcConfigSubstitute = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, i32) -> i32
+type FnFcDefaultSubstitute = extern "C" fn(*mut ffi.c_void)
+type FnFcFontMatch = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, *mut i32) -> *mut ffi.c_void
+type FnFcFontSort = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, i32, *mut *mut ffi.c_void, *mut i32) -> *mut FcFontSet
+type FnFcFontSetDestroy = extern "C" fn(*mut FcFontSet)
+type FnFcPatternGetString = extern "C" fn(*mut ffi.c_void, *const ffi.c_char, i32, *mut *const ffi.c_char) -> i32
+type FnFcPatternDestroy = extern "C" fn(*mut ffi.c_void)
+
+type FnHbFtFontCreate = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void) -> *mut ffi.c_void
+type FnHbFontDestroy = extern "C" fn(*mut ffi.c_void)
+type FnHbBufferCreate = extern "C" fn() -> *mut ffi.c_void
+type FnHbBufferDestroy = extern "C" fn(*mut ffi.c_void)
+type FnHbBufferAddUtf8 = extern "C" fn(*mut ffi.c_void, *const ffi.c_char, i32, u32, i32)
+type FnHbBufferGuessProps = extern "C" fn(*mut ffi.c_void)
+type FnHbShape = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, *const ffi.c_void, u32)
+type FnHbBufferGetInfos = extern "C" fn(*mut ffi.c_void, *mut u32) -> *const HbGlyphInfo
+type FnHbBufferGetPositions = extern "C" fn(*mut ffi.c_void, *mut u32) -> *const HbGlyphPosition
+
+struct FallbackFaceEntry {
+    path: string,
+    ft_face: *mut ffi.c_void,
+    last_char_sz: i64,
+}
+
+pub struct LinuxFtContext {
+    ft_lib_handle: usize,
+    fc_lib_handle: usize,
+    hb_lib_handle: usize,
+    ft_library: *mut ffi.c_void,
+    ft_done_lib: usize,
+    ft_new_face: usize,
+    ft_done_face: usize,
+    ft_set_char_size: usize,
+    ft_get_char_index: usize,
+    ft_load_glyph: usize,
+    fc_init: usize,
+    fc_name_parse: usize,
+    fc_config_sub: usize,
+    fc_default_sub: usize,
+    fc_font_match: usize,
+    fc_font_sort: usize,
+    fc_font_set_destroy: usize,
+    fc_pat_get_str: usize,
+    fc_pat_destroy: usize,
+    hb_ft_font_create: usize,
+    hb_font_destroy: usize,
+    hb_buf_create: usize,
+    hb_buf_destroy: usize,
+    hb_buf_add_utf8: usize,
+    hb_buf_guess_props: usize,
+    hb_shape: usize,
+    hb_buf_get_infos: usize,
+    hb_buf_get_positions: usize,
+    fallback_faces: []FallbackFaceEntry,
+    fallback_loaded: bool,
+    ready: bool,
+}
+
+fn cstr_to_string(p: *const ffi.c_char) -> string {
+    if p.is_null() { return "" }
+    mut out: []u8 = []
+    mut i: i32 = 0
+    unsafe {
+        while i < 4096 {
+            b := p.add(usize(i)).read()
+            if b == 0 { break }
+            out.push(u8(b))
+            i += 1
+        }
+    }
+    match bytes.decode(&out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+impl LinuxFtContext {
+    pub fn empty() -> Self {
+        Self {
+            ft_lib_handle: 0,
+            fc_lib_handle: 0,
+            hb_lib_handle: 0,
+            ft_library: ffi.null_mut<ffi.c_void>(),
+            ft_done_lib: 0,
+            ft_new_face: 0,
+            ft_done_face: 0,
+            ft_set_char_size: 0,
+            ft_get_char_index: 0,
+            ft_load_glyph: 0,
+            fc_init: 0,
+            fc_name_parse: 0,
+            fc_config_sub: 0,
+            fc_default_sub: 0,
+            fc_font_match: 0,
+            fc_font_sort: 0,
+            fc_font_set_destroy: 0,
+            fc_pat_get_str: 0,
+            fc_pat_destroy: 0,
+            hb_ft_font_create: 0,
+            hb_font_destroy: 0,
+            hb_buf_create: 0,
+            hb_buf_destroy: 0,
+            hb_buf_add_utf8: 0,
+            hb_buf_guess_props: 0,
+            hb_shape: 0,
+            hb_buf_get_infos: 0,
+            hb_buf_get_positions: 0,
+            fallback_faces: [],
+            fallback_loaded: false,
+            ready: false,
+        }
+    }
+
+    pub fn has_harfbuzz(&self) -> bool {
+        self.hb_shape != 0 && self.hb_ft_font_create != 0
+    }
+
+    pub fn fallback_count(&self) -> i32 {
+        self.fallback_faces.len
+    }
+
+    pub fn ensure_init(&mut self) -> bool {
+        if self.ready { return true }
+        unsafe {
+            ft_lib := match dl.Library::open_first(&["libfreetype.so.6", "libfreetype.so"], .Now) {
+                .Ok(l) => l,
+                .Err(_) => return false,
+            }
+            p_init := match ft_lib.try_symbol("FT_Init_FreeType") { .Some(p) => p, .None => return false }
+            p_done := match ft_lib.try_symbol("FT_Done_FreeType") { .Some(p) => p, .None => return false }
+            p_new := match ft_lib.try_symbol("FT_New_Face") { .Some(p) => p, .None => return false }
+            p_df := match ft_lib.try_symbol("FT_Done_Face") { .Some(p) => p, .None => return false }
+            p_scs := match ft_lib.try_symbol("FT_Set_Char_Size") { .Some(p) => p, .None => return false }
+            p_gci := match ft_lib.try_symbol("FT_Get_Char_Index") { .Some(p) => p, .None => return false }
+            p_lg := match ft_lib.try_symbol("FT_Load_Glyph") { .Some(p) => p, .None => return false }
+
+            f_init: FnFtInitFreeType = ffi_fn(p_init)
+            mut lib_ptr: *mut ffi.c_void = ffi.null_mut<ffi.c_void>()
+            if f_init(addr_of(&mut lib_ptr)) != 0 || lib_ptr.is_null() {
+                return false
+            }
+
+            self.ft_lib_handle = usize(ft_lib.leak())
+            self.ft_library = lib_ptr
+            self.ft_done_lib = usize(p_done)
+            self.ft_new_face = usize(p_new)
+            self.ft_done_face = usize(p_df)
+            self.ft_set_char_size = usize(p_scs)
+            self.ft_get_char_index = usize(p_gci)
+            self.ft_load_glyph = usize(p_lg)
+
+            match dl.Library::open_first(&["libfontconfig.so.1", "libfontconfig.so"], .Now) {
+                .Ok(fc_lib) => {
+                    p_fci := fc_lib.try_symbol("FcInit")
+                    p_fcnp := fc_lib.try_symbol("FcNameParse")
+                    p_fccs := fc_lib.try_symbol("FcConfigSubstitute")
+                    p_fcds := fc_lib.try_symbol("FcDefaultSubstitute")
+                    p_fcfm := fc_lib.try_symbol("FcFontMatch")
+                    p_fcgs := fc_lib.try_symbol("FcPatternGetString")
+                    p_fcpd := fc_lib.try_symbol("FcPatternDestroy")
+                    match (p_fci, p_fcnp, p_fccs, p_fcds, p_fcfm, p_fcgs, p_fcpd) {
+                        (.Some(a), .Some(b), .Some(c), .Some(d), .Some(e), .Some(f), .Some(g)) => {
+                            f_fci: FnFcInit = ffi_fn(a)
+                            _ := f_fci()
+                            match fc_lib.try_symbol("FcFontSort") {
+                                .Some(p) => { self.fc_font_sort = usize(p) },
+                                .None => {},
+                            }
+                            match fc_lib.try_symbol("FcFontSetDestroy") {
+                                .Some(p) => { self.fc_font_set_destroy = usize(p) },
+                                .None => {},
+                            }
+                            self.fc_lib_handle = usize(fc_lib.leak())
+                            self.fc_init = usize(a)
+                            self.fc_name_parse = usize(b)
+                            self.fc_config_sub = usize(c)
+                            self.fc_default_sub = usize(d)
+                            self.fc_font_match = usize(e)
+                            self.fc_pat_get_str = usize(f)
+                            self.fc_pat_destroy = usize(g)
+                        },
+                        _ => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+
+            // Optional HarfBuzz shaping engine (libharfbuzz.so.0) for kerning, ligatures & complex scripts
+            match dl.Library::open_first(&["libharfbuzz.so.0", "libharfbuzz.so"], .Now) {
+                .Ok(hb_lib) => {
+                    p1 := hb_lib.try_symbol("hb_ft_font_create")
+                    p2 := hb_lib.try_symbol("hb_font_destroy")
+                    p3 := hb_lib.try_symbol("hb_buffer_create")
+                    p4 := hb_lib.try_symbol("hb_buffer_destroy")
+                    p5 := hb_lib.try_symbol("hb_buffer_add_utf8")
+                    p6 := hb_lib.try_symbol("hb_buffer_guess_segment_properties")
+                    p7 := hb_lib.try_symbol("hb_shape")
+                    p8 := hb_lib.try_symbol("hb_buffer_get_glyph_infos")
+                    p9 := hb_lib.try_symbol("hb_buffer_get_glyph_positions")
+                    match (p1, p2, p3, p4, p5, p6, p7, p8, p9) {
+                        (.Some(a), .Some(b), .Some(c), .Some(d), .Some(e), .Some(f), .Some(g), .Some(h), .Some(i)) => {
+                            self.hb_lib_handle = usize(hb_lib.leak())
+                            self.hb_ft_font_create = usize(a)
+                            self.hb_font_destroy = usize(b)
+                            self.hb_buf_create = usize(c)
+                            self.hb_buf_destroy = usize(d)
+                            self.hb_buf_add_utf8 = usize(e)
+                            self.hb_buf_guess_props = usize(f)
+                            self.hb_shape = usize(g)
+                            self.hb_buf_get_infos = usize(h)
+                            self.hb_buf_get_positions = usize(i)
+                        },
+                        _ => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+
+            self.ready = true
+            true
+        }
+    }
+
+    pub fn resolve_font_path(&self, pattern_str: string) -> string {
+        if self.fc_name_parse == 0 || self.fc_font_match == 0 {
+            return ""
+        }
+        cs := match ffi.CString::new(pattern_str) {
+            .Ok(c) => c,
+            .Err(_) => return "",
+        }
+        unsafe {
+            f_parse: FnFcNameParse = ffi_fn(self.fc_name_parse)
+            f_csub: FnFcConfigSubstitute = ffi_fn(self.fc_config_sub)
+            f_dsub: FnFcDefaultSubstitute = ffi_fn(self.fc_default_sub)
+            f_match: FnFcFontMatch = ffi_fn(self.fc_font_match)
+            f_get: FnFcPatternGetString = ffi_fn(self.fc_pat_get_str)
+            f_dest: FnFcPatternDestroy = ffi_fn(self.fc_pat_destroy)
+
+            pat := f_parse(cs.as_c_ptr().cast<u8>())
+            if pat.is_null() { return "" }
+            defer { f_dest(pat) }
+            _ := f_csub(ffi.null_mut<ffi.c_void>(), pat, 0)
+            f_dsub(pat)
+            mut res: i32 = 0
+            matched := f_match(ffi.null_mut<ffi.c_void>(), pat, addr_of(&mut res))
+            if matched.is_null() { return "" }
+            defer { f_dest(matched) }
+            mut file_ptr: *const ffi.c_char = ffi.null<ffi.c_char>()
+            if f_get(matched, c"file".as_ptr(), 0, addr_of(&mut file_ptr)) == 0 && !file_ptr.is_null() {
+                return cstr_to_string(file_ptr)
+            }
+            ""
+        }
+    }
+
+    pub fn open_face_for_family(
+        &mut self,
+        family_id: u32,
+        custom_names: &[]string,
+        size_pt: f64,
+    ) -> *mut ffi.c_void {
+        if !self.ensure_init() {
+            return ffi.null_mut<ffi.c_void>()
+        }
+        pattern := if family_id == 0 {
+            "sans-serif:weight=regular"
+        } else if family_id == 1 {
+            "sans-serif:weight=bold"
+        } else if family_id == 2 {
+            "sans-serif:slant=italic"
+        } else if family_id == 3 {
+            "sans-serif:weight=bold:slant=italic"
+        } else if family_id == 4 {
+            "monospace:weight=regular"
+        } else if family_id == 5 {
+            "monospace:weight=bold"
+        } else if family_id == 6 {
+            "serif:weight=regular"
+        } else if family_id >= 16 {
+            idx := i32(family_id - 16)
+            if idx >= 0 && idx < custom_names.len {
+                custom_names[idx].clone()
+            } else {
+                "sans-serif"
+            }
+        } else {
+            "sans-serif"
+        }
+
+        mut path := self.resolve_font_path(pattern)
+        if path.len == 0 {
+            path = if family_id == 4 || family_id == 5 {
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
+            } else if family_id == 6 {
+                "/usr/share/fonts/TTF/DejaVuSerif.ttf"
+            } else {
+                "/usr/share/fonts/TTF/DejaVuSans.ttf"
+            }
+        }
+
+        cs := match ffi.CString::new(path) {
+            .Ok(c) => c,
+            .Err(_) => return ffi.null_mut<ffi.c_void>(),
+        }
+        unsafe {
+            f_new: FnFtNewFace = ffi_fn(self.ft_new_face)
+            f_size: FnFtSetCharSize = ffi_fn(self.ft_set_char_size)
+            mut face: *mut ffi.c_void = ffi.null_mut<ffi.c_void>()
+            if f_new(self.ft_library, cs.as_c_ptr(), 0, addr_of(&mut face)) != 0 || face.is_null() {
+                return ffi.null_mut<ffi.c_void>()
+            }
+            // 26.6 fixed-point pixel size at 72 DPI (so 1 pt == 1 px, matching CoreText's size_pt!)
+            char_sz := i64((size_pt * 64.0).round_ties_even())
+            _ := f_size(face, 0, char_sz, 72, 72)
+            face
+        }
+    }
+
+    pub fn done_face(&self, face: *mut ffi.c_void) {
+        if !face.is_null() && self.ft_done_face != 0 {
+            unsafe {
+                f_df: FnFtDoneFace = ffi_fn(self.ft_done_face)
+                _ := f_df(face)
+            }
+        }
+    }
+
+    pub fn face_metrics(&self, face: *mut ffi.c_void, fallback_pt: f32) -> (f32, f32, f32, f32, f32) {
+        if face.is_null() {
+            return (fallback_pt * 0.8, fallback_pt * 0.2, 0.0, fallback_pt * 0.5, fallback_pt * 0.72)
+        }
+        unsafe {
+            base := face.cast<u8>()
+            size_ptr := base.add(FT_FACE_SIZE_OFF).cast<*mut u8>().read()
+            if size_ptr.is_null() {
+                return (fallback_pt * 0.8, fallback_pt * 0.2, 0.0, fallback_pt * 0.5, fallback_pt * 0.72)
+            }
+            asc_26_6 := size_ptr.add(FT_SIZE_ASCENDER_OFF).cast<i64>().read()
+            desc_26_6 := size_ptr.add(FT_SIZE_DESCENDER_OFF).cast<i64>().read()
+            h_26_6 := size_ptr.add(FT_SIZE_HEIGHT_OFF).cast<i64>().read()
+            ascent := f32(asc_26_6) / 64.0
+            descent := f32(-desc_26_6) / 64.0
+            total_h := f32(h_26_6) / 64.0
+            raw_lead := total_h - (ascent + descent)
+            leading := if raw_lead > 0.0 { raw_lead } else { 0.0 }
+            (ascent, descent, leading, ascent * 0.62, ascent * 0.88)
+        }
+    }
+
+    fn push_fallback_path(&mut self, path: string) {
+        if path.len == 0 || self.fallback_faces.len >= 12 { return }
+        for i in 0..self.fallback_faces.len {
+            if self.fallback_faces[i].path == path { return }
+        }
+        cs := match ffi.CString::new(path.clone()) {
+            .Ok(c) => c,
+            .Err(_) => return,
+        }
+        unsafe {
+            f_new: FnFtNewFace = ffi_fn(self.ft_new_face)
+            mut face: *mut ffi.c_void = ffi.null_mut<ffi.c_void>()
+            if f_new(self.ft_library, cs.as_c_ptr(), 0, addr_of(&mut face)) == 0 && !face.is_null() {
+                self.fallback_faces.push(FallbackFaceEntry {
+                    path: path.clone(),
+                    ft_face: face,
+                    last_char_sz: 0,
+                })
+            }
+        }
+    }
+
+    pub fn ensure_fallback_chain(&mut self) {
+        if self.fallback_loaded || !self.ready { return }
+        self.fallback_loaded = true
+        if self.fc_name_parse != 0 && self.fc_font_sort != 0 && self.fc_font_set_destroy != 0 {
+            unsafe {
+                f_parse: FnFcNameParse = ffi_fn(self.fc_name_parse)
+                f_csub: FnFcConfigSubstitute = ffi_fn(self.fc_config_sub)
+                f_dsub: FnFcDefaultSubstitute = ffi_fn(self.fc_default_sub)
+                f_sort: FnFcFontSort = ffi_fn(self.fc_font_sort)
+                f_fdest: FnFcFontSetDestroy = ffi_fn(self.fc_font_set_destroy)
+                f_get: FnFcPatternGetString = ffi_fn(self.fc_pat_get_str)
+                f_pdest: FnFcPatternDestroy = ffi_fn(self.fc_pat_destroy)
+
+                pat := f_parse(c"sans-serif".as_ptr().cast<u8>())
+                if !pat.is_null() {
+                    defer { f_pdest(pat) }
+                    _ := f_csub(ffi.null_mut<ffi.c_void>(), pat, 0)
+                    f_dsub(pat)
+                    mut res: i32 = 0
+                    fset := f_sort(ffi.null_mut<ffi.c_void>(), pat, 1, ffi.null_mut<*mut ffi.c_void>(), addr_of(&mut res))
+                    if !fset.is_null() {
+                        defer { f_fdest(fset) }
+                        fs := fset.read()
+                        limit := if fs.nfont > 24 { 24 } else { fs.nfont }
+                        for i in 0..limit {
+                            if self.fallback_faces.len >= 10 { break }
+                            fp := fs.fonts.add(usize(i)).read()
+                            if fp.is_null() { continue }
+                            mut file_ptr: *const ffi.c_char = ffi.null<ffi.c_char>()
+                            if f_get(fp, c"file".as_ptr(), 0, addr_of(&mut file_ptr)) == 0 && !file_ptr.is_null() {
+                                self.push_fallback_path(cstr_to_string(file_ptr))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Explicitly ensure symbol / box-drawing / geometric fallback coverage (⌘, ◈, ─, →)
+        symbol_queries: [string; 4] = [
+            "sans-serif:charset=2318",
+            "sans-serif:charset=25C8",
+            "monospace:charset=2500",
+            "Noto Sans Symbols 2",
+        ]
+        for qi in 0..4 {
+            p := self.resolve_font_path(symbol_queries[qi].clone())
+            if p.len > 0 { self.push_fallback_path(p) }
+        }
+    }
+
+    fn resolve_face_for_codepoint(&mut self, primary: *mut ffi.c_void, codepoint: u32, size_px: f32) -> (*mut ffi.c_void, u32) {
+        if primary.is_null() || self.ft_get_char_index == 0 {
+            return (ffi.null_mut<ffi.c_void>(), 0)
+        }
+        unsafe {
+            f_gci: FnFtGetCharIndex = ffi_fn(self.ft_get_char_index)
+            gid := f_gci(primary, u64(codepoint))
+            if gid != 0 {
+                return (primary, gid)
+            }
+            if codepoint < 128 {
+                return (primary, 0)
+            }
+            self.ensure_fallback_chain()
+            char_sz := i64((f64(size_px) * 64.0).round_ties_even())
+            f_size: FnFtSetCharSize = ffi_fn(self.ft_set_char_size)
+            for i in 0..self.fallback_faces.len {
+                ff := self.fallback_faces[i].ft_face
+                fgid := f_gci(ff, u64(codepoint))
+                if fgid != 0 {
+                    if self.fallback_faces[i].last_char_sz != char_sz {
+                        _ := f_size(ff, 0, char_sz, 72, 72)
+                        self.fallback_faces[i].last_char_sz = char_sz
+                    }
+                    return (ff, fgid)
+                }
+            }
+            (primary, 0)
+        }
+    }
+
+    // HarfBuzz shaping: returns shaped glyph IDs, clusters, kerning/ligature advances & offsets (in points).
+    pub fn shape_text(&self, face: *mut ffi.c_void, text: &string) -> []ShapedGlyph {
+        mut out: []ShapedGlyph = []
+        if face.is_null() || text.len == 0 || !self.has_harfbuzz() {
+            return out
+        }
+        unsafe {
+            f_fc: FnHbFtFontCreate = ffi_fn(self.hb_ft_font_create)
+            f_fd: FnHbFontDestroy = ffi_fn(self.hb_font_destroy)
+            f_bc: FnHbBufferCreate = ffi_fn(self.hb_buf_create)
+            f_bd: FnHbBufferDestroy = ffi_fn(self.hb_buf_destroy)
+            f_add: FnHbBufferAddUtf8 = ffi_fn(self.hb_buf_add_utf8)
+            f_guess: FnHbBufferGuessProps = ffi_fn(self.hb_buf_guess_props)
+            f_shape: FnHbShape = ffi_fn(self.hb_shape)
+            f_infos: FnHbBufferGetInfos = ffi_fn(self.hb_buf_get_infos)
+            f_pos: FnHbBufferGetPositions = ffi_fn(self.hb_buf_get_positions)
+
+            hb_font := f_fc(face, ffi.null_mut<ffi.c_void>())
+            if hb_font.is_null() { return out }
+            defer { f_fd(hb_font) }
+
+            hb_buf := f_bc()
+            if hb_buf.is_null() { return out }
+            defer { f_bd(hb_buf) }
+
+            cs := match ffi.CString::new(text.clone()) {
+                .Ok(c) => c,
+                .Err(_) => return out,
+            }
+            f_add(hb_buf, cs.as_c_ptr(), text.len, 0, text.len)
+            f_guess(hb_buf)
+            f_shape(hb_font, hb_buf, ffi.null<ffi.c_void>(), 0)
+
+            mut count: u32 = 0
+            infos := f_infos(hb_buf, addr_of(&mut count))
+            mut pcount: u32 = 0
+            positions := f_pos(hb_buf, addr_of(&mut pcount))
+            if infos.is_null() || positions.is_null() || count == 0 {
+                return out
+            }
+            n := if count < pcount { i32(count) } else { i32(pcount) }
+            for i in 0..n {
+                inf := infos.add(usize(i)).read()
+                pos := positions.add(usize(i)).read()
+                out.push(ShapedGlyph {
+                    glyph_id: inf.codepoint,
+                    cluster: inf.cluster,
+                    x_advance: f32(pos.x_advance) / 64.0,
+                    y_advance: f32(pos.y_advance) / 64.0,
+                    x_offset: f32(pos.x_offset) / 64.0,
+                    y_offset: f32(pos.y_offset) / 64.0,
+                })
+            }
+        }
+        out
+    }
+
+    pub fn lookup_glyph_and_advance(&mut self, face: *mut ffi.c_void, codepoint: u32, fallback_pt: f32) -> (u16, f32) {
+        if face.is_null() || self.ft_get_char_index == 0 || self.ft_load_glyph == 0 {
+            return (0, fallback_pt * 0.6)
+        }
+        (use_face, gid_u32) := self.resolve_face_for_codepoint(face, codepoint, fallback_pt)
+        gid := if gid_u32 <= 65535 { u16(gid_u32) } else { u16(0) }
+        if gid_u32 == 0 || use_face.is_null() {
+            if codepoint == 32 || codepoint == 9 {
+                return (0, fallback_pt * 0.35)
+            }
+            return (0, fallback_pt * 0.55)
+        }
+        unsafe {
+            f_lg: FnFtLoadGlyph = ffi_fn(self.ft_load_glyph)
+            if f_lg(use_face, gid_u32, FT_LOAD_DEFAULT) != 0 {
+                return (gid, fallback_pt * 0.55)
+            }
+            slot_ptr := use_face.cast<u8>().add(FT_FACE_GLYPH_OFF).cast<*mut u8>().read()
+            if slot_ptr.is_null() {
+                return (gid, fallback_pt * 0.55)
+            }
+            adv_26_6 := slot_ptr.add(FT_SLOT_ADVANCE_X_OFF).cast<i64>().read()
+            (gid, f32(adv_26_6) / 64.0)
+        }
+    }
+
+    pub fn rasterize_glyph(
+        &mut self,
+        face: *mut ffi.c_void,
+        codepoint: u32,
+        scale: f32,
+        fallback_pt: f32,
+    ) -> (u16, i32, i32, f32, f32, f32, []u8) {
+        if face.is_null() || self.ft_get_char_index == 0 || self.ft_load_glyph == 0 {
+            return (0, 0, 0, 0.0, 0.0, fallback_pt * 0.6, [])
+        }
+        (use_face, gid_u32) := self.resolve_face_for_codepoint(face, codepoint, fallback_pt * scale)
+        gid := if gid_u32 <= 65535 { u16(gid_u32) } else { u16(0) }
+        if gid_u32 == 0 || use_face.is_null() {
+            adv := if codepoint == 32 || codepoint == 9 { fallback_pt * 0.35 } else { fallback_pt * 0.55 }
+            return (0, 0, 0, 0.0, 0.0, adv, [])
+        }
+        unsafe {
+            f_lg: FnFtLoadGlyph = ffi_fn(self.ft_load_glyph)
+            if f_lg(use_face, gid_u32, FT_LOAD_RENDER) != 0 {
+                return (gid, 0, 0, 0.0, 0.0, fallback_pt * 0.55, [])
+            }
+            slot_ptr := use_face.cast<u8>().add(FT_FACE_GLYPH_OFF).cast<*mut u8>().read()
+            if slot_ptr.is_null() {
+                return (gid, 0, 0, 0.0, 0.0, fallback_pt * 0.55, [])
+            }
+            adv_px := f32(slot_ptr.add(FT_SLOT_ADVANCE_X_OFF).cast<i64>().read()) / 64.0
+            adv_pt := adv_px / scale
+            rows := i32(slot_ptr.add(FT_SLOT_BITMAP_ROWS_OFF).cast<u32>().read())
+            width := i32(slot_ptr.add(FT_SLOT_BITMAP_WIDTH_OFF).cast<u32>().read())
+            pitch := slot_ptr.add(FT_SLOT_BITMAP_PITCH_OFF).cast<i32>().read()
+            buf := slot_ptr.add(FT_SLOT_BITMAP_BUF_OFF).cast<*const u8>().read()
+            px_mode := slot_ptr.add(FT_SLOT_BITMAP_PIXEL_MODE_OFF).read()
+            bleft := slot_ptr.add(FT_SLOT_BITMAP_LEFT_OFF).cast<i32>().read()
+            btop := slot_ptr.add(FT_SLOT_BITMAP_TOP_OFF).cast<i32>().read()
+
+            if width <= 0 || rows <= 0 || width > 512 || rows > 512 || buf.is_null() {
+                return (gid, 0, 0, 0.0, 0.0, adv_pt, [])
+            }
+
+            pad: i32 = 1
+            out_w := width + pad * 2
+            out_h := rows + pad * 2
+            mut pixels: []u8 = []
+            bytes.pad(&mut pixels, out_w * out_h)
+            stride := if pitch >= 0 { pitch } else { -pitch }
+            for y in 0..rows {
+                src_row := if pitch >= 0 { y } else { rows - 1 - y }
+                dst_base := (y + pad) * out_w + pad
+                src_base := usize(src_row * stride)
+                if px_mode == FT_PIXEL_MODE_GRAY {
+                    for x in 0..width {
+                        pixels[dst_base + x] = buf.add(src_base + usize(x)).read()
+                    }
+                } else if px_mode == FT_PIXEL_MODE_MONO {
+                    for x in 0..width {
+                        byte_v := buf.add(src_base + usize(x / 8)).read()
+                        bit := byte_v.shr(u8(7 - (x % 8))).bit_and(u8(1))
+                        pixels[dst_base + x] = if bit != 0 { u8(255) } else { u8(0) }
+                    }
+                } else if px_mode == FT_PIXEL_MODE_BGRA {
+                    for x in 0..width {
+                        pixels[dst_base + x] = buf.add(src_base + usize(x * 4 + 3)).read()
+                    }
+                }
+            }
+            (gid, out_w, out_h, f32(bleft - pad), f32(btop + pad), adv_pt, move pixels)
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        for i in 0..self.fallback_faces.len {
+            self.done_face(self.fallback_faces[i].ft_face)
+        }
+        self.fallback_faces.clear()
+        self.fallback_loaded = false
+        if !self.ft_library.is_null() && self.ft_done_lib != 0 {
+            unsafe {
+                f_done: FnFtDoneFreeType = ffi_fn(self.ft_done_lib)
+                _ := f_done(self.ft_library)
+            }
+            self.ft_library = ffi.null_mut<ffi.c_void>()
+        }
+        self.ready = false
+    }
+}

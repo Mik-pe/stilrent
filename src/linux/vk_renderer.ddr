@@ -1,0 +1,922 @@
+// Pure-Dunder Vulkan 1.3 Dynamic Rendering Scene Renderer for Stilrent on Linux.
+// Mirrors src/metal/renderer.ddr 1:1: Uber-SDF instanced pipeline, GPU CellGrid terminal pipeline,
+// compute backdrop reduce + 2-pass separable Gaussian blur for Frosted/Liquid Glass,
+// zero-stall streaming SSBOs, offscreen RGBA/BGRA/PNG readback, and Swapchain KHR presentation.
+
+capability unsafe, filesystem
+
+import ..core.clock as clock
+import ..core.color as color
+import ..core.png as png
+import ..metal.image_cache as image_cache
+import ..scene.scene as scene
+import ..scene.types as stypes
+import .shaders_prisma as sprisma
+import .vk as vk
+import std.bytes as bytes
+import std.ffi as ffi
+
+@link("c")
+extern "C" {
+    @link_name("memcpy")
+    fn c_memcpy(dst: *mut ffi.c_void, src: *const ffi.c_void, n: usize) -> *mut ffi.c_void
+}
+
+// 52-byte push constant matching CELL_VERT_GLSL / CELL_FRAG_GLSL
+@repr(C)
+struct CellGridPush {
+    origin_x: f32,
+    origin_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    cols: u32,
+    rows: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    first_cell: u32,
+}
+
+pub struct VkSceneRenderer {
+    sdf_dsl: u64,
+    sdf_layout: u64,
+    sdf_pipe: u64,
+    sdf_pipe_bgra: u64,
+
+    cell_dsl: u64,
+    cell_layout: u64,
+    cell_pipe: u64,
+    cell_pipe_bgra: u64,
+
+    blur_dsl: u64,
+    blur_layout: u64,
+    reduce_pipe: u64,
+    blur_h_pipe: u64,
+    blur_v_pipe: u64,
+
+    // 2-frames-in-flight host-visible coherent ring buffers (zero CPU-GPU race!)
+    inst_ring: [vk.VkBufferObj; 2],
+    extra_ring: [vk.VkBufferObj; 2],
+    cell_ring: [vk.VkBufferObj; 2],
+
+    canvas_slot: u32,
+    canvas_w: i32,
+    canvas_h: i32,
+    blur_a_slot: u32,
+    blur_b_slot: u32,
+    blur_w: i32,
+    blur_h: i32,
+
+    grid_order_scratch: []i32,
+    readback_scratch: []u8,
+    last_encode_us: f64,
+    last_gpu_submit_us: f64,
+    last_readback_us: f64,
+    last_direct_swapchain: bool,
+}
+
+fn is_glass_inst(inst: &stypes.SdfInstance) -> bool {
+    inst.kind == stypes.SDF_KIND_GLASS_RECT || inst.flags.bit_and(stypes.SDF_FLAG_GLASS) != 0
+}
+
+fn inst_tex_id(inst: &stypes.SdfInstance) -> u32 {
+    if inst.kind == stypes.SDF_KIND_IMAGE_QUAD || inst.kind == stypes.SDF_KIND_TEXTURE_TARGET {
+        return inst.texture_id
+    }
+    0
+}
+
+impl VkSceneRenderer {
+    pub fn empty() -> Self {
+        Self {
+            sdf_dsl: 0,
+            sdf_layout: 0,
+            sdf_pipe: 0,
+            sdf_pipe_bgra: 0,
+            cell_dsl: 0,
+            cell_layout: 0,
+            cell_pipe: 0,
+            cell_pipe_bgra: 0,
+            blur_dsl: 0,
+            blur_layout: 0,
+            reduce_pipe: 0,
+            blur_h_pipe: 0,
+            blur_v_pipe: 0,
+            inst_ring: [vk.VkBufferObj::empty(), vk.VkBufferObj::empty()],
+            extra_ring: [vk.VkBufferObj::empty(), vk.VkBufferObj::empty()],
+            cell_ring: [vk.VkBufferObj::empty(), vk.VkBufferObj::empty()],
+            canvas_slot: 0,
+            canvas_w: 0,
+            canvas_h: 0,
+            blur_a_slot: 0,
+            blur_b_slot: 0,
+            blur_w: 0,
+            blur_h: 0,
+            grid_order_scratch: [],
+            readback_scratch: [],
+            last_encode_us: 0.0,
+            last_gpu_submit_us: 0.0,
+            last_readback_us: 0.0,
+            last_direct_swapchain: false,
+        }
+    }
+
+    pub fn new() -> Result<Self, string> {
+        unsafe {
+            vk.ensure_context()?
+
+            // 1. Uber-SDF pipeline (set 0: 0=inst SSBO, 1=extras SSBO, 2=glyph tex, 3=image tex, 4=backdrop tex, 5=linear sampler; push=32B SceneUniforms)
+            sdf_binds: [vk.VkDescriptorSetLayoutBinding; 6] = [
+                vk.VkDescriptorSetLayoutBinding {
+                    binding: 0, descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_ALL_GRAPHICS,
+                    p_immutable_samplers: ffi.null<u64>(),
+                },
+                vk.VkDescriptorSetLayoutBinding {
+                    binding: 1, descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_ALL_GRAPHICS,
+                    p_immutable_samplers: ffi.null<u64>(),
+                },
+                vk.VkDescriptorSetLayoutBinding {
+                    binding: 2, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                },
+                vk.VkDescriptorSetLayoutBinding {
+                    binding: 3, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                },
+                vk.VkDescriptorSetLayoutBinding {
+                    binding: 4, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                },
+                vk.VkDescriptorSetLayoutBinding {
+                    binding: 5, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+                    descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                },
+            ]
+            mut sdf_bind_vec: []vk.VkDescriptorSetLayoutBinding = []
+            for i in 0..6 { sdf_bind_vec.push(sdf_binds[i]) }
+            sdf_dsl := vk.create_desc_set_layout(&sdf_bind_vec)?
+            sdf_layout := vk.create_pipeline_layout(sdf_dsl, vk.VK_SHADER_STAGE_ALL_GRAPHICS, u32(size_of(stypes.SceneUniforms)))?
+            sdf_vs := vk.compile_prisma_to_module(sprisma.SDF_VERT_PRISMA, "main", 0)?
+            defer { vk.destroy_shader_module(sdf_vs) }
+            sdf_fs := vk.compile_prisma_to_module(sprisma.SDF_FRAG_PRISMA, "main", 1)?
+            defer { vk.destroy_shader_module(sdf_fs) }
+            sdf_pipe := vk.create_dynamic_graphics_pipeline(
+                sdf_vs, sdf_fs, sdf_layout,
+                vk.VK_FORMAT_R8G8B8A8_UNORM, vk.VK_FORMAT_UNDEFINED,
+                vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                true, false, false, false,
+            )?
+            sdf_pipe_bgra := vk.create_dynamic_graphics_pipeline(
+                sdf_vs, sdf_fs, sdf_layout,
+                vk.VK_FORMAT_B8G8R8A8_UNORM, vk.VK_FORMAT_UNDEFINED,
+                vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                true, false, false, false,
+            )?
+
+            // 2. GPU CellGrid pipeline (set 0: 0=cells SSBO, 1=glyph tex, 2=linear sampler; push=52B CellGridPush)
+            mut cell_bind_vec: []vk.VkDescriptorSetLayoutBinding = []
+            cell_bind_vec.push(vk.VkDescriptorSetLayoutBinding {
+                binding: 0, descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ffi.null<u64>(),
+            })
+            cell_bind_vec.push(vk.VkDescriptorSetLayoutBinding {
+                binding: 1, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ffi.null<u64>(),
+            })
+            cell_bind_vec.push(vk.VkDescriptorSetLayoutBinding {
+                binding: 2, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,
+                p_immutable_samplers: ffi.null<u64>(),
+            })
+            cell_dsl := vk.create_desc_set_layout(&cell_bind_vec)?
+            cell_layout := vk.create_pipeline_layout(cell_dsl, vk.VK_SHADER_STAGE_ALL_GRAPHICS, u32(size_of(CellGridPush)))?
+            cell_vs := vk.compile_prisma_to_module(sprisma.CELL_VERT_PRISMA, "main", 2)?
+            defer { vk.destroy_shader_module(cell_vs) }
+            cell_fs := vk.compile_prisma_to_module(sprisma.CELL_FRAG_PRISMA, "main", 3)?
+            defer { vk.destroy_shader_module(cell_fs) }
+            cell_pipe := vk.create_dynamic_graphics_pipeline(
+                cell_vs, cell_fs, cell_layout,
+                vk.VK_FORMAT_R8G8B8A8_UNORM, vk.VK_FORMAT_UNDEFINED,
+                vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                true, false, false, false,
+            )?
+            cell_pipe_bgra := vk.create_dynamic_graphics_pipeline(
+                cell_vs, cell_fs, cell_layout,
+                vk.VK_FORMAT_B8G8R8A8_UNORM, vk.VK_FORMAT_UNDEFINED,
+                vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                true, false, false, false,
+            )?
+
+            // 3. Compute backdrop blur pipelines (set 0: 0=src tex, 1=dst rgba8 storage image, 2=linear sampler)
+            mut blur_bind_vec: []vk.VkDescriptorSetLayoutBinding = []
+            blur_bind_vec.push(vk.VkDescriptorSetLayoutBinding {
+                binding: 0, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ffi.null<u64>(),
+            })
+            blur_bind_vec.push(vk.VkDescriptorSetLayoutBinding {
+                binding: 1, descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ffi.null<u64>(),
+            })
+            blur_bind_vec.push(vk.VkDescriptorSetLayoutBinding {
+                binding: 2, descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: 1, stage_flags: vk.VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ffi.null<u64>(),
+            })
+            blur_dsl := vk.create_desc_set_layout(&blur_bind_vec)?
+            blur_layout := vk.create_pipeline_layout(blur_dsl, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0)?
+            red_cs := vk.compile_prisma_to_module(sprisma.BACKDROP_REDUCE_PRISMA, "main", 4)?
+            defer { vk.destroy_shader_module(red_cs) }
+            bh_cs := vk.compile_prisma_to_module(sprisma.BACKDROP_BLUR_H_PRISMA, "main", 5)?
+            defer { vk.destroy_shader_module(bh_cs) }
+            bv_cs := vk.compile_prisma_to_module(sprisma.BACKDROP_BLUR_V_PRISMA, "main", 6)?
+            defer { vk.destroy_shader_module(bv_cs) }
+            reduce_pipe := vk.create_compute_pipeline(red_cs, blur_layout)?
+            blur_h_pipe := vk.create_compute_pipeline(bh_cs, blur_layout)?
+            blur_v_pipe := vk.create_compute_pipeline(bv_cs, blur_layout)?
+
+            // Persist VkPipelineCache to disk immediately so subsequent launches start hot
+            _ := vk.save_pipeline_cache()
+
+            .Ok(Self {
+                sdf_dsl: sdf_dsl,
+                sdf_layout: sdf_layout,
+                sdf_pipe: sdf_pipe,
+                sdf_pipe_bgra: sdf_pipe_bgra,
+                cell_dsl: cell_dsl,
+                cell_layout: cell_layout,
+                cell_pipe: cell_pipe,
+                cell_pipe_bgra: cell_pipe_bgra,
+                blur_dsl: blur_dsl,
+                blur_layout: blur_layout,
+                reduce_pipe: reduce_pipe,
+                blur_h_pipe: blur_h_pipe,
+                blur_v_pipe: blur_v_pipe,
+                inst_ring: [vk.VkBufferObj::empty(), vk.VkBufferObj::empty()],
+                extra_ring: [vk.VkBufferObj::empty(), vk.VkBufferObj::empty()],
+                cell_ring: [vk.VkBufferObj::empty(), vk.VkBufferObj::empty()],
+                canvas_slot: 0,
+                canvas_w: 0,
+                canvas_h: 0,
+                blur_a_slot: 0,
+                blur_b_slot: 0,
+                blur_w: 0,
+                blur_h: 0,
+                grid_order_scratch: [],
+                readback_scratch: [],
+                last_encode_us: 0.0,
+                last_gpu_submit_us: 0.0,
+                last_readback_us: 0.0,
+                last_direct_swapchain: false,
+            })
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            _ := vk.save_pipeline_cache()
+            vk.destroy_texture_slot(self.blur_b_slot)
+            vk.destroy_texture_slot(self.blur_a_slot)
+            vk.destroy_texture_slot(self.canvas_slot)
+            self.blur_b_slot = 0
+            self.blur_a_slot = 0
+            self.canvas_slot = 0
+            for i in 0..2 {
+                vk.destroy_buffer(&mut self.inst_ring[i])
+                vk.destroy_buffer(&mut self.extra_ring[i])
+                vk.destroy_buffer(&mut self.cell_ring[i])
+            }
+            vk.destroy_pipeline(self.blur_v_pipe)
+            vk.destroy_pipeline(self.blur_h_pipe)
+            vk.destroy_pipeline(self.reduce_pipe)
+            vk.destroy_pipeline_layout(self.blur_layout)
+            vk.destroy_desc_set_layout(self.blur_dsl)
+            vk.destroy_pipeline(self.cell_pipe_bgra)
+            vk.destroy_pipeline(self.cell_pipe)
+            vk.destroy_pipeline_layout(self.cell_layout)
+            vk.destroy_desc_set_layout(self.cell_dsl)
+            vk.destroy_pipeline(self.sdf_pipe_bgra)
+            vk.destroy_pipeline(self.sdf_pipe)
+            vk.destroy_pipeline_layout(self.sdf_layout)
+            vk.destroy_desc_set_layout(self.sdf_dsl)
+            self.sdf_pipe = 0
+            self.sdf_pipe_bgra = 0
+            self.cell_pipe = 0
+            self.cell_pipe_bgra = 0
+            self.reduce_pipe = 0
+            self.blur_h_pipe = 0
+            self.blur_v_pipe = 0
+        }
+    }
+
+    fn ensure_canvas(&mut self, w_px: i32, h_px: i32) -> Result<(), string> {
+        w := if w_px < 1 { 1 } else { w_px }
+        h := if h_px < 1 { 1 } else { h_px }
+        if self.canvas_slot != 0 && self.canvas_w == w && self.canvas_h == h {
+            return .Ok(())
+        }
+        unsafe {
+            usage := vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                .bit_or(vk.VK_IMAGE_USAGE_SAMPLED_BIT)
+                .bit_or(vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                .bit_or(vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+            slot := vk.create_texture_2d(vk.VK_FORMAT_R8G8B8A8_UNORM, w, h, usage, false)?
+            vk.destroy_texture_slot(self.canvas_slot)
+            self.canvas_slot = slot
+            self.canvas_w = w
+            self.canvas_h = h
+            .Ok(())
+        }
+    }
+
+    fn ensure_blur_targets(&mut self, w_px: i32, h_px: i32) -> Result<(), string> {
+        bw := if w_px / 2 < 1 { 1 } else { w_px / 2 }
+        bh := if h_px / 2 < 1 { 1 } else { h_px / 2 }
+        if self.blur_a_slot != 0 && self.blur_b_slot != 0 && self.blur_w == bw && self.blur_h == bh {
+            return .Ok(())
+        }
+        unsafe {
+            usage := vk.VK_IMAGE_USAGE_SAMPLED_BIT.bit_or(vk.VK_IMAGE_USAGE_STORAGE_BIT)
+            sa := vk.create_texture_2d(vk.VK_FORMAT_R8G8B8A8_UNORM, bw, bh, usage, false)?
+            sb := match vk.create_texture_2d(vk.VK_FORMAT_R8G8B8A8_UNORM, bw, bh, usage, false) {
+                .Ok(s) => s,
+                .Err(e) => { vk.destroy_texture_slot(sa); return .Err(e) },
+            }
+            vk.destroy_texture_slot(self.blur_a_slot)
+            vk.destroy_texture_slot(self.blur_b_slot)
+            self.blur_a_slot = sa
+            self.blur_b_slot = sb
+            self.blur_w = bw
+            self.blur_h = bh
+            .Ok(())
+        }
+    }
+
+    unsafe fn dispatch_blur_step(&self, cmd: *mut ffi.c_void, desc_pool: u64, pipe: u64, src_slot: u32, dst_slot: u32) -> Result<(), string> {
+        vk.cmd_transition_slot(cmd, src_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        vk.cmd_transition_slot(cmd, dst_slot, vk.VK_IMAGE_LAYOUT_GENERAL)
+        dset := vk.alloc_desc_set_from(desc_pool, self.blur_dsl)?
+        src_info := vk.VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: vk.slot_view(src_slot),
+            image_layout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            pad: 0,
+        }
+        dst_info := vk.VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: vk.slot_view(dst_slot),
+            image_layout: vk.VK_IMAGE_LAYOUT_GENERAL,
+            pad: 0,
+        }
+        samp_info := vk.VkDescriptorImageInfo {
+            sampler: vk.linear_sampler(),
+            image_view: 0,
+            image_layout: 0,
+            pad: 0,
+        }
+        mut writes: []vk.VkWriteDescriptorSet = []
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            p_image_info: addr_of(&src_info),
+            p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(),
+            p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset,
+            dst_binding: 1,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            p_image_info: addr_of(&dst_info),
+            p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(),
+            p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset,
+            dst_binding: 2,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+            p_image_info: addr_of(&samp_info),
+            p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(),
+            p_texel_buffer_view: ffi.null<u64>(),
+        })
+        vk.update_desc_sets(&writes)
+        vk.cmd_bind_pipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
+        vk.cmd_bind_desc_set(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, self.blur_layout, dset)
+        gx := u32((self.blur_w + 15) / 16)
+        gy := u32((self.blur_h + 15) / 16)
+        vk.cmd_dispatch(cmd, gx, gy, 1)
+        .Ok(())
+    }
+
+    unsafe fn encode_backdrop_blur(&self, cmd: *mut ffi.c_void, desc_pool: u64, src_canvas_slot: u32) -> Result<(), string> {
+        self.dispatch_blur_step(cmd, desc_pool, self.reduce_pipe, src_canvas_slot, self.blur_a_slot)?
+        for _ in 0..2 {
+            self.dispatch_blur_step(cmd, desc_pool, self.blur_h_pipe, self.blur_a_slot, self.blur_b_slot)?
+            self.dispatch_blur_step(cmd, desc_pool, self.blur_v_pipe, self.blur_b_slot, self.blur_a_slot)?
+        }
+        vk.cmd_transition_slot(cmd, self.blur_a_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        .Ok(())
+    }
+
+    unsafe fn bind_sdf_descriptors(
+        &self,
+        cmd: *mut ffi.c_void,
+        desc_pool: u64,
+        frame_slot: i32,
+        use_bgra_pipe: bool,
+        glyph_slot: u32,
+        image_slot: u32,
+        backdrop_slot: u32,
+        uniforms: stypes.SceneUniforms,
+    ) -> Result<(), string> {
+        dset := vk.alloc_desc_set_from(desc_pool, self.sdf_dsl)?
+        b0 := vk.VkDescriptorBufferInfo { buffer: self.inst_ring[frame_slot].buffer, offset: 0, range: self.inst_ring[frame_slot].size }
+        b1 := vk.VkDescriptorBufferInfo { buffer: self.extra_ring[frame_slot].buffer, offset: 0, range: self.extra_ring[frame_slot].size }
+        i2 := vk.VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: vk.slot_view(glyph_slot),
+            image_layout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            pad: 0,
+        }
+        i3 := vk.VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: vk.slot_view(image_slot),
+            image_layout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            pad: 0,
+        }
+        i4 := vk.VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: vk.slot_view(backdrop_slot),
+            image_layout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            pad: 0,
+        }
+        i5 := vk.VkDescriptorImageInfo {
+            sampler: vk.linear_sampler(),
+            image_view: 0,
+            image_layout: 0,
+            pad: 0,
+        }
+        mut writes: []vk.VkWriteDescriptorSet = []
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 0, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ffi.null<vk.VkDescriptorImageInfo>(), p_buffer_info: addr_of(&b0), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 1, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ffi.null<vk.VkDescriptorImageInfo>(), p_buffer_info: addr_of(&b1), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 2, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            p_image_info: addr_of(&i2), p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 3, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            p_image_info: addr_of(&i3), p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 4, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            p_image_info: addr_of(&i4), p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 5, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+            p_image_info: addr_of(&i5), p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        vk.update_desc_sets(&writes)
+        pipe := if use_bgra_pipe { self.sdf_pipe_bgra } else { self.sdf_pipe }
+        vk.cmd_bind_pipeline(cmd, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipe)
+        vk.cmd_bind_desc_set(cmd, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.sdf_layout, dset)
+        u_local := uniforms
+        vk.cmd_push_constants(
+            cmd, self.sdf_layout, vk.VK_SHADER_STAGE_ALL_GRAPHICS,
+            u32(size_of(stypes.SceneUniforms)), addr_of(&u_local).cast<ffi.c_void>(),
+        )
+        .Ok(())
+    }
+
+    unsafe fn emit_cell_grid_range(
+        &self,
+        cmd: *mut ffi.c_void,
+        desc_pool: u64,
+        frame_slot: i32,
+        use_bgra_pipe: bool,
+        sc: &scene.GpuScene,
+        glyph_slot: u32,
+        grid_cursor: &mut i32,
+        max_z: i32,
+        check_max: bool,
+    ) -> Result<bool, string> {
+        if grid_cursor >= self.grid_order_scratch.len { return .Ok(false) }
+        if check_max && sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer > max_z {
+            return .Ok(false)
+        }
+        dset := vk.alloc_desc_set_from(desc_pool, self.cell_dsl)?
+        b0 := vk.VkDescriptorBufferInfo { buffer: self.cell_ring[frame_slot].buffer, offset: 0, range: self.cell_ring[frame_slot].size }
+        i1 := vk.VkDescriptorImageInfo {
+            sampler: 0,
+            image_view: vk.slot_view(glyph_slot),
+            image_layout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            pad: 0,
+        }
+        i2 := vk.VkDescriptorImageInfo {
+            sampler: vk.linear_sampler(),
+            image_view: 0,
+            image_layout: 0,
+            pad: 0,
+        }
+        mut writes: []vk.VkWriteDescriptorSet = []
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 0, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ffi.null<vk.VkDescriptorImageInfo>(), p_buffer_info: addr_of(&b0), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 1, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            p_image_info: addr_of(&i1), p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        writes.push(vk.VkWriteDescriptorSet {
+            s_type: vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, p_next: ffi.null<ffi.c_void>(),
+            dst_set: dset, dst_binding: 2, dst_array_element: 0, descriptor_count: 1,
+            descriptor_type: vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+            p_image_info: addr_of(&i2), p_buffer_info: ffi.null<vk.VkDescriptorBufferInfo>(), p_texel_buffer_view: ffi.null<u64>(),
+        })
+        vk.update_desc_sets(&writes)
+        pipe := if use_bgra_pipe { self.cell_pipe_bgra } else { self.cell_pipe }
+        vk.cmd_bind_pipeline(cmd, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, pipe)
+        vk.cmd_bind_desc_set(cmd, vk.VK_PIPELINE_BIND_POINT_GRAPHICS, self.cell_layout, dset)
+
+        while grid_cursor < self.grid_order_scratch.len {
+            gd := sc.cell_grids[self.grid_order_scratch[grid_cursor]]
+            if check_max && gd.z_layer > max_z { break }
+            grid_cursor += 1
+            if gd.cell_count <= 0 { continue }
+            cu := CellGridPush {
+                origin_x: gd.origin_x,
+                origin_y: gd.origin_y,
+                cell_w: gd.cell_w,
+                cell_h: gd.cell_h,
+                clip_x: gd.clip_rect[0],
+                clip_y: gd.clip_rect[1],
+                clip_w: gd.clip_rect[2],
+                clip_h: gd.clip_rect[3],
+                cols: gd.cols,
+                rows: gd.rows,
+                viewport_w: sc.viewport_w,
+                viewport_h: sc.viewport_h,
+                first_cell: u32(gd.first_cell),
+            }
+            vk.cmd_push_constants(
+                cmd, self.cell_layout, vk.VK_SHADER_STAGE_ALL_GRAPHICS,
+                u32(size_of(CellGridPush)), addr_of(&cu).cast<ffi.c_void>(),
+            )
+            vk.cmd_draw(cmd, 4, u32(gd.cell_count), 0, 0)
+        }
+        .Ok(true)
+    }
+
+    unsafe fn record_scene_commands(
+        &mut self,
+        cmd: *mut ffi.c_void,
+        desc_pool: u64,
+        frame_slot: i32,
+        target_view: u64,
+        w_px: i32,
+        h_px: i32,
+        use_bgra_pipe: bool,
+        allow_glass: bool,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        glyph_slot: u32,
+        images: &image_cache.ImageCache,
+    ) -> Result<(), string> {
+        sc.sort_by_layer()
+        fallback_slot := vk.unpack_tex_slot(images.fallback())
+
+        // 1. Stream instances, extras, cells into active ring slot (2-frames-in-flight safe!)
+        inst_count := sc.instances.len
+        inst_bytes := usize(inst_count) * size_of(stypes.SdfInstance)
+        vk.ensure_host_buffer(&mut self.inst_ring[frame_slot], inst_bytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        if inst_count > 0 {
+            _ := c_memcpy(self.inst_ring[frame_slot].mapped, addr_of(&sc.instances[0]).cast<ffi.c_void>(), inst_bytes)
+        }
+
+        extra_bytes := usize(sc.extras.len) * size_of(f32)
+        vk.ensure_host_buffer(&mut self.extra_ring[frame_slot], extra_bytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        if sc.extras.len > 0 {
+            _ := c_memcpy(self.extra_ring[frame_slot].mapped, addr_of(&sc.extras[0]).cast<ffi.c_void>(), extra_bytes)
+        }
+
+        cell_bytes := usize(sc.cells.len) * size_of(stypes.CellGridEntry)
+        vk.ensure_host_buffer(&mut self.cell_ring[frame_slot], cell_bytes, vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        if sc.cells.len > 0 {
+            _ := c_memcpy(self.cell_ring[frame_slot].mapped, addr_of(&sc.cells[0]).cast<ffi.c_void>(), cell_bytes)
+        }
+
+        // 2. Stable z_layer ordering of GPU CellGrids
+        self.grid_order_scratch.clear()
+        grid_count := sc.cell_grids.len
+        if grid_count > 0 {
+            for gi in 0..grid_count { self.grid_order_scratch.push(gi) }
+            for gi in 1..grid_count {
+                cur_idx := self.grid_order_scratch[gi]
+                cur_z := sc.cell_grids[cur_idx].z_layer
+                mut j := gi - 1
+                while j >= 0 && sc.cell_grids[self.grid_order_scratch[j]].z_layer > cur_z {
+                    self.grid_order_scratch[j + 1] = self.grid_order_scratch[j]
+                    j -= 1
+                }
+                self.grid_order_scratch[j + 1] = cur_idx
+            }
+        }
+        mut grid_cursor: i32 = 0
+
+        has_glass := allow_glass && sc.has_glass()
+        if has_glass {
+            self.ensure_blur_targets(w_px, h_px)?
+        }
+        bd_w := if has_glass { f32(self.blur_w) } else { 0.0 }
+        bd_h := if has_glass { f32(self.blur_h) } else { 0.0 }
+        uniforms := sc.uniforms(bd_w, bd_h)
+
+        vk.cmd_transition_slot(cmd, glyph_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        vk.cmd_transition_slot(cmd, fallback_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+
+        for i in 0..inst_count {
+            tid := inst_tex_id(&sc.instances[i])
+            if tid != 0 {
+                tslot := vk.unpack_tex_slot(images.lookup(tid))
+                if tslot != 0 && tslot != self.canvas_slot {
+                    vk.cmd_transition_slot(cmd, tslot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                }
+            }
+        }
+
+        vk.cmd_begin_rendering_color(
+            cmd, target_view, w_px, h_px,
+            true, clear.r, clear.g, clear.b, clear.a,
+        )
+
+        mut bound_tex_id: u32 = 0
+        mut cur_image_slot := fallback_slot
+        mut cur_backdrop_slot := fallback_slot
+        self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+
+        mut idx: i32 = 0
+        while idx < inst_count {
+            inst_z := sc.instances[idx].z_layer
+            if grid_cursor < grid_count {
+                emitted := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, inst_z - 1, true)?
+                if emitted {
+                    self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+                }
+            }
+
+            if has_glass && is_glass_inst(&sc.instances[idx]) {
+                if grid_cursor < grid_count {
+                    _ := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, inst_z, true)?
+                }
+                vk.cmd_end_rendering(cmd)
+                self.encode_backdrop_blur(cmd, desc_pool, self.canvas_slot)?
+                cur_backdrop_slot = self.blur_a_slot
+                vk.cmd_transition_slot(cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                vk.cmd_begin_rendering_color(
+                    cmd, target_view, w_px, h_px,
+                    false, clear.r, clear.g, clear.b, clear.a,
+                )
+                cur_image_slot = fallback_slot
+                bound_tex_id = 0
+                self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+
+                mut g_end := idx + 1
+                while g_end < inst_count && is_glass_inst(&sc.instances[g_end]) && sc.instances[g_end].z_layer == inst_z {
+                    g_end += 1
+                }
+                vk.cmd_draw(cmd, 4, u32(g_end - idx), 0, u32(idx))
+                idx = g_end
+                continue
+            }
+
+            tid := inst_tex_id(&sc.instances[idx])
+            if tid != bound_tex_id {
+                cur_image_slot = if tid == 0 { fallback_slot } else { vk.unpack_tex_slot(images.lookup(tid)) }
+                if cur_image_slot == 0 { cur_image_slot = fallback_slot }
+                bound_tex_id = tid
+                self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+            }
+            has_pending_grids := grid_cursor < grid_count
+            next_grid_z := if has_pending_grids { sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer } else { 0x7fff_ffff }
+            mut batch_end := idx + 1
+            while batch_end < inst_count {
+                if has_glass && is_glass_inst(&sc.instances[batch_end]) { break }
+                if inst_tex_id(&sc.instances[batch_end]) != tid { break }
+                if has_pending_grids && sc.instances[batch_end].z_layer > next_grid_z { break }
+                batch_end += 1
+            }
+            vk.cmd_draw(cmd, 4, u32(batch_end - idx), 0, u32(idx))
+            idx = batch_end
+        }
+
+        if grid_cursor < grid_count {
+            _ := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, 0, false)?
+        }
+
+        vk.cmd_end_rendering(cmd)
+        .Ok(())
+    }
+
+    // Live 2-frames-in-flight presentation to a Vulkan WSI Swapchain (Wayland / X11):
+    // - Direct Dynamic Rendering straight into the swapchain VkImageView with ZERO blit when no glass!
+    // - Single command buffer with compute blur + blit when Liquid Glass is active!
+    // - Zero CPU-GPU stall on the current frame!
+    pub fn render_to_swapchain(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        w_px: i32,
+        h_px: i32,
+        glyph_slot: u32,
+        images: &image_cache.ImageCache,
+        swapchain: &mut vk.VkSwapchainState,
+    ) -> Result<(), string> {
+        if w_px <= 0 || h_px <= 0 { return .Ok(()) }
+        unsafe {
+            t_enc0 := clock.monotonic_ns()
+            frame := match swapchain.begin_frame(w_px, h_px)? {
+                .Some(f) => f,
+                .None => return .Ok(()),
+            }
+
+            can_direct := !sc.has_glass() && (frame.format == vk.VK_FORMAT_B8G8R8A8_UNORM || frame.format == vk.VK_FORMAT_R8G8B8A8_UNORM)
+            if can_direct {
+                self.last_direct_swapchain = true
+                use_bgra := frame.format == vk.VK_FORMAT_B8G8R8A8_UNORM
+                vk.cmd_transition_raw_ex(
+                    frame.cmd, frame.image, vk.VK_IMAGE_ASPECT_COLOR_BIT,
+                    vk.VK_IMAGE_LAYOUT_UNDEFINED, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    0, vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                )
+                self.record_scene_commands(
+                    frame.cmd, frame.desc_pool, frame.frame_slot,
+                    frame.image_view, frame.width, frame.height,
+                    use_bgra, false, sc, clear, glyph_slot, images,
+                )?
+                vk.cmd_transition_raw_ex(
+                    frame.cmd, frame.image, vk.VK_IMAGE_ASPECT_COLOR_BIT,
+                    vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0,
+                )
+            } else {
+                self.last_direct_swapchain = false
+                self.ensure_canvas(frame.width, frame.height)?
+                vk.cmd_transition_slot(frame.cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                self.record_scene_commands(
+                    frame.cmd, frame.desc_pool, frame.frame_slot,
+                    vk.slot_view(self.canvas_slot), frame.width, frame.height,
+                    false, true, sc, clear, glyph_slot, images,
+                )?
+                vk.cmd_transition_slot(frame.cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                vk.cmd_transition_raw_ex(
+                    frame.cmd, frame.image, vk.VK_IMAGE_ASPECT_COLOR_BIT,
+                    vk.VK_IMAGE_LAYOUT_UNDEFINED, vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                )
+                vk.cmd_blit_image_2d(
+                    frame.cmd, vk.slot_image(self.canvas_slot), frame.width, frame.height,
+                    frame.image, frame.width, frame.height,
+                )
+                vk.cmd_transition_raw_ex(
+                    frame.cmd, frame.image, vk.VK_IMAGE_ASPECT_COLOR_BIT,
+                    vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    vk.VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                )
+                vk.cmd_transition_slot(frame.cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            }
+
+            t_enc1 := clock.monotonic_ns()
+            self.last_encode_us = f64(t_enc1 - t_enc0) / 1000.0
+            swapchain.end_and_present_frame(&frame, w_px, h_px)?
+            self.last_gpu_submit_us = f64(clock.monotonic_ns() - t_enc1) / 1000.0
+            self.last_readback_us = 0.0
+        }
+        .Ok(())
+    }
+
+    // Renders `sc` into `self.canvas_slot` via Vulkan 1.3 Dynamic Rendering and waits for completion (headless).
+    pub fn render_to_canvas(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        w_px: i32,
+        h_px: i32,
+        glyph_slot: u32,
+        images: &image_cache.ImageCache,
+    ) -> Result<u32, string> {
+        if w_px <= 0 || h_px <= 0 {
+            return .Err("vulkan render viewport dimensions must be positive")
+        }
+        self.ensure_canvas(w_px, h_px)?
+        unsafe {
+            t_enc0 := clock.monotonic_ns()
+            vk.reset_descriptor_pool()
+            cmd := vk.begin_imm()?
+            vk.cmd_transition_slot(cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+            self.record_scene_commands(
+                cmd, vk.default_desc_pool(), 0,
+                vk.slot_view(self.canvas_slot), w_px, h_px,
+                false, true, sc, clear, glyph_slot, images,
+            )?
+            t_enc1 := clock.monotonic_ns()
+            self.last_encode_us = f64(t_enc1 - t_enc0) / 1000.0
+            vk.submit_and_wait_imm()?
+            self.last_gpu_submit_us = f64(clock.monotonic_ns() - t_enc1) / 1000.0
+        }
+        .Ok(self.canvas_slot)
+    }
+
+    pub fn render_headless(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        glyph_slot: u32,
+        images: &image_cache.ImageCache,
+        want_bgra: bool,
+        out: &mut []u8,
+    ) -> Result<(i32, i32), string> {
+        scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
+        w_px := i32((sc.viewport_w * scale).round_ties_even())
+        h_px := i32((sc.viewport_h * scale).round_ties_even())
+        slot := self.render_to_canvas(sc, clear, w_px, h_px, glyph_slot, images)?
+        t_rb0 := clock.monotonic_ns()
+        unsafe {
+            vk.readback_texture(slot, w_px, h_px, want_bgra, out)
+        }
+        self.last_readback_us = f64(clock.monotonic_ns() - t_rb0) / 1000.0
+        .Ok((w_px, h_px))
+    }
+
+    @requires(filesystem)
+    pub fn render_to_png(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        glyph_slot: u32,
+        images: &image_cache.ImageCache,
+        out_path: string,
+    ) -> Result<(i32, i32), string> {
+        scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
+        w_px := i32((sc.viewport_w * scale).round_ties_even())
+        h_px := i32((sc.viewport_h * scale).round_ties_even())
+        slot := self.render_to_canvas(sc, clear, w_px, h_px, glyph_slot, images)?
+        t_rb0 := clock.monotonic_ns()
+        unsafe {
+            vk.readback_texture(slot, w_px, h_px, false, &mut self.readback_scratch)
+        }
+        self.last_readback_us = f64(clock.monotonic_ns() - t_rb0) / 1000.0
+        match png.write_rgba_file(out_path, w_px, h_px, &self.readback_scratch) {
+            .Ok(_) => .Ok((w_px, h_px)),
+            .Err(e) => .Err(e),
+        }
+    }
+}

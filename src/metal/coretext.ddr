@@ -1,5 +1,6 @@
 capability unsafe
 
+import ..linux.fonts as linux_fonts
 import ..objc as objc
 import .ffi as mffi
 import std.bytes as bytes
@@ -38,6 +39,7 @@ struct CachedFont {
     family_id: u32,
     size_q: i32, // size_pt * 4 rounded
     ct_font: *mut mffi.CTFont,
+    ft_face: *mut ffi.c_void,
     metrics: FontMetrics,
     ascii_adv: [f32; 128],
     ascii_gid: [u16; 128],
@@ -60,6 +62,7 @@ pub struct FontSystem {
     last_size_q: i32,
     adv_cache: []CachedAdvance,
     adv_count: i32,
+    linux_ft: linux_fonts.LinuxFtContext,
 }
 
 fn hash_adv_key(family_id: u32, size_q: i32, codepoint: u32) -> u64 {
@@ -198,16 +201,26 @@ impl FontSystem {
             last_size_q: -1,
             adv_cache: [],
             adv_count: 0,
+            linux_ft: linux_fonts.LinuxFtContext::empty(),
         }
     }
 
     pub fn dispose(&mut self) {
-        unsafe {
-            for i in 0..self.faces.len {
-                if !self.faces[i].ct_font.is_null() {
-                    mffi.CFRelease(self.faces[i].ct_font.cast_const().cast<ffi.c_void>())
+        if target_is("macos") {
+            unsafe {
+                for i in 0..self.faces.len {
+                    if !self.faces[i].ct_font.is_null() {
+                        mffi.CFRelease(self.faces[i].ct_font.cast_const().cast<ffi.c_void>())
+                    }
                 }
             }
+        } else if target_is("linux") {
+            for i in 0..self.faces.len {
+                if !self.faces[i].ft_face.is_null() {
+                    self.linux_ft.done_face(self.faces[i].ft_face)
+                }
+            }
+            self.linux_ft.dispose()
         }
         self.faces.clear()
         self.last_face_idx = -1
@@ -243,13 +256,9 @@ impl FontSystem {
         }
         actual_pt := f64(size_q) / 4.0
         pt_f := f32(actual_pt)
-        unsafe {
-            ct := create_ctfont_for_family(family_id, &self.custom_names, actual_pt)
-            ascent := if !ct.is_null() { f32(mffi.CTFontGetAscent(ct)) } else { clamped * 0.8 }
-            descent := if !ct.is_null() { f32(mffi.CTFontGetDescent(ct)) } else { clamped * 0.2 }
-            leading := if !ct.is_null() { f32(mffi.CTFontGetLeading(ct)) } else { 0.0 }
-            x_h := if !ct.is_null() { f32(mffi.CTFontGetXHeight(ct)) } else { clamped * 0.5 }
-            cap_h := if !ct.is_null() { f32(mffi.CTFontGetCapHeight(ct)) } else { clamped * 0.72 }
+        if target_is("linux") {
+            face := self.linux_ft.open_face_for_family(family_id, &self.custom_names, actual_pt)
+            (ascent, descent, leading, x_h, cap_h) := self.linux_ft.face_metrics(face, clamped)
             lh := (ascent + descent + leading).ceil()
             metrics := FontMetrics {
                 ascent: ascent,
@@ -260,49 +269,19 @@ impl FontSystem {
                 cap_height: cap_h,
                 size: pt_f,
             }
-
-            // Eagerly populate flat 128-entry ASCII glyph-id & advance lookup table in ONE batch CoreText call!
             mut ascii_adv: [f32; 128] = [0.0; 128]
             mut ascii_gid: [u16; 128] = [0; 128]
-            if ct.is_null() {
-                for c in 0..128 {
-                    ascii_adv[c] = pt_f * 0.6
-                }
-            } else {
-                mut chars: [u16; 128] = [0; 128]
-                for c in 0..128 {
-                    chars[c] = u16(c)
-                }
-                _ := mffi.CTFontGetGlyphsForCharacters(
-                    ct,
-                    addr_of(&chars[0]),
-                    addr_of(&mut ascii_gid[0]),
-                    128,
-                )
-                mut advs: [objc.CGSize; 128] = ffi.zeroed<[objc.CGSize; 128]>()
-                _ := mffi.CTFontGetAdvancesForGlyphs(
-                    ct,
-                    mffi.CT_FONT_ORIENTATION_DEFAULT,
-                    addr_of(&ascii_gid[0]),
-                    addr_of(&mut advs[0]),
-                    128,
-                )
-                for c in 0..128 {
-                    if ascii_gid[c] != 0 {
-                        ascii_adv[c] = f32(advs[c].width)
-                    } else if c == 32 || c == 9 {
-                        ascii_adv[c] = pt_f * 0.35
-                    } else {
-                        ascii_adv[c] = pt_f * 0.55
-                    }
-                }
+            for c in 0..128 {
+                (g, a) := self.linux_ft.lookup_glyph_and_advance(face, u32(c), pt_f)
+                ascii_gid[c] = g
+                ascii_adv[c] = a
             }
-
             idx := self.faces.len
             self.faces.push(CachedFont {
                 family_id: family_id,
                 size_q: size_q,
-                ct_font: ct,
+                ct_font: ffi.null_mut<mffi.CTFont>(),
+                ft_face: face,
                 metrics: metrics,
                 ascii_adv: ascii_adv,
                 ascii_gid: ascii_gid,
@@ -310,7 +289,103 @@ impl FontSystem {
             self.last_face_idx = idx
             self.last_family_id = family_id
             self.last_size_q = size_q
-            idx
+            return idx
+        } else if target_is("macos") {
+            unsafe {
+                ct := create_ctfont_for_family(family_id, &self.custom_names, actual_pt)
+                ascent := if !ct.is_null() { f32(mffi.CTFontGetAscent(ct)) } else { clamped * 0.8 }
+                descent := if !ct.is_null() { f32(mffi.CTFontGetDescent(ct)) } else { clamped * 0.2 }
+                leading := if !ct.is_null() { f32(mffi.CTFontGetLeading(ct)) } else { 0.0 }
+                x_h := if !ct.is_null() { f32(mffi.CTFontGetXHeight(ct)) } else { clamped * 0.5 }
+                cap_h := if !ct.is_null() { f32(mffi.CTFontGetCapHeight(ct)) } else { clamped * 0.72 }
+                lh := (ascent + descent + leading).ceil()
+                metrics := FontMetrics {
+                    ascent: ascent,
+                    descent: descent,
+                    leading: leading,
+                    line_height: if lh < clamped { clamped } else { lh },
+                    x_height: x_h,
+                    cap_height: cap_h,
+                    size: pt_f,
+                }
+
+                // Eagerly populate flat 128-entry ASCII glyph-id & advance lookup table in ONE batch CoreText call!
+                mut ascii_adv: [f32; 128] = [0.0; 128]
+                mut ascii_gid: [u16; 128] = [0; 128]
+                if ct.is_null() {
+                    for c in 0..128 {
+                        ascii_adv[c] = pt_f * 0.6
+                    }
+                } else {
+                    mut chars: [u16; 128] = [0; 128]
+                    for c in 0..128 {
+                        chars[c] = u16(c)
+                    }
+                    _ := mffi.CTFontGetGlyphsForCharacters(
+                        ct,
+                        addr_of(&chars[0]),
+                        addr_of(&mut ascii_gid[0]),
+                        128,
+                    )
+                    mut advs: [objc.CGSize; 128] = ffi.zeroed<[objc.CGSize; 128]>()
+                    _ := mffi.CTFontGetAdvancesForGlyphs(
+                        ct,
+                        mffi.CT_FONT_ORIENTATION_DEFAULT,
+                        addr_of(&ascii_gid[0]),
+                        addr_of(&mut advs[0]),
+                        128,
+                    )
+                    for c in 0..128 {
+                        if ascii_gid[c] != 0 {
+                            ascii_adv[c] = f32(advs[c].width)
+                        } else if c == 32 || c == 9 {
+                            ascii_adv[c] = pt_f * 0.35
+                        } else {
+                            ascii_adv[c] = pt_f * 0.55
+                        }
+                    }
+                }
+
+                idx := self.faces.len
+                self.faces.push(CachedFont {
+                    family_id: family_id,
+                    size_q: size_q,
+                    ct_font: ct,
+                    ft_face: ffi.null_mut<ffi.c_void>(),
+                    metrics: metrics,
+                    ascii_adv: ascii_adv,
+                    ascii_gid: ascii_gid,
+                })
+                self.last_face_idx = idx
+                self.last_family_id = family_id
+                self.last_size_q = size_q
+                return idx
+            }
+        } else {
+            ascii_adv: [f32; 128] = [pt_f * 0.6; 128]
+            ascii_gid: [u16; 128] = [0; 128]
+            idx := self.faces.len
+            self.faces.push(CachedFont {
+                family_id: family_id,
+                size_q: size_q,
+                ct_font: ffi.null_mut<mffi.CTFont>(),
+                ft_face: ffi.null_mut<ffi.c_void>(),
+                metrics: FontMetrics {
+                    ascent: clamped * 0.8,
+                    descent: clamped * 0.2,
+                    leading: 0.0,
+                    line_height: clamped,
+                    x_height: clamped * 0.5,
+                    cap_height: clamped * 0.72,
+                    size: pt_f,
+                },
+                ascii_adv: ascii_adv,
+                ascii_gid: ascii_gid,
+            })
+            self.last_face_idx = idx
+            self.last_family_id = family_id
+            self.last_size_q = size_q
+            return idx
         }
     }
 
@@ -345,44 +420,9 @@ impl FontSystem {
                 slot = (slot + 1).bit_and(ADV_TABLE_MASK)
             }
         }
-        ct := self.faces[idx].ct_font
-        if ct.is_null() {
-            return (0, size_pt * 0.6)
-        }
-        unsafe {
-            mut gid: u16 = 0
-            mut adv_pt: f32 = 0.0
-            if codepoint <= 0xffff {
-                mut chars: [u16; 1] = [u16(codepoint)]
-                mut glyphs: [u16; 1] = [0]
-                if mffi.CTFontGetGlyphsForCharacters(ct, addr_of(&chars[0]), addr_of(&mut glyphs[0]), 1) {
-                    gid = glyphs[0]
-                }
-            } else {
-                // UTF-16 surrogate pair
-                v := codepoint - 0x10000
-                hi := u16(0xd800 + v.shr(10))
-                lo := u16(0xdc00 + v.bit_and(0x3ff))
-                mut chars: [u16; 2] = [hi, lo]
-                mut glyphs: [u16; 2] = [0, 0]
-                if mffi.CTFontGetGlyphsForCharacters(ct, addr_of(&chars[0]), addr_of(&mut glyphs[0]), 2) {
-                    gid = glyphs[0]
-                }
-            }
-            if gid != 0 {
-                mut g_arr: [u16; 1] = [gid]
-                mut adv_sz: objc.CGSize = ffi.zeroed<objc.CGSize>()
-                total := mffi.CTFontGetAdvancesForGlyphs(
-                    ct,
-                    mffi.CT_FONT_ORIENTATION_DEFAULT,
-                    addr_of(&g_arr[0]),
-                    addr_of(&mut adv_sz),
-                    1,
-                )
-                adv_pt = f32(total)
-            } else {
-                adv_pt = size_pt * 0.55
-            }
+        if target_is("linux") {
+            face := self.faces[idx].ft_face
+            (gid, adv_pt) := self.linux_ft.lookup_glyph_and_advance(face, codepoint, size_pt)
             self.ensure_adv_table()
             if self.adv_count < 3072 {
                 mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
@@ -397,7 +437,63 @@ impl FontSystem {
                     slot = (slot + 1).bit_and(ADV_TABLE_MASK)
                 }
             }
-            (gid, adv_pt)
+            return (gid, adv_pt)
+        } else if target_is("macos") {
+            ct := self.faces[idx].ct_font
+            if ct.is_null() {
+                return (0, size_pt * 0.6)
+            }
+            unsafe {
+                mut gid: u16 = 0
+                mut adv_pt: f32 = 0.0
+                if codepoint <= 0xffff {
+                    mut chars: [u16; 1] = [u16(codepoint)]
+                    mut glyphs: [u16; 1] = [0]
+                    if mffi.CTFontGetGlyphsForCharacters(ct, addr_of(&chars[0]), addr_of(&mut glyphs[0]), 1) {
+                        gid = glyphs[0]
+                    }
+                } else {
+                    v := codepoint - 0x10000
+                    hi := u16(0xd800 + v.shr(10))
+                    lo := u16(0xdc00 + v.bit_and(0x3ff))
+                    mut chars: [u16; 2] = [hi, lo]
+                    mut glyphs: [u16; 2] = [0, 0]
+                    if mffi.CTFontGetGlyphsForCharacters(ct, addr_of(&chars[0]), addr_of(&mut glyphs[0]), 2) {
+                        gid = glyphs[0]
+                    }
+                }
+                if gid != 0 {
+                    mut g_arr: [u16; 1] = [gid]
+                    mut adv_sz: objc.CGSize = ffi.zeroed<objc.CGSize>()
+                    total := mffi.CTFontGetAdvancesForGlyphs(
+                        ct,
+                        mffi.CT_FONT_ORIENTATION_DEFAULT,
+                        addr_of(&g_arr[0]),
+                        addr_of(&mut adv_sz),
+                        1,
+                    )
+                    adv_pt = f32(total)
+                } else {
+                    adv_pt = size_pt * 0.55
+                }
+                self.ensure_adv_table()
+                if self.adv_count < 3072 {
+                    mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
+                    for _ in 0..32 {
+                        if self.adv_cache[slot].key == 0 || self.adv_cache[slot].key == key {
+                            if self.adv_cache[slot].key == 0 {
+                                self.adv_count += 1
+                            }
+                            self.adv_cache[slot] = CachedAdvance { key: key, advance: adv_pt, glyph_id: gid }
+                            break
+                        }
+                        slot = (slot + 1).bit_and(ADV_TABLE_MASK)
+                    }
+                }
+                return (gid, adv_pt)
+            }
+        } else {
+            return (0, size_pt * 0.6)
         }
     }
 
@@ -447,124 +543,163 @@ impl FontSystem {
         self.measure_ascii(family_id, size_pt, text)
     }
 
+    pub fn has_harfbuzz(&mut self) -> bool {
+        if target_is("linux") {
+            _ := self.linux_ft.ensure_init()
+            return self.linux_ft.has_harfbuzz()
+        }
+        false
+    }
+
+    // Shapes a UTF-8 text run using HarfBuzz on Linux (kerning, ligatures, complex scripts).
+    pub fn shape_text(&mut self, family_id: u32, size_pt: f32, text: &string) -> []linux_fonts.ShapedGlyph {
+        if target_is("linux") {
+            idx := self.ensure_face(family_id, size_pt)
+            face := self.faces[idx].ft_face
+            return self.linux_ft.shape_text(face, text)
+        }
+        []
+    }
+
     // Rasterize a single glyph at physical pixel size (size_pt * scale) into an 8-bit grayscale bitmap
     pub fn rasterize_glyph(&mut self, family_id: u32, size_pt: f32, scale: f32, codepoint: u32) -> GlyphRaster {
         s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
         px_size := size_pt * s
         idx := self.ensure_face(family_id, px_size)
-        ct := self.faces[idx].ct_font
-        (gid, adv_px) := self.lookup_glyph_and_advance(family_id, px_size, codepoint)
-        adv_pt := adv_px / s
-        if ct.is_null() || gid == 0 {
+        if target_is("linux") {
+            face := self.faces[idx].ft_face
+            (gid, w, h, bx, by, adv_pt, pixels) := self.linux_ft.rasterize_glyph(face, codepoint, s, size_pt)
             return GlyphRaster {
                 glyph_id: gid,
+                width_px: w,
+                height_px: h,
+                bearing_x_px: bx,
+                bearing_y_px: by,
+                advance_pt: adv_pt,
+                pixels: move pixels,
+            }
+        } else if target_is("macos") {
+            ct := self.faces[idx].ct_font
+            (gid, adv_px) := self.lookup_glyph_and_advance(family_id, px_size, codepoint)
+            adv_pt := adv_px / s
+            if ct.is_null() || gid == 0 {
+                return GlyphRaster {
+                    glyph_id: gid,
+                    width_px: 0,
+                    height_px: 0,
+                    bearing_x_px: 0.0,
+                    bearing_y_px: 0.0,
+                    advance_pt: adv_pt,
+                    pixels: [],
+                }
+            }
+            unsafe {
+                mut g_arr: [u16; 1] = [gid]
+                mut bbox: objc.CGRect = ffi.zeroed<objc.CGRect>()
+                _ := mffi.CTFontGetBoundingRectsForGlyphs(
+                    ct,
+                    mffi.CT_FONT_ORIENTATION_DEFAULT,
+                    addr_of(&g_arr[0]),
+                    addr_of(&mut bbox),
+                    1,
+                )
+                if bbox.size.width <= 0.01 || bbox.size.height <= 0.01 {
+                    return GlyphRaster {
+                        glyph_id: gid,
+                        width_px: 0,
+                        height_px: 0,
+                        bearing_x_px: 0.0,
+                        bearing_y_px: 0.0,
+                        advance_pt: adv_pt,
+                        pixels: [],
+                    }
+                }
+                pad: i32 = 2
+                min_x := i32(bbox.origin.x.floor()) - pad
+                min_y := i32(bbox.origin.y.floor()) - pad
+                max_x := i32((bbox.origin.x + bbox.size.width).ceil()) + pad
+                max_y := i32((bbox.origin.y + bbox.size.height).ceil()) + pad
+                w := max_x - min_x
+                h := max_y - min_y
+                if w <= 0 || h <= 0 || w > 512 || h > 512 {
+                    return GlyphRaster {
+                        glyph_id: gid,
+                        width_px: 0,
+                        height_px: 0,
+                        bearing_x_px: 0.0,
+                        bearing_y_px: 0.0,
+                        advance_pt: adv_pt,
+                        pixels: [],
+                    }
+                }
+
+                mut pixels: []u8 = []
+                bytes.pad(&mut pixels, w * h)
+
+                cs := mffi.CGColorSpaceCreateDeviceGray()
+                if cs.is_null() {
+                    return GlyphRaster {
+                        glyph_id: gid,
+                        width_px: 0,
+                        height_px: 0,
+                        bearing_x_px: 0.0,
+                        bearing_y_px: 0.0,
+                        advance_pt: adv_pt,
+                        pixels: [],
+                    }
+                }
+                defer { mffi.CGColorSpaceRelease(cs) }
+
+                ctx := mffi.CGBitmapContextCreate(
+                    addr_of(&mut pixels[0]).cast<ffi.c_void>(),
+                    usize(w),
+                    usize(h),
+                    8,
+                    usize(w),
+                    cs,
+                    mffi.CG_IMAGE_ALPHA_NONE,
+                )
+                if ctx.is_null() {
+                    return GlyphRaster {
+                        glyph_id: gid,
+                        width_px: 0,
+                        height_px: 0,
+                        bearing_x_px: 0.0,
+                        bearing_y_px: 0.0,
+                        advance_pt: adv_pt,
+                        pixels: [],
+                    }
+                }
+                defer { mffi.CGContextRelease(ctx) }
+
+                mffi.CGContextSetAllowsAntialiasing(ctx, true)
+                mffi.CGContextSetShouldAntialias(ctx, true)
+                mffi.CGContextSetAllowsFontSmoothing(ctx, false)
+                mffi.CGContextSetShouldSmoothFonts(ctx, false)
+                mffi.CGContextSetGrayFillColor(ctx, 1.0, 1.0)
+
+                mut draw_pos: [objc.CGPoint; 1] = [objc.CGPoint { x: f64(-min_x), y: f64(-min_y) }]
+                mffi.CTFontDrawGlyphs(ct, addr_of(&g_arr[0]), addr_of(&draw_pos[0]), 1, ctx)
+
+                return GlyphRaster {
+                    glyph_id: gid,
+                    width_px: w,
+                    height_px: h,
+                    bearing_x_px: f32(min_x),
+                    bearing_y_px: f32(max_y),
+                    advance_pt: adv_pt,
+                    pixels: move pixels,
+                }
+            }
+        } else {
+            return GlyphRaster {
+                glyph_id: 0,
                 width_px: 0,
                 height_px: 0,
                 bearing_x_px: 0.0,
                 bearing_y_px: 0.0,
-                advance_pt: adv_pt,
+                advance_pt: size_pt * 0.6,
                 pixels: [],
-            }
-        }
-        unsafe {
-            mut g_arr: [u16; 1] = [gid]
-            mut bbox: objc.CGRect = ffi.zeroed<objc.CGRect>()
-            _ := mffi.CTFontGetBoundingRectsForGlyphs(
-                ct,
-                mffi.CT_FONT_ORIENTATION_DEFAULT,
-                addr_of(&g_arr[0]),
-                addr_of(&mut bbox),
-                1,
-            )
-            if bbox.size.width <= 0.01 || bbox.size.height <= 0.01 {
-                return GlyphRaster {
-                    glyph_id: gid,
-                    width_px: 0,
-                    height_px: 0,
-                    bearing_x_px: 0.0,
-                    bearing_y_px: 0.0,
-                    advance_pt: adv_pt,
-                    pixels: [],
-                }
-            }
-            // 1px pad around tight bounding box for clean AA fringes
-            pad: i32 = 2
-            min_x := i32(bbox.origin.x.floor()) - pad
-            min_y := i32(bbox.origin.y.floor()) - pad
-            max_x := i32((bbox.origin.x + bbox.size.width).ceil()) + pad
-            max_y := i32((bbox.origin.y + bbox.size.height).ceil()) + pad
-            w := max_x - min_x
-            h := max_y - min_y
-            if w <= 0 || h <= 0 || w > 512 || h > 512 {
-                return GlyphRaster {
-                    glyph_id: gid,
-                    width_px: 0,
-                    height_px: 0,
-                    bearing_x_px: 0.0,
-                    bearing_y_px: 0.0,
-                    advance_pt: adv_pt,
-                    pixels: [],
-                }
-            }
-
-            mut pixels: []u8 = []
-            bytes.pad(&mut pixels, w * h)
-
-            cs := mffi.CGColorSpaceCreateDeviceGray()
-            if cs.is_null() {
-                return GlyphRaster {
-                    glyph_id: gid,
-                    width_px: 0,
-                    height_px: 0,
-                    bearing_x_px: 0.0,
-                    bearing_y_px: 0.0,
-                    advance_pt: adv_pt,
-                    pixels: [],
-                }
-            }
-            defer { mffi.CGColorSpaceRelease(cs) }
-
-            ctx := mffi.CGBitmapContextCreate(
-                addr_of(&mut pixels[0]).cast<ffi.c_void>(),
-                usize(w),
-                usize(h),
-                8,
-                usize(w),
-                cs,
-                mffi.CG_IMAGE_ALPHA_NONE,
-            )
-            if ctx.is_null() {
-                return GlyphRaster {
-                    glyph_id: gid,
-                    width_px: 0,
-                    height_px: 0,
-                    bearing_x_px: 0.0,
-                    bearing_y_px: 0.0,
-                    advance_pt: adv_pt,
-                    pixels: [],
-                }
-            }
-            defer { mffi.CGContextRelease(ctx) }
-
-            mffi.CGContextSetAllowsAntialiasing(ctx, true)
-            mffi.CGContextSetShouldAntialias(ctx, true)
-            mffi.CGContextSetAllowsFontSmoothing(ctx, false)
-            mffi.CGContextSetShouldSmoothFonts(ctx, false)
-            mffi.CGContextSetGrayFillColor(ctx, 1.0, 1.0)
-
-            // CoreGraphics origin is bottom-left; drawing at (-min_x, -min_y) puts baseline at y = -min_y from bottom,
-            // which corresponds to (h - (-min_y)) = max_y pixels from top of the top-down bitmap!
-            mut draw_pos: [objc.CGPoint; 1] = [objc.CGPoint { x: f64(-min_x), y: f64(-min_y) }]
-            mffi.CTFontDrawGlyphs(ct, addr_of(&g_arr[0]), addr_of(&draw_pos[0]), 1, ctx)
-
-            GlyphRaster {
-                glyph_id: gid,
-                width_px: w,
-                height_px: h,
-                bearing_x_px: f32(min_x),
-                bearing_y_px: f32(max_y), // distance above baseline to top edge of bitmap in px
-                advance_pt: adv_pt,
-                pixels: move pixels,
             }
         }
     }

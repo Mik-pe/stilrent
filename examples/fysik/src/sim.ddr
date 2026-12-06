@@ -5,11 +5,326 @@ capability unsafe
 import std.math as math
 import stilrent.core.clock as clock
 import stilrent.core.geom as geom
+import stilrent.linux.vk as lvk
 import stilrent.metal.ffi as mffi
 import stilrent.objc as objc
 import std.ffi as ffi
 
+@link("c")
+extern "C" {
+    @link_name("memcpy")
+    fn c_memcpy(dst: *mut ffi.c_void, src: *const ffi.c_void, n: usize) -> *mut ffi.c_void
+}
+
 const PARTICLES_MSL: string = @embed_file("src/particles.metal")
+
+const FYSIK_CLEAR_GLSL: string = r#"""
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 1) buffer AccumBuf {
+    uint accum[];
+};
+
+layout(std140, set = 0, binding = 3) uniform SimUniforms {
+    float dt;
+    float time_s;
+    uint  mode;
+    uint  count;
+    float gravity;
+    float swirl;
+    float damping;
+    float glow;
+    float brush_x;
+    float brush_y;
+    float brush_radius;
+    float brush_strength;
+    uint  brush_mode;
+    uint  obstacle_count;
+    uint  tex_w;
+    uint  tex_h;
+    vec4  obstacles[12];
+} u;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = u.tex_w * u.tex_h * 3u;
+    if (gid < total) {
+        accum[gid] = 0u;
+    }
+}
+"""#
+
+const FYSIK_STEP_GLSL: string = r#"""
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    vec2 pos;
+    vec2 vel;
+    float life;
+    float mass;
+    float hue;
+    float pad;
+};
+
+layout(std430, set = 0, binding = 0) buffer ParticleBuf {
+    Particle particles[];
+};
+
+layout(std430, set = 0, binding = 1) buffer AccumBuf {
+    uint accum[];
+};
+
+layout(std140, set = 0, binding = 3) uniform SimUniforms {
+    float dt;
+    float time_s;
+    uint  mode;
+    uint  count;
+    float gravity;
+    float swirl;
+    float damping;
+    float glow;
+    float brush_x;
+    float brush_y;
+    float brush_radius;
+    float brush_strength;
+    uint  brush_mode;
+    uint  obstacle_count;
+    uint  tex_w;
+    uint  tex_h;
+    vec4  obstacles[12];
+} u;
+
+vec3 hsv_palette(float h, uint mode) {
+    if (mode == 0u) {
+        vec3 a = vec3(0.42, 0.35, 0.62);
+        vec3 b = vec3(0.48, 0.42, 0.38);
+        vec3 d = vec3(0.05, 0.25, 0.58);
+        return clamp(a + b * cos(6.28318 * (h + d)), 0.05, 1.0);
+    } else if (mode == 1u) {
+        float t = clamp(h, 0.0, 1.0);
+        return mix(vec3(0.06, 0.34, 0.95), mix(vec3(0.08, 0.82, 0.92), vec3(0.85, 0.98, 1.0), smoothstep(0.55, 1.0, t)), smoothstep(0.0, 0.65, t));
+    } else if (mode == 2u) {
+        vec3 a = vec3(0.58, 0.42, 0.48);
+        vec3 b = vec3(0.42, 0.38, 0.46);
+        vec3 d = vec3(0.95, 0.14, 0.42);
+        return clamp(a + b * cos(6.28318 * (h + d)), 0.06, 1.0);
+    } else {
+        vec3 a = vec3(0.32, 0.56, 0.48);
+        vec3 b = vec3(0.42, 0.40, 0.42);
+        vec3 d = vec3(0.28, 0.05, 0.52);
+        return clamp(a + b * cos(6.28318 * (h + d)), 0.05, 1.0);
+    }
+}
+
+float hash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= u.count) return;
+    Particle p = particles[gid];
+    float dt = clamp(u.dt, 0.001, 0.033);
+    float aspect = float(u.tex_w) / max(float(u.tex_h), 1.0);
+
+    vec2 acc = vec2(0.0);
+
+    if (u.mode == 0u) {
+        vec2 c1 = vec2(0.43 + 0.05 * cos(u.time_s * 0.45), 0.50 + 0.04 * sin(u.time_s * 0.55));
+        vec2 c2 = vec2(0.60 - 0.04 * cos(u.time_s * 0.35), 0.46 - 0.05 * sin(u.time_s * 0.40));
+        vec2 d1 = c1 - p.pos;
+        d1.x *= aspect;
+        float r1 = max(length(d1), 0.04);
+        vec2 dir1 = d1 / r1;
+        vec2 tang1 = vec2(-dir1.y, dir1.x);
+        acc += dir1 * (0.42 / (r1 + 0.12)) + tang1 * (0.65 * u.swirl / (r1 + 0.16));
+
+        vec2 d2 = c2 - p.pos;
+        d2.x *= aspect;
+        float r2 = max(length(d2), 0.05);
+        vec2 dir2 = d2 / r2;
+        vec2 tang2 = vec2(dir2.y, -dir2.x);
+        acc += dir2 * (0.28 / (r2 + 0.18)) + tang2 * (0.48 * u.swirl / (r2 + 0.22));
+        acc.y += u.gravity * 0.15;
+    } else if (u.mode == 1u) {
+        acc.y += 0.85 * max(u.gravity, 0.25);
+        acc.x += sin(p.pos.y * 14.0 + u.time_s * 2.0) * 0.14 * u.swirl;
+        p.life -= dt * 0.22;
+        if (p.life <= 0.0) {
+            float seed = float(gid) * 0.0137 + u.time_s * 7.13;
+            float side = (gid & 1u) == 0u ? 0.34 : 0.62;
+            p.pos = vec2(side + (hash11(seed) - 0.5) * 0.04, 0.92);
+            float spread = (hash11(seed + 19.7) - 0.5) * 0.36;
+            p.vel = vec2(spread + ((gid & 1u) == 0u ? 0.16 : -0.16), -0.82 - hash11(seed + 41.3) * 0.42);
+            p.life = 0.75 + hash11(seed + 7.1) * 0.5;
+        }
+    } else if (u.mode == 2u) {
+        vec2 wells[3] = vec2[3](
+            vec2(0.48, 0.50),
+            vec2(0.48 + 0.20 * cos(u.time_s * 0.5), 0.50 + 0.20 * sin(u.time_s * 0.5)),
+            vec2(0.48 - 0.18 * cos(u.time_s * 0.7 + 1.4), 0.50 - 0.18 * sin(u.time_s * 0.7 + 1.4))
+        );
+        float masses[3] = float[3](0.55, 0.22, 0.18);
+        for (int wi = 0; wi < 3; wi++) {
+            vec2 d = wells[wi] - p.pos;
+            d.x *= aspect;
+            float r = max(length(d), 0.045);
+            vec2 dir = d / r;
+            vec2 tang = vec2(-dir.y, dir.x);
+            acc += dir * (masses[wi] / (r * r + 0.05)) + tang * (0.28 * u.swirl / (r + 0.14));
+        }
+    } else {
+        float ang = sin(p.pos.x * 7.5 + u.time_s * 0.8) * 3.14159 + cos(p.pos.y * 6.5 - u.time_s * 0.6) * 2.4;
+        acc += vec2(cos(ang), sin(ang)) * (0.65 * max(u.swirl, 0.4));
+        acc += (vec2(0.48, 0.50) - p.pos) * 0.35;
+    }
+
+    if (u.brush_mode != 0u && u.brush_radius > 0.001) {
+        vec2 bd = vec2(u.brush_x, u.brush_y) - p.pos;
+        bd.x *= aspect;
+        float br = length(bd);
+        if (br < u.brush_radius) {
+            float falloff = 1.0 - br / u.brush_radius;
+            vec2 bdir = bd / max(br, 1e-4);
+            if (u.brush_mode == 1u) {
+                acc += bdir * (u.brush_strength * 2.4 * falloff);
+            } else if (u.brush_mode == 2u) {
+                acc -= bdir * (u.brush_strength * 3.2 * falloff);
+            } else if (u.brush_mode == 3u) {
+                acc += vec2(-bdir.y, bdir.x) * (u.brush_strength * 3.0 * falloff);
+            }
+        }
+    }
+
+    p.vel = (p.vel + acc * dt) * pow(u.damping, dt * 60.0);
+    float spd = length(p.vel);
+    if (spd > 1.8) p.vel *= (1.8 / spd);
+    p.pos += p.vel * vec2(1.0 / aspect, 1.0) * dt;
+
+    if (p.pos.x < 0.01) { p.pos.x = 0.01; p.vel.x = abs(p.vel.x) * 0.72; }
+    if (p.pos.x > 0.99) { p.pos.x = 0.99; p.vel.x = -abs(p.vel.x) * 0.72; }
+    if (p.pos.y < 0.02) { p.pos.y = 0.02; p.vel.y = abs(p.vel.y) * 0.72; }
+    if (p.pos.y > 0.98) { p.pos.y = 0.98; p.vel.y = -abs(p.vel.y) * 0.65; }
+
+    uint oc = min(u.obstacle_count, 12u);
+    for (uint oi = 0u; oi < oc; oi++) {
+        vec4 ob = u.obstacles[oi];
+        vec2 od = p.pos - ob.xy;
+        od.x *= aspect;
+        float r = max(ob.z, 0.02);
+        float dist = length(od);
+        if (dist < r) {
+            vec2 n = od / max(dist, 1e-4);
+            vec2 pushed = ob.xy + vec2(n.x / aspect, n.y) * (r + 0.002);
+            p.pos = pushed;
+            float vn = dot(p.vel, n);
+            if (vn < 0.0) {
+                p.vel = p.vel - 1.75 * vn * n;
+            }
+        }
+    }
+
+    particles[gid] = p;
+
+    int px = int(p.pos.x * float(u.tex_w));
+    int py = int(p.pos.y * float(u.tex_h));
+    if (px >= 1 && px < int(u.tex_w) - 1 && py >= 1 && py < int(u.tex_h) - 1) {
+        float h = fract(p.hue + spd * 0.42);
+        vec3 col = hsv_palette(h, u.mode);
+        float energy = (26.0 + spd * 44.0) * u.glow;
+        uint r_add = uint(col.r * energy);
+        uint g_add = uint(col.g * energy);
+        uint b_add = uint(col.b * energy);
+        uint base = (uint(py) * u.tex_w + uint(px)) * 3u;
+        atomicAdd(accum[base],      r_add);
+        atomicAdd(accum[base + 1u], g_add);
+        atomicAdd(accum[base + 2u], b_add);
+    }
+}
+"""#
+
+const FYSIK_RESOLVE_GLSL: string = r#"""
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 1) readonly buffer AccumBuf {
+    uint accum[];
+};
+
+layout(rgba8, set = 0, binding = 2) writeonly uniform image2D out_tex;
+
+layout(std140, set = 0, binding = 3) uniform SimUniforms {
+    float dt;
+    float time_s;
+    uint  mode;
+    uint  count;
+    float gravity;
+    float swirl;
+    float damping;
+    float glow;
+    float brush_x;
+    float brush_y;
+    float brush_radius;
+    float brush_strength;
+    uint  brush_mode;
+    uint  obstacle_count;
+    uint  tex_w;
+    uint  tex_h;
+    vec4  obstacles[12];
+} u;
+
+vec3 aces_tonemap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.tex_w || gid.y >= u.tex_h) return;
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(u.tex_w), float(u.tex_h));
+
+    vec2 ctr = uv - vec2(0.48, 0.50);
+    float rad = length(ctr);
+    vec3 bg = mix(vec3(0.035, 0.045, 0.085), vec3(0.012, 0.014, 0.028), clamp(rad * 1.4, 0.0, 1.0));
+
+    uint cx = gid.x;
+    uint cy = gid.y;
+    vec3 hdr = vec3(0.0);
+    for (int dy = -1; dy <= 1; dy++) {
+        uint sy = uint(clamp(int(cy) + dy, 0, int(u.tex_h) - 1));
+        for (int dx = -1; dx <= 1; dx++) {
+            uint sx = uint(clamp(int(cx) + dx, 0, int(u.tex_w) - 1));
+            float w = (dx == 0 && dy == 0) ? 1.0 : ((dx == 0 || dy == 0) ? 0.42 : 0.20);
+            uint base = (sy * u.tex_w + sx) * 3u;
+            hdr += vec3(float(accum[base]), float(accum[base + 1u]), float(accum[base + 2u])) * (w / 240.0);
+        }
+    }
+
+    float aspect = float(u.tex_w) / max(float(u.tex_h), 1.0);
+    uint oc = min(u.obstacle_count, 12u);
+    for (uint oi = 0u; oi < oc; oi++) {
+        vec4 ob = u.obstacles[oi];
+        vec2 od = uv - ob.xy;
+        od.x *= aspect;
+        float d = length(od) - ob.z;
+        float ring = exp(-abs(d) * 95.0);
+        float fill = (1.0 - smoothstep(-0.004, 0.004, d)) * 0.35;
+        bg += vec3(0.18, 0.55, 0.95) * (ring * 0.85) + vec3(0.05, 0.12, 0.24) * fill;
+    }
+
+    vec3 rgb = aces_tonemap(bg + hdr);
+    imageStore(out_tex, ivec2(gid), vec4(rgb, 1.0));
+}
+"""#
 
 pub const PARTICLE_COUNT: i32 = 100000
 pub const SIM_TEX_W: i32 = 1280
@@ -80,60 +395,189 @@ pub struct GpuParticleEngine {
     particle_buf: objc.Id,
     accum_buf: objc.Id,
     output_tex: objc.Id,
+    // Linux Vulkan 1.3 Compute resources
+    vk_dsl: u64,
+    vk_layout: u64,
+    vk_pipe_clear: u64,
+    vk_pipe_step: u64,
+    vk_pipe_resolve: u64,
+    vk_particle_buf: lvk.VkBufferObj,
+    vk_accum_buf: lvk.VkBufferObj,
+    vk_ubuf: lvk.VkBufferObj,
     count: i32,
     last_compute_ms: f32,
 }
 
 impl GpuParticleEngine {
     pub fn new(device: objc.Id, queue: objc.Id) -> Result<Self, string> {
-        unsafe {
-            pool := objc.pool_push()
-            defer { objc.pool_pop(pool) }
+        if target_is("linux") {
+            unsafe {
+                lvk.ensure_context()?
+                mut bindings: []lvk.VkDescriptorSetLayoutBinding = []
+                bindings.push(lvk.VkDescriptorSetLayoutBinding {
+                    binding: 0,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: lvk.VK_SHADER_STAGE_COMPUTE_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                })
+                bindings.push(lvk.VkDescriptorSetLayoutBinding {
+                    binding: 1,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: lvk.VK_SHADER_STAGE_COMPUTE_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                })
+                bindings.push(lvk.VkDescriptorSetLayoutBinding {
+                    binding: 2,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    descriptor_count: 1,
+                    stage_flags: lvk.VK_SHADER_STAGE_COMPUTE_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                })
+                bindings.push(lvk.VkDescriptorSetLayoutBinding {
+                    binding: 3,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: lvk.VK_SHADER_STAGE_COMPUTE_BIT,
+                    p_immutable_samplers: ffi.null<u64>(),
+                })
+                dsl := lvk.create_desc_set_layout(&bindings)?
+                layout := lvk.create_pipeline_layout(dsl, 0, 0)?
 
-            lib := mffi.compile_library(device, PARTICLES_MSL)?
-            defer { objc.release(lib) }
+                m_clear := lvk.compile_glsl_to_module(FYSIK_CLEAR_GLSL, lvk.SHADERC_COMPUTE_SHADER, "fysik_clear.comp")?
+                m_step := lvk.compile_glsl_to_module(FYSIK_STEP_GLSL, lvk.SHADERC_COMPUTE_SHADER, "fysik_step.comp")?
+                m_resolve := lvk.compile_glsl_to_module(FYSIK_RESOLVE_GLSL, lvk.SHADERC_COMPUTE_SHADER, "fysik_resolve.comp")?
+                defer {
+                    lvk.destroy_shader_module(m_clear)
+                    lvk.destroy_shader_module(m_step)
+                    lvk.destroy_shader_module(m_resolve)
+                }
 
-            clear_cpso := mffi.new_compute_pipeline(device, lib, "fysik_clear_accum")?
-            step_cpso := mffi.new_compute_pipeline(device, lib, "fysik_step_and_splat")?
-            resolve_cpso := mffi.new_compute_pipeline(device, lib, "fysik_resolve_hdr")?
+                p_clear := lvk.create_compute_pipeline(m_clear, layout)?
+                p_step := lvk.create_compute_pipeline(m_step, layout)?
+                p_resolve := lvk.create_compute_pipeline(m_resolve, layout)?
 
-            p_bytes := usize(PARTICLE_COUNT) * size_of(Particle)
-            particle_buf := mffi.new_buffer_empty(device, p_bytes)
-            accum_bytes := usize(SIM_TEX_W * SIM_TEX_H * 3) * 4
-            accum_buf := mffi.new_buffer_empty(device, accum_bytes)
+                p_bytes := usize(PARTICLE_COUNT) * size_of(Particle)
+                accum_bytes := usize(SIM_TEX_W * SIM_TEX_H * 3) * 4
+                p_buf := lvk.create_host_buffer(p_bytes, lvk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+                a_buf := lvk.create_host_buffer(accum_bytes, lvk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+                u_buf := lvk.create_host_buffer(size_of(SimUniforms), lvk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)?
 
-            tex := mffi.new_texture_2d(
-                device,
-                mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
-                SIM_TEX_W,
-                SIM_TEX_H,
-                mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_WRITE),
-                mffi.MTL_STORAGE_MODE_PRIVATE,
-            )
-            if particle_buf.is_null() || accum_buf.is_null() || tex.is_null() {
-                objc.release(tex); objc.release(accum_buf); objc.release(particle_buf)
-                objc.release(resolve_cpso); objc.release(step_cpso); objc.release(clear_cpso)
-                return .Err("failed to allocate GPU particle compute buffers/texture")
+                tex := mffi.new_texture_2d(
+                    device,
+                    mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                    SIM_TEX_W,
+                    SIM_TEX_H,
+                    mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_WRITE),
+                    mffi.MTL_STORAGE_MODE_PRIVATE,
+                )
+                if tex.is_null() {
+                    return .Err("failed to allocate Vulkan Fysik output texture")
+                }
+
+                mut eng := Self {
+                    device: device,
+                    queue: queue,
+                    clear_cpso: ffi.null_mut<ffi.c_void>(),
+                    step_cpso: ffi.null_mut<ffi.c_void>(),
+                    resolve_cpso: ffi.null_mut<ffi.c_void>(),
+                    particle_buf: ffi.null_mut<ffi.c_void>(),
+                    accum_buf: ffi.null_mut<ffi.c_void>(),
+                    output_tex: tex,
+                    vk_dsl: dsl,
+                    vk_layout: layout,
+                    vk_pipe_clear: p_clear,
+                    vk_pipe_step: p_step,
+                    vk_pipe_resolve: p_resolve,
+                    vk_particle_buf: p_buf,
+                    vk_accum_buf: a_buf,
+                    vk_ubuf: u_buf,
+                    count: PARTICLE_COUNT,
+                    last_compute_ms: 0.0,
+                }
+                eng.seed_particles(MODE_VORTEX)
+                return .Ok(move eng)
             }
+        } else if target_is("macos") {
+            unsafe {
+                pool := objc.pool_push()
+                defer { objc.pool_pop(pool) }
 
-            mut eng := Self {
-                device: objc.retain(device),
-                queue: objc.retain(queue),
-                clear_cpso: clear_cpso,
-                step_cpso: step_cpso,
-                resolve_cpso: resolve_cpso,
-                particle_buf: particle_buf,
-                accum_buf: accum_buf,
-                output_tex: tex,
-                count: PARTICLE_COUNT,
-                last_compute_ms: 0.0,
+                lib := mffi.compile_library(device, PARTICLES_MSL)?
+                defer { objc.release(lib) }
+
+                clear_cpso := mffi.new_compute_pipeline(device, lib, "fysik_clear_accum")?
+                step_cpso := mffi.new_compute_pipeline(device, lib, "fysik_step_and_splat")?
+                resolve_cpso := mffi.new_compute_pipeline(device, lib, "fysik_resolve_hdr")?
+
+                p_bytes := usize(PARTICLE_COUNT) * size_of(Particle)
+                particle_buf := mffi.new_buffer_empty(device, p_bytes)
+                accum_bytes := usize(SIM_TEX_W * SIM_TEX_H * 3) * 4
+                accum_buf := mffi.new_buffer_empty(device, accum_bytes)
+
+                tex := mffi.new_texture_2d(
+                    device,
+                    mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                    SIM_TEX_W,
+                    SIM_TEX_H,
+                    mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_WRITE),
+                    mffi.MTL_STORAGE_MODE_PRIVATE,
+                )
+                if particle_buf.is_null() || accum_buf.is_null() || tex.is_null() {
+                    objc.release(tex); objc.release(accum_buf); objc.release(particle_buf)
+                    objc.release(resolve_cpso); objc.release(step_cpso); objc.release(clear_cpso)
+                    return .Err("failed to allocate GPU particle compute buffers/texture")
+                }
+
+                mut eng := Self {
+                    device: objc.retain(device),
+                    queue: objc.retain(queue),
+                    clear_cpso: clear_cpso,
+                    step_cpso: step_cpso,
+                    resolve_cpso: resolve_cpso,
+                    particle_buf: particle_buf,
+                    accum_buf: accum_buf,
+                    output_tex: tex,
+                    vk_dsl: 0,
+                    vk_layout: 0,
+                    vk_pipe_clear: 0,
+                    vk_pipe_step: 0,
+                    vk_pipe_resolve: 0,
+                    vk_particle_buf: lvk.VkBufferObj::empty(),
+                    vk_accum_buf: lvk.VkBufferObj::empty(),
+                    vk_ubuf: lvk.VkBufferObj::empty(),
+                    count: PARTICLE_COUNT,
+                    last_compute_ms: 0.0,
+                }
+                eng.seed_particles(MODE_VORTEX)
+                return .Ok(move eng)
             }
-            eng.seed_particles(MODE_VORTEX)
-            .Ok(move eng)
         }
+        .Err("GpuParticleEngine unsupported on this platform")
     }
 
     pub fn dispose(&mut self) {
+        if target_is("linux") {
+            unsafe {
+                lvk.destroy_pipeline(self.vk_pipe_resolve)
+                lvk.destroy_pipeline(self.vk_pipe_step)
+                lvk.destroy_pipeline(self.vk_pipe_clear)
+                lvk.destroy_pipeline_layout(self.vk_layout)
+                lvk.destroy_desc_set_layout(self.vk_dsl)
+                lvk.destroy_buffer(&mut self.vk_ubuf)
+                lvk.destroy_buffer(&mut self.vk_accum_buf)
+                lvk.destroy_buffer(&mut self.vk_particle_buf)
+                mffi.release_texture(self.output_tex)
+            }
+            self.vk_pipe_resolve = 0
+            self.vk_pipe_step = 0
+            self.vk_pipe_clear = 0
+            self.vk_layout = 0
+            self.vk_dsl = 0
+            self.output_tex = ffi.null_mut<ffi.c_void>()
+            return
+        }
         unsafe {
             objc.release(self.output_tex)
             objc.release(self.accum_buf)
@@ -148,9 +592,18 @@ impl GpuParticleEngine {
 
     pub fn texture(&self) -> objc.Id { self.output_tex }
 
+    unsafe fn particle_ptr(&self) -> *mut Particle {
+        if target_is("linux") {
+            return self.vk_particle_buf.mapped.cast<Particle>()
+        } else if target_is("macos") {
+            return mffi.msg_buf_contents(self.particle_buf, objc.sel(c"contents")).cast<Particle>()
+        }
+        ffi.null_mut<Particle>()
+    }
+
     pub fn seed_particles(&mut self, mode: u32) {
         unsafe {
-            ptr := mffi.msg_buf_contents(self.particle_buf, objc.sel(c"contents")).cast<Particle>()
+            ptr := self.particle_ptr()
             if ptr.is_null() { return }
             mut rng: u64 = 0x517cc1b727220a95
             aspect := f32(SIM_TEX_W) / f32(SIM_TEX_H)
@@ -203,53 +656,156 @@ impl GpuParticleEngine {
 
     pub fn read_particle(&self, idx: i32) -> Particle {
         unsafe {
-            ptr := mffi.msg_buf_contents(self.particle_buf, objc.sel(c"contents")).cast<Particle>()
+            ptr := self.particle_ptr()
+            if ptr.is_null() {
+                return Particle { pos_x: 0.0, pos_y: 0.0, vel_x: 0.0, vel_y: 0.0, life: 0.0, mass: 0.0, hue: 0.0, pad: 0.0 }
+            }
             ptr.add(usize(idx)).read()
         }
     }
 
     pub fn step_gpu(&mut self, uniforms: SimUniforms) -> bool {
         t0 := clock.monotonic_ns()
-        unsafe {
-            pool := objc.pool_push()
-            defer { objc.pool_pop(pool) }
+        if target_is("linux") {
+            unsafe {
+                u := uniforms
+                _ := c_memcpy(self.vk_ubuf.mapped, addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms))
 
-            cmd := objc.msg_ptr(self.queue, objc.sel(c"commandBuffer"))
-            if cmd.is_null() { return false }
-            cenc := objc.msg_ptr(cmd, objc.sel(c"computeCommandEncoder"))
-            if cenc.is_null() { return false }
+                out_slot := lvk.unpack_tex_slot(self.output_tex)
+                lvk.reset_descriptor_pool()
+                dset := match lvk.alloc_desc_set(self.vk_dsl) {
+                    .Ok(s) => s,
+                    .Err(_) => return false,
+                }
+                bp := lvk.VkDescriptorBufferInfo { buffer: self.vk_particle_buf.buffer, offset: 0, range: self.vk_particle_buf.size }
+                ba := lvk.VkDescriptorBufferInfo { buffer: self.vk_accum_buf.buffer, offset: 0, range: self.vk_accum_buf.size }
+                bu := lvk.VkDescriptorBufferInfo { buffer: self.vk_ubuf.buffer, offset: 0, range: u64(size_of(SimUniforms)) }
+                io := lvk.VkDescriptorImageInfo {
+                    sampler: 0,
+                    image_view: lvk.slot_view(out_slot),
+                    image_layout: lvk.VK_IMAGE_LAYOUT_GENERAL,
+                    pad: 0,
+                }
+                mut writes: []lvk.VkWriteDescriptorSet = []
+                writes.push(lvk.VkWriteDescriptorSet {
+                    s_type: lvk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ffi.null<ffi.c_void>(),
+                    dst_set: dset,
+                    dst_binding: 0,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: ffi.null<lvk.VkDescriptorImageInfo>(),
+                    p_buffer_info: addr_of(&bp),
+                    p_texel_buffer_view: ffi.null<u64>(),
+                })
+                writes.push(lvk.VkWriteDescriptorSet {
+                    s_type: lvk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ffi.null<ffi.c_void>(),
+                    dst_set: dset,
+                    dst_binding: 1,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: ffi.null<lvk.VkDescriptorImageInfo>(),
+                    p_buffer_info: addr_of(&ba),
+                    p_texel_buffer_view: ffi.null<u64>(),
+                })
+                writes.push(lvk.VkWriteDescriptorSet {
+                    s_type: lvk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ffi.null<ffi.c_void>(),
+                    dst_set: dset,
+                    dst_binding: 2,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    p_image_info: addr_of(&io),
+                    p_buffer_info: ffi.null<lvk.VkDescriptorBufferInfo>(),
+                    p_texel_buffer_view: ffi.null<u64>(),
+                })
+                writes.push(lvk.VkWriteDescriptorSet {
+                    s_type: lvk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ffi.null<ffi.c_void>(),
+                    dst_set: dset,
+                    dst_binding: 3,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: lvk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    p_image_info: ffi.null<lvk.VkDescriptorImageInfo>(),
+                    p_buffer_info: addr_of(&bu),
+                    p_texel_buffer_view: ffi.null<u64>(),
+                })
+                lvk.update_desc_sets(&writes)
 
-            u := uniforms
+                cmd := match lvk.begin_imm() {
+                    .Ok(c) => c,
+                    .Err(_) => return false,
+                }
+                lvk.cmd_transition_slot(cmd, out_slot, lvk.VK_IMAGE_LAYOUT_GENERAL)
+                lvk.cmd_bind_desc_set(cmd, lvk.VK_PIPELINE_BIND_POINT_COMPUTE, self.vk_layout, dset)
 
-            // 1. Clear HDR RGB accumulation buffer
-            total_u32 := usize(SIM_TEX_W * SIM_TEX_H * 3)
-            tg1d := mffi.MTLSize { width: 256, height: 1, depth: 1 }
-            clear_groups := mffi.MTLSize { width: (total_u32 + 255) / 256, height: 1, depth: 1 }
-            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.clear_cpso)
-            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 0)
-            mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 1)
-            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), clear_groups, tg1d)
+                total_u32 := SIM_TEX_W * SIM_TEX_H * 3
+                lvk.cmd_bind_pipeline(cmd, lvk.VK_PIPELINE_BIND_POINT_COMPUTE, self.vk_pipe_clear)
+                lvk.cmd_dispatch(cmd, u32((total_u32 + 255) / 256), 1, 1)
 
-            // 2. Step all 100,000 particles + SDF obstacle collisions + HDR atomic splat
-            p_groups := mffi.MTLSize { width: (usize(self.count) + 255) / 256, height: 1, depth: 1 }
-            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.step_cpso)
-            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.particle_buf, 0, 0)
-            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 1)
-            mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 2)
-            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), p_groups, tg1d)
+                lvk.cmd_memory_barrier(cmd)
 
-            // 3. Resolve HDR accumulation + 3x3 bloom + ACES tonemap into BGRA8Unorm output_tex
-            tg2d := mffi.MTLSize { width: 16, height: 16, depth: 1 }
-            res_groups := mffi.MTLSize { width: usize((SIM_TEX_W + 15) / 16), height: usize((SIM_TEX_H + 15) / 16), depth: 1 }
-            objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.resolve_cpso)
-            mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 0)
-            mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.output_tex, 0)
-            mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 1)
-            mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), res_groups, tg2d)
+                lvk.cmd_bind_pipeline(cmd, lvk.VK_PIPELINE_BIND_POINT_COMPUTE, self.vk_pipe_step)
+                lvk.cmd_dispatch(cmd, u32((self.count + 255) / 256), 1, 1)
 
-            objc.msg_void(cenc, objc.sel(c"endEncoding"))
-            objc.msg_void(cmd, objc.sel(c"commit"))
-            objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+                lvk.cmd_memory_barrier(cmd)
+
+                lvk.cmd_bind_pipeline(cmd, lvk.VK_PIPELINE_BIND_POINT_COMPUTE, self.vk_pipe_resolve)
+                lvk.cmd_dispatch(cmd, u32((SIM_TEX_W + 15) / 16), u32((SIM_TEX_H + 15) / 16), 1)
+
+                lvk.cmd_transition_slot(cmd, out_slot, lvk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                match lvk.submit_and_wait_imm() {
+                    .Ok(_) => {},
+                    .Err(_) => return false,
+                }
+            }
+        } else if target_is("macos") {
+            unsafe {
+                pool := objc.pool_push()
+                defer { objc.pool_pop(pool) }
+
+                cmd := objc.msg_ptr(self.queue, objc.sel(c"commandBuffer"))
+                if cmd.is_null() { return false }
+                cenc := objc.msg_ptr(cmd, objc.sel(c"computeCommandEncoder"))
+                if cenc.is_null() { return false }
+
+                u := uniforms
+
+                // 1. Clear HDR RGB accumulation buffer
+                total_u32 := usize(SIM_TEX_W * SIM_TEX_H * 3)
+                tg1d := mffi.MTLSize { width: 256, height: 1, depth: 1 }
+                clear_groups := mffi.MTLSize { width: (total_u32 + 255) / 256, height: 1, depth: 1 }
+                objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.clear_cpso)
+                mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 0)
+                mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 1)
+                mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), clear_groups, tg1d)
+
+                // 2. Step all 100,000 particles + SDF obstacle collisions + HDR atomic splat
+                p_groups := mffi.MTLSize { width: (usize(self.count) + 255) / 256, height: 1, depth: 1 }
+                objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.step_cpso)
+                mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.particle_buf, 0, 0)
+                mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 1)
+                mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 2)
+                mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), p_groups, tg1d)
+
+                // 3. Resolve HDR accumulation + 3x3 bloom + ACES tonemap into BGRA8Unorm output_tex
+                tg2d := mffi.MTLSize { width: 16, height: 16, depth: 1 }
+                res_groups := mffi.MTLSize { width: usize((SIM_TEX_W + 15) / 16), height: usize((SIM_TEX_H + 15) / 16), depth: 1 }
+                objc.msg_set_ptr(cenc, objc.sel(c"setComputePipelineState:"), self.resolve_cpso)
+                mffi.msg_bind_buffer(cenc, objc.sel(c"setBuffer:offset:atIndex:"), self.accum_buf, 0, 0)
+                mffi.msg_bind_res(cenc, objc.sel(c"setTexture:atIndex:"), self.output_tex, 0)
+                mffi.msg_bind_bytes(cenc, objc.sel(c"setBytes:length:atIndex:"), addr_of(&u).cast<ffi.c_void>(), size_of(SimUniforms), 1)
+                mffi.msg_dispatch_threadgroups(cenc, objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), res_groups, tg2d)
+
+                objc.msg_void(cenc, objc.sel(c"endEncoding"))
+                objc.msg_void(cmd, objc.sel(c"commit"))
+                objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+            }
         }
         t1 := clock.monotonic_ns()
         self.last_compute_ms = f32(f64(t1 - t0) / 1_000_000.0)

@@ -172,6 +172,86 @@ struct AudioToolboxFns {
     set_param: FnAQSetParam,
 }
 
+// Linux SDL3 audio stream ABI (PipeWire / PulseAudio / ALSA)
+const SDL_INIT_AUDIO: u32 = 0x00000010
+const SDL_AUDIO_F32: u32 = 0x8120
+const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffffffff
+
+@repr(C)
+struct SdlAudioSpec {
+    format: u32,
+    channels: i32,
+    freq: i32,
+}
+
+type FnSdlInitSubSystem = extern "C" fn(u32) -> bool
+type FnSdlOpenAudioDeviceStream = extern "C" fn(u32, *const SdlAudioSpec, *mut ffi.c_void, *mut ffi.c_void) -> *mut ffi.c_void
+type FnSdlResumeAudioStreamDevice = extern "C" fn(*mut ffi.c_void) -> bool
+type FnSdlPauseAudioStreamDevice = extern "C" fn(*mut ffi.c_void) -> bool
+type FnSdlPutAudioStreamData = extern "C" fn(*mut ffi.c_void, *const ffi.c_void, i32) -> bool
+type FnSdlGetAudioStreamQueued = extern "C" fn(*mut ffi.c_void) -> i32
+type FnSdlSetAudioStreamGain = extern "C" fn(*mut ffi.c_void, f32) -> bool
+type FnSdlDestroyAudioStream = extern "C" fn(*mut ffi.c_void)
+
+struct SdlAudioFns {
+    init_sub: FnSdlInitSubSystem,
+    open_stream: FnSdlOpenAudioDeviceStream,
+    resume_dev: FnSdlResumeAudioStreamDevice,
+    pause_dev: FnSdlPauseAudioStreamDevice,
+    put_data: FnSdlPutAudioStreamData,
+    get_queued: FnSdlGetAudioStreamQueued,
+    set_gain: FnSdlSetAudioStreamGain,
+    destroy_stream: FnSdlDestroyAudioStream,
+}
+
+fn load_sdl3_audio() -> Result<(dl.Library, SdlAudioFns), string> {
+    unsafe {
+        lib := dl.Library::open_first(&["libSDL3.so.0", "libSDL3.so"], .Now)?
+        p_init := match lib.try_symbol("SDL_InitSubSystem") {
+            .Some(p) => p, .None => return .Err("missing SDL_InitSubSystem"),
+        }
+        p_open := match lib.try_symbol("SDL_OpenAudioDeviceStream") {
+            .Some(p) => p, .None => return .Err("missing SDL_OpenAudioDeviceStream"),
+        }
+        p_resume := match lib.try_symbol("SDL_ResumeAudioStreamDevice") {
+            .Some(p) => p, .None => return .Err("missing SDL_ResumeAudioStreamDevice"),
+        }
+        p_pause := match lib.try_symbol("SDL_PauseAudioStreamDevice") {
+            .Some(p) => p, .None => return .Err("missing SDL_PauseAudioStreamDevice"),
+        }
+        p_put := match lib.try_symbol("SDL_PutAudioStreamData") {
+            .Some(p) => p, .None => return .Err("missing SDL_PutAudioStreamData"),
+        }
+        p_queued := match lib.try_symbol("SDL_GetAudioStreamQueued") {
+            .Some(p) => p, .None => return .Err("missing SDL_GetAudioStreamQueued"),
+        }
+        p_gain := match lib.try_symbol("SDL_SetAudioStreamGain") {
+            .Some(p) => p, .None => return .Err("missing SDL_SetAudioStreamGain"),
+        }
+        p_destroy := match lib.try_symbol("SDL_DestroyAudioStream") {
+            .Some(p) => p, .None => return .Err("missing SDL_DestroyAudioStream"),
+        }
+        f_init: FnSdlInitSubSystem = ffi_fn(p_init)
+        f_open: FnSdlOpenAudioDeviceStream = ffi_fn(p_open)
+        f_resume: FnSdlResumeAudioStreamDevice = ffi_fn(p_resume)
+        f_pause: FnSdlPauseAudioStreamDevice = ffi_fn(p_pause)
+        f_put: FnSdlPutAudioStreamData = ffi_fn(p_put)
+        f_queued: FnSdlGetAudioStreamQueued = ffi_fn(p_queued)
+        f_gain: FnSdlSetAudioStreamGain = ffi_fn(p_gain)
+        f_destroy: FnSdlDestroyAudioStream = ffi_fn(p_destroy)
+        .Ok((move lib, SdlAudioFns {
+            init_sub: f_init,
+            open_stream: f_open,
+            resume_dev: f_resume,
+            pause_dev: f_pause,
+            put_data: f_put,
+            get_queued: f_queued,
+            set_gain: f_gain,
+            destroy_stream: f_destroy,
+        }))
+    }
+}
+
 fn load_audiotoolbox() -> Result<(dl.Library, AudioToolboxFns), string> {
     if !target_is("macos") {
         return .Err("AudioQueue output is only supported on macOS")
@@ -228,6 +308,7 @@ fn load_audiotoolbox() -> Result<(dl.Library, AudioToolboxFns), string> {
 pub struct AudioOutput {
     lib: Option<dl.Library>,
     fns: Option<AudioToolboxFns>,
+    sdl_fns: Option<SdlAudioFns>,
     queue: AudioQueueRef,
     slots: *mut i64,
     sample_rate: f32,
@@ -273,6 +354,7 @@ impl AudioOutput {
         Self {
             lib: .None,
             fns: .None,
+            sdl_fns: .None,
             queue: ffi.null_mut<ffi.c_void>(),
             slots: ffi.null_mut<i64>(),
             sample_rate: sr,
@@ -283,10 +365,42 @@ impl AudioOutput {
         }
     }
 
-    // Lazily opens macOS AudioToolbox and allocates a stereo f32 AudioQueue
+    // Lazily opens macOS AudioToolbox or Linux SDL3 audio stream
     pub fn open(sample_rate: f32, frames_per_buffer: i32) -> Result<Self, string> {
         sr := if sample_rate >= 8000.0 && sample_rate <= 192000.0 { sample_rate } else { 48000.0 }
         fpb := if frames_per_buffer >= 128 && frames_per_buffer <= 4096 { frames_per_buffer } else { 512 }
+        if target_is("linux") {
+            (lib, sfns) := load_sdl3_audio()?
+            unsafe {
+                f_init := sfns.init_sub
+                if !f_init(SDL_INIT_AUDIO) {
+                    return .Err("SDL_InitSubSystem(SDL_INIT_AUDIO) failed")
+                }
+                spec := SdlAudioSpec { format: SDL_AUDIO_F32, channels: 2, freq: i32(sr) }
+                f_open := sfns.open_stream
+                stream := f_open(
+                    SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                    addr_of(&spec),
+                    ffi.null_mut<ffi.c_void>(),
+                    ffi.null_mut<ffi.c_void>(),
+                )
+                if stream.is_null() {
+                    return .Err("SDL_OpenAudioDeviceStream failed")
+                }
+                return .Ok(Self {
+                    lib: .Some(move lib),
+                    fns: .None,
+                    sdl_fns: .Some(sfns),
+                    queue: stream,
+                    slots: ffi.null_mut<i64>(),
+                    sample_rate: sr,
+                    frames_per_buffer: fpb,
+                    started: false,
+                    headless: false,
+                    scratch: [],
+                })
+            }
+        }
         (lib, fns) := load_audiotoolbox()?
 
         asbd := AudioStreamBasicDescription {
@@ -362,6 +476,7 @@ impl AudioOutput {
             .Ok(Self {
                 lib: .Some(move lib),
                 fns: .Some(fns),
+                sdl_fns: .None,
                 queue: aq,
                 slots: slots_mem,
                 sample_rate: sr,
@@ -383,6 +498,21 @@ impl AudioOutput {
             return .Ok
         }
         if self.started || self.queue.is_null() { return .Ok }
+        if target_is("linux") {
+            match self.sdl_fns {
+                .Some(sfns) => {
+                    f_res := sfns.resume_dev
+                    unsafe {
+                        if !f_res(self.queue) {
+                            return .Err("SDL_ResumeAudioStreamDevice failed")
+                        }
+                    }
+                    self.started = true
+                    return .Ok
+                },
+                .None => return .Err("SDL3 audio not loaded"),
+            }
+        }
         match self.fns {
             .Some(fns) => {
                 f_start := fns.start
@@ -402,6 +532,17 @@ impl AudioOutput {
             self.started = false
             return
         }
+        if target_is("linux") {
+            match self.sdl_fns {
+                .Some(sfns) => {
+                    f_p := sfns.pause_dev
+                    unsafe { _ := f_p(self.queue) }
+                    self.started = false
+                },
+                .None => {},
+            }
+            return
+        }
         match self.fns {
             .Some(fns) => {
                 f_pause := fns.pause
@@ -415,6 +556,16 @@ impl AudioOutput {
     pub fn set_volume(&mut self, volume: f32) {
         if self.headless || self.queue.is_null() { return }
         v: f32 = if volume < 0.0 { f32(0.0) } else if volume > 1.0 { f32(1.0) } else { volume }
+        if target_is("linux") {
+            match self.sdl_fns {
+                .Some(sfns) => {
+                    f_g := sfns.set_gain
+                    unsafe { _ := f_g(self.queue, v) }
+                },
+                .None => {},
+            }
+            return
+        }
         match self.fns {
             .Some(fns) => {
                 f_param := fns.set_param
@@ -425,7 +576,19 @@ impl AudioOutput {
     }
 
     pub fn queued_frames(&self) -> i32 {
-        if self.headless || self.slots.is_null() { return 0 }
+        if self.headless { return 0 }
+        if target_is("linux") {
+            if self.queue.is_null() { return 0 }
+            match self.sdl_fns {
+                .Some(sfns) => {
+                    f_q := sfns.get_queued
+                    bytes := unsafe { f_q(self.queue) }
+                    return if bytes > 0 { bytes / 8 } else { 0 }
+                },
+                .None => return 0,
+            }
+        }
+        if self.slots.is_null() { return 0 }
         unsafe {
             w := slot_load(self.slots, SLOT_WRITE_POS)
             r := slot_load(self.slots, SLOT_READ_POS)
@@ -438,10 +601,23 @@ impl AudioOutput {
         unsafe { u32(slot_load(self.slots, SLOT_UNDERRUNS)) }
     }
 
-    // Push interleaved stereo f32 samples into the lock-free ring buffer.
+    // Push interleaved stereo f32 samples into the lock-free ring buffer (macOS) or SDL3 stream (Linux).
     // Returns number of floats written.
     pub fn push_samples(&mut self, interleaved: &[]f32) -> i32 {
         if self.headless { return interleaved.len }
+        if target_is("linux") {
+            if self.queue.is_null() || interleaved.len == 0 { return 0 }
+            match self.sdl_fns {
+                .Some(sfns) => {
+                    f_put := sfns.put_data
+                    ok := unsafe {
+                        f_put(self.queue, addr_of(&interleaved[0]).cast<ffi.c_void>(), interleaved.len * 4)
+                    }
+                    return if ok { interleaved.len } else { 0 }
+                },
+                .None => return 0,
+            }
+        }
         push_ring_samples(self.slots, &interleaved)
     }
 
@@ -459,7 +635,21 @@ impl AudioOutput {
         mut rendered: i32 = 0
         while self.queued_frames() < target {
             engine.render_block(&mut self.scratch, self.frames_per_buffer)
-            _ := push_ring_samples(self.slots, &self.scratch)
+            if target_is("linux") {
+                if !self.queue.is_null() && self.scratch.len > 0 {
+                    match self.sdl_fns {
+                        .Some(sfns) => {
+                            f_put := sfns.put_data
+                            _ := unsafe {
+                                f_put(self.queue, addr_of(&self.scratch[0]).cast<ffi.c_void>(), self.scratch.len * 4)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            } else {
+                _ := push_ring_samples(self.slots, &self.scratch)
+            }
             rendered += self.frames_per_buffer
             if rendered >= target * 2 { break }
         }
@@ -467,6 +657,20 @@ impl AudioOutput {
     }
 
     pub fn close(&mut self) {
+        if target_is("linux") {
+            if !self.queue.is_null() {
+                match self.sdl_fns {
+                    .Some(sfns) => {
+                        f_d := sfns.destroy_stream
+                        unsafe { f_d(self.queue) }
+                    },
+                    .None => {},
+                }
+                self.queue = ffi.null_mut<ffi.c_void>()
+            }
+            self.started = false
+            return
+        }
         if !self.slots.is_null() {
             unsafe {
                 slot_store(self.slots, SLOT_RUNNING, 0)

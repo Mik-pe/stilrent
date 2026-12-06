@@ -1,0 +1,327 @@
+// Stilrent Pure-Dunder RHI (Render Hardware Interface) Facade.
+// Unifies Apple Silicon Metal (macOS) and Vulkan 1.3 Dynamic Rendering (Linux) behind a single
+// clean API: device/adapter discovery, textures, host-visible buffers, readback, and pipeline caches.
+
+capability unsafe
+
+import .types as types
+import ..linux.vk as lvk
+import ..metal.ffi as mffi
+import ..objc as objc
+import prisma
+import std.ffi as ffi
+
+pub type BackendKind = types.BackendKind
+pub type PresentMode = types.PresentMode
+pub type TextureFormat = types.TextureFormat
+pub type ShaderStage = types.ShaderStage
+pub type AdapterInfo = types.AdapterInfo
+pub type FrameStats = types.FrameStats
+pub type GpuTexture = types.GpuTexture
+pub type GpuBuffer = types.GpuBuffer
+
+pub const TEX_USAGE_SAMPLED: u32       = types.TEX_USAGE_SAMPLED
+pub const TEX_USAGE_STORAGE: u32       = types.TEX_USAGE_STORAGE
+pub const TEX_USAGE_RENDER_TARGET: u32 = types.TEX_USAGE_RENDER_TARGET
+pub const TEX_USAGE_TRANSFER_SRC: u32  = types.TEX_USAGE_TRANSFER_SRC
+pub const TEX_USAGE_TRANSFER_DST: u32  = types.TEX_USAGE_TRANSFER_DST
+
+pub const BUF_USAGE_VERTEX: u32        = types.BUF_USAGE_VERTEX
+pub const BUF_USAGE_INDEX: u32         = types.BUF_USAGE_INDEX
+pub const BUF_USAGE_UNIFORM: u32       = types.BUF_USAGE_UNIFORM
+pub const BUF_USAGE_STORAGE: u32       = types.BUF_USAGE_STORAGE
+pub const BUF_USAGE_TRANSFER_SRC: u32  = types.BUF_USAGE_TRANSFER_SRC
+pub const BUF_USAGE_TRANSFER_DST: u32  = types.BUF_USAGE_TRANSFER_DST
+
+pub fn backend() -> BackendKind {
+    if target_is("macos") { return .Metal }
+    if target_is("linux") { return .Vulkan13 }
+    .Unknown
+}
+
+pub fn backend_name() -> string {
+    if target_is("macos") { return "Metal" }
+    if target_is("linux") { return "Vulkan 1.3" }
+    "Unknown"
+}
+
+pub fn init() -> Result<AdapterInfo, string> {
+    if target_is("linux") {
+        unsafe { lvk.ensure_context()? }
+        return .Ok(adapter_info())
+    } else if target_is("macos") {
+        dev := unsafe { mffi.create_device() }
+        if dev.is_null() {
+            return .Err("rhi: failed to initialize Metal default device")
+        }
+        info := adapter_info_for_device(dev)
+        unsafe { objc.release(dev) }
+        return .Ok(info)
+    }
+    .Err("rhi: unsupported target platform")
+}
+
+pub fn adapter_info_for_device(device: objc.Id) -> AdapterInfo {
+    if target_is("linux") {
+        unsafe { _ := lvk.ensure_context() }
+        return AdapterInfo {
+            backend: .Vulkan13,
+            backend_name: "Vulkan 1.3",
+            adapter_name: lvk.adapter_name(),
+            api_version: lvk.api_version_string(),
+            max_frames_in_flight: lvk.MAX_FRAMES_IN_FLIGHT,
+            supports_dynamic_rendering: true,
+            supports_mailbox_present: lvk.supports_mailbox(),
+            pipeline_cache_active: lvk.pipeline_cache_active(),
+        }
+    } else if target_is("macos") {
+        mut name := "Apple Silicon Metal GPU"
+        if !device.is_null() {
+            unsafe {
+                pool := objc.pool_push()
+                defer { objc.pool_pop(pool) }
+                ns_name := objc.msg_ptr(device, objc.sel(c"name"))
+                s := objc.nsstring_to_string(ns_name)
+                if s.len > 0 { name = s }
+            }
+        }
+        return AdapterInfo {
+            backend: .Metal,
+            backend_name: "Metal",
+            adapter_name: name,
+            api_version: "Metal 3",
+            max_frames_in_flight: 3,
+            supports_dynamic_rendering: true,
+            supports_mailbox_present: true,
+            pipeline_cache_active: true,
+        }
+    }
+    AdapterInfo {
+        backend: .Unknown,
+        backend_name: "Unknown",
+        adapter_name: "Unknown GPU",
+        api_version: "0.0",
+        max_frames_in_flight: 1,
+        supports_dynamic_rendering: false,
+        supports_mailbox_present: false,
+        pipeline_cache_active: false,
+    }
+}
+
+pub fn adapter_info() -> AdapterInfo {
+    if target_is("macos") {
+        dev := unsafe { mffi.create_device() }
+        info := adapter_info_for_device(dev)
+        unsafe { objc.release(dev) }
+        return info
+    }
+    adapter_info_for_device(ffi.null_mut<ffi.c_void>())
+}
+
+fn mtl_format(fmt: TextureFormat) -> usize {
+    match fmt {
+        .R8Unorm => mffi.MTL_PIXEL_FORMAT_R8_UNORM,
+        .Rgba8Unorm => mffi.MTL_PIXEL_FORMAT_RGBA8_UNORM,
+        .Bgra8Unorm => mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+        .Depth32Float => mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT,
+    }
+}
+
+fn mtl_tex_usage(usage: u32) -> usize {
+    mut u: usize = 0
+    if usage.bit_and(TEX_USAGE_SAMPLED) != 0 { u = u.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_READ) }
+    if usage.bit_and(TEX_USAGE_STORAGE) != 0 { u = u.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_WRITE) }
+    if usage.bit_and(TEX_USAGE_RENDER_TARGET) != 0 { u = u.bit_or(mffi.MTL_TEXTURE_USAGE_RENDER_TARGET) }
+    if u == 0 { u = mffi.MTL_TEXTURE_USAGE_SHADER_READ }
+    u
+}
+
+pub fn create_texture(device: objc.Id, width: i32, height: i32, format: TextureFormat, usage: u32) -> Result<GpuTexture, string> {
+    if width <= 0 || height <= 0 {
+        return .Err("rhi: texture dimensions must be positive")
+    }
+    h := unsafe {
+        mffi.new_texture_2d(
+            device,
+            mtl_format(format),
+            width,
+            height,
+            mtl_tex_usage(usage),
+            if format == .Depth32Float { mffi.MTL_STORAGE_MODE_PRIVATE } else { mffi.MTL_STORAGE_MODE_SHARED },
+        )
+    }
+    if h.is_null() {
+        return .Err("rhi: failed to create 2D texture")
+    }
+    tex := GpuTexture { handle: h, width: width, height: height, format: format }
+    .Ok(tex)
+}
+
+pub fn destroy_texture(tex: &mut GpuTexture) {
+    if tex.handle.is_null() { return }
+    unsafe { mffi.release_texture(tex.handle) }
+    tex.handle = ffi.null_mut<ffi.c_void>()
+    tex.width = 0
+    tex.height = 0
+}
+
+pub fn upload_texture_region(
+    tex: &GpuTexture,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    data: *const ffi.c_void,
+    bytes_per_row: usize,
+) {
+    if !tex.is_valid() || data.is_null() { return }
+    unsafe { mffi.upload_texture_region(tex.handle, x, y, w, h, data, bytes_per_row) }
+}
+
+pub fn readback_texture_rgba(tex: &GpuTexture, out: &mut []u8) {
+    if !tex.is_valid() { return }
+    if target_is("linux") {
+        unsafe { lvk.readback_texture(lvk.unpack_tex_slot(tex.handle), tex.width, tex.height, false, out) }
+    } else if target_is("macos") {
+        unsafe {
+            mffi.readback_texture_2d(tex.handle, tex.width, tex.height, 4, out)
+            if tex.format == .Bgra8Unorm {
+                mut i: i32 = 0
+                while i + 3 < out.len {
+                    b := out[i]
+                    out[i] = out[i + 2]
+                    out[i + 2] = b
+                    i += 4
+                }
+            }
+        }
+    }
+}
+
+pub fn readback_texture_bgra(tex: &GpuTexture, out: &mut []u8) {
+    if !tex.is_valid() { return }
+    if target_is("linux") {
+        unsafe { lvk.readback_texture(lvk.unpack_tex_slot(tex.handle), tex.width, tex.height, true, out) }
+    } else if target_is("macos") {
+        unsafe {
+            mffi.readback_texture_2d(tex.handle, tex.width, tex.height, 4, out)
+            if tex.format == .Rgba8Unorm {
+                mut i: i32 = 0
+                while i + 3 < out.len {
+                    r := out[i]
+                    out[i] = out[i + 2]
+                    out[i + 2] = r
+                    i += 4
+                }
+            }
+        }
+    }
+}
+
+fn vk_buf_usage(usage: u32) -> u32 {
+    mut u: u32 = 0
+    if usage.bit_and(BUF_USAGE_VERTEX) != 0 { u = u.bit_or(lvk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) }
+    if usage.bit_and(BUF_USAGE_INDEX) != 0 { u = u.bit_or(lvk.VK_BUFFER_USAGE_INDEX_BUFFER_BIT) }
+    if usage.bit_and(BUF_USAGE_UNIFORM) != 0 { u = u.bit_or(lvk.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) }
+    if usage.bit_and(BUF_USAGE_STORAGE) != 0 { u = u.bit_or(lvk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) }
+    if usage.bit_and(BUF_USAGE_TRANSFER_SRC) != 0 { u = u.bit_or(lvk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) }
+    if usage.bit_and(BUF_USAGE_TRANSFER_DST) != 0 { u = u.bit_or(lvk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) }
+    if u == 0 { u = lvk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT }
+    u
+}
+
+pub fn create_host_buffer(device: objc.Id, size: usize, usage: u32) -> Result<GpuBuffer, string> {
+    req := if size < 16 { usize(16) } else { size }
+    if target_is("linux") {
+        unsafe {
+            lvk.ensure_context()?
+            obj := lvk.create_host_buffer(req, vk_buf_usage(usage))?
+            return .Ok(GpuBuffer {
+                mtl_handle: ffi.null_mut<ffi.c_void>(),
+                vk_buffer: obj.buffer,
+                vk_memory: obj.memory,
+                mapped: obj.mapped,
+                size_bytes: obj.size,
+            })
+        }
+    } else if target_is("macos") {
+        unsafe {
+            h := mffi.new_buffer_empty(device, req)
+            if h.is_null() { return .Err("rhi: failed to create Metal buffer") }
+            mapped := mffi.msg_buf_contents(h, objc.sel(c"contents"))
+            return .Ok(GpuBuffer {
+                mtl_handle: h,
+                vk_buffer: 0,
+                vk_memory: 0,
+                mapped: mapped,
+                size_bytes: u64(req),
+            })
+        }
+    }
+    .Err("rhi: create_host_buffer unsupported on this platform")
+}
+
+pub fn destroy_buffer(buf: &mut GpuBuffer) {
+    if target_is("linux") {
+        if buf.vk_buffer != 0 {
+            mut obj := lvk.VkBufferObj {
+                buffer: buf.vk_buffer,
+                memory: buf.vk_memory,
+                mapped: buf.mapped,
+                size: buf.size_bytes,
+            }
+            unsafe { lvk.destroy_buffer(&mut obj) }
+        }
+    } else if target_is("macos") {
+        if !buf.mtl_handle.is_null() {
+            unsafe { objc.release(buf.mtl_handle) }
+        }
+    }
+    buf.mtl_handle = ffi.null_mut<ffi.c_void>()
+    buf.vk_buffer = 0
+    buf.vk_memory = 0
+    buf.mapped = ffi.null_mut<ffi.c_void>()
+    buf.size_bytes = 0
+}
+
+pub fn flush_pipeline_cache() -> Result<(), string> {
+    if target_is("linux") {
+        unsafe { return lvk.save_pipeline_cache() }
+    }
+    .Ok(())
+}
+
+pub fn shader_cache_stats() -> (u64, u64) {
+    if target_is("linux") {
+        return lvk.shader_cache_stats()
+    }
+    (0, 0)
+}
+
+pub fn shaderc_loaded() -> bool {
+    if target_is("linux") {
+        return lvk.shaderc_loaded()
+    }
+    false
+}
+
+// Cross-target Prisma shader compilation (Pure-Dunder, zero libshaderc / zero C shims).
+pub fn compile_prisma_spirv(src: string, entry: string) -> Result<[]u32, string> {
+    prisma.compile_spirv(src, entry)
+}
+
+pub fn compile_prisma_spirv_bytes(src: string, entry: string) -> Result<[]u8, string> {
+    prisma.compile_spirv_bytes(src, entry)
+}
+
+pub fn compile_prisma_msl(src: string) -> Result<string, string> {
+    prisma.compile_msl(src)
+}
+
+pub fn compile_prisma_wgsl(src: string) -> Result<string, string> {
+    prisma.compile_wgsl(src)
+}
+
+pub fn disassemble_spirv(words: &[]u32) -> Result<string, string> {
+    prisma.disassemble_spirv(words)
+}

@@ -3,6 +3,7 @@
 
 capability filesystem, unsafe
 
+import ..linux.imageio as linux_img
 import ..objc as objc
 import .ffi as mffi
 import std.bytes as bytes
@@ -41,84 +42,91 @@ pub struct DecodedImage {
     rgba: []u8,
 }
 
-// Decode any ImageIO-supported format (JPEG, PNG, WebP, HEIC, GIF, TIFF) from raw bytes into straight RGBA8.
+// Decode any supported format (JPEG, PNG, WebP, HEIC/GIF/TIFF on macOS) from raw bytes into straight RGBA8.
 pub fn decode_bytes(data: &[]u8) -> Result<DecodedImage, string> {
     if data.len == 0 {
         return .Err("imageio: empty image data")
     }
-    unsafe {
-        cf_data := CFDataCreate(ffi.null<ffi.c_void>(), addr_of(&data[0]), isize(data.len))
-        if cf_data.is_null() {
-            return .Err("imageio: CFDataCreate failed")
-        }
-        defer { mffi.CFRelease(cf_data.cast_const().cast<ffi.c_void>()) }
-
-        src := CGImageSourceCreateWithData(cf_data, ffi.null<ffi.c_void>())
-        if src.is_null() {
-            return .Err("imageio: CGImageSourceCreateWithData failed")
-        }
-        defer { mffi.CFRelease(src.cast_const().cast<ffi.c_void>()) }
-
-        cg_img := CGImageSourceCreateImageAtIndex(src, 0, ffi.null<ffi.c_void>())
-        if cg_img.is_null() {
-            return .Err("imageio: CGImageSourceCreateImageAtIndex failed (unsupported or corrupt image)")
-        }
-        defer { CGImageRelease(cg_img) }
-
-        w_sz := CGImageGetWidth(cg_img)
-        h_sz := CGImageGetHeight(cg_img)
-        if w_sz == 0 || h_sz == 0 || w_sz > 16384 || h_sz > 16384 {
-            return .Err(f"imageio: invalid image dimensions {w_sz}x{h_sz}")
-        }
-        w := i32(w_sz)
-        h := i32(h_sz)
-
-        cs := mffi.CGColorSpaceCreateDeviceRGB()
-        if cs.is_null() {
-            return .Err("imageio: CGColorSpaceCreateDeviceRGB failed")
-        }
-        defer { mffi.CGColorSpaceRelease(cs) }
-
-        mut rgba: []u8 = []
-        bytes.pad(&mut rgba, w * h * 4)
-        bpr := usize(w * 4)
-
-        ctx := mffi.CGBitmapContextCreate(
-            addr_of(&mut rgba[0]).cast<ffi.c_void>(),
-            w_sz,
-            h_sz,
-            8,
-            bpr,
-            cs,
-            CG_BITMAP_RGBA8_PREMUL,
-        )
-        if ctx.is_null() {
-            return .Err("imageio: CGBitmapContextCreate failed")
-        }
-        defer { mffi.CGContextRelease(ctx) }
-
-        rect := objc.CGRect {
-            origin: objc.CGPoint { x: 0.0, y: 0.0 },
-            size: objc.CGSize { width: f64(w), height: f64(h) },
-        }
-        CGContextDrawImage(ctx, rect, cg_img)
-
-        // Convert premultiplied RGBA8 -> straight RGBA8 so shaders.metal blends transparently with zero dark halos
-        n_px := w * h
-        for i in 0..n_px {
-            off := i * 4
-            a := i32(rgba[off + 3])
-            if a > 0 && a < 255 {
-                r := (i32(rgba[off]) * 255 + a / 2) / a
-                g := (i32(rgba[off + 1]) * 255 + a / 2) / a
-                b := (i32(rgba[off + 2]) * 255 + a / 2) / a
-                rgba[off] = u8(if r > 255 { 255 } else { r })
-                rgba[off + 1] = u8(if g > 255 { 255 } else { g })
-                rgba[off + 2] = u8(if b > 255 { 255 } else { b })
+    if target_is("linux") {
+        (w, h, rgba) := linux_img.decode_bytes_linux(data)?
+        return .Ok(DecodedImage { width: w, height: h, rgba: move rgba })
+    } else if target_is("macos") {
+        unsafe {
+            cf_data := CFDataCreate(ffi.null<ffi.c_void>(), addr_of(&data[0]), isize(data.len))
+            if cf_data.is_null() {
+                return .Err("imageio: CFDataCreate failed")
             }
-        }
+            defer { mffi.CFRelease(cf_data.cast_const().cast<ffi.c_void>()) }
 
-        .Ok(DecodedImage { width: w, height: h, rgba: move rgba })
+            src := CGImageSourceCreateWithData(cf_data, ffi.null<ffi.c_void>())
+            if src.is_null() {
+                return .Err("imageio: CGImageSourceCreateWithData failed")
+            }
+            defer { mffi.CFRelease(src.cast_const().cast<ffi.c_void>()) }
+
+            cg_img := CGImageSourceCreateImageAtIndex(src, 0, ffi.null<ffi.c_void>())
+            if cg_img.is_null() {
+                return .Err("imageio: CGImageSourceCreateImageAtIndex failed (unsupported or corrupt image)")
+            }
+            defer { CGImageRelease(cg_img) }
+
+            w_sz := CGImageGetWidth(cg_img)
+            h_sz := CGImageGetHeight(cg_img)
+            if w_sz == 0 || h_sz == 0 || w_sz > 16384 || h_sz > 16384 {
+                return .Err(f"imageio: invalid image dimensions {w_sz}x{h_sz}")
+            }
+            w := i32(w_sz)
+            h := i32(h_sz)
+
+            cs := mffi.CGColorSpaceCreateDeviceRGB()
+            if cs.is_null() {
+                return .Err("imageio: CGColorSpaceCreateDeviceRGB failed")
+            }
+            defer { mffi.CGColorSpaceRelease(cs) }
+
+            mut rgba: []u8 = []
+            bytes.pad(&mut rgba, w * h * 4)
+            bpr := usize(w * 4)
+
+            ctx := mffi.CGBitmapContextCreate(
+                addr_of(&mut rgba[0]).cast<ffi.c_void>(),
+                w_sz,
+                h_sz,
+                8,
+                bpr,
+                cs,
+                CG_BITMAP_RGBA8_PREMUL,
+            )
+            if ctx.is_null() {
+                return .Err("imageio: CGBitmapContextCreate failed")
+            }
+            defer { mffi.CGContextRelease(ctx) }
+
+            rect := objc.CGRect {
+                origin: objc.CGPoint { x: 0.0, y: 0.0 },
+                size: objc.CGSize { width: f64(w), height: f64(h) },
+            }
+            CGContextDrawImage(ctx, rect, cg_img)
+
+            // Convert premultiplied RGBA8 -> straight RGBA8 so shaders blend transparently with zero dark halos
+            n_px := w * h
+            for i in 0..n_px {
+                off := i * 4
+                a := i32(rgba[off + 3])
+                if a > 0 && a < 255 {
+                    r := (i32(rgba[off]) * 255 + a / 2) / a
+                    g := (i32(rgba[off + 1]) * 255 + a / 2) / a
+                    b := (i32(rgba[off + 2]) * 255 + a / 2) / a
+                    rgba[off] = u8(if r > 255 { 255 } else { r })
+                    rgba[off + 1] = u8(if g > 255 { 255 } else { g })
+                    rgba[off + 2] = u8(if b > 255 { 255 } else { b })
+                }
+            }
+
+            return .Ok(DecodedImage { width: w, height: h, rgba: move rgba })
+        }
+    } else {
+        return .Err("imageio: unsupported platform")
     }
 }
 

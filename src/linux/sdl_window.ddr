@@ -1,0 +1,781 @@
+// Pure-Dunder Linux SDL3 + Vulkan 1.3 WSI Window Host (std.dl, zero C shims).
+// Supports native Wayland (Hyprland, Sway, GNOME, KDE) and X11 automatically via libSDL3.so.0,
+// HiDPI fractional scaling, full UTF-8 text input, clipboard, system cursors, dark theme detection,
+// 0% idle CPU event waiting, and Vulkan 1.3 Swapchain KHR presentation.
+
+capability unsafe
+
+import ..core.geom as geom
+import ..core.input as input
+import .vk as vk
+import std.bytes as bytes
+import std.dl as dl
+import std.ffi as ffi
+
+const SDL_INIT_VIDEO: u32 = 0x00000020
+const SDL_WINDOW_HIDDEN: u64 = 0x0000000000000008
+const SDL_WINDOW_RESIZABLE: u64 = 0x0000000000000020
+const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000000000002000
+const SDL_WINDOW_VULKAN: u64 = 0x0000000010000000
+
+const SDL_EVENT_QUIT: u32 = 0x100
+const SDL_EVENT_WINDOW_RESIZED: u32 = 0x206
+const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207
+const SDL_EVENT_WINDOW_FOCUS_GAINED: u32 = 0x20e
+const SDL_EVENT_WINDOW_FOCUS_LOST: u32 = 0x20f
+const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210
+const SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: u32 = 0x214
+const SDL_EVENT_KEY_DOWN: u32 = 0x300
+const SDL_EVENT_KEY_UP: u32 = 0x301
+const SDL_EVENT_TEXT_EDITING: u32 = 0x302
+const SDL_EVENT_TEXT_INPUT: u32 = 0x303
+const SDL_EVENT_MOUSE_MOTION: u32 = 0x400
+const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401
+const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402
+const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403
+const SDL_EVENT_DROP_FILE: u32 = 0x1000
+const SDL_EVENT_USER: u32 = 0x8000
+
+const SDL_SYSTEM_THEME_DARK: i32 = 2
+
+type FnSdlInit = extern "C" fn(u32) -> bool
+type FnSdlQuit = extern "C" fn()
+type FnSdlGetError = extern "C" fn() -> *const ffi.c_char
+type FnSdlCreateWindow = extern "C" fn(*const ffi.c_char, i32, i32, u64) -> *mut ffi.c_void
+type FnSdlDestroyWindow = extern "C" fn(*mut ffi.c_void)
+type FnSdlSetWindowTitle = extern "C" fn(*mut ffi.c_void, *const ffi.c_char) -> bool
+type FnSdlSetWindowMinSize = extern "C" fn(*mut ffi.c_void, i32, i32) -> bool
+type FnSdlGetWindowSize = extern "C" fn(*mut ffi.c_void, *mut i32, *mut i32) -> bool
+type FnSdlGetWindowSizeInPixels = extern "C" fn(*mut ffi.c_void, *mut i32, *mut i32) -> bool
+type FnSdlGetWindowDisplayScale = extern "C" fn(*mut ffi.c_void) -> f32
+type FnSdlShowWindow = extern "C" fn(*mut ffi.c_void) -> bool
+type FnSdlStartTextInput = extern "C" fn(*mut ffi.c_void) -> bool
+type FnSdlWaitEvent = extern "C" fn(*mut u8) -> bool
+type FnSdlWaitEventTimeout = extern "C" fn(*mut u8, i32) -> bool
+type FnSdlPollEvent = extern "C" fn(*mut u8) -> bool
+type FnSdlPushEvent = extern "C" fn(*mut u8) -> bool
+type FnSdlGetModState = extern "C" fn() -> u16
+type FnSdlGetSystemTheme = extern "C" fn() -> i32
+type FnSdlGetClipboardText = extern "C" fn() -> *mut ffi.c_char
+type FnSdlSetClipboardText = extern "C" fn(*const ffi.c_char) -> bool
+type FnSdlFree = extern "C" fn(*mut ffi.c_void)
+type FnSdlCreateSystemCursor = extern "C" fn(i32) -> *mut ffi.c_void
+type FnSdlSetCursor = extern "C" fn(*mut ffi.c_void) -> bool
+type FnSdlDestroyCursor = extern "C" fn(*mut ffi.c_void)
+type FnSdlVulkanCreateSurface = extern "C" fn(*mut ffi.c_void, *mut ffi.c_void, *const ffi.c_void, *mut u64) -> bool
+type FnSdlDialogCb = extern "C" fn(*mut ffi.c_void, *const *const ffi.c_char, i32)
+type FnSdlShowOpenFileDialog = extern "C" fn(FnSdlDialogCb, *mut ffi.c_void, *mut ffi.c_void, *const ffi.c_void, i32, *const ffi.c_char, bool)
+type FnSdlShowOpenFolderDialog = extern "C" fn(FnSdlDialogCb, *mut ffi.c_void, *mut ffi.c_void, *const ffi.c_char, bool)
+type FnSdlShowSaveFileDialog = extern "C" fn(FnSdlDialogCb, *mut ffi.c_void, *mut ffi.c_void, *const ffi.c_void, i32, *const ffi.c_char)
+
+@repr(C)
+struct SdlFns {
+    init: usize,
+    quit: usize,
+    get_error: usize,
+    create_window: usize,
+    destroy_window: usize,
+    set_window_title: usize,
+    set_window_min_size: usize,
+    get_window_size: usize,
+    get_window_size_px: usize,
+    get_window_scale: usize,
+    show_window: usize,
+    start_text_input: usize,
+    wait_event: usize,
+    wait_event_timeout: usize,
+    poll_event: usize,
+    push_event: usize,
+    get_mod_state: usize,
+    get_system_theme: usize,
+    get_clipboard: usize,
+    set_clipboard: usize,
+    sdl_free: usize,
+    create_sys_cursor: usize,
+    set_cursor: usize,
+    destroy_cursor: usize,
+    vk_create_surface: usize,
+}
+
+static mut SDL_PUSH_EVENT_FN: usize = 0
+static mut SDL_ACTIVE_WINDOW: usize = 0
+static mut SDL_WAIT_TIMEOUT_FN: usize = 0
+static mut SDL_SHOW_OPEN_FILE_FN: usize = 0
+static mut SDL_SHOW_OPEN_FOLDER_FN: usize = 0
+static mut SDL_SHOW_SAVE_FILE_FN: usize = 0
+
+static mut SDL_DIALOG_DONE: i32 = 0
+static mut SDL_DIALOG_LEN: i32 = 0
+static mut SDL_DIALOG_BUF: [u8; 32768] = [0; 32768]
+
+extern "C" fn sdl_file_dialog_cb(_userdata: *mut ffi.c_void, filelist: *const *const ffi.c_char, _filter: i32) {
+    unsafe {
+        mut out_pos: i32 = 0
+        if !filelist.is_null() {
+            mut idx: usize = 0
+            while idx < 256 {
+                p := filelist.add(idx).read()
+                if p.is_null() { break }
+                mut j: usize = 0
+                while out_pos < 32766 {
+                    b := p.add(j).read()
+                    if b == 0 { break }
+                    SDL_DIALOG_BUF[out_pos] = u8(b)
+                    out_pos += 1
+                    j += 1
+                }
+                if out_pos < 32767 {
+                    SDL_DIALOG_BUF[out_pos] = 0
+                    out_pos += 1
+                }
+                idx += 1
+            }
+        }
+        SDL_DIALOG_LEN = out_pos
+        SDL_DIALOG_DONE = 1
+        wake_sdl_event_loop()
+    }
+}
+
+unsafe fn unpack_dialog_paths() -> []string {
+    mut results: []string = []
+    mut start: i32 = 0
+    total := SDL_DIALOG_LEN
+    mut i: i32 = 0
+    while i < total {
+        if SDL_DIALOG_BUF[i] == 0 {
+            if i > start {
+                mut seg: []u8 = []
+                for k in start..i { seg.push(SDL_DIALOG_BUF[k]) }
+                match bytes.decode(&seg) {
+                    .Ok(s) => { if s.len > 0 { results.push(move s) } },
+                    .Err(_) => {},
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    results
+}
+
+// Native Linux XDG Desktop Portal file picker via SDL3 (works on Wayland/Hyprland/GNOME/KDE without zenity!)
+pub fn sdl_open_file_dialog(default_dir: string, directories: bool, allow_many: bool) -> []string {
+    unsafe {
+        if SDL_WAIT_TIMEOUT_FN == 0 { return [] }
+        if directories && SDL_SHOW_OPEN_FOLDER_FN == 0 { return [] }
+        if !directories && SDL_SHOW_OPEN_FILE_FN == 0 { return [] }
+        SDL_DIALOG_DONE = 0
+        SDL_DIALOG_LEN = 0
+        win := if SDL_ACTIVE_WINDOW != 0 { ffi.from_addr_mut<ffi.c_void>(SDL_ACTIVE_WINDOW) } else { ffi.null_mut<ffi.c_void>() }
+        has_loc := default_dir.len > 0
+        loc_cs := match ffi.CString::new(if has_loc { default_dir.clone() } else { "." }) {
+            .Ok(c) => c,
+            .Err(_) => return [],
+        }
+        loc_ptr := if has_loc { loc_cs.as_c_ptr() } else { ffi.null<ffi.c_char>() }
+        if directories {
+            f: FnSdlShowOpenFolderDialog = ffi_fn(SDL_SHOW_OPEN_FOLDER_FN)
+            f(sdl_file_dialog_cb, ffi.null_mut<ffi.c_void>(), win, loc_ptr, allow_many)
+        } else {
+            f: FnSdlShowOpenFileDialog = ffi_fn(SDL_SHOW_OPEN_FILE_FN)
+            f(sdl_file_dialog_cb, ffi.null_mut<ffi.c_void>(), win, ffi.null<ffi.c_void>(), 0, loc_ptr, allow_many)
+        }
+        f_wt: FnSdlWaitEventTimeout = ffi_fn(SDL_WAIT_TIMEOUT_FN)
+        mut ev: [u8; 128] = [0; 128]
+        mut iters: i32 = 0
+        while SDL_DIALOG_DONE == 0 && iters < 6000 {
+            _ := f_wt(addr_of(&mut ev[0]), 50)
+            iters += 1
+        }
+        unpack_dialog_paths()
+    }
+}
+
+// Native Linux XDG Desktop Portal save picker via SDL3.
+pub fn sdl_save_file_dialog(default_dir: string, default_name: string) -> Option<string> {
+    unsafe {
+        if SDL_WAIT_TIMEOUT_FN == 0 || SDL_SHOW_SAVE_FILE_FN == 0 { return .None }
+        SDL_DIALOG_DONE = 0
+        SDL_DIALOG_LEN = 0
+        win := if SDL_ACTIVE_WINDOW != 0 { ffi.from_addr_mut<ffi.c_void>(SDL_ACTIVE_WINDOW) } else { ffi.null_mut<ffi.c_void>() }
+        full_loc := if default_dir.len > 0 && default_name.len > 0 {
+            default_dir + "/" + default_name
+        } else if default_dir.len > 0 {
+            default_dir.clone()
+        } else {
+            default_name.clone()
+        }
+        has_loc := full_loc.len > 0
+        loc_cs := match ffi.CString::new(if has_loc { full_loc } else { "." }) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
+        loc_ptr := if has_loc { loc_cs.as_c_ptr() } else { ffi.null<ffi.c_char>() }
+        f: FnSdlShowSaveFileDialog = ffi_fn(SDL_SHOW_SAVE_FILE_FN)
+        f(sdl_file_dialog_cb, ffi.null_mut<ffi.c_void>(), win, ffi.null<ffi.c_void>(), 0, loc_ptr)
+        f_wt: FnSdlWaitEventTimeout = ffi_fn(SDL_WAIT_TIMEOUT_FN)
+        mut ev: [u8; 128] = [0; 128]
+        mut iters: i32 = 0
+        while SDL_DIALOG_DONE == 0 && iters < 6000 {
+            _ := f_wt(addr_of(&mut ev[0]), 50)
+            iters += 1
+        }
+        paths := unpack_dialog_paths()
+        if paths.len > 0 { .Some(paths[0].clone()) } else { .None }
+    }
+}
+
+pub fn wake_sdl_event_loop() {
+    unsafe {
+        if SDL_PUSH_EVENT_FN == 0 { return }
+        mut ev: [u8; 128] = [0; 128]
+        addr_of(&mut ev[0]).cast<u32>().write(SDL_EVENT_USER)
+        f: FnSdlPushEvent = ffi_fn(SDL_PUSH_EVENT_FN)
+        _ := f(addr_of(&mut ev[0]))
+    }
+}
+
+fn cstr_to_string(p: *const ffi.c_char) -> string {
+    if p.is_null() { return "" }
+    mut out: []u8 = []
+    mut i: i32 = 0
+    unsafe {
+        while i < 65536 {
+            b := p.add(usize(i)).read()
+            if b == 0 { break }
+            out.push(u8(b))
+            i += 1
+        }
+    }
+    match bytes.decode(&out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+fn mods_from_sdl(kmod: u16) -> input.Modifiers {
+    mut m := input.Modifiers::none()
+    if kmod.bit_and(0x0003) != 0 { m = m.with_shift() }
+    if kmod.bit_and(0x00c0) != 0 { m = m.with_ctrl() }
+    if kmod.bit_and(0x0300) != 0 { m = m.with_alt() }
+    if kmod.bit_and(0x0c00) != 0 { m = m.with_cmd() }
+    m
+}
+
+fn mac_vk_from_sdl_scancode(sc: u32, keycode: u32) -> u16 {
+    // Letters A..Z (SDL_SCANCODE_A = 4 .. SDL_SCANCODE_Z = 29)
+    if sc == 4 { return input.KEY_A }
+    if sc == 5 { return input.KEY_B }
+    if sc == 6 { return input.KEY_C }
+    if sc == 7 { return input.KEY_D }
+    if sc == 8 { return input.KEY_E }
+    if sc == 9 { return input.KEY_F }
+    if sc == 10 { return input.KEY_G }
+    if sc == 11 { return input.KEY_H }
+    if sc == 12 { return input.KEY_I }
+    if sc == 13 { return input.KEY_J }
+    if sc == 14 { return input.KEY_K }
+    if sc == 15 { return input.KEY_L }
+    if sc == 16 { return input.KEY_M }
+    if sc == 17 { return input.KEY_N }
+    if sc == 18 { return input.KEY_O }
+    if sc == 19 { return input.KEY_P }
+    if sc == 20 { return input.KEY_Q }
+    if sc == 21 { return input.KEY_R }
+    if sc == 22 { return input.KEY_S }
+    if sc == 23 { return input.KEY_T }
+    if sc == 24 { return input.KEY_U }
+    if sc == 25 { return input.KEY_V }
+    if sc == 26 { return input.KEY_W }
+    if sc == 27 { return input.KEY_X }
+    if sc == 28 { return input.KEY_Y }
+    if sc == 29 { return input.KEY_Z }
+    // Digits 1..0 (SDL_SCANCODE_1 = 30 .. SDL_SCANCODE_0 = 39)
+    if sc == 30 { return input.KEY_1 }
+    if sc == 31 { return input.KEY_2 }
+    if sc == 32 { return input.KEY_3 }
+    if sc == 33 { return input.KEY_4 }
+    if sc == 34 { return input.KEY_5 }
+    if sc == 35 { return input.KEY_6 }
+    if sc == 36 { return input.KEY_7 }
+    if sc == 37 { return input.KEY_8 }
+    if sc == 38 { return input.KEY_9 }
+    if sc == 39 { return input.KEY_0 }
+    // Control / navigation / editing
+    if sc == 40 || sc == 88 { return input.KEY_RETURN }
+    if sc == 41 { return input.KEY_ESCAPE }
+    if sc == 42 { return input.KEY_BACKSPACE }
+    if sc == 43 { return input.KEY_TAB }
+    if sc == 44 { return input.KEY_SPACE }
+    if sc == 45 { return input.KEY_MINUS }
+    if sc == 46 { return input.KEY_EQUAL }
+    if sc == 47 { return input.KEY_LBRACKET }
+    if sc == 48 { return input.KEY_RBRACKET }
+    if sc == 49 { return input.KEY_BACKSLASH }
+    if sc == 51 { return input.KEY_SEMICOLON }
+    if sc == 52 { return input.KEY_QUOTE }
+    if sc == 53 { return input.KEY_GRAVE }
+    if sc == 54 { return input.KEY_COMMA }
+    if sc == 55 { return input.KEY_PERIOD }
+    if sc == 56 { return input.KEY_SLASH }
+    if sc == 58 { return input.KEY_F1 }
+    if sc == 59 { return input.KEY_F2 }
+    if sc == 60 { return input.KEY_F3 }
+    if sc == 61 { return input.KEY_F4 }
+    if sc == 62 { return input.KEY_F5 }
+    if sc == 63 { return input.KEY_F6 }
+    if sc == 64 { return input.KEY_F7 }
+    if sc == 65 { return input.KEY_F8 }
+    if sc == 66 { return input.KEY_F9 }
+    if sc == 67 { return input.KEY_F10 }
+    if sc == 68 { return input.KEY_F11 }
+    if sc == 69 { return input.KEY_F12 }
+    if sc == 74 { return input.KEY_HOME }
+    if sc == 75 { return input.KEY_PAGE_UP }
+    if sc == 76 { return input.KEY_FORWARD_DELETE }
+    if sc == 77 { return input.KEY_END }
+    if sc == 78 { return input.KEY_PAGE_DOWN }
+    if sc == 79 { return input.KEY_RIGHT }
+    if sc == 80 { return input.KEY_LEFT }
+    if sc == 81 { return input.KEY_DOWN }
+    if sc == 82 { return input.KEY_UP }
+    if keycode >= 32 && keycode < 127 {
+        mapped := input.mac_vk_from_ascii(u8(keycode))
+        if mapped != u16(0xFFFF) { return mapped }
+    }
+    u16(sc.bit_and(0xffff))
+}
+
+fn sdl_cursor_id_for_kind(kind: input.CursorKind) -> i32 {
+    match kind {
+        .Arrow => 0,
+        .IBeam => 1,
+        .Pointer => 11,
+        .ResizeEW => 7,
+        .ResizeNS => 8,
+        .ResizeNWSE => 5,
+        .ResizeNESW => 6,
+        .Grab => 11,
+        .Grabbing => 9,
+        .Crosshair => 3,
+        .NotAllowed => 10,
+    }
+}
+
+pub struct LinuxWindowHost {
+    lib_handle: usize,
+    fns: SdlFns,
+    sdl_win: *mut ffi.c_void,
+    swapchain: vk.VkSwapchainState,
+    logical_w: f32,
+    logical_h: f32,
+    pixel_w: i32,
+    pixel_h: i32,
+    scale: f32,
+    closed: bool,
+    last_cursor: input.CursorKind,
+    cursors: [*mut ffi.c_void; 12],
+}
+
+unsafe fn load_sdl_sym(lib: &dl.Library, name: string) -> Result<usize, string> {
+    match lib.try_symbol(name.clone()) {
+        .Some(p) => .Ok(usize(p)),
+        .None => .Err(f"linux-sdl3: missing symbol '{name}'"),
+    }
+}
+
+impl LinuxWindowHost {
+    pub fn new(
+        title: string,
+        width: f32,
+        height: f32,
+        min_w: f32,
+        min_h: f32,
+        resizable: bool,
+    ) -> Result<Self, string> {
+        unsafe {
+            vk.ensure_context()?
+            lib := dl.Library::open_first(&["libSDL3.so.0", "libSDL3.so"], .Now)?
+            fns := SdlFns {
+                init: load_sdl_sym(&lib, "SDL_Init")?,
+                quit: load_sdl_sym(&lib, "SDL_Quit")?,
+                get_error: load_sdl_sym(&lib, "SDL_GetError")?,
+                create_window: load_sdl_sym(&lib, "SDL_CreateWindow")?,
+                destroy_window: load_sdl_sym(&lib, "SDL_DestroyWindow")?,
+                set_window_title: load_sdl_sym(&lib, "SDL_SetWindowTitle")?,
+                set_window_min_size: load_sdl_sym(&lib, "SDL_SetWindowMinimumSize")?,
+                get_window_size: load_sdl_sym(&lib, "SDL_GetWindowSize")?,
+                get_window_size_px: load_sdl_sym(&lib, "SDL_GetWindowSizeInPixels")?,
+                get_window_scale: load_sdl_sym(&lib, "SDL_GetWindowDisplayScale")?,
+                show_window: load_sdl_sym(&lib, "SDL_ShowWindow")?,
+                start_text_input: load_sdl_sym(&lib, "SDL_StartTextInput")?,
+                wait_event: load_sdl_sym(&lib, "SDL_WaitEvent")?,
+                wait_event_timeout: load_sdl_sym(&lib, "SDL_WaitEventTimeout")?,
+                poll_event: load_sdl_sym(&lib, "SDL_PollEvent")?,
+                push_event: load_sdl_sym(&lib, "SDL_PushEvent")?,
+                get_mod_state: load_sdl_sym(&lib, "SDL_GetModState")?,
+                get_system_theme: load_sdl_sym(&lib, "SDL_GetSystemTheme")?,
+                get_clipboard: load_sdl_sym(&lib, "SDL_GetClipboardText")?,
+                set_clipboard: load_sdl_sym(&lib, "SDL_SetClipboardText")?,
+                sdl_free: load_sdl_sym(&lib, "SDL_free")?,
+                create_sys_cursor: load_sdl_sym(&lib, "SDL_CreateSystemCursor")?,
+                set_cursor: load_sdl_sym(&lib, "SDL_SetCursor")?,
+                destroy_cursor: load_sdl_sym(&lib, "SDL_DestroyCursor")?,
+                vk_create_surface: load_sdl_sym(&lib, "SDL_Vulkan_CreateSurface")?,
+            }
+
+            f_init: FnSdlInit = ffi_fn(fns.init)
+            if !f_init(SDL_INIT_VIDEO) {
+                f_err: FnSdlGetError = ffi_fn(fns.get_error)
+                return .Err(f"SDL_Init(VIDEO) failed: {cstr_to_string(f_err())}")
+            }
+
+            t_cs := match ffi.CString::new(title) {
+                .Ok(c) => c,
+                .Err(_) => return .Err("invalid NUL in window title"),
+            }
+            mut wflags: u64 = SDL_WINDOW_VULKAN.bit_or(SDL_WINDOW_HIGH_PIXEL_DENSITY)
+            if resizable {
+                wflags = wflags.bit_or(SDL_WINDOW_RESIZABLE)
+            }
+            iw := if width > 100.0 { i32(width) } else { 800 }
+            ih := if height > 100.0 { i32(height) } else { 600 }
+
+            f_cwin: FnSdlCreateWindow = ffi_fn(fns.create_window)
+            win := f_cwin(t_cs.as_c_ptr(), iw, ih, wflags)
+            if win.is_null() {
+                f_err: FnSdlGetError = ffi_fn(fns.get_error)
+                return .Err(f"SDL_CreateWindow(VULKAN) failed: {cstr_to_string(f_err())}")
+            }
+
+            if min_w > 0.0 && min_h > 0.0 {
+                f_min: FnSdlSetWindowMinSize = ffi_fn(fns.set_window_min_size)
+                _ := f_min(win, i32(min_w), i32(min_h))
+            }
+            f_show: FnSdlShowWindow = ffi_fn(fns.show_window)
+            _ := f_show(win)
+            f_txt: FnSdlStartTextInput = ffi_fn(fns.start_text_input)
+            _ := f_txt(win)
+
+            SDL_ACTIVE_WINDOW = win.addr()
+            SDL_WAIT_TIMEOUT_FN = fns.wait_event_timeout
+            match lib.try_symbol("SDL_ShowOpenFileDialog") { .Some(p) => { SDL_SHOW_OPEN_FILE_FN = usize(p) }, .None => {} }
+            match lib.try_symbol("SDL_ShowOpenFolderDialog") { .Some(p) => { SDL_SHOW_OPEN_FOLDER_FN = usize(p) }, .None => {} }
+            match lib.try_symbol("SDL_ShowSaveFileDialog") { .Some(p) => { SDL_SHOW_SAVE_FILE_FN = usize(p) }, .None => {} }
+
+            mut lw: i32 = iw
+            mut lh: i32 = ih
+            mut pw: i32 = iw
+            mut ph: i32 = ih
+            f_gsz: FnSdlGetWindowSize = ffi_fn(fns.get_window_size)
+            f_gpx: FnSdlGetWindowSizeInPixels = ffi_fn(fns.get_window_size_px)
+            f_gsc: FnSdlGetWindowDisplayScale = ffi_fn(fns.get_window_scale)
+            _ := f_gsz(win, addr_of(&mut lw), addr_of(&mut lh))
+            _ := f_gpx(win, addr_of(&mut pw), addr_of(&mut ph))
+            raw_scale := f_gsc(win)
+            scale := if raw_scale >= 0.5 && raw_scale <= 4.0 {
+                raw_scale
+            } else if lw > 0 {
+                f32(pw) / f32(lw)
+            } else {
+                1.0
+            }
+
+            // Create Vulkan WSI VkSurfaceKHR + SwapchainKHR
+            mut surface: u64 = 0
+            f_vk_surf: FnSdlVulkanCreateSurface = ffi_fn(fns.vk_create_surface)
+            if !f_vk_surf(win, vk.vk_instance(), ffi.null<ffi.c_void>(), addr_of(&mut surface)) || surface == 0 {
+                f_err: FnSdlGetError = ffi_fn(fns.get_error)
+                f_dw: FnSdlDestroyWindow = ffi_fn(fns.destroy_window)
+                f_dw(win)
+                return .Err(f"SDL_Vulkan_CreateSurface failed: {cstr_to_string(f_err())}")
+            }
+
+            sc := match vk.VkSwapchainState::init_for_surface(surface, pw, ph) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    f_dw: FnSdlDestroyWindow = ffi_fn(fns.destroy_window)
+                    f_dw(win)
+                    return .Err(e)
+                },
+            }
+
+            SDL_PUSH_EVENT_FN = fns.push_event
+            nil := ffi.null_mut<ffi.c_void>()
+            .Ok(Self {
+                lib_handle: usize(lib.leak()),
+                fns: fns,
+                sdl_win: win,
+                swapchain: move sc,
+                logical_w: f32(lw),
+                logical_h: f32(lh),
+                pixel_w: pw,
+                pixel_h: ph,
+                scale: scale,
+                closed: false,
+                last_cursor: .Arrow,
+                cursors: [nil; 12],
+            })
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        unsafe {
+            self.swapchain.dispose()
+            for i in 0..12 {
+                if !self.cursors[i].is_null() {
+                    f_dc: FnSdlDestroyCursor = ffi_fn(self.fns.destroy_cursor)
+                    f_dc(self.cursors[i])
+                    self.cursors[i] = ffi.null_mut<ffi.c_void>()
+                }
+            }
+            if !self.sdl_win.is_null() {
+                f_dw: FnSdlDestroyWindow = ffi_fn(self.fns.destroy_window)
+                f_dw(self.sdl_win)
+                self.sdl_win = ffi.null_mut<ffi.c_void>()
+            }
+            if self.fns.quit != 0 {
+                f_q: FnSdlQuit = ffi_fn(self.fns.quit)
+                f_q()
+            }
+        }
+        self.closed = true
+    }
+
+    pub fn width(&self) -> f32 { self.logical_w }
+    pub fn height(&self) -> f32 { self.logical_h }
+    pub fn logical_size(&self) -> geom.Size { geom.Size::new(self.logical_w, self.logical_h) }
+    pub fn pixel_size(&self) -> (i32, i32) { (self.pixel_w, self.pixel_h) }
+    pub fn scale(&self) -> f32 { self.scale }
+    pub fn is_closed(&self) -> bool { self.closed }
+
+    pub fn is_dark_mode(&self) -> bool {
+        if self.fns.get_system_theme == 0 { return true }
+        unsafe {
+            f: FnSdlGetSystemTheme = ffi_fn(self.fns.get_system_theme)
+            f() == SDL_SYSTEM_THEME_DARK
+        }
+    }
+
+    pub fn set_title(&self, title: string) {
+        if self.sdl_win.is_null() || self.fns.set_window_title == 0 { return }
+        match ffi.CString::new(title) {
+            .Ok(cs) => unsafe {
+                f: FnSdlSetWindowTitle = ffi_fn(self.fns.set_window_title)
+                _ := f(self.sdl_win, cs.as_c_ptr())
+            },
+            .Err(_) => {},
+        }
+    }
+
+    pub fn clipboard_read(&self) -> Option<string> {
+        if self.fns.get_clipboard == 0 { return .None }
+        unsafe {
+            f_get: FnSdlGetClipboardText = ffi_fn(self.fns.get_clipboard)
+            f_free: FnSdlFree = ffi_fn(self.fns.sdl_free)
+            p := f_get()
+            if p.is_null() { return .None }
+            s := cstr_to_string(p.cast_const())
+            f_free(p.cast<ffi.c_void>())
+            if s.len == 0 { .None } else { .Some(s) }
+        }
+    }
+
+    pub fn clipboard_write(&self, text: string) -> bool {
+        if self.fns.set_clipboard == 0 { return false }
+        match ffi.CString::new(text) {
+            .Ok(cs) => unsafe {
+                f: FnSdlSetClipboardText = ffi_fn(self.fns.set_clipboard)
+                f(cs.as_c_ptr())
+            },
+            .Err(_) => false,
+        }
+    }
+
+    pub fn set_cursor(&mut self, kind: input.CursorKind) {
+        if kind == self.last_cursor || self.fns.create_sys_cursor == 0 { return }
+        self.last_cursor = kind
+        cid := sdl_cursor_id_for_kind(kind)
+        if cid < 0 || cid >= 12 { return }
+        unsafe {
+            if self.cursors[cid].is_null() {
+                f_cc: FnSdlCreateSystemCursor = ffi_fn(self.fns.create_sys_cursor)
+                self.cursors[cid] = f_cc(cid)
+            }
+            if !self.cursors[cid].is_null() {
+                f_sc: FnSdlSetCursor = ffi_fn(self.fns.set_cursor)
+                _ := f_sc(self.cursors[cid])
+            }
+        }
+    }
+
+    fn refresh_metrics(&mut self) {
+        if self.sdl_win.is_null() { return }
+        unsafe {
+            mut lw: i32 = i32(self.logical_w)
+            mut lh: i32 = i32(self.logical_h)
+            mut pw: i32 = self.pixel_w
+            mut ph: i32 = self.pixel_h
+            f_gsz: FnSdlGetWindowSize = ffi_fn(self.fns.get_window_size)
+            f_gpx: FnSdlGetWindowSizeInPixels = ffi_fn(self.fns.get_window_size_px)
+            f_gsc: FnSdlGetWindowDisplayScale = ffi_fn(self.fns.get_window_scale)
+            _ := f_gsz(self.sdl_win, addr_of(&mut lw), addr_of(&mut lh))
+            _ := f_gpx(self.sdl_win, addr_of(&mut pw), addr_of(&mut ph))
+            if lw > 0 && lh > 0 {
+                self.logical_w = f32(lw)
+                self.logical_h = f32(lh)
+            }
+            if pw > 0 && ph > 0 {
+                self.pixel_w = pw
+                self.pixel_h = ph
+            }
+            rs := f_gsc(self.sdl_win)
+            if rs >= 0.5 && rs <= 4.0 {
+                self.scale = rs
+            } else if lw > 0 {
+                self.scale = f32(pw) / f32(lw)
+            }
+        }
+    }
+
+    fn translate_event(&mut self, ev: &[u8; 128], out: &mut []input.InputEvent) {
+        unsafe {
+            base := addr_of(&ev[0])
+            etype := base.cast<u32>().read()
+
+            if etype == SDL_EVENT_QUIT || etype == SDL_EVENT_WINDOW_CLOSE_REQUESTED {
+                self.closed = true
+                out.push(.Close)
+                return
+            }
+            if etype == SDL_EVENT_WINDOW_RESIZED || etype == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED {
+                self.refresh_metrics()
+                out.push(.Resize(self.logical_w, self.logical_h))
+                return
+            }
+            if etype == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED {
+                self.refresh_metrics()
+                out.push(.ScaleChange(self.scale))
+                return
+            }
+            if etype == SDL_EVENT_WINDOW_FOCUS_GAINED {
+                out.push(.Focus(true))
+                return
+            }
+            if etype == SDL_EVENT_WINDOW_FOCUS_LOST {
+                out.push(.Focus(false))
+                return
+            }
+            if etype == SDL_EVENT_MOUSE_MOTION {
+                x := base.add(28).cast<f32>().read()
+                y := base.add(32).cast<f32>().read()
+                f_gm: FnSdlGetModState = ffi_fn(self.fns.get_mod_state)
+                out.push(.MouseMove(x, y, mods_from_sdl(f_gm())))
+                return
+            }
+            if etype == SDL_EVENT_MOUSE_BUTTON_DOWN || etype == SDL_EVENT_MOUSE_BUTTON_UP {
+                btn_raw := base.add(24).read()
+                clicks := i32(base.add(26).read())
+                x := base.add(28).cast<f32>().read()
+                y := base.add(32).cast<f32>().read()
+                btn := if btn_raw == 1 {
+                    input.MouseButton.Left
+                } else if btn_raw == 3 {
+                    input.MouseButton.Right
+                } else if btn_raw == 2 {
+                    input.MouseButton.Middle
+                } else {
+                    input.MouseButton.Other(u16(btn_raw))
+                }
+                f_gm: FnSdlGetModState = ffi_fn(self.fns.get_mod_state)
+                mods := mods_from_sdl(f_gm())
+                if etype == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                    out.push(.MouseDown(x, y, btn, if clicks > 0 { clicks } else { 1 }, mods))
+                } else {
+                    out.push(.MouseUp(x, y, btn, mods))
+                }
+                return
+            }
+            if etype == SDL_EVENT_MOUSE_WHEEL {
+                wx := base.add(24).cast<f32>().read()
+                wy := base.add(28).cast<f32>().read()
+                mx := base.add(36).cast<f32>().read()
+                my := base.add(40).cast<f32>().read()
+                f_gm: FnSdlGetModState = ffi_fn(self.fns.get_mod_state)
+                // Standardized scroll convention: positive dy = scroll DOWN
+                out.push(.Scroll(mx, my, wx * 32.0, -wy * 32.0, false, .Changed, mods_from_sdl(f_gm())))
+                return
+            }
+            if etype == SDL_EVENT_KEY_DOWN || etype == SDL_EVENT_KEY_UP {
+                sc := base.add(24).cast<u32>().read()
+                kc := base.add(28).cast<u32>().read()
+                kmod := base.add(32).cast<u16>().read()
+                is_rep := base.add(37).read() != 0
+                vk_code := mac_vk_from_sdl_scancode(sc, kc)
+                code := input.keycode_from_mac_vk(vk_code)
+                mods := mods_from_sdl(kmod)
+                if etype == SDL_EVENT_KEY_DOWN {
+                    out.push(.KeyDown(code, vk_code, is_rep, mods, ""))
+                } else {
+                    out.push(.KeyUp(code, vk_code, mods))
+                }
+                return
+            }
+            if etype == SDL_EVENT_TEXT_EDITING {
+                tptr := base.add(24).cast<*const ffi.c_char>().read()
+                start := base.add(32).cast<i32>().read()
+                len := base.add(36).cast<i32>().read()
+                s := cstr_to_string(tptr)
+                c0 := if start >= 0 { start } else { 0 }
+                c1 := if len >= 0 { c0 + len } else { c0 }
+                out.push(.ImePreedit(s, c0, c1))
+                return
+            }
+            if etype == SDL_EVENT_TEXT_INPUT {
+                tptr := base.add(24).cast<*const ffi.c_char>().read()
+                s := cstr_to_string(tptr)
+                if s.len > 0 {
+                    out.push(.TextInput(s))
+                }
+                return
+            }
+            if etype == SDL_EVENT_DROP_FILE {
+                // SDL_DropEvent.data is at byte offset 40 on LP64
+                dptr := base.add(40).cast<*const ffi.c_char>().read()
+                path := cstr_to_string(dptr)
+                if path.len > 0 {
+                    out.push(.FileDrop(path))
+                }
+                return
+            }
+        }
+    }
+
+    pub fn wait_events(&mut self, timeout_secs: f64, out: &mut []input.InputEvent) {
+        if self.closed || self.sdl_win.is_null() { return }
+        mut ev: [u8; 128] = [0; 128]
+        unsafe {
+            got_first := if timeout_secs < 0.0 {
+                f_w: FnSdlWaitEvent = ffi_fn(self.fns.wait_event)
+                f_w(addr_of(&mut ev[0]))
+            } else if timeout_secs == 0.0 {
+                f_p: FnSdlPollEvent = ffi_fn(self.fns.poll_event)
+                f_p(addr_of(&mut ev[0]))
+            } else {
+                ms := i32((timeout_secs * 1000.0).ceil())
+                f_wt: FnSdlWaitEventTimeout = ffi_fn(self.fns.wait_event_timeout)
+                f_wt(addr_of(&mut ev[0]), if ms < 1 { 1 } else { ms })
+            }
+            if got_first {
+                self.translate_event(&ev, out)
+                f_p: FnSdlPollEvent = ffi_fn(self.fns.poll_event)
+                mut count: i32 = 0
+                while count < 256 && f_p(addr_of(&mut ev[0])) {
+                    self.translate_event(&ev, out)
+                    count += 1
+                }
+            }
+        }
+    }
+}
