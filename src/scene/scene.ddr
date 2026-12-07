@@ -171,6 +171,8 @@ impl GpuScene {
     pub fn extra_f4_count(&self) -> i32 { self.extras.len / 4 }
     pub fn set_layer(&mut self, layer: i32) { self.current_layer = layer }
     pub fn current_layer(&self) -> i32 { self.current_layer }
+    pub fn set_time_s(&mut self, time_s: f32) { self.time_secs = time_s }
+    pub fn time_s(&self) -> f32 { self.time_secs }
 
     pub fn current_clip(&self) -> (geom.Rect, f32) {
         top := self.clip_stack[self.clip_stack.len - 1]
@@ -237,6 +239,20 @@ impl GpuScene {
         border_color: color.Color,
         opacity: f32,
     ) {
+        self.push_rect_bordered(rect, radii, fill, border_width, border_color, ty.BORDER_EDGE_ALL, opacity)
+    }
+
+    // Per-side bordered rounded rectangle (`border_edges`: bit0=top, bit1=right, bit2=bottom, bit3=left; 0 or 15 = all 4 sides).
+    pub fn push_rect_bordered(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        fill: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        border_edges: u32,
+        opacity: f32,
+    ) {
         if opacity <= 0.0 || self.is_culled(rect) { return }
         if fill.is_transparent() && (border_width <= 0.0 || border_color.is_transparent()) { return }
         (clip, clip_r) := self.current_clip()
@@ -254,9 +270,147 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: border_edges,
             pad1: 0,
         })
+    }
+
+    // Direct GPU LinearGradient rounded rectangle (zero-banding IGN dithered).
+    pub fn push_linear_gradient(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        grad: st.LinearGradient,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || grad.stop_count < 2 || self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        extra_start := u32(self.extras.len / 4)
+        (ca, sa) := angle_cos_sin(grad.angle_deg)
+        _ := self.push_extra_f4(ca, sa, f32(grad.stop_count), 0.0)
+        for i in 0..grad.stop_count {
+            s := grad.stops[i]
+            _ := self.push_extra_f4(s.color.r, s.color.g, s.color.b, s.color.a)
+            _ := self.push_extra_f4(s.offset, 0.0, 0.0, 0.0)
+        }
+        extra_count := u32(self.extras.len / 4) - extra_start
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: [1.0, 1.0, 1.0, 1.0],
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_ROUNDED_RECT,
+            flags: ty.SDF_FLAG_LINEAR_GRADIENT,
+            extra_offset: extra_start,
+            extra_count: extra_count,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            border_edges: ty.BORDER_EDGE_ALL,
+            pad1: 0,
+        })
+    }
+
+    pub fn push_linear_gradient_two(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        angle_deg: f32,
+        start: color.Color,
+        end: color.Color,
+        opacity: f32,
+    ) {
+        self.push_linear_gradient(rect, radii, st.LinearGradient::two(angle_deg, start, end), opacity)
+    }
+
+    // Direct GPU RadialGradient rounded rectangle (smooth C2 analytic falloff, zero banding).
+    pub fn push_radial_gradient(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        grad: st.RadialGradient,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || grad.stop_count < 2 || self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        extra_start := u32(self.extras.len / 4)
+        _ := self.push_extra_f4(grad.center_x, grad.center_y, grad.radius, f32(grad.stop_count))
+        for i in 0..grad.stop_count {
+            s := grad.stops[i]
+            _ := self.push_extra_f4(s.color.r, s.color.g, s.color.b, s.color.a)
+            _ := self.push_extra_f4(s.offset, 0.0, 0.0, 0.0)
+        }
+        extra_count := u32(self.extras.len / 4) - extra_start
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: radii.to_array(),
+            fill_color: [1.0, 1.0, 1.0, 1.0],
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_ROUNDED_RECT,
+            flags: ty.SDF_FLAG_RADIAL_GRADIENT.bit_or(ty.SDF_FLAG_SMOOTH_FALLOFF),
+            extra_offset: extra_start,
+            extra_count: extra_count,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            border_edges: ty.BORDER_EDGE_ALL,
+            pad1: 0,
+        })
+    }
+
+    // Smooth analytic radial-falloff Circle (ideal for ambient lighting glow pools, zero banding).
+    pub fn push_radial_gradient_circle(
+        &mut self,
+        center: geom.Vec2,
+        radius: f32,
+        inner: color.Color,
+        outer: color.Color,
+        opacity: f32,
+    ) {
+        if radius <= 0.0 || opacity <= 0.0 { return }
+        if inner.is_transparent() && outer.is_transparent() { return }
+        rect := geom.Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0)
+        if self.is_culled(rect) { return }
+        (clip, clip_r) := self.current_clip()
+        extra_start := u32(self.extras.len / 4)
+        _ := self.push_extra_f4(0.5, 0.5, 0.5, 2.0)
+        _ := self.push_extra_f4(inner.r, inner.g, inner.b, inner.a)
+        _ := self.push_extra_f4(0.0, 0.0, 0.0, 0.0)
+        _ := self.push_extra_f4(outer.r, outer.g, outer.b, outer.a)
+        _ := self.push_extra_f4(1.0, 0.0, 0.0, 0.0)
+        extra_count := u32(self.extras.len / 4) - extra_start
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: [radius, radius, radius, radius],
+            fill_color: inner.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [0.0, 0.0, 0.0, 0.0],
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_CIRCLE,
+            flags: ty.SDF_FLAG_RADIAL_GRADIENT.bit_or(ty.SDF_FLAG_SMOOTH_FALLOFF),
+            extra_offset: extra_start,
+            extra_count: extra_count,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            border_edges: ty.BORDER_EDGE_ALL,
+            pad1: 0,
+        })
+    }
+
+    // Convenience ambient lighting glow pool fading cleanly to transparent with zero dark fringe or banding.
+    pub fn push_radial_glow(
+        &mut self,
+        center: geom.Vec2,
+        radius: f32,
+        glow_color: color.Color,
+        opacity: f32,
+    ) {
+        self.push_radial_gradient_circle(center, radius, glow_color, glow_color.with_alpha(0.0), opacity)
     }
 
     pub fn push_squircle(
@@ -285,7 +439,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -298,6 +452,21 @@ impl GpuScene {
         fill: color.Color,
         border_width: f32,
         border_color: color.Color,
+        opacity: f32,
+        extras: &st.StyleExtras,
+    ) {
+        self.push_rect_styled_bordered(rect, radii, squircle_exp, fill, border_width, border_color, ty.BORDER_EDGE_ALL, opacity, extras)
+    }
+
+    pub fn push_rect_styled_bordered(
+        &mut self,
+        rect: geom.Rect,
+        radii: geom.CornerRadii,
+        squircle_exp: f32,
+        fill: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        border_edges: u32,
         opacity: f32,
         extras: &st.StyleExtras,
     ) {
@@ -413,7 +582,7 @@ impl GpuScene {
             extra_count: extra_count,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: border_edges,
             pad1: 0,
         })
     }
@@ -444,7 +613,7 @@ impl GpuScene {
             extra_count: 2,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -476,7 +645,43 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
+            pad1: 0,
+        })
+    }
+
+    // Time-driven GPU breathing/pulsing status dot (animates purely via `time_s` without CPU relayout).
+    pub fn push_pulse_circle(
+        &mut self,
+        center: geom.Vec2,
+        radius: f32,
+        fill: color.Color,
+        pulse_speed: f32,
+        pulse_scale: f32,
+        opacity: f32,
+    ) {
+        if radius <= 0.0 || opacity <= 0.0 || fill.is_transparent() { return }
+        halo_mult := if pulse_scale > 1.05 { pulse_scale } else { 2.4 }
+        outer_r := radius * halo_mult
+        rect := geom.Rect::new(center.x - outer_r, center.y - outer_r, outer_r * 2.0, outer_r * 2.0)
+        if self.is_culled(rect) { return }
+        spd := if pulse_speed > 0.01 { pulse_speed } else { 1.0 }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: rect.to_array(),
+            radii: [outer_r, outer_r, outer_r, outer_r],
+            fill_color: fill.to_array(),
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            clip_rect: clip.to_array(),
+            uv_or_aux: [1.0 / halo_mult, spd, halo_mult, 0.0],
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_CIRCLE,
+            flags: ty.SDF_FLAG_PULSE_ANIM,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            border_edges: ty.BORDER_EDGE_ALL,
             pad1: 0,
         })
     }
@@ -510,7 +715,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -547,7 +752,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -594,7 +799,62 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
+            pad1: 0,
+        })
+    }
+
+    // Analytic sloped-top & sloped-bottom vertical trapezoid (seamless half-open [x0, x1) for Canvas::fill_path).
+    pub fn push_trapezoid(
+        &mut self,
+        x0_in: f32,
+        y_top0_in: f32,
+        x1_in: f32,
+        y_top1_in: f32,
+        y_bot0_in: f32,
+        y_bot1_in: f32,
+        fill: color.Color,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 || fill.is_transparent() { return }
+        mut x0 := x0_in
+        mut yt0 := y_top0_in
+        mut x1 := x1_in
+        mut yt1 := y_top1_in
+        mut yb0 := y_bot0_in
+        mut yb1 := y_bot1_in
+        if x1 < x0 {
+            tx := x0; x0 = x1; x1 = tx
+            tt := yt0; yt0 = yt1; yt1 = tt
+            tb := yb0; yb0 = yb1; yb1 = tb
+        }
+        if x1 - x0 <= 1e-4 { return }
+        mut min_y := yt0
+        if yt1 < min_y { min_y = yt1 }
+        if yb0 < min_y { min_y = yb0 }
+        if yb1 < min_y { min_y = yb1 }
+        mut max_y := yt0
+        if yt1 > max_y { max_y = yt1 }
+        if yb0 > max_y { max_y = yb0 }
+        if yb1 > max_y { max_y = yb1 }
+        bounds := geom.Rect::new(x0, min_y - 1.5, x1 - x0, (max_y - min_y) + 3.0)
+        if self.is_culled(bounds) { return }
+        (clip, clip_r) := self.current_clip()
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: bounds.to_array(),
+            radii: [x0, yt0, x1, yt1],
+            fill_color: fill.to_array(),
+            border_color: fill.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [yb0, yb1, 1.0, 0.0],
+            params: [0.0, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_AREA_SLICE,
+            flags: ty.SDF_FLAG_NONE,
+            extra_offset: 0,
+            extra_count: 0,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            border_edges: ty.BORDER_EDGE_ALL,
             pad1: 0,
         })
     }
@@ -629,7 +889,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -665,7 +925,52 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
+            pad1: 0,
+        })
+    }
+
+    // Time-driven animated luminous pulse/dash packets flowing along a CubicBezier (animates via `time_s`, zero CPU relayout).
+    pub fn push_flow_bezier(
+        &mut self,
+        p0: geom.Vec2,
+        p1: geom.Vec2,
+        p2: geom.Vec2,
+        p3: geom.Vec2,
+        stroke_width: f32,
+        base_color: color.Color,
+        pulse_color: color.Color,
+        speed: f32,
+        packet_count: f32,
+        packet_width: f32,
+        opacity: f32,
+    ) {
+        if stroke_width <= 0.0 || opacity <= 0.0 { return }
+        if base_color.is_transparent() && pulse_color.is_transparent() { return }
+        pad := stroke_width * 2.5 + 4.0
+        min_p := p0.min(p1).min(p2).min(p3)
+        max_p := p0.max(p1).max(p2).max(p3)
+        bounds := geom.Rect::from_min_max(min_p.x - pad, min_p.y - pad, max_p.x + pad, max_p.y + pad)
+        if self.is_culled(bounds) { return }
+        cnt := if packet_count >= 1.0 { packet_count } else { 2.0 }
+        pw := if packet_width > 0.04 { if packet_width < 0.85 { packet_width } else { 0.85 } } else { 0.22 }
+        (clip, clip_r) := self.current_clip()
+        off := self.push_extra_f4(speed, cnt, pw, 0.0)
+        self.push_raw_instance(ty.SdfInstance {
+            bounds: bounds.to_array(),
+            radii: [p0.x, p0.y, p1.x, p1.y],
+            fill_color: base_color.to_array(),
+            border_color: pulse_color.to_array(),
+            clip_rect: clip.to_array(),
+            uv_or_aux: [p2.x, p2.y, p3.x, p3.y],
+            params: [stroke_width, clip_r, 2.0, opacity],
+            kind: ty.SDF_KIND_CUBIC_BEZIER,
+            flags: ty.SDF_FLAG_FLOW_ANIM,
+            extra_offset: off,
+            extra_count: 1,
+            texture_id: 0,
+            z_layer: self.current_layer,
+            border_edges: ty.BORDER_EDGE_ALL,
             pad1: 0,
         })
     }
@@ -693,7 +998,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -723,7 +1028,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: tex_id.raw,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -768,7 +1073,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: tex_id.raw,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -796,7 +1101,7 @@ impl GpuScene {
             extra_count: 0,
             texture_id: tex_id.raw,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -831,7 +1136,7 @@ impl GpuScene {
             extra_count: 3,
             texture_id: 0,
             z_layer: self.current_layer,
-            pad0: 0,
+            border_edges: 0,
             pad1: 0,
         })
     }
@@ -1043,7 +1348,11 @@ impl GpuScene {
                     px + (r2 - px) * scale,
                     py + (r3 - py) * scale,
                 ]
-                inst.uv_or_aux = [py + (u0 - py) * scale, u1, u2, u3]
+                if u2 > 0.5 {
+                    inst.uv_or_aux = [py + (u0 - py) * scale, py + (u1 - py) * scale, u2, u3]
+                } else {
+                    inst.uv_or_aux = [py + (u0 - py) * scale, u1, u2, u3]
+                }
             } else if k == ty.SDF_KIND_ARC {
                 inst.radii = [
                     px + (r0 - px) * scale,
@@ -1077,7 +1386,11 @@ impl GpuScene {
                 inst.radii = [r0 + dx, r1 + dy, r2 + dx, r3 + dy]
                 if k == ty.SDF_KIND_AREA_SLICE {
                     u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]
-                    inst.uv_or_aux = [u0 + dy, u1, u2, u3]
+                    if u2 > 0.5 {
+                        inst.uv_or_aux = [u0 + dy, u1 + dy, u2, u3]
+                    } else {
+                        inst.uv_or_aux = [u0 + dy, u1, u2, u3]
+                    }
                 }
             } else if k == ty.SDF_KIND_CUBIC_BEZIER {
                 u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]

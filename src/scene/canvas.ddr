@@ -2,8 +2,168 @@
 
 import ..core.color as color
 import ..core.geom as geom
+import ..style.style as st
+import ..vector.path as vpath
+import ..vector.raster as vraster
 import .scene as sc
 import std.math as math
+
+struct SlabEdge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dir: i32, // +1 left-to-right, -1 right-to-left
+}
+
+struct ActiveEdge {
+    y_mid: f32,
+    y_l: f32,
+    y_r: f32,
+    dir: i32,
+}
+
+fn edge_y_at(e: SlabEdge, x: f32) -> f32 {
+    dx := e.x1 - e.x0
+    if dx <= 1e-6 { return e.y0 }
+    t := (x - e.x0) / dx
+    e.y0 + (e.y1 - e.y0) * t
+}
+
+fn emit_filled_subpaths(
+    target: &mut sc.GpuScene,
+    subs: &[]vpath.Subpath,
+    fill: color.Color,
+    rule: vpath.FillRule,
+    opacity: f32,
+) {
+    if opacity <= 0.0 || fill.is_transparent() || subs.len == 0 { return }
+
+    mut edges: []SlabEdge = []
+    mut xs: []f32 = []
+    for s in 0..subs.len {
+        pts := &subs[s].points
+        n := pts.len
+        if n < 3 { continue }
+        for i in 0..n {
+            a := pts[i]
+            b := pts[(i + 1) % n]
+            if (b.x - a.x).abs() <= 1e-5 { continue }
+            if a.x < b.x {
+                edges.push(SlabEdge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1 })
+                xs.push(a.x)
+                xs.push(b.x)
+            } else {
+                edges.push(SlabEdge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1 })
+                xs.push(b.x)
+                xs.push(a.x)
+            }
+        }
+    }
+    if edges.len == 0 || xs.len < 2 { return }
+
+    // Split slabs at interior edge crossings so self-intersecting paths (stars, figure-8s) fill accurately.
+    if edges.len <= 256 {
+        for i in 0..edges.len {
+            ei := edges[i]
+            dxi := ei.x1 - ei.x0
+            dyi := ei.y1 - ei.y0
+            for j in (i + 1)..edges.len {
+                ej := edges[j]
+                if ei.x1 <= ej.x0 + 1e-5 || ej.x1 <= ei.x0 + 1e-5 { continue }
+                dxj := ej.x1 - ej.x0
+                dyj := ej.y1 - ej.y0
+                denom := dxi * dyj - dyi * dxj
+                if denom.abs() <= 1e-6 { continue }
+                rx := ej.x0 - ei.x0
+                ry := ej.y0 - ei.y0
+                ti := (rx * dyj - ry * dxj) / denom
+                tj := (rx * dyi - ry * dxi) / denom
+                if ti > 1e-4 && ti < 0.9999 && tj > 1e-4 && tj < 0.9999 {
+                    xs.push(ei.x0 + dxi * ti)
+                }
+            }
+        }
+    }
+
+    // Sort critical X coordinates (insertion sort)
+    for i in 1..xs.len {
+        key := xs[i]
+        mut j := i - 1
+        while j >= 0 && xs[j] > key {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+    }
+
+    // Deduplicate X values within 1e-4
+    mut uniq_x: []f32 = []
+    uniq_x.push(xs[0])
+    for i in 1..xs.len {
+        if xs[i] - uniq_x[uniq_x.len - 1] > 1e-4 {
+            uniq_x.push(xs[i])
+        }
+    }
+    if uniq_x.len < 2 { return }
+
+    mut active: []ActiveEdge = []
+    for si in 0..(uniq_x.len - 1) {
+        sx0 := uniq_x[si]
+        sx1 := uniq_x[si + 1]
+        if sx1 - sx0 <= 1e-4 { continue }
+        xm := (sx0 + sx1) * 0.5
+        active.clear()
+        for ei in 0..edges.len {
+            e := edges[ei]
+            if e.x0 <= xm && e.x1 >= xm {
+                active.push(ActiveEdge {
+                    y_mid: edge_y_at(e, xm),
+                    y_l: edge_y_at(e, sx0),
+                    y_r: edge_y_at(e, sx1),
+                    dir: e.dir,
+                })
+            }
+        }
+        if active.len < 2 { continue }
+
+        // Sort active edges top-to-bottom by y_mid (tie-break by y_l + y_r)
+        for i in 1..active.len {
+            key := active[i]
+            key_sum := key.y_l + key.y_r
+            mut j := i - 1
+            while j >= 0 && (active[j].y_mid > key.y_mid ||
+                ((active[j].y_mid - key.y_mid).abs() <= 1e-5 && (active[j].y_l + active[j].y_r) > key_sum)) {
+                active[j + 1] = active[j]
+                j -= 1
+            }
+            active[j + 1] = key
+        }
+
+        mut winding: i32 = 0
+        mut was_inside := false
+        mut top_yl: f32 = 0.0
+        mut top_yr: f32 = 0.0
+        for i in 0..active.len {
+            ae := active[i]
+            winding += ae.dir
+            now_inside := match rule {
+                .NonZero => winding != 0,
+                .EvenOdd => (winding % 2) != 0,
+            }
+            if !was_inside && now_inside {
+                top_yl = ae.y_l
+                top_yr = ae.y_r
+                was_inside = true
+            } else if was_inside && !now_inside {
+                bot_yl := if ae.y_l < top_yl { top_yl } else { ae.y_l }
+                bot_yr := if ae.y_r < top_yr { top_yr } else { ae.y_r }
+                target.push_trapezoid(sx0, top_yl, sx1, top_yr, bot_yl, bot_yr, fill, opacity)
+                was_inside = false
+            }
+        }
+    }
+}
 
 pub struct Canvas {
     transform: geom.Transform2D,
@@ -182,5 +342,265 @@ impl Canvas {
         stroke_color: color.Color,
     ) {
         self.polyline(&mut target, &points, stroke_w, stroke_color, true)
+    }
+
+    pub fn stroke_rect_bordered(
+        &self,
+        target: &mut sc.GpuScene,
+        rect: geom.Rect,
+        stroke_w: f32,
+        stroke_color: color.Color,
+        border_edges: u32,
+    ) {
+        r := self.transform.apply_rect(rect)
+        sw := stroke_w * self.avg_scale()
+        target.push_rect_bordered(r, geom.CornerRadii::zero(), color.Color::transparent(), sw, stroke_color, border_edges, self.opacity)
+    }
+
+    pub fn fill_linear_gradient(
+        &self,
+        target: &mut sc.GpuScene,
+        rect: geom.Rect,
+        radius: f32,
+        grad: st.LinearGradient,
+    ) {
+        r := self.transform.apply_rect(rect)
+        sr := radius * self.avg_scale()
+        target.push_linear_gradient(r, geom.CornerRadii::all(sr), grad, self.opacity)
+    }
+
+    pub fn fill_radial_gradient(
+        &self,
+        target: &mut sc.GpuScene,
+        rect: geom.Rect,
+        radius: f32,
+        grad: st.RadialGradient,
+    ) {
+        r := self.transform.apply_rect(rect)
+        sr := radius * self.avg_scale()
+        target.push_radial_gradient(r, geom.CornerRadii::all(sr), grad, self.opacity)
+    }
+
+    pub fn fill_radial_glow(
+        &self,
+        target: &mut sc.GpuScene,
+        center: geom.Vec2,
+        radius: f32,
+        glow_color: color.Color,
+    ) {
+        c := self.transform.apply_point(center)
+        sr := radius * self.avg_scale()
+        target.push_radial_glow(c, sr, glow_color, self.opacity)
+    }
+
+    pub fn flow_bezier(
+        &self,
+        target: &mut sc.GpuScene,
+        p0: geom.Vec2,
+        p1: geom.Vec2,
+        p2: geom.Vec2,
+        p3: geom.Vec2,
+        stroke_w: f32,
+        base_color: color.Color,
+        pulse_color: color.Color,
+        speed: f32,
+        packet_count: f32,
+        packet_width: f32,
+    ) {
+        a := self.transform.apply_point(p0)
+        b := self.transform.apply_point(p1)
+        c := self.transform.apply_point(p2)
+        d := self.transform.apply_point(p3)
+        target.push_flow_bezier(
+            a, b, c, d,
+            stroke_w * self.avg_scale(),
+            base_color,
+            pulse_color,
+            speed,
+            packet_count,
+            packet_width,
+            self.opacity,
+        )
+    }
+
+    pub fn pulse_circle(
+        &self,
+        target: &mut sc.GpuScene,
+        center: geom.Vec2,
+        radius: f32,
+        fill: color.Color,
+        pulse_speed: f32,
+        pulse_scale: f32,
+    ) {
+        c := self.transform.apply_point(center)
+        sr := radius * self.avg_scale()
+        target.push_pulse_circle(c, sr, fill, pulse_speed, pulse_scale, self.opacity)
+    }
+
+    // Bridge to `src/vector/path.ddr`: fills any Path2D (convex, concave, curves, holes) via
+    // exact seamless analytic GPU trapezoids with NonZero winding.
+    pub fn fill_path(
+        &self,
+        target: &mut sc.GpuScene,
+        path: &vpath.Path2D,
+        fill: color.Color,
+    ) {
+        self.fill_path_with_rule(target, path, fill, .NonZero)
+    }
+
+    pub fn fill_path_with_rule(
+        &self,
+        target: &mut sc.GpuScene,
+        path: &vpath.Path2D,
+        fill: color.Color,
+        rule: vpath.FillRule,
+    ) {
+        if path.is_empty() || self.opacity <= 0.0 || fill.is_transparent() { return }
+        tp := path.transformed(self.transform)
+        subs := tp.flatten(0.35)
+        emit_filled_subpaths(target, &subs, fill, rule, self.opacity)
+    }
+
+    // Bridge to `src/vector/path.ddr`: strokes any Path2D directly using GPU analytic lines & cubic Beziers.
+    pub fn stroke_path(
+        &self,
+        target: &mut sc.GpuScene,
+        path: &vpath.Path2D,
+        stroke_w: f32,
+        stroke_color: color.Color,
+    ) {
+        if path.is_empty() || stroke_w <= 0.0 || self.opacity <= 0.0 || stroke_color.is_transparent() { return }
+        tp := path.transformed(self.transform)
+        sw := stroke_w * self.avg_scale()
+        mut cur := geom.Vec2::zero()
+        mut start := geom.Vec2::zero()
+        mut active := false
+        for i in 0..tp.cmds.len {
+            match tp.cmds[i] {
+                .MoveTo(p) => {
+                    cur = p
+                    start = p
+                    active = true
+                },
+                .LineTo(p) => {
+                    if !active {
+                        cur = p
+                        start = p
+                        active = true
+                    } else {
+                        target.push_line(cur, p, sw, stroke_color, self.opacity)
+                        cur = p
+                    }
+                },
+                .QuadTo(q, p) => {
+                    if active {
+                        // Exact degree elevation from quadratic Bezier (cur, q, p) to cubic Bezier
+                        c1 := geom.Vec2::new(
+                            cur.x + (q.x - cur.x) * (2.0 / 3.0),
+                            cur.y + (q.y - cur.y) * (2.0 / 3.0),
+                        )
+                        c2 := geom.Vec2::new(
+                            p.x + (q.x - p.x) * (2.0 / 3.0),
+                            p.y + (q.y - p.y) * (2.0 / 3.0),
+                        )
+                        target.push_bezier(cur, c1, c2, p, sw, stroke_color, self.opacity)
+                        cur = p
+                    }
+                },
+                .CubicTo(c1, c2, p) => {
+                    if active {
+                        target.push_bezier(cur, c1, c2, p, sw, stroke_color, self.opacity)
+                        cur = p
+                    }
+                },
+                .Close => {
+                    if active {
+                        dx := start.x - cur.x
+                        dy := start.y - cur.y
+                        if dx * dx + dy * dy > 1e-6 {
+                            target.push_line(cur, start, sw, stroke_color, self.opacity)
+                        }
+                        cur = start
+                    }
+                },
+            }
+        }
+    }
+
+    // Full StrokeStyle bridge (caps, joins, dashes) via `vpath.expand_stroke` -> GPU trapezoids.
+    pub fn stroke_path_styled(
+        &self,
+        target: &mut sc.GpuScene,
+        path: &vpath.Path2D,
+        style: &vpath.StrokeStyle,
+        stroke_color: color.Color,
+    ) {
+        if path.is_empty() || style.width <= 0.0 || self.opacity <= 0.0 || stroke_color.is_transparent() { return }
+        if style.dash.len == 0 && style.cap == .Round && style.join == .Round {
+            self.stroke_path(target, path, style.width, stroke_color)
+            return
+        }
+        sc_factor := self.avg_scale()
+        tp := path.transformed(self.transform)
+        mut scaled_dash: []f32 = []
+        for i in 0..style.dash.len {
+            scaled_dash.push(style.dash[i] * sc_factor)
+        }
+        scaled_style := vpath.StrokeStyle {
+            width: style.width * sc_factor,
+            cap: style.cap,
+            join: style.join,
+            miter_limit: style.miter_limit,
+            dash: move scaled_dash,
+            dash_offset: style.dash_offset * sc_factor,
+        }
+        polys := vpath.expand_stroke(&tp, &scaled_style, 0.35)
+        emit_filled_subpaths(target, &polys, stroke_color, .NonZero, self.opacity)
+    }
+
+    // 4x4 supersampled CPU rasterization bridge to `VectorSurface` (ready for `renderer.upload_rgba8`).
+    pub fn rasterize_fill_path(
+        &self,
+        path: &vpath.Path2D,
+        fill: color.Color,
+        rule: vpath.FillRule,
+        width: i32,
+        height: i32,
+    ) -> vraster.VectorSurface {
+        mut surf := vraster.VectorSurface::new(width, height)
+        if !path.is_empty() && self.opacity > 0.0 && !fill.is_transparent() {
+            tp := path.transformed(self.transform)
+            surf.fill_path(&tp, fill.with_alpha(fill.a * self.opacity), rule)
+        }
+        move surf
+    }
+
+    pub fn rasterize_stroke_path(
+        &self,
+        path: &vpath.Path2D,
+        stroke_color: color.Color,
+        style: &vpath.StrokeStyle,
+        width: i32,
+        height: i32,
+    ) -> vraster.VectorSurface {
+        mut surf := vraster.VectorSurface::new(width, height)
+        if !path.is_empty() && style.width > 0.0 && self.opacity > 0.0 && !stroke_color.is_transparent() {
+            sc_factor := self.avg_scale()
+            tp := path.transformed(self.transform)
+            mut scaled_dash: []f32 = []
+            for i in 0..style.dash.len {
+                scaled_dash.push(style.dash[i] * sc_factor)
+            }
+            scaled_style := vpath.StrokeStyle {
+                width: style.width * sc_factor,
+                cap: style.cap,
+                join: style.join,
+                miter_limit: style.miter_limit,
+                dash: move scaled_dash,
+                dash_offset: style.dash_offset * sc_factor,
+            }
+            surf.stroke_path(&tp, stroke_color.with_alpha(stroke_color.a * self.opacity), &scaled_style)
+        }
+        move surf
     }
 }

@@ -25,6 +25,14 @@ constant uint SDF_FLAG_GLASS           = 32;
 constant uint SDF_FLAG_PATTERN         = 64;
 constant uint SDF_FLAG_EDGE_FADE       = 128;
 constant uint SDF_FLAG_DASHED          = 256;
+constant uint SDF_FLAG_SMOOTH_FALLOFF  = 512;
+constant uint SDF_FLAG_FLOW_ANIM       = 1024;
+constant uint SDF_FLAG_PULSE_ANIM      = 2048;
+
+constant uint BORDER_EDGE_TOP    = 1u;
+constant uint BORDER_EDGE_RIGHT  = 2u;
+constant uint BORDER_EDGE_BOTTOM = 4u;
+constant uint BORDER_EDGE_LEFT   = 8u;
 
 constant uint CELL_FLAG_BOLD          = 1;
 constant uint CELL_FLAG_ITALIC        = 2;
@@ -49,7 +57,7 @@ struct SdfInstance {
     uint   extra_count;  // in float4 units
     uint   texture_id;
     int    z_layer;
-    uint   pad0;
+    uint   border_edges; // bit0=top, bit1=right, bit2=bottom, bit3=left; 0 or 15 = all 4 sides
     uint   pad1;
 };
 
@@ -151,8 +159,8 @@ static inline float2 eval_cubic_bezier(float2 p0, float2 p1, float2 p2, float2 p
     return u2 * u * p0 + 3.0 * u2 * t * p1 + 3.0 * u * t2 * p2 + t2 * t * p3;
 }
 
-// High-precision GPU cubic Bezier distance (20-segment polyline + local refinement)
-static inline float sd_cubic_bezier(float2 p, float2 p0, float2 p1, float2 p2, float2 p3) {
+// High-precision GPU cubic Bezier distance + curve parameter t in [0..1] (20-segment polyline + local refinement)
+static inline float2 sd_cubic_bezier_t(float2 p, float2 p0, float2 p1, float2 p2, float2 p3) {
     const int STEPS = 20;
     float min_d = 1e9;
     float best_t = 0.0;
@@ -160,10 +168,14 @@ static inline float sd_cubic_bezier(float2 p, float2 p0, float2 p1, float2 p2, f
     for (int i = 1; i <= STEPS; i++) {
         float t = float(i) / float(STEPS);
         float2 cur = eval_cubic_bezier(p0, p1, p2, p3, t);
-        float d = sd_segment(p, prev, cur);
+        float2 pa = p - prev;
+        float2 ba = cur - prev;
+        float denom = max(dot(ba, ba), 1e-6);
+        float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+        float d = length(pa - ba * h);
         if (d < min_d) {
             min_d = d;
-            best_t = (float(i) - 0.5) / float(STEPS);
+            best_t = (float(i - 1) + h) / float(STEPS);
         }
         prev = cur;
     }
@@ -175,18 +187,107 @@ static inline float sd_cubic_bezier(float2 p, float2 p0, float2 p1, float2 p2, f
         float2 a = eval_cubic_bezier(p0, p1, p2, p3, t_lo);
         float2 m = eval_cubic_bezier(p0, p1, p2, p3, best_t);
         float2 b = eval_cubic_bezier(p0, p1, p2, p3, t_hi);
-        float d0 = sd_segment(p, a, m);
-        float d1 = sd_segment(p, m, b);
+        float2 ba0 = m - a;
+        float h0 = clamp(dot(p - a, ba0) / max(dot(ba0, ba0), 1e-6), 0.0, 1.0);
+        float d0 = length((p - a) - ba0 * h0);
+        float2 ba1 = b - m;
+        float h1 = clamp(dot(p - m, ba1) / max(dot(ba1, ba1), 1e-6), 0.0, 1.0);
+        float d1 = length((p - m) - ba1 * h1);
         if (d0 < d1) {
-            min_d = min(min_d, d0);
-            best_t = 0.5 * (t_lo + best_t);
+            if (d0 <= min_d) {
+                min_d = d0;
+                best_t = mix(t_lo, best_t, h0);
+            }
         } else {
-            min_d = min(min_d, d1);
-            best_t = 0.5 * (best_t + t_hi);
+            if (d1 <= min_d) {
+                min_d = d1;
+                best_t = mix(best_t, t_hi, h1);
+            }
         }
         dt *= 0.5;
     }
-    return min_d;
+    return float2(min_d, clamp(best_t, 0.0, 1.0));
+}
+
+static inline float sd_cubic_bezier(float2 p, float2 p0, float2 p1, float2 p2, float2 p3) {
+    return sd_cubic_bezier_t(p, p0, p1, p2, p3).x;
+}
+
+// Premultiplied-alpha RGBA interpolation prevents dark muddy halos when fading to Color::transparent().
+static inline float4 mix_rgba_premul(float4 a, float4 b, float t) {
+    float4 pa = float4(a.rgb * a.a, a.a);
+    float4 pb = float4(b.rgb * b.a, b.a);
+    float4 pm = mix(pa, pb, t);
+    if (pm.a <= 1e-5) return float4(0.0);
+    return float4(pm.rgb / pm.a, pm.a);
+}
+
+// Triangular-PDF Interleaved Gradient Noise (sub-LSB <= 0.75/255) eliminates 8-bit gradient banding.
+static inline float ign_dither_tri(float2 frag_px) {
+    float n0 = fract(52.9829189 * fract(dot(frag_px, float2(0.06711056, 0.00583715))));
+    float n1 = fract(52.9829189 * fract(dot(frag_px + float2(5.588238, 13.73219), float2(0.06711056, 0.00583715))));
+    return (n0 + n1 - 1.0) * (0.75 / 255.0);
+}
+
+static inline float4 apply_gradient_dither(float4 col, float2 frag_px) {
+    float d = ign_dither_tri(frag_px);
+    if (col.a > 0.002) {
+        col.rgb = clamp(col.rgb + float3(d), 0.0, 1.0);
+        if (col.a < 0.998) {
+            col.a = clamp(col.a + d * 0.65, 0.0, 1.0);
+        }
+    }
+    return col;
+}
+
+static inline float smootherstep01(float t) {
+    float x = clamp(t, 0.0, 1.0);
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+}
+
+// Crisp per-side border mask (0 or 15 = all 4 sides for 100% backward compatibility).
+static inline float eval_border_mask(
+    float d,
+    float2 p,
+    float2 half_sz,
+    float4 radii,
+    float bw,
+    float aa,
+    uint border_edges
+) {
+    uint edges = border_edges & 15u;
+    if (edges == 0u || edges == 15u) {
+        return smoothstep(-bw - aa, -bw + aa, d);
+    }
+    float bt = 0.0;
+    if ((edges & BORDER_EDGE_TOP) != 0u) {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, p.y + half_sz.y));
+    }
+    if ((edges & BORDER_EDGE_RIGHT) != 0u) {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, half_sz.x - p.x));
+    }
+    if ((edges & BORDER_EDGE_BOTTOM) != 0u) {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, half_sz.y - p.y));
+    }
+    if ((edges & BORDER_EDGE_LEFT) != 0u) {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, p.x + half_sz.x));
+    }
+    float r = clamp(select_corner_radius(p, radii), 0.0, min(half_sz.x, half_sz.y));
+    if (r > 0.001) {
+        bool in_top = p.y < -half_sz.y + r;
+        bool in_bot = p.y >  half_sz.y - r;
+        bool in_left = p.x < -half_sz.x + r;
+        bool in_right = p.x >  half_sz.x - r;
+        bool corner_active =
+            (in_top && in_left && ((edges & (BORDER_EDGE_TOP | BORDER_EDGE_LEFT)) == (BORDER_EDGE_TOP | BORDER_EDGE_LEFT))) ||
+            (in_top && in_right && ((edges & (BORDER_EDGE_TOP | BORDER_EDGE_RIGHT)) == (BORDER_EDGE_TOP | BORDER_EDGE_RIGHT))) ||
+            (in_bot && in_right && ((edges & (BORDER_EDGE_BOTTOM | BORDER_EDGE_RIGHT)) == (BORDER_EDGE_BOTTOM | BORDER_EDGE_RIGHT))) ||
+            (in_bot && in_left && ((edges & (BORDER_EDGE_BOTTOM | BORDER_EDGE_LEFT)) == (BORDER_EDGE_BOTTOM | BORDER_EDGE_LEFT)));
+        if (corner_active) {
+            bt = max(bt, smoothstep(-bw - aa, -bw + aa, d));
+        }
+    }
+    return bt;
 }
 
 static inline float4 sample_gradient_stops(
@@ -204,7 +305,7 @@ static inline float4 sample_gradient_stops(
         float cur_t = extras[stop_base + i * 2 + 1].x;
         if (t <= cur_t) {
             float span = max(cur_t - prev_t, 1e-5);
-            return mix(prev_c, cur_c, clamp((t - prev_t) / span, 0.0, 1.0));
+            return mix_rgba_premul(prev_c, cur_c, clamp((t - prev_t) / span, 0.0, 1.0));
         }
         prev_c = cur_c;
         prev_t = cur_t;
@@ -373,15 +474,63 @@ fragment float4 sdf_fragment(
         return img_pm * (mask * opacity);
     }
 
-    // 4. Circle
+    // 4. Circle (solid, radial/linear gradient glow pool, or GPU time-driven breathing pulse dot)
     if (inst.kind == SDF_KIND_CIRCLE) {
         float2 half_sz = inst.bounds.zw * 0.5;
         float2 p = pos - (inst.bounds.xy + half_sz);
         float rad = min(half_sz.x, half_sz.y);
+
+        if ((inst.flags & SDF_FLAG_PULSE_ANIM) != 0u) {
+            float core_ratio = clamp(inst.uv_or_aux.x, 0.05, 1.0);
+            float speed = max(inst.uv_or_aux.y, 0.01);
+            float phase_off = inst.uv_or_aux.w;
+            float core_r = rad * core_ratio;
+            float dist = length(p);
+            float breath = 0.5 + 0.5 * sin(u.time_secs * speed * 6.2831853 + phase_off);
+            float dyn_core_r = core_r * (0.94 + 0.12 * breath);
+            float core_a = 1.0 - smoothstep(-aa, aa, dist - dyn_core_r);
+
+            float halo_r = mix(core_r * 1.15, rad, breath);
+            float halo_t = clamp((dist - dyn_core_r * 0.45) / max(halo_r - dyn_core_r * 0.45, 1e-4), 0.0, 1.0);
+            float halo_smooth = 1.0 - smootherstep01(halo_t);
+            float halo_a = halo_smooth * (0.40 - 0.16 * breath) * (1.0 - smoothstep(rad - aa, rad + aa, dist));
+
+            float4 col = inst.fill_color;
+            float core_ca = col.a * core_a;
+            float halo_ca = col.a * halo_a;
+            float3 core_rgb = mix(col.rgb, float3(1.0), 0.14 * breath);
+            float4 core_pm = float4(core_rgb * core_ca, core_ca);
+            float4 halo_pm = float4(col.rgb * halo_ca, halo_ca);
+            float4 out_pm = blend_over_premul(core_pm, halo_pm) * opacity;
+            if (out_pm.a <= 0.001) discard_fragment();
+            return out_pm;
+        }
+
         float d = length(p) - rad;
         float outer_a = 1.0 - smoothstep(-aa, aa, d);
         if (outer_a <= 0.001) discard_fragment();
         float4 col = inst.fill_color;
+        if ((inst.flags & (SDF_FLAG_LINEAR_GRADIENT | SDF_FLAG_RADIAL_GRADIENT)) != 0u) {
+            uint cur_c = inst.extra_offset;
+            if ((inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u) {
+                float4 hdr = extras[cur_c++];
+                uint cnt = uint(hdr.z);
+                float2 dir = hdr.xy;
+                float2 uv_c = clamp(in.local_uv, 0.0, 1.0) - float2(0.5);
+                float proj = clamp(dot(uv_c, dir) + 0.5, 0.0, 1.0);
+                col = sample_gradient_stops(extras, cur_c, cnt, proj);
+                cur_c += cnt * 2u;
+            }
+            if ((inst.flags & SDF_FLAG_RADIAL_GRADIENT) != 0u) {
+                float4 hdr = extras[cur_c++];
+                uint cnt = uint(hdr.w);
+                float2 uv = clamp(in.local_uv, 0.0, 1.0);
+                float dist_uv = clamp(length(uv - hdr.xy) / max(hdr.z, 1e-4), 0.0, 1.0);
+                float grad_t = ((inst.flags & SDF_FLAG_SMOOTH_FALLOFF) != 0u) ? smootherstep01(dist_uv) : dist_uv;
+                col = sample_gradient_stops(extras, cur_c, cnt, grad_t);
+            }
+            col = apply_gradient_dither(col, floor(pos * max(u.scale_factor, 1.0)));
+        }
         float bw = inst.params.x;
         if (bw > 0.0 && inst.border_color.a > 0.0) {
             float border_t = smoothstep(-bw - aa, -bw + aa, d);
@@ -391,6 +540,7 @@ fragment float4 sdf_fragment(
             return mixed * (outer_a * opacity);
         }
         float a = col.a * outer_a * opacity;
+        if (a <= 0.001) discard_fragment();
         return float4(col.rgb * a, a);
     }
 
@@ -419,20 +569,25 @@ fragment float4 sdf_fragment(
         return float4(inst.fill_color.rgb * a, a);
     }
 
-    // 5b. Smooth anti-aliased vertical-gradient Area Slice trapezoid (seamless across adjacent spline slices)
+    // 5b. Smooth anti-aliased Area Slice / general vertical Trapezoid (seamless across adjacent slices)
     if (inst.kind == SDF_KIND_AREA_SLICE) {
         float x0 = inst.radii.x;
         float y_top0 = inst.radii.y;
         float x1 = inst.radii.z;
         float y_top1 = inst.radii.w;
-        float y_bottom = inst.uv_or_aux.x;
+        float y_bot0 = inst.uv_or_aux.x;
+        bool sloped_bot = inst.uv_or_aux.z > 0.5;
+        float y_bot1 = sloped_bot ? inst.uv_or_aux.y : y_bot0;
         // Half-open horizontal bounds eliminate double-blended seams between consecutive slices
         if (pos.x < x0 || pos.x >= x1) discard_fragment();
         float dx = max(x1 - x0, 1e-4);
         float t = clamp((pos.x - x0) / dx, 0.0, 1.0);
         float y_top = mix(y_top0, y_top1, t);
+        float y_bottom = mix(y_bot0, y_bot1, t);
         float slope = (y_top1 - y_top0) / dx;
         float inv_norm = rsqrt(1.0 + slope * slope);
+        float slope_bot = sloped_bot ? ((y_bot1 - y_bot0) / dx) : 0.0;
+        float inv_norm_bot = sloped_bot ? rsqrt(1.0 + slope_bot * slope_bot) : 1.0;
 
         float cov_top = 0.0;
         float cov_bot = 0.0;
@@ -440,21 +595,21 @@ fragment float4 sdf_fragment(
         if (y_bottom >= y_top) {
             // Standard downward fill (y_top -> y_bottom)
             float d_top = (y_top - pos.y) * inv_norm;
-            float d_bot = pos.y - y_bottom;
+            float d_bot = (pos.y - y_bottom) * inv_norm_bot;
             cov_top = 1.0 - smoothstep(-aa, aa, d_top);
             cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
             grad_t = clamp((pos.y - y_top) / max(y_bottom - y_top, 1.0), 0.0, 1.0);
         } else {
             // Upward fill for negative chart regions below baseline (y_bottom -> y_top)
             float d_top = (pos.y - y_top) * inv_norm;
-            float d_bot = y_bottom - pos.y;
+            float d_bot = (y_bottom - pos.y) * inv_norm_bot;
             cov_top = 1.0 - smoothstep(-aa, aa, d_top);
             cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
             grad_t = clamp((y_top - pos.y) / max(y_top - y_bottom, 1.0), 0.0, 1.0);
         }
         float mask = cov_top * cov_bot;
         if (mask <= 0.001) discard_fragment();
-        float4 col = mix(inst.fill_color, inst.border_color, grad_t);
+        float4 col = mix_rgba_premul(inst.fill_color, inst.border_color, grad_t);
         float a = col.a * mask * opacity;
         if (a <= 0.001) discard_fragment();
         return float4(col.rgb * a, a);
@@ -502,9 +657,46 @@ fragment float4 sdf_fragment(
         return float4(inst.fill_color.rgb * a, a);
     }
 
-    // 6. GPU Cubic Bezier curve
+    // 6. GPU Cubic Bezier curve (static OR time-driven flowing luminous pulse/dash packets)
     if (inst.kind == SDF_KIND_CUBIC_BEZIER) {
-        float d = sd_cubic_bezier(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw) - inst.params.x * 0.5;
+        float half_w = inst.params.x * 0.5;
+        if ((inst.flags & SDF_FLAG_FLOW_ANIM) != 0u) {
+            float2 dt_res = sd_cubic_bezier_t(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw);
+            float dist_c = dt_res.x;
+            float curve_t = dt_res.y;
+            float core_mask = 1.0 - smoothstep(-aa, aa, dist_c - half_w);
+
+            float4 flow = extras[inst.extra_offset]; // (speed, packet_count, packet_width, phase_offset)
+            float speed = flow.x;
+            float count = max(flow.y, 1.0);
+            float pw = clamp(flow.z, 0.04, 0.85);
+            float phase = fract(curve_t * count - u.time_secs * speed + flow.w);
+            float packet = 0.0;
+            if (phase <= pw) {
+                float u_pkt = phase / pw;
+                if (speed < 0.0) { u_pkt = 1.0 - u_pkt; }
+                float lead = 1.0 - smoothstep(0.72, 1.0, u_pkt);
+                float trail = smoothstep(0.0, 0.72, u_pkt);
+                packet = clamp(trail * trail * lead * 1.55, 0.0, 1.0);
+            }
+            float end_fade = smoothstep(0.0, 0.05, curve_t) * smoothstep(1.0, 0.95, curve_t);
+            packet *= end_fade;
+
+            float glow_falloff = exp(-max(dist_c - half_w * 0.5, 0.0) * 1.25 / max(half_w, 1.0));
+            float glow_a = glow_falloff * packet * inst.border_color.a * 0.42;
+
+            float base_a = inst.fill_color.a * core_mask;
+            float4 base_pm = float4(inst.fill_color.rgb * base_a, base_a);
+            float3 pkt_rgb = mix(inst.border_color.rgb, float3(1.0), packet * 0.32);
+            float pkt_a = inst.border_color.a * packet * core_mask;
+            float4 pkt_pm = float4(pkt_rgb * pkt_a, pkt_a);
+            float4 glow_pm = float4(inst.border_color.rgb * glow_a, glow_a);
+
+            float4 out_pm = blend_over_premul(pkt_pm, blend_over_premul(base_pm, glow_pm)) * opacity;
+            if (out_pm.a <= 0.001) discard_fragment();
+            return out_pm;
+        }
+        float d = sd_cubic_bezier(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw) - half_w;
         float mask = 1.0 - smoothstep(-aa, aa, d);
         if (mask <= 0.001) discard_fragment();
         float a = inst.fill_color.a * mask * opacity;
@@ -547,21 +739,29 @@ fragment float4 sdf_fragment(
 
     // Decode extras in exact ascending flag-bit order (src/scene/types.ddr)
     uint cur = inst.extra_offset;
+    float2 frag_px_dither = floor(pos * max(u.scale_factor, 1.0));
     if ((inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u) {
         float4 hdr = extras[cur++];
         uint cnt = uint(hdr.z);
         float2 dir = hdr.xy;
         float2 uv_c = clamp(in.local_uv, 0.0, 1.0) - float2(0.5);
         float proj = dot(uv_c, dir) + 0.5;
-        fill_col = sample_gradient_stops(extras, cur, cnt, clamp(proj, 0.0, 1.0));
+        fill_col = apply_gradient_dither(
+            sample_gradient_stops(extras, cur, cnt, clamp(proj, 0.0, 1.0)),
+            frag_px_dither
+        );
         cur += cnt * 2u;
     }
     if ((inst.flags & SDF_FLAG_RADIAL_GRADIENT) != 0u) {
         float4 hdr = extras[cur++];
         uint cnt = uint(hdr.w);
         float2 uv = clamp(in.local_uv, 0.0, 1.0);
-        float dist = length(uv - hdr.xy) / max(hdr.z, 1e-4);
-        fill_col = sample_gradient_stops(extras, cur, cnt, clamp(dist, 0.0, 1.0));
+        float dist = clamp(length(uv - hdr.xy) / max(hdr.z, 1e-4), 0.0, 1.0);
+        float grad_t = ((inst.flags & SDF_FLAG_SMOOTH_FALLOFF) != 0u) ? smootherstep01(dist) : dist;
+        fill_col = apply_gradient_dither(
+            sample_gradient_stops(extras, cur, cnt, grad_t),
+            frag_px_dither
+        );
         cur += cnt * 2u;
     }
     if ((inst.flags & SDF_FLAG_BORDER_GRADIENT) != 0u) {
@@ -833,10 +1033,10 @@ fragment float4 sdf_fragment(
             body_pm = blend_over_premul(inner_shadow_pm, body_pm);
         }
 
-        // Crisp inner border stroke
+        // Crisp inner border stroke (supports per-side border_edges bitmask; 0 or 15 = all 4 sides)
         float bw = inst.params.x;
         if (bw > 0.0 && border_col.a > 0.0) {
-            float border_t = smoothstep(-bw - aa, -bw + aa, d);
+            float border_t = eval_border_mask(d, p, half_sz, inst.radii, bw, aa, inst.border_edges);
             float4 bord_pm = float4(border_col.rgb * border_col.a, border_col.a);
             body_pm = mix(body_pm, blend_over_premul(bord_pm, body_pm), border_t);
         }
