@@ -1,0 +1,432 @@
+// Centralized OverlayHost managing ContextMenuState + active popover state,
+// automatic viewport tracking on `.Resize`, automatic dirty tracking,
+// ESC / click-outside dismissal, and 1-line `.render_into(&mut root, ...)` helpers.
+
+import ..core.geom as geom
+import ..kit.overlays as ov_kit
+import ..layout.overlay as ov
+import ..metal.renderer as mren
+import ..style.theme as theme
+import ..vector.icons as icons
+import .node as ui
+
+// Reserved click-outside backdrop ID for active popovers managed by OverlayHost.
+pub const OVERLAY_POPOVER_DISMISS_ID: u64 = u64(0xC7E9_0001)
+
+pub struct OverlayEventResult {
+    consumed: bool,
+    dirty: bool,
+    action_id: Option<u64>,
+    context_target: Option<u64>,
+    popover_dismissed: bool,
+}
+
+impl OverlayEventResult {
+    pub fn none() -> Self {
+        Self {
+            consumed: false,
+            dirty: false,
+            action_id: .None,
+            context_target: .None,
+            popover_dismissed: false,
+        }
+    }
+
+    pub fn is_consumed(&self) -> bool { self.consumed }
+    pub fn is_dirty(&self) -> bool { self.dirty }
+    pub fn action(&self) -> Option<u64> { self.action_id }
+    pub fn opened_target(&self) -> Option<u64> { self.context_target }
+}
+
+pub struct OverlayHost {
+    ctx_menu: ov_kit.ContextMenuState,
+    active_popover: u64,
+    popover_anchor_key: string,
+    popover_placement: ov.Placement,
+    popover_width: f32,
+    popover_dismiss_id: u64,
+    viewport_w: f32,
+    viewport_h: f32,
+    dirty: bool,
+}
+
+impl OverlayHost {
+    pub fn new() -> Self {
+        Self::with_viewport(1280.0, 800.0)
+    }
+
+    pub fn with_viewport(w: f32, h: f32) -> Self {
+        mut ctx := ov_kit.ContextMenuState::new()
+        ew := if w > 0.0 { w } else { 1280.0 }
+        eh := if h > 0.0 { h } else { 800.0 }
+        ctx.set_viewport(ew, eh)
+        Self {
+            ctx_menu: move ctx,
+            active_popover: 0,
+            popover_anchor_key: "",
+            popover_placement: .BottomStart,
+            popover_width: 0.0,
+            popover_dismiss_id: OVERLAY_POPOVER_DISMISS_ID,
+            viewport_w: ew,
+            viewport_h: eh,
+            dirty: false,
+        }
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        mut changed := false
+        if w > 0.0 && (self.viewport_w - w).abs() > 0.25 {
+            self.viewport_w = w
+            changed = true
+        }
+        if h > 0.0 && (self.viewport_h - h).abs() > 0.25 {
+            self.viewport_h = h
+            changed = true
+        }
+        self.ctx_menu.set_viewport(self.viewport_w, self.viewport_h)
+        if changed && self.has_open_overlay() {
+            self.dirty = true
+        }
+    }
+
+    pub fn viewport(&self) -> geom.Size {
+        geom.Size::new(self.viewport_w, self.viewport_h)
+    }
+
+    // --- Dirty Tracking ---
+
+    pub fn is_dirty(&self) -> bool { self.dirty }
+    pub fn mark_dirty(&mut self) { self.dirty = true }
+    pub fn clear_dirty(&mut self) { self.dirty = false }
+
+    pub fn take_dirty(&mut self) -> bool {
+        d := self.dirty
+        self.dirty = false
+        d
+    }
+
+    // --- Context Menu Management ---
+
+    pub fn open_context_menu(&mut self, x: f32, y: f32, target_id: u64) {
+        if self.active_popover != 0 {
+            self.active_popover = 0
+        }
+        self.ctx_menu.open_at_in_viewport(x, y, target_id, self.viewport_w, self.viewport_h)
+        self.dirty = true
+    }
+
+    pub fn close_context_menu(&mut self) {
+        if self.ctx_menu.is_open() {
+            self.ctx_menu.close()
+            self.dirty = true
+        }
+    }
+
+    pub fn is_context_menu_open(&self) -> bool { self.ctx_menu.is_open() }
+    pub fn context_target(&self) -> u64 { self.ctx_menu.target_id }
+    pub fn context_menu(&self) -> &ov_kit.ContextMenuState { &self.ctx_menu }
+    pub fn context_menu_mut(&mut self) -> &mut ov_kit.ContextMenuState { &mut self.ctx_menu }
+
+    // --- Popover Management ---
+
+    pub fn open_popover(&mut self, popover_id: u64) {
+        if popover_id == 0 {
+            self.close_popover()
+            return
+        }
+        if self.ctx_menu.is_open() {
+            self.ctx_menu.close()
+        }
+        if self.active_popover != popover_id {
+            self.active_popover = popover_id
+            self.dirty = true
+        }
+    }
+
+    pub fn open_popover_anchored(
+        &mut self,
+        popover_id: u64,
+        anchor_key: string,
+        placement: ov.Placement,
+        width: f32,
+    ) {
+        if popover_id == 0 {
+            self.close_popover()
+            return
+        }
+        if self.ctx_menu.is_open() {
+            self.ctx_menu.close()
+        }
+        self.active_popover = popover_id
+        self.popover_anchor_key = anchor_key.clone()
+        self.popover_placement = placement
+        self.popover_width = width
+        self.dirty = true
+    }
+
+    pub fn toggle_popover(&mut self, popover_id: u64) -> bool {
+        if popover_id == 0 {
+            self.close_popover()
+            return false
+        }
+        if self.active_popover == popover_id {
+            self.close_popover()
+            return false
+        }
+        self.open_popover(popover_id)
+        true
+    }
+
+    pub fn close_popover(&mut self) {
+        if self.active_popover != 0 {
+            self.active_popover = 0
+            self.dirty = true
+        }
+    }
+
+    pub fn is_popover_open(&self, popover_id: u64) -> bool {
+        popover_id != 0 && self.active_popover == popover_id
+    }
+
+    pub fn has_popover(&self) -> bool { self.active_popover != 0 }
+    pub fn active_popover_id(&self) -> u64 { self.active_popover }
+    pub fn popover_dismiss_id(&self) -> u64 { self.popover_dismiss_id }
+
+    pub fn has_open_overlay(&self) -> bool {
+        self.ctx_menu.is_open() || self.active_popover != 0
+    }
+
+    pub fn close_all(&mut self) {
+        self.close_context_menu()
+        self.close_popover()
+    }
+
+    // --- Centralized Event Dispatch (Resize + ContextMenu + ESC / Click-Outside + Dirty Tracking) ---
+
+    pub fn handle_event(
+        &mut self,
+        ev: &ui.UiEvent,
+        ctx_items: &[]ov_kit.ContextMenuItem,
+    ) -> OverlayEventResult {
+        // 1. Always keep viewport synchronized without consuming the Resize event.
+        match ev {
+            .Resize(sz, _) => {
+                self.set_viewport(sz.w, sz.h)
+                return OverlayEventResult {
+                    consumed: false,
+                    dirty: true,
+                    action_id: .None,
+                    context_target: .None,
+                    popover_dismissed: false,
+                }
+            },
+            .Tick(_) => {
+                return OverlayEventResult::none()
+            },
+            .ContextMenu(tid, x, y) => {
+                had_pop := self.active_popover != 0
+                if had_pop {
+                    self.active_popover = 0
+                }
+                self.ctx_menu.open_at_in_viewport(x, y, tid, self.viewport_w, self.viewport_h)
+                self.dirty = true
+                return OverlayEventResult {
+                    consumed: true,
+                    dirty: true,
+                    action_id: .None,
+                    context_target: .Some(tid),
+                    popover_dismissed: had_pop,
+                }
+            },
+            _ => {},
+        }
+
+        // 2. Active context menu intercepts keyboard/pointer events, tracks hover/submenu dirty state,
+        //    and dismisses cleanly on ESC or click-outside.
+        if self.ctx_menu.is_open() {
+            prev_open := self.ctx_menu.is_open()
+            prev_act := self.ctx_menu.active_idx
+            prev_sub := self.ctx_menu.open_submenu_idx
+            prev_sub_act := self.ctx_menu.sub_active_idx
+
+            match self.ctx_menu.handle_ui_event(ev, ctx_items) {
+                .Some(aid) => {
+                    self.dirty = true
+                    return OverlayEventResult {
+                        consumed: true,
+                        dirty: true,
+                        action_id: .Some(aid),
+                        context_target: .None,
+                        popover_dismissed: false,
+                    }
+                },
+                .None => {},
+            }
+
+            // Fallback click-outside dismissal if a left/right click landed on an external click ID
+            // without hitting the dismiss scrim directly (e.g. scripted click events).
+            if self.ctx_menu.is_open() {
+                match ev {
+                    .Click(cid, _, _) => {
+                        is_sub_toggle := cid >= ov_kit.CTX_MENU_SUB_TOGGLE_BASE &&
+                            cid < ov_kit.CTX_MENU_SUB_TOGGLE_BASE + u64(4096)
+                        if !is_sub_toggle {
+                            self.ctx_menu.close()
+                        }
+                    },
+                    _ => {},
+                }
+            }
+
+            changed := (self.ctx_menu.is_open() != prev_open) ||
+                (self.ctx_menu.active_idx != prev_act) ||
+                (self.ctx_menu.open_submenu_idx != prev_sub) ||
+                (self.ctx_menu.sub_active_idx != prev_sub_act)
+            if changed {
+                self.dirty = true
+            }
+            return OverlayEventResult {
+                consumed: true,
+                dirty: changed,
+                action_id: .None,
+                context_target: .None,
+                popover_dismissed: false,
+            }
+        }
+
+        // 3. Active popover dismisses cleanly on ESC or click-outside backdrop hit.
+        if self.active_popover != 0 {
+            match ev {
+                .Key(kc, _, _) if kc == .Escape => {
+                    self.active_popover = 0
+                    self.dirty = true
+                    return OverlayEventResult {
+                        consumed: true,
+                        dirty: true,
+                        action_id: .None,
+                        context_target: .None,
+                        popover_dismissed: true,
+                    }
+                },
+                .Click(cid, btn, _) if btn == .Left && cid == self.popover_dismiss_id => {
+                    self.active_popover = 0
+                    self.dirty = true
+                    return OverlayEventResult {
+                        consumed: true,
+                        dirty: true,
+                        action_id: .None,
+                        context_target: .None,
+                        popover_dismissed: true,
+                    }
+                },
+                .PointerDown(hid, _, _, _, _) if hid == self.popover_dismiss_id => {
+                    self.active_popover = 0
+                    self.dirty = true
+                    return OverlayEventResult {
+                        consumed: true,
+                        dirty: true,
+                        action_id: .None,
+                        context_target: .None,
+                        popover_dismissed: true,
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        OverlayEventResult::none()
+    }
+
+    // Convenience event handler for apps that only use OverlayHost for popovers (no context menu).
+    pub fn handle_popover_event(&mut self, ev: &ui.UiEvent) -> OverlayEventResult {
+        empty: []ov_kit.ContextMenuItem = []
+        self.handle_event(ev, &empty)
+    }
+
+    // --- 1-Line Render Helpers ---
+
+    fn build_popover_dismiss_scrim(&self) -> ui.Node {
+        ui.div()
+            .key("overlay_host_popover_scrim")
+            .absolute()
+            .inset_px(0.0, 0.0, 0.0, 0.0)
+            .size_full()
+            .with_z(290)
+            .on_click(self.popover_dismiss_id)
+    }
+
+    // 1-line helper: renders the open context menu (if any) into `root`.
+    pub fn render_into(
+        &self,
+        root: &mut ui.Node,
+        th: &theme.Theme,
+        ctx_items: &[]ov_kit.ContextMenuItem,
+    ) {
+        if self.ctx_menu.is_open() && ctx_items.len > 0 {
+            root.push_child(ov_kit.context_menu_pro(th, &self.ctx_menu, ctx_items))
+        }
+    }
+
+    // 1-line helper: renders the open context menu with crisp vector icons into `root`.
+    pub fn render_into_with_icons(
+        &self,
+        root: &mut ui.Node,
+        th: &theme.Theme,
+        ctx_items: &[]ov_kit.ContextMenuItem,
+        bank: &mut icons.IconBank,
+        renderer: &mut mren.MetalRenderer,
+    ) {
+        if self.ctx_menu.is_open() && ctx_items.len > 0 {
+            root.push_child(ov_kit.context_menu_pro_with_icons(th, &self.ctx_menu, ctx_items, bank, renderer))
+        }
+    }
+
+    // 1-line helper: renders an anchored popover with automatic click-outside scrim when `popover_id` is open.
+    pub fn render_popover_into(
+        &self,
+        root: &mut ui.Node,
+        th: &theme.Theme,
+        popover_id: u64,
+        anchor_key: string,
+        placement: ov.Placement,
+        width: f32,
+        move content: ui.Node,
+    ) {
+        if self.is_popover_open(popover_id) {
+            root.push_child(self.build_popover_dismiss_scrim())
+            root.push_child(
+                ov_kit.popover(th, anchor_key, placement, width, move content)
+                    .with_z(300)
+            )
+        }
+    }
+
+    // Renders whichever popover was opened via `open_popover_anchored(...)`.
+    pub fn render_anchored_popover_into(
+        &self,
+        root: &mut ui.Node,
+        th: &theme.Theme,
+        move content: ui.Node,
+    ) {
+        if self.active_popover != 0 && self.popover_anchor_key.len > 0 {
+            root.push_child(self.build_popover_dismiss_scrim())
+            root.push_child(
+                ov_kit.popover(th, self.popover_anchor_key.clone(), self.popover_placement, self.popover_width, move content)
+                    .with_z(300)
+            )
+        }
+    }
+
+    // Renders a custom-positioned floating popover node with automatic click-outside dismissal scrim.
+    pub fn render_floating_popover_into(
+        &self,
+        root: &mut ui.Node,
+        popover_id: u64,
+        move overlay_node: ui.Node,
+    ) {
+        if self.is_popover_open(popover_id) {
+            root.push_child(self.build_popover_dismiss_scrim())
+            root.push_child(overlay_node.with_z(300))
+        }
+    }
+}

@@ -8,17 +8,26 @@ import ..core.color as color
 import ..core.geom as geom
 import ..core.input as input
 import ..kit.inputs as kin
+import ..kit.overlays as ov_kit
 import ..kit.responsive as kresp
 import ..layout.overlay as ov
 import ..layout.responsive as lresp
 import ..layout.text_setter as ts
+import ..macos.display_link as dl
+import ..metal.renderer as mren
 import ..scene.scene as sc
 import ..style.style as st
 import ..style.theme as theme
+import .app as app_rt
 import .headless as hd
+import .ids as ids
 import .interaction as inter
 import .keymap as km
 import .node as ui
+import .overlay_host as ov_host
+import .timer as rtimer
+import .windowed as win
+import std.sys as sys
 import std.text as text
 
 @test fn runtime_keymap_chords_and_contexts() {
@@ -1425,5 +1434,374 @@ fn build_responsive_test_tree(th: &theme.Theme, vw: f32, drawer_open: bool) -> u
             .ContextMenu(_, _, _) => assert(false, "modal trap must block Shift+F10 ContextMenu"),
             _ => {},
         }
+    }
+}
+
+// --- DX Runtime Module Tests (`ids`, `overlay_host`, `timer`, `app`) ---
+
+@test fn runtime_dx_ids_and_ranges() {
+    a1 := ids.ui_id("theme_toggle")
+    a2 := ids.ui_id("theme_toggle")
+    a3 := ids.ui_id_str("theme_toggle")
+    b1 := ids.ui_id("sidebar_toggle")
+    assert(a1 != 0 && a1 == a2 && a1 == a3)
+    assert(a1 != b1)
+    // Guaranteed above 32-bit manual/DevTools/ContextMenu ranges
+    assert(a1 > u64(0xffff_ffff))
+
+    s1 := ids.ui_id_scoped("inspector", "close")
+    s2 := ids.ui_id_scoped("modal", "close")
+    assert(s1 != 0 && s2 != 0 && s1 != s2)
+
+    idx0 := ids.ui_id_idx("room_card", 0)
+    idx1 := ids.ui_id_idx("room_card", 1)
+    assert(idx0 != 0 && idx1 != 0 && idx0 != idx1)
+    // Disjoint namespaces even for identical name
+    assert(idx0 != ids.ui_id("room_card"))
+
+    p00 := ids.ui_id_pair("cell", 0, 0)
+    p01 := ids.ui_id_pair("cell", 0, 1)
+    p10 := ids.ui_id_pair("cell", 1, 0)
+    assert(p00 != p01 && p01 != p10 && p00 != p10)
+
+    rooms := ids.IdRange::new("room_row", 6)
+    floors := ids.IdRange::new("floor_hotspot", 6)
+    assert(rooms.len() == 6 && !rooms.is_empty())
+    assert(rooms.base() > u64(0xffff_ffff))
+    assert(rooms.at(0) != ids.ui_id("room_row"))
+    assert(rooms.at(0) != ids.ui_id_idx("room_row", 0))
+    assert(rooms.at(-1) == 0 && rooms.at(6) == 0)
+    assert(!rooms.contains(0))
+
+    for i in 0..6 {
+        cid := rooms.at(i)
+        assert(cid != 0)
+        assert(rooms.contains(cid))
+        assert(rooms.index_of(cid) == .Some(i))
+        assert(!floors.contains(cid))
+        assert(floors.index_of(cid).is_none())
+    }
+    assert(!rooms.contains(rooms.base() + u64(6)))
+    assert(rooms.index_of(rooms.base() + u64(6)).is_none())
+
+    grown := rooms.resized(12)
+    assert(grown.base() == rooms.base() && grown.len() == 12)
+    assert(grown.at(3) == rooms.at(3) && grown.index_of(grown.at(11)) == .Some(11))
+
+    dyn_r := ids.IdRange::unbounded("dynamic_list")
+    assert(dyn_r.contains(dyn_r.at(50000)))
+    assert(dyn_r.index_of(dyn_r.at(50000)) == .Some(50000))
+
+    legacy := ids.IdRange::from_base(u64(200), 10)
+    assert(legacy.at(4) == u64(204) && legacy.index_of(u64(204)) == .Some(4))
+}
+
+@test fn runtime_dx_overlay_host_lifecycle_and_headless_render() {
+    mut host := ov_host.OverlayHost::with_viewport(1280.0, 800.0)
+    assert(!host.has_open_overlay())
+    assert(!host.is_dirty())
+
+    // Build sample context menu with nested submenu
+    act_on := ids.ui_id("ctx_on")
+    act_eco := ids.ui_id("ctx_eco")
+    act_sub := ids.ui_id("ctx_sub_warm")
+    mut sub_items: []ov_kit.ContextMenuItem = []
+    sub_items.push(ov_kit.ContextMenuItem::item("Warm 2700K", "", act_sub))
+    mut items: []ov_kit.ContextMenuItem = []
+    items.push(ov_kit.ContextMenuItem::item("Turn On", "Space", act_on))
+    items.push(ov_kit.ContextMenuItem::submenu("Color Temp", "", move sub_items))
+    items.push(ov_kit.ContextMenuItem::item("Eco Mode", "E", act_eco))
+
+    // 1. Resize updates viewport automatically without consuming the event
+    ev_res := ui.UiEvent.Resize(geom.Size::new(1024.0, 720.0), 2.0)
+    r_res := host.handle_event(&ev_res, &items)
+    assert(!r_res.is_consumed())
+    assert((host.viewport().w - 1024.0).abs() < 0.5 && (host.viewport().h - 720.0).abs() < 0.5)
+    assert((host.context_menu().viewport_w - 1024.0).abs() < 0.5)
+
+    // 2. Popover open, ESC dismissal, and click-outside dismissal
+    pop_id := ids.ui_id("intent_popover")
+    assert(host.toggle_popover(pop_id))
+    assert(host.is_popover_open(pop_id) && host.take_dirty())
+
+    // Inside-popover click is NOT consumed by OverlayHost
+    ev_in := ui.UiEvent.Click(ids.ui_id("inside_btn"), .Left, 1)
+    r_in := host.handle_event(&ev_in, &items)
+    assert(!r_in.is_consumed() && host.is_popover_open(pop_id))
+
+    // ESC dismisses popover
+    ev_esc := ui.UiEvent.Key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())
+    r_esc := host.handle_event(&ev_esc, &items)
+    assert(r_esc.is_consumed() && r_esc.is_dirty() && r_esc.popover_dismissed)
+    assert(!host.has_popover())
+
+    // Reopen popover -> click-outside scrim dismisses it
+    host.open_popover(pop_id)
+    ev_out := ui.UiEvent.Click(host.popover_dismiss_id(), .Left, 1)
+    r_out := host.handle_event(&ev_out, &items)
+    assert(r_out.is_consumed() && r_out.popover_dismissed && !host.has_popover())
+
+    // 3. ContextMenu right-click auto-closes popover, tracks hover dirty state, and triggers actions
+    host.open_popover(pop_id)
+    target := ids.ui_id("room_0")
+    ev_ctx := ui.UiEvent.ContextMenu(target, 240.0, 180.0)
+    r_ctx := host.handle_event(&ev_ctx, &items)
+    assert(r_ctx.is_consumed() && r_ctx.is_dirty() && r_ctx.popover_dismissed)
+    assert(r_ctx.opened_target() == .Some(target))
+    assert(host.is_context_menu_open() && !host.has_popover())
+    _ := host.take_dirty()
+
+    // Tick while context menu is open does NOT consume or mark dirty
+    ev_tick := ui.UiEvent.Tick(16.0)
+    r_tick := host.handle_event(&ev_tick, &items)
+    assert(!r_tick.is_consumed() && !r_tick.is_dirty())
+
+    // Hovering item 1 marks dirty once; hovering same item again is not dirty
+    ev_hov := ui.UiEvent.Hover(ov_kit.CTX_MENU_HOVER_ROOT_BASE + u64(1), true)
+    r_hov1 := host.handle_event(&ev_hov, &items)
+    assert(r_hov1.is_consumed() && r_hov1.is_dirty())
+    r_hov2 := host.handle_event(&ev_hov, &items)
+    assert(r_hov2.is_consumed() && !r_hov2.is_dirty())
+
+    // Clicking action item returns action_id and closes menu
+    ev_act := ui.UiEvent.Click(act_eco, .Left, 1)
+    r_act := host.handle_event(&ev_act, &items)
+    assert(r_act.is_consumed() && r_act.is_dirty() && r_act.action() == .Some(act_eco))
+    assert(!host.is_context_menu_open())
+
+    // 4. End-to-end headless render of `render_into` and `render_popover_into` + click-outside dismissal
+    mut app := match hd.HeadlessApp::new(640.0, 420.0, 2.0) {
+        .Ok(a) => a,
+        .Err(_) => return,
+    }
+    defer { app.dispose() }
+
+    th := theme.Theme::dark()
+    host.set_viewport(640.0, 420.0)
+    host.open_popover(pop_id)
+    mut root_pop := ui.col().size_full().bg(th.bg_base).p(24.0)
+        .child(ui.div().key("trigger_anchor").size(120.0, 32.0).bg(th.bg_surface))
+    host.render_popover_into(
+        &mut root_pop,
+        &th,
+        pop_id,
+        "trigger_anchor",
+        .BottomStart,
+        200.0,
+        ui.text("Popover Content").font_size(12.0).text_color(th.text_primary),
+    )
+    app.render_frame(&root_pop).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    // Click far away in empty viewport -> hits popover dismiss scrim and dismisses!
+    evs_outside := app.click_at(580.0, 380.0)
+    for i in 0..evs_outside.len {
+        _ := host.handle_popover_event(&evs_outside[i])
+    }
+    assert(!host.has_popover(), "expected click on rendered popover scrim to dismiss popover")
+
+    // Render open context menu via 1-line `.render_into(&mut root, &th, &items)`
+    host.open_context_menu(160.0, 120.0, target)
+    mut root_ctx := ui.col().size_full().bg(th.bg_base)
+    host.render_into(&mut root_ctx, &th, &items)
+    app.render_frame(&root_ctx).unwrap()
+    app.assert_layout_invariants().unwrap()
+}
+
+@test fn runtime_dx_timer_and_event_channel() {
+    mut clk := clock.VirtualClock::zero()
+    mut t := rtimer.IntervalTimer::new(250.0)
+    t.attach_wake(dl.WakeHandle::linux())
+
+    assert(!t.poll_clock(&clk))
+    assert((t.remaining_clock_ms(&clk) - 250.0).abs() < 0.001)
+
+    clk.advance_ms(249.0)
+    assert(!t.poll_clock(&clk))
+    assert((t.remaining_clock_ms(&clk) - 1.0).abs() < 0.001)
+
+    clk.advance_ms(1.0) // 250ms
+    assert(t.poll_clock(&clk))
+    assert(t.fire_count() == 1)
+    assert(!t.poll_clock(&clk))
+    assert((t.remaining_clock_ms(&clk) - 250.0).abs() < 0.001)
+
+    // Multi-tick catch-up without drift (250 + 750 = 1000ms -> 3 ticks)
+    clk.advance_ms(750.0)
+    assert(t.poll_clock_ticks(&clk) == 3)
+    assert(t.fire_count() == 4)
+
+    // Pause / resume
+    t.pause()
+    assert(t.remaining_clock_ms(&clk) < 0.0)
+    clk.advance_ms(1000.0)
+    assert(!t.poll_clock(&clk))
+    t.resume()
+    t.reset_clock(&clk)
+    assert(!t.poll_clock(&clk))
+
+    // One-shot timer fires once and stops
+    mut os := rtimer.IntervalTimer::one_shot(100.0, clk.now_ms())
+    clk.advance_ms(100.0)
+    assert(os.poll_clock(&clk))
+    assert(!os.is_running() && os.fire_count() == 1)
+    clk.advance_ms(500.0)
+    assert(!os.poll_clock(&clk))
+
+    // EventChannel<string> FIFO order, drain, drain_into, bounded backpressure, close
+    mut ch := rtimer.EventChannel<string>::bounded_with_wake(2, dl.WakeHandle::linux())
+    assert(ch.is_empty() && !ch.has_pending())
+    assert(ch.send("first"))
+    assert(ch.send("second"))
+    assert(!ch.send("overflow_rejected"))
+    assert(ch.len() == 2 && ch.total_sent() == 2)
+    assert(ch.try_recv() == .Some("first"))
+    assert(ch.send("third"))
+
+    batch := ch.drain()
+    assert(batch.len == 2 && batch[0] == "second" && batch[1] == "third")
+    assert(ch.is_empty() && ch.total_drained() == 3)
+
+    assert(ch.send("fourth"))
+    mut into_buf: []string = []
+    assert(ch.drain_into(&mut into_buf) == 1 && into_buf[0] == "fourth")
+
+    ch.close()
+    assert(ch.is_closed() && !ch.send("after_close"))
+
+    // Multi-rate TimerScheduler
+    mut sched := rtimer.TimerScheduler::new()
+    id_fast := ids.ui_id("telemetry_fast")
+    id_slow := ids.ui_id("telemetry_slow")
+    t0 := clk.now_ms()
+    sched.add_interval(id_fast, 100.0, t0)
+    sched.add_interval(id_slow, 250.0, t0)
+
+    match sched.next_timeout_clock_ms(&clk) {
+        .Some(ms) => assert((ms - 100.0).abs() < 0.001),
+        .None => assert(false),
+    }
+
+    clk.advance_ms(100.0)
+    mut ev_ch := rtimer.EventChannel<u64>::new()
+    assert(sched.poll_into_channel(clk.now_ms(), &mut ev_ch) == 1)
+    assert(ev_ch.try_recv() == .Some(id_fast))
+
+    clk.advance_ms(150.0) // +250ms total -> both fast (at 200ms) and slow (at 250ms) due
+    mut fired: []u64 = []
+    assert(sched.poll_clock(&clk, &mut fired) == 2)
+    assert(sched.remove(id_fast) && sched.remove(id_slow))
+    assert(sched.next_timeout_clock_ms(&clk).is_none())
+}
+
+struct MiniRunnerState {
+    light: bool,
+    tab: string,
+    room: i32,
+    ctx_open: bool,
+}
+
+fn mini_init(st: &mut MiniRunnerState, _app: &mut hd.HeadlessApp, args: &app_rt.AppCliArgs) {
+    st.light = args.light_mode
+    if args.tab.len > 0 { st.tab = args.tab.clone() }
+    if args.has_room { st.room = args.room }
+    st.ctx_open = args.ctx_menu
+}
+
+fn mini_build(st: &mut MiniRunnerState, _r: &mut mren.MetalRenderer, w: f32, h: f32) -> ui.Node {
+    th := if st.light { theme.Theme::light() } else { theme.Theme::dark() }
+    ui.col()
+        .size(w, h)
+        .p(20.0)
+        .gap(10.0)
+        .bg(th.bg_base)
+        .child(ui.text(f"Tab: {st.tab} Room: {st.room}").font_size(16.0).bold().text_color(th.text_primary))
+        .child(ui.div().flex_1().w_pct(100.0).rounded(10.0).bg(th.bg_surface).border(1.0, th.border_default))
+}
+
+fn mini_win_init(st: &mut MiniRunnerState, _win: &mut win.WindowedApp, args: &app_rt.AppCliArgs) {
+    st.light = args.light_mode
+}
+
+fn mini_on_event(_st: &mut MiniRunnerState, _ev: &ui.UiEvent) -> bool { false }
+
+fn mini_resize_build(st: &mut MiniRunnerState, w: f32, h: f32, _scale: f32) -> ui.Node {
+    th := if st.light { theme.Theme::light() } else { theme.Theme::dark() }
+    ui.col().size(w, h).bg(th.bg_base)
+}
+
+fn mini_clear_color(st: &MiniRunnerState) -> color.Color {
+    if st.light { theme.Theme::light().bg_base } else { theme.Theme::dark().bg_base }
+}
+
+@test fn runtime_dx_app_cli_asset_resolver_and_headless_runner() {
+    // 1. CLI parser covering all standard flags + extra flags
+    argv: []string = [
+        "--headless-snapshot", "/tmp/stilrent_dx_runner_test.png",
+        "--size", "640x400",
+        "--light",
+        "--tab", "energy",
+        "--room", "3",
+        "--ctx-menu",
+        "--devtools",
+        "--scale", "2",
+        "--warmup", "1",
+        "--intent",
+        "--preset", "nordic",
+    ]
+    parsed := app_rt.AppCliArgs::parse_slice(&argv, 1440.0, 900.0)
+    assert(parsed.is_headless())
+    assert(parsed.snapshot_path == "/tmp/stilrent_dx_runner_test.png")
+    assert((parsed.width - 640.0).abs() < 0.5 && (parsed.height - 400.0).abs() < 0.5)
+    assert(parsed.has_size && parsed.light_mode && parsed.theme_override == .Some(true))
+    assert(parsed.tab == "energy" && parsed.room == 3 && parsed.has_room)
+    assert(parsed.ctx_menu && parsed.devtools && parsed.warmup_frames == 1)
+    assert((parsed.scale - 2.0).abs() < 0.01)
+    assert(parsed.has_flag("--intent"))
+    assert(parsed.flag_value("--preset") == .Some("nordic"))
+    assert(!parsed.has_flag("--nonexistent"))
+
+    // --dark overrides --light
+    argv_dark: []string = ["--light", "--dark", "--size", "bad_size"]
+    p_dark := app_rt.AppCliArgs::parse_slice(&argv_dark, 1200.0, 800.0)
+    assert(!p_dark.light_mode && p_dark.theme_override == .Some(false))
+    assert((p_dark.width - 1200.0).abs() < 0.5 && (p_dark.height - 800.0).abs() < 0.5)
+
+    assert(app_rt.parse_i32_str("-17") == .Some(-17))
+    assert(app_rt.parse_i32_str("42") == .Some(42))
+    assert(app_rt.parse_i32_str("12x").is_none())
+
+    // 2. AssetResolver with temporary file & fallback
+    tmp_asset := "/tmp/stilrent_dx_asset_probe.txt"
+    _ := sys.write(tmp_asset.clone(), "ok")
+    resolver := app_rt.AssetResolver::new().prepend_root("/tmp")
+    assert(resolver.resolve("stilrent_dx_asset_probe.txt") == .Some("/tmp/stilrent_dx_asset_probe.txt"))
+    assert(resolver.resolve(tmp_asset.clone()) == .Some(tmp_asset.clone()))
+    assert(resolver.resolve("definitely_missing_asset_xyz.png").is_none())
+    assert(resolver.resolve_or("definitely_missing_asset_xyz.png", "fallback.png") == "fallback.png")
+
+    // 3. End-to-end `run_headless_snapshot_with` (with --devtools inspector + warmup + invariants!)
+    runner := app_rt.AppRunner::with_args("MiniDX", move parsed).quiet(true)
+    init_state := MiniRunnerState { light: false, tab: "spatial", room: 0, ctx_open: false }
+    match app_rt.run_headless_snapshot_with(&runner, move init_state, mini_init, mini_build, mini_clear_color) {
+        .Ok(rep) => {
+            assert(rep.pixel_width == 1280 && rep.pixel_height == 800)
+            assert(rep.instance_count > 0 && rep.node_count > 0)
+            assert(rep.warmup_frames == 1 && rep.devtools_open)
+            assert(sys.metadata("/tmp/stilrent_dx_runner_test.png").ok)
+        },
+        .Err(e) => {
+            // Only acceptable if Metal device is unavailable in a non-GPU CI environment
+            print(f"AppRunner headless snapshot skipped: {e}")
+        },
+    }
+
+    // Verify `run_windowed_with` and `AppRunner::run_with` monomorphize & borrow-check cleanly
+    // without launching AppKit/WindowServer during headless tests.
+    if false {
+        s_win := MiniRunnerState { light: false, tab: "spatial", room: 0, ctx_open: false }
+        _ := app_rt.run_windowed_with(&runner, move s_win, mini_win_init, mini_on_event, mini_build, mini_resize_build, mini_clear_color)
+        s_run := MiniRunnerState { light: false, tab: "spatial", room: 0, ctx_open: false }
+        _ := runner.run_with(move s_run, mini_init, mini_win_init, mini_on_event, mini_build, mini_resize_build, mini_clear_color)
     }
 }
