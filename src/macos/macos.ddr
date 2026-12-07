@@ -54,6 +54,9 @@ pub fn resolve_effective_vk(raw_vk: u16, chars_no_mods: &str) -> u16 {
 pub fn should_forward_key_to_appkit(eff_vk: u16, mods: input.Modifiers) -> bool {
     events.should_forward_key_to_appkit(eff_vk, mods)
 }
+pub fn is_in_unified_titlebar_interior(x: f32, y: f32, view_w: f32, titlebar_h: f32) -> bool {
+    events.is_in_unified_titlebar_interior(x, y, view_w, titlebar_h)
+}
 
 // ---------------------------------------------------------------------------
 // Pure-logic & Live macOS Integration Tests
@@ -149,6 +152,36 @@ fn test_window_config_style_mask() {
     assert(mask == usize(32783))
     assert(cfg.framebuffer_only)
     assert(cfg.transparent_titlebar)
+    assert((cfg.titlebar_height - 52.0).abs() < 0.01)
+
+    // Classic opt-out helper clears unified flags and height cleanly
+    classic := cfg.with_classic_titlebar()
+    assert(!classic.full_size_content_view)
+    assert(!classic.transparent_titlebar)
+    assert(classic.titlebar_height == 0.0)
+    assert(classic.style_mask() == usize(15))
+
+    // Custom titlebar height builder
+    compact := window.WindowConfig::default("Compact", 800.0, 600.0)
+        .with_unified_titlebar()
+        .with_titlebar_height(44.0)
+    assert((compact.titlebar_height - 44.0).abs() < 0.01)
+}
+
+@test
+fn test_unified_titlebar_interior_bounds() {
+    // Pure geometry check (never loads AppKit)
+    // Interior of 52px header on 1000px window -> true
+    assert(events.is_in_unified_titlebar_interior(200.0, 26.0, 1000.0, 52.0))
+    assert(events.is_in_unified_titlebar_interior(4.0, 4.0, 1000.0, 52.0))
+    // Top/left/right 4px resize borders -> false (forwarded to AppKit for native edge resize)
+    assert(!events.is_in_unified_titlebar_interior(200.0, 2.0, 1000.0, 52.0))
+    assert(!events.is_in_unified_titlebar_interior(2.0, 26.0, 1000.0, 52.0))
+    assert(!events.is_in_unified_titlebar_interior(998.0, 26.0, 1000.0, 52.0))
+    // Below titlebar height or classic (height == 0) -> false
+    assert(!events.is_in_unified_titlebar_interior(200.0, 52.0, 1000.0, 52.0))
+    assert(!events.is_in_unified_titlebar_interior(200.0, 80.0, 1000.0, 52.0))
+    assert(!events.is_in_unified_titlebar_interior(200.0, 26.0, 1000.0, 0.0))
 }
 
 @repr(C)
@@ -218,9 +251,41 @@ fn test_live_macos_multi_window_and_wake() {
             },
         }
 
-        // Verify traffic_light_inset and set_dark_appearance on both default & unified windows
+        // Verify traffic_light_inset, titlebar_height, traffic light centering, and set_dark_appearance
         assert(w1.traffic_light_inset() == 0.0)
-        assert(w2.traffic_light_inset() == 78.0)
+        assert(w1.titlebar_height() == 0.0)
+        assert(!w1.is_unified_titlebar())
+
+        assert(w2.is_unified_titlebar())
+        assert((w2.titlebar_height() - 52.0).abs() < 0.01)
+        inset := w2.traffic_light_inset()
+        assert(inset >= 78.0 && inset <= 84.0, f"unexpected unified traffic_light_inset={inset}")
+
+        // Verify native macOS traffic lights are present and centered inside the unified 52px titlebar
+        // (not hugging the top 4px edge!)
+        unsafe {
+            close_btn := objc.msg_ptr_usize(w2.ns_window(), objc.sel(c"standardWindowButton:"), usize(0))
+            assert(!close_btn.is_null())
+            sv := objc.msg_ptr(close_btn, objc.sel(c"superview"))
+            assert(!sv.is_null())
+            sv_bounds := objc.msg_get_rect(sv, objc.sel(c"bounds"))
+            btn_frame := objc.msg_get_rect(close_btn, objc.sel(c"frame"))
+            is_flipped := objc.msg_get_u8(sv, objc.sel(c"isFlipped")) != 0
+            top_gap := if is_flipped {
+                btn_frame.origin.y
+            } else {
+                sv_bounds.size.height - (btn_frame.origin.y + btn_frame.size.height)
+            }
+            // Centered in a 52pt toolbar -> top_gap is ~17-21pt (strictly > 10pt, never hugging top 4px!)
+            assert(top_gap >= 10.0 && top_gap <= 30.0, f"traffic lights not centered: top_gap={top_gap}, sv_h={sv_bounds.size.height}")
+        }
+
+        // Dynamic titlebar height adjustment updates state and keeps window responsive
+        w2.set_titlebar_height(44.0)
+        assert((w2.titlebar_height() - 44.0).abs() < 0.01)
+        w2.set_titlebar_height(52.0)
+        assert((w2.titlebar_height() - 52.0).abs() < 0.01)
+
         w1.set_dark_appearance(true)
         w1.set_dark_appearance(false)
 

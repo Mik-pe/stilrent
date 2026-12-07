@@ -1,0 +1,454 @@
+// Zero-busy-polling IntervalTimer, TimerScheduler, and EventChannel<T> runtime helpers.
+// Integrates cleanly with VirtualClock (for deterministic headless testing) and WakeHandle
+// (for waking sleeping macOS/Linux event loops on periodic telemetry or background completions).
+
+import ..core.clock as clock
+import ..macos.display_link as dl
+
+const MIN_INTERVAL_MS: f64 = 1.0
+const MAX_TICKS_PER_POLL: i32 = 1024
+
+fn sanitize_interval(ms: f64) -> f64 {
+    if ms < MIN_INTERVAL_MS { MIN_INTERVAL_MS } else { ms }
+}
+
+// Deterministic periodic or one-shot timer driven by timestamps or `VirtualClock`,
+// with optional `WakeHandle` integration for zero-busy-polling UI loops.
+pub struct IntervalTimer {
+    interval_ms: f64,
+    last_fire_ms: f64,
+    running: bool,
+    one_shot: bool,
+    fire_count: u64,
+    wake: Option<dl.WakeHandle>,
+}
+
+impl IntervalTimer {
+    // Creates a running periodic timer anchored at t = 0.0ms (ideal with VirtualClock::zero()).
+    pub fn new(interval_ms: f64) -> Self {
+        Self {
+            interval_ms: sanitize_interval(interval_ms),
+            last_fire_ms: 0.0,
+            running: true,
+            one_shot: false,
+            fire_count: 0,
+            wake: .None,
+        }
+    }
+
+    // Creates a running periodic timer anchored at `now_ms` (e.g. `window.elapsed_ms()`).
+    pub fn start_at(interval_ms: f64, now_ms: f64) -> Self {
+        Self {
+            interval_ms: sanitize_interval(interval_ms),
+            last_fire_ms: now_ms,
+            running: true,
+            one_shot: false,
+            fire_count: 0,
+            wake: .None,
+        }
+    }
+
+    // Creates a one-shot timer that fires once after `delay_ms` from `now_ms`, then stops.
+    pub fn one_shot(delay_ms: f64, now_ms: f64) -> Self {
+        Self {
+            interval_ms: sanitize_interval(delay_ms),
+            last_fire_ms: now_ms,
+            running: true,
+            one_shot: true,
+            fire_count: 0,
+            wake: .None,
+        }
+    }
+
+    // Creates a running periodic timer attached to a `WakeHandle`.
+    pub fn with_wake(interval_ms: f64, move wake: dl.WakeHandle) -> Self {
+        Self {
+            interval_ms: sanitize_interval(interval_ms),
+            last_fire_ms: 0.0,
+            running: true,
+            one_shot: false,
+            fire_count: 0,
+            wake: .Some(move wake),
+        }
+    }
+
+    pub fn attach_wake(&mut self, move wake: dl.WakeHandle) {
+        self.wake = .Some(move wake)
+    }
+
+    pub fn clear_wake(&mut self) {
+        self.wake = .None
+    }
+
+    // Wakes the attached UI event loop (no-op if no WakeHandle is attached).
+    pub fn trigger_wake(&self) {
+        match &self.wake {
+            .Some(w) => w.wake(),
+            .None => {},
+        }
+    }
+
+    pub fn set_interval(&mut self, interval_ms: f64) {
+        self.interval_ms = sanitize_interval(interval_ms)
+    }
+
+    pub fn interval_ms(&self) -> f64 { self.interval_ms }
+    pub fn is_running(&self) -> bool { self.running }
+    pub fn is_one_shot(&self) -> bool { self.one_shot }
+    pub fn fire_count(&self) -> u64 { self.fire_count }
+
+    pub fn pause(&mut self) { self.running = false }
+    pub fn resume(&mut self) { self.running = true }
+
+    pub fn reset(&mut self, now_ms: f64) {
+        self.last_fire_ms = now_ms
+        self.running = true
+    }
+
+    pub fn reset_clock(&mut self, clk: &clock.VirtualClock) {
+        self.reset(clk.now_ms())
+    }
+
+    // Checks how many intervals have elapsed by `now_ms` without drift.
+    // Fires attached `WakeHandle` if at least one tick occurred.
+    pub fn poll_ticks(&mut self, now_ms: f64) -> i32 {
+        if !self.running {
+            return 0
+        }
+        elapsed := now_ms - self.last_fire_ms
+        if elapsed < self.interval_ms {
+            return 0
+        }
+        if self.one_shot {
+            self.last_fire_ms = now_ms
+            self.running = false
+            self.fire_count += 1
+            self.trigger_wake()
+            return 1
+        }
+        raw_ticks := i32(elapsed / self.interval_ms)
+        ticks := if raw_ticks > MAX_TICKS_PER_POLL {
+            MAX_TICKS_PER_POLL
+        } else if raw_ticks < 1 {
+            1
+        } else {
+            raw_ticks
+        }
+        if raw_ticks > MAX_TICKS_PER_POLL {
+            self.last_fire_ms = now_ms
+        } else {
+            self.last_fire_ms = self.last_fire_ms + f64(ticks) * self.interval_ms
+        }
+        self.fire_count += u64(ticks)
+        self.trigger_wake()
+        ticks
+    }
+
+    // Returns true if the timer is due at `now_ms`.
+    pub fn poll(&mut self, now_ms: f64) -> bool {
+        self.poll_ticks(now_ms) > 0
+    }
+
+    // Convenience helper driven directly by `VirtualClock`.
+    pub fn poll_clock(&mut self, clk: &clock.VirtualClock) -> bool {
+        self.poll(clk.now_ms())
+    }
+
+    // Multi-tick helper driven directly by `VirtualClock`.
+    pub fn poll_clock_ticks(&mut self, clk: &clock.VirtualClock) -> i32 {
+        self.poll_ticks(clk.now_ms())
+    }
+
+    // Milliseconds remaining until next fire, or `-1.0` when paused/stopped.
+    // Returns `0.0` if already due. Ideal for computing exact sleep timeouts.
+    pub fn remaining_ms(&self, now_ms: f64) -> f64 {
+        if !self.running {
+            return -1.0
+        }
+        rem := (self.last_fire_ms + self.interval_ms) - now_ms
+        if rem <= 0.0 { 0.0 } else { rem }
+    }
+
+    pub fn remaining_clock_ms(&self, clk: &clock.VirtualClock) -> f64 {
+        self.remaining_ms(clk.now_ms())
+    }
+}
+
+// FIFO event queue for background completions, async results, and telemetry bursts.
+// When a `WakeHandle` is attached, `send` wakes the sleeping UI event loop immediately
+// with zero busy-polling.
+pub struct EventChannel<T> {
+    items: []T,
+    max_capacity: i32,
+    closed: bool,
+    total_sent: u64,
+    total_drained: u64,
+    wake: Option<dl.WakeHandle>,
+}
+
+impl EventChannel<T> {
+    pub fn new() -> Self {
+        Self {
+            items: [],
+            max_capacity: 0,
+            closed: false,
+            total_sent: 0,
+            total_drained: 0,
+            wake: .None,
+        }
+    }
+
+    pub fn with_wake(move wake: dl.WakeHandle) -> Self {
+        Self {
+            items: [],
+            max_capacity: 0,
+            closed: false,
+            total_sent: 0,
+            total_drained: 0,
+            wake: .Some(move wake),
+        }
+    }
+
+    pub fn bounded(max_capacity: i32) -> Self {
+        cap := if max_capacity > 0 { max_capacity } else { 1 }
+        Self {
+            items: [],
+            max_capacity: cap,
+            closed: false,
+            total_sent: 0,
+            total_drained: 0,
+            wake: .None,
+        }
+    }
+
+    pub fn bounded_with_wake(max_capacity: i32, move wake: dl.WakeHandle) -> Self {
+        cap := if max_capacity > 0 { max_capacity } else { 1 }
+        Self {
+            items: [],
+            max_capacity: cap,
+            closed: false,
+            total_sent: 0,
+            total_drained: 0,
+            wake: .Some(move wake),
+        }
+    }
+
+    pub fn attach_wake(&mut self, move wake: dl.WakeHandle) {
+        self.wake = .Some(move wake)
+    }
+
+    pub fn clear_wake(&mut self) {
+        self.wake = .None
+    }
+
+    pub fn wake(&self) {
+        match &self.wake {
+            .Some(w) => w.wake(),
+            .None => {},
+        }
+    }
+
+    // Enqueues an event in FIFO order and wakes the attached `WakeHandle` if present.
+    // Returns `false` if the channel is closed or at bounded capacity.
+    pub fn send(&mut self, move item: T) -> bool {
+        if self.closed {
+            return false
+        }
+        if self.max_capacity > 0 && self.items.len >= self.max_capacity {
+            return false
+        }
+        self.items.push(move item)
+        self.total_sent += 1
+        self.wake()
+        true
+    }
+
+    // Pops the oldest pending item in FIFO order.
+    pub fn try_recv(&mut self) -> Option<T> {
+        if self.items.len == 0 {
+            return .None
+        }
+        item := self.items.remove(0)
+        self.total_drained += 1
+        .Some(move item)
+    }
+
+    // Takes all pending items in FIFO order in O(N) without requiring T to be Copy.
+    pub fn drain(&mut self) -> []T {
+        n := self.items.len
+        if n == 0 {
+            return []
+        }
+        mut rev: []T = []
+        rev.reserve(n)
+        while self.items.len > 0 {
+            rev.push(self.items.pop())
+        }
+        mut out: []T = []
+        out.reserve(n)
+        while rev.len > 0 {
+            out.push(rev.pop())
+        }
+        self.total_drained += u64(n)
+        move out
+    }
+
+    // Moves all pending items into caller-owned `out` slice (appends in FIFO order)
+    // and returns the count of drained items.
+    pub fn drain_into(&mut self, out: &mut []T) -> i32 {
+        n := self.items.len
+        if n == 0 {
+            return 0
+        }
+        mut rev: []T = []
+        rev.reserve(n)
+        while self.items.len > 0 {
+            rev.push(self.items.pop())
+        }
+        while rev.len > 0 {
+            out.push(rev.pop())
+        }
+        self.total_drained += u64(n)
+        n
+    }
+
+    pub fn len(&self) -> i32 { self.items.len }
+    pub fn is_empty(&self) -> bool { self.items.len == 0 }
+    pub fn has_pending(&self) -> bool { self.items.len > 0 }
+    pub fn close(&mut self) { self.closed = true }
+    pub fn is_closed(&self) -> bool { self.closed }
+    pub fn clear(&mut self) { self.items.clear() }
+    pub fn total_sent(&self) -> u64 { self.total_sent }
+    pub fn total_drained(&self) -> u64 { self.total_drained }
+}
+
+struct ScheduledTimer {
+    id: u64,
+    timer: IntervalTimer,
+}
+
+// Multi-timer coordinator for apps with multiple periodic telemetry rates.
+// Computes the exact next wake deadline so idle loops sleep with 0% CPU.
+pub struct TimerScheduler {
+    entries: []ScheduledTimer,
+    wake: Option<dl.WakeHandle>,
+}
+
+impl TimerScheduler {
+    pub fn new() -> Self {
+        Self { entries: [], wake: .None }
+    }
+
+    pub fn with_wake(move wake: dl.WakeHandle) -> Self {
+        Self { entries: [], wake: .Some(move wake) }
+    }
+
+    pub fn attach_wake(&mut self, move wake: dl.WakeHandle) {
+        self.wake = .Some(move wake)
+    }
+
+    fn find_idx(&self, timer_id: u64) -> i32 {
+        for i in 0..self.entries.len {
+            if self.entries[i].id == timer_id {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn add_interval(&mut self, timer_id: u64, interval_ms: f64, now_ms: f64) {
+        idx := self.find_idx(timer_id)
+        if idx >= 0 {
+            self.entries[idx].timer = IntervalTimer::start_at(interval_ms, now_ms)
+            return
+        }
+        self.entries.push(ScheduledTimer {
+            id: timer_id,
+            timer: IntervalTimer::start_at(interval_ms, now_ms),
+        })
+    }
+
+    pub fn add_one_shot(&mut self, timer_id: u64, delay_ms: f64, now_ms: f64) {
+        idx := self.find_idx(timer_id)
+        if idx >= 0 {
+            self.entries[idx].timer = IntervalTimer::one_shot(delay_ms, now_ms)
+            return
+        }
+        self.entries.push(ScheduledTimer {
+            id: timer_id,
+            timer: IntervalTimer::one_shot(delay_ms, now_ms),
+        })
+    }
+
+    pub fn remove(&mut self, timer_id: u64) -> bool {
+        idx := self.find_idx(timer_id)
+        if idx < 0 { return false }
+        _ := self.entries.remove(idx)
+        true
+    }
+
+    pub fn pause(&mut self, timer_id: u64) -> bool {
+        idx := self.find_idx(timer_id)
+        if idx < 0 { return false }
+        self.entries[idx].timer.pause()
+        true
+    }
+
+    pub fn resume(&mut self, timer_id: u64) -> bool {
+        idx := self.find_idx(timer_id)
+        if idx < 0 { return false }
+        self.entries[idx].timer.resume()
+        true
+    }
+
+    pub fn len(&self) -> i32 { self.entries.len }
+
+    // Polls all timers at `now_ms`, appending fired timer IDs to `out_fired`.
+    pub fn poll(&mut self, now_ms: f64, out_fired: &mut []u64) -> i32 {
+        mut count: i32 = 0
+        for i in 0..self.entries.len {
+            if self.entries[i].timer.poll(now_ms) {
+                out_fired.push(self.entries[i].id)
+                count += 1
+            }
+        }
+        if count > 0 {
+            match &self.wake {
+                .Some(w) => w.wake(),
+                .None => {},
+            }
+        }
+        count
+    }
+
+    pub fn poll_clock(&mut self, clk: &clock.VirtualClock, out_fired: &mut []u64) -> i32 {
+        self.poll(clk.now_ms(), out_fired)
+    }
+
+    pub fn poll_into_channel(&mut self, now_ms: f64, ch: &mut EventChannel<u64>) -> i32 {
+        mut fired: []u64 = []
+        n := self.poll(now_ms, &mut fired)
+        for i in 0..fired.len {
+            _ := ch.send(fired[i])
+        }
+        n
+    }
+
+    // Returns milliseconds until the earliest active timer fires, or `.None` if no timers are running.
+    pub fn next_timeout_ms(&self, now_ms: f64) -> Option<f64> {
+        mut best: f64 = -1.0
+        for i in 0..self.entries.len {
+            rem := self.entries[i].timer.remaining_ms(now_ms)
+            if rem >= 0.0 {
+                if best < 0.0 || rem < best {
+                    best = rem
+                }
+            }
+        }
+        if best < 0.0 { .None } else { .Some(best) }
+    }
+
+    pub fn next_timeout_clock_ms(&self, clk: &clock.VirtualClock) -> Option<f64> {
+        self.next_timeout_ms(clk.now_ms())
+    }
+}

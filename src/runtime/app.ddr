@@ -1,0 +1,739 @@
+// Unified AppRunner, AssetResolver, and standard CLI parser (`AppCliArgs`) for Stilrent apps.
+// Eliminates ~200 lines of repeated `main.ddr` boilerplate per example while wiring
+// headless PNG snapshots (warmup frames + layout invariant checks + optional DevTools),
+// native 120Hz live-resize windowed loops, F12 DevTools toggling, and theme/clear-color sync.
+
+capability filesystem
+
+import std.sys as sys
+import ..core.color as color
+import ..core.id as id
+import ..devtools.inspector as dt_insp
+import ..devtools.overlay as dt_ov
+import ..metal.renderer as mren
+import ..style.theme as theme
+import .headless as hd
+import .node as ui
+import .windowed as win
+
+// --- Parsing Helpers ---
+
+pub fn parse_i32_str(s: string) -> Option<i32> {
+    if s.len == 0 { return .None }
+    bs := s.as_bytes()
+    mut start: i32 = 0
+    mut neg := false
+    if bs[0] == u8(45) {
+        neg = true
+        start = 1
+    } else if bs[0] == u8(43) {
+        start = 1
+    }
+    if start >= bs.len { return .None }
+    mut val: i64 = 0
+    for i in start..bs.len {
+        b := bs[i]
+        if b < u8(48) || b > u8(57) { return .None }
+        val = val * 10 + i64(b - u8(48))
+        if val > i64(2_147_483_647) { return .None }
+    }
+    if neg { .Some(i32(-val)) } else { .Some(i32(val)) }
+}
+
+fn parse_scale_str(s: string, fallback: f32) -> f32 {
+    if s.len == 0 { return fallback }
+    bs := s.as_bytes()
+    mut int_part: f64 = 0.0
+    mut frac_part: f64 = 0.0
+    mut frac_div: f64 = 1.0
+    mut seen_dot := false
+    mut saw_digit := false
+    for i in 0..bs.len {
+        b := bs[i]
+        if b == u8(46) && !seen_dot {
+            seen_dot = true
+            continue
+        }
+        if b < u8(48) || b > u8(57) { return fallback }
+        saw_digit = true
+        d := f64(b - u8(48))
+        if seen_dot {
+            frac_div = frac_div * 10.0
+            frac_part = frac_part + d / frac_div
+        } else {
+            int_part = int_part * 10.0 + d
+        }
+    }
+    if !saw_digit { return fallback }
+    v := f32(int_part + frac_part)
+    if v >= 1.0 && v <= 4.0 { v } else { fallback }
+}
+
+pub fn parse_size_str(s: string, fallback_w: f32, fallback_h: f32) -> (f32, f32) {
+    bs := s.as_bytes()
+    mut sep: i32 = -1
+    for i in 0..bs.len {
+        if bs[i] == u8(120) || bs[i] == u8(88) {
+            sep = i
+            break
+        }
+    }
+    if sep <= 0 || sep + 1 >= s.len {
+        return (fallback_w, fallback_h)
+    }
+    w_opt := parse_i32_str(s.as_str()[0..sep].to_string())
+    h_opt := parse_i32_str(s.as_str()[(sep + 1)..s.len].to_string())
+    match w_opt {
+        .Some(w) => {
+            match h_opt {
+                .Some(h) => {
+                    if w >= 320 && h >= 240 && w <= 4096 && h <= 4096 {
+                        return (f32(w), f32(h))
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    (fallback_w, fallback_h)
+}
+
+// --- AssetResolver ---
+
+fn join_asset_path(root: &string, rel: &string) -> string {
+    if root.len == 0 { return rel.clone() }
+    if rel.len == 0 { return root.clone() }
+    has_slash := root[root.len - 1] == u8(47)
+    rel_leading := rel[0] == u8(47)
+    if has_slash && rel_leading {
+        return root.clone() + rel.as_str()[1..rel.len].to_string()
+    }
+    if has_slash || rel_leading {
+        return root.clone() + rel.clone()
+    }
+    root.clone() + "/" + rel.clone()
+}
+
+@requires(filesystem)
+fn file_exists(path: string) -> bool {
+    meta := sys.metadata(path)
+    meta.ok && meta.is_file
+}
+
+pub struct AssetResolver {
+    roots: []string,
+}
+
+impl AssetResolver {
+    pub fn new() -> Self {
+        Self {
+            roots: [
+                "docs/assets",
+                "assets",
+                "../docs/assets",
+                "../../docs/assets",
+                "../../../docs/assets",
+                "../../assets",
+            ],
+        }
+    }
+
+    pub fn with_roots(move roots: []string) -> Self {
+        Self { roots: move roots }
+    }
+
+    pub fn add_root(&mut self, root: string) {
+        if root.len > 0 {
+            self.roots.push(root.clone())
+        }
+    }
+
+    pub fn with_root(move mut self, root: string) -> Self {
+        self.add_root(root)
+        self
+    }
+
+    // Prepends a highest-priority search root (checked before default roots).
+    pub fn prepend_root(move mut self, root: string) -> Self {
+        if root.len > 0 {
+            mut next: []string = [root.clone()]
+            for i in 0..self.roots.len {
+                next.push(self.roots[i].clone())
+            }
+            self.roots = move next
+        }
+        self
+    }
+
+    @requires(filesystem)
+    pub fn resolve(&self, rel: string) -> Option<string> {
+        if rel.len == 0 { return .None }
+        if file_exists(rel.clone()) {
+            return .Some(rel.clone())
+        }
+        for i in 0..self.roots.len {
+            cand := join_asset_path(&self.roots[i], &rel)
+            if file_exists(cand.clone()) {
+                return .Some(cand)
+            }
+        }
+        .None
+    }
+
+    @requires(filesystem)
+    pub fn resolve_or(&self, rel: string, fallback: string) -> string {
+        match self.resolve(rel) {
+            .Some(p) => p,
+            .None => fallback.clone(),
+        }
+    }
+
+    @requires(filesystem)
+    pub fn load_image_renderer(
+        &self,
+        renderer: &mut mren.MetalRenderer,
+        rel: string,
+    ) -> Result<(id.TextureId, i32, i32), string> {
+        match self.resolve(rel.clone()) {
+            .Some(path) => renderer.load_image_file(path),
+            .None => .Err(f"asset not found: {rel}"),
+        }
+    }
+
+    @requires(filesystem)
+    pub fn load_image_headless(
+        &self,
+        app: &mut hd.HeadlessApp,
+        rel: string,
+    ) -> Result<(id.TextureId, i32, i32), string> {
+        self.load_image_renderer(app.renderer_mut(), rel)
+    }
+
+    @requires(filesystem)
+    pub fn load_image_windowed(
+        &self,
+        app: &mut win.WindowedApp,
+        rel: string,
+    ) -> Result<(id.TextureId, i32, i32), string> {
+        self.load_image_renderer(app.renderer_mut(), rel)
+    }
+}
+
+// One-line helper checking `docs/assets/`, `assets/`, `../docs/assets/`, `../../docs/assets/`, etc.
+@requires(filesystem)
+pub fn resolve_asset(rel: string) -> Option<string> {
+    AssetResolver::new().resolve(rel)
+}
+
+@requires(filesystem)
+pub fn resolve_asset_or(rel: string, fallback: string) -> string {
+    AssetResolver::new().resolve_or(rel, fallback)
+}
+
+// --- Standard CLI Parser (`AppCliArgs`) ---
+
+pub struct AppCliArgs {
+    snapshot_path: string,
+    width: f32,
+    height: f32,
+    has_size: bool,
+    scale: f32,
+    light_mode: bool,
+    theme_override: Option<bool>,
+    tab: string,
+    room: i32,
+    has_room: bool,
+    ctx_menu: bool,
+    devtools: bool,
+    warmup_frames: i32,
+    extra_args: []string,
+}
+
+impl AppCliArgs {
+    pub fn defaults(default_w: f32, default_h: f32) -> Self {
+        Self {
+            snapshot_path: "",
+            width: if default_w > 0.0 { default_w } else { 1440.0 },
+            height: if default_h > 0.0 { default_h } else { 900.0 },
+            has_size: false,
+            scale: 2.0,
+            light_mode: false,
+            theme_override: .None,
+            tab: "",
+            room: 0,
+            has_room: false,
+            ctx_menu: false,
+            devtools: false,
+            warmup_frames: 2,
+            extra_args: [],
+        }
+    }
+
+    // Pure slice-based parser (deterministic and directly unit-testable).
+    pub fn parse_slice(args: &[]string, default_w: f32, default_h: f32) -> Self {
+        mut out := Self::defaults(default_w, default_h)
+        mut i: i32 = 0
+        while i < args.len {
+            arg := &args[i]
+            if arg == "--headless-snapshot" && i + 1 < args.len {
+                out.snapshot_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--size" && i + 1 < args.len {
+                (pw, ph) := parse_size_str(args[i + 1].clone(), out.width, out.height)
+                out.width = pw
+                out.height = ph
+                out.has_size = true
+                i += 2
+                continue
+            }
+            if arg == "--scale" && i + 1 < args.len {
+                out.scale = parse_scale_str(args[i + 1].clone(), out.scale)
+                i += 2
+                continue
+            }
+            if arg == "--warmup" && i + 1 < args.len {
+                match parse_i32_str(args[i + 1].clone()) {
+                    .Some(n) if n >= 0 && n <= 16 => { out.warmup_frames = n },
+                    _ => {},
+                }
+                i += 2
+                continue
+            }
+            if arg == "--light" {
+                out.light_mode = true
+                out.theme_override = .Some(true)
+                i += 1
+                continue
+            }
+            if arg == "--dark" {
+                out.light_mode = false
+                out.theme_override = .Some(false)
+                i += 1
+                continue
+            }
+            if arg == "--tab" && i + 1 < args.len {
+                out.tab = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--room" && i + 1 < args.len {
+                match parse_i32_str(args[i + 1].clone()) {
+                    .Some(r) => {
+                        out.room = r
+                        out.has_room = true
+                    },
+                    .None => {},
+                }
+                i += 2
+                continue
+            }
+            if arg == "--ctx-menu" {
+                out.ctx_menu = true
+                i += 1
+                continue
+            }
+            if arg == "--devtools" {
+                out.devtools = true
+                i += 1
+                continue
+            }
+            out.extra_args.push(arg.clone())
+            i += 1
+        }
+        out
+    }
+
+    pub fn parse_default(default_w: f32, default_h: f32) -> Self {
+        argc := sys.arg_count()
+        mut raw: []string = []
+        for i in 1..argc {
+            raw.push(sys.arg(i))
+        }
+        Self::parse_slice(&raw, default_w, default_h)
+    }
+
+    pub fn parse() -> Self {
+        Self::parse_default(1440.0, 900.0)
+    }
+
+    pub fn is_headless(&self) -> bool { self.snapshot_path.len > 0 }
+
+    // Queries any app-specific boolean flag (e.g. `args.has_flag("--intent")`).
+    pub fn has_flag(&self, flag: string) -> bool {
+        for i in 0..self.extra_args.len {
+            if self.extra_args[i] == flag {
+                return true
+            }
+        }
+        false
+    }
+
+    // Queries any app-specific `--key value` flag from `extra_args`.
+    pub fn flag_value(&self, flag: string) -> Option<string> {
+        for i in 0..self.extra_args.len {
+            if self.extra_args[i] == flag && i + 1 < self.extra_args.len {
+                return .Some(self.extra_args[i + 1].clone())
+            }
+        }
+        .None
+    }
+}
+
+// --- Snapshot Report & Unified AppRunner ---
+
+pub struct SnapshotReport {
+    path: string,
+    pixel_width: i32,
+    pixel_height: i32,
+    instance_count: i32,
+    node_count: i32,
+    warmup_frames: i32,
+    devtools_open: bool,
+}
+
+impl SnapshotReport {
+    pub fn summary(&self, app_name: string) -> string {
+        f"{app_name} snapshot saved: {self.path} ({self.pixel_width}x{self.pixel_height}, instances={self.instance_count}, nodes={self.node_count})"
+    }
+}
+
+fn color_approx_eq(a: color.Color, b: color.Color) -> bool {
+    (a.r - b.r).abs() < 0.002 &&
+        (a.g - b.g).abs() < 0.002 &&
+        (a.b - b.b).abs() < 0.002 &&
+        (a.a - b.a).abs() < 0.002
+}
+
+struct RunnerLiveState<S> {
+    user: S,
+    devtools: dt_insp.DevToolsState,
+    devtools_enabled: bool,
+    on_resize: fn(&mut S, f32, f32, f32) -> ui.Node,
+}
+
+fn runner_live_resize_cb<S>(rs: &mut RunnerLiveState<S>, w: f32, h: f32, scale: f32) -> ui.Node {
+    root := (rs.on_resize)(&mut rs.user, w, h, scale)
+    if rs.devtools_enabled && rs.devtools.is_open() {
+        dt_th := theme.Theme::dark()
+        return dt_ov.wrap_with_devtools(move root, &rs.devtools, &dt_th)
+    }
+    move root
+}
+
+pub struct AppRunner {
+    title: string,
+    args: AppCliArgs,
+    min_width: f32,
+    min_height: f32,
+    clear_color: color.Color,
+    unified_titlebar: Option<bool>,
+    transparent_titlebar: Option<bool>,
+    resizable: bool,
+    warmup_frames: i32,
+    assert_invariants: bool,
+    devtools_enabled: bool,
+    quiet: bool,
+}
+
+impl AppRunner {
+    pub fn new(title: string) -> Self {
+        Self::with_args(title, AppCliArgs::parse())
+    }
+
+    pub fn with_args(title: string, move args: AppCliArgs) -> Self {
+        wf := args.warmup_frames
+        Self {
+            title: title.clone(),
+            args: move args,
+            min_width: 360.0,
+            min_height: 400.0,
+            clear_color: color.Color::hex(0x111317),
+            unified_titlebar: .None,
+            transparent_titlebar: .None,
+            resizable: true,
+            warmup_frames: wf,
+            assert_invariants: true,
+            devtools_enabled: true,
+            quiet: false,
+        }
+    }
+
+    // Sets default logical window dimensions unless overridden by `--size WxH`.
+    pub fn default_size(move mut self, w: f32, h: f32) -> Self {
+        if !self.args.has_size && w > 0.0 && h > 0.0 {
+            self.args.width = w
+            self.args.height = h
+        }
+        self
+    }
+
+    pub fn min_size(move mut self, w: f32, h: f32) -> Self {
+        self.min_width = w
+        self.min_height = h
+        self
+    }
+
+    pub fn clear_color(move mut self, c: color.Color) -> Self {
+        self.clear_color = c
+        self
+    }
+
+    pub fn unified_titlebar(move mut self, on: bool) -> Self {
+        self.unified_titlebar = .Some(on)
+        self
+    }
+
+    pub fn transparent_titlebar(move mut self, on: bool) -> Self {
+        self.transparent_titlebar = .Some(on)
+        self
+    }
+
+    pub fn resizable(move mut self, on: bool) -> Self {
+        self.resizable = on
+        self
+    }
+
+    pub fn warmup_frames(move mut self, n: i32) -> Self {
+        self.warmup_frames = if n >= 0 { n } else { 0 }
+        self
+    }
+
+    pub fn assert_invariants(move mut self, on: bool) -> Self {
+        self.assert_invariants = on
+        self
+    }
+
+    pub fn devtools(move mut self, on: bool) -> Self {
+        self.devtools_enabled = on
+        self
+    }
+
+    pub fn quiet(move mut self, on: bool) -> Self {
+        self.quiet = on
+        self
+    }
+
+    pub fn args(&self) -> &AppCliArgs { &self.args }
+    pub fn is_headless(&self) -> bool { self.args.is_headless() }
+
+    pub fn windowed_config(&self) -> win.WindowedConfig {
+        mut cfg := win.WindowedConfig::default(self.title.clone(), self.args.width, self.args.height)
+        cfg.min_width = self.min_width
+        cfg.min_height = self.min_height
+        cfg.clear_color = self.clear_color
+        match self.unified_titlebar {
+            .Some(v) => { cfg.unified_titlebar = v },
+            .None => {},
+        }
+        match self.transparent_titlebar {
+            .Some(v) => { cfg.transparent_titlebar = v },
+            .None => {},
+        }
+        cfg.resizable = self.resizable
+        cfg
+    }
+
+    @requires(filesystem)
+    pub fn run_headless_snapshot_with<S>(
+        &self,
+        move state: S,
+        on_init: fn(&mut S, &mut hd.HeadlessApp, &AppCliArgs),
+        build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+        clear_color_of: fn(&S) -> color.Color,
+    ) -> Result<SnapshotReport, string> {
+        run_headless_snapshot_with(self, move state, on_init, build_tree, clear_color_of)
+    }
+
+    pub fn run_windowed_with<S>(
+        &self,
+        move state: S,
+        on_init: fn(&mut S, &mut win.WindowedApp, &AppCliArgs),
+        on_event: fn(&mut S, &ui.UiEvent) -> bool,
+        build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+        build_resize_tree: fn(&mut S, f32, f32, f32) -> ui.Node,
+        clear_color_of: fn(&S) -> color.Color,
+    ) -> Result<(), string> {
+        run_windowed_with(self, move state, on_init, on_event, build_tree, build_resize_tree, clear_color_of)
+    }
+
+    // One-call entry point for `main() -> i32`: automatically selects headless snapshot mode
+    // when `--headless-snapshot <path>` is passed, or launches a live 120Hz native window otherwise.
+    @requires(filesystem)
+    pub fn run_with<S>(
+        &self,
+        move state: S,
+        on_headless_init: fn(&mut S, &mut hd.HeadlessApp, &AppCliArgs),
+        on_windowed_init: fn(&mut S, &mut win.WindowedApp, &AppCliArgs),
+        on_event: fn(&mut S, &ui.UiEvent) -> bool,
+        build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+        build_resize_tree: fn(&mut S, f32, f32, f32) -> ui.Node,
+        clear_color_of: fn(&S) -> color.Color,
+    ) -> i32 {
+        if self.is_headless() {
+            match self.run_headless_snapshot_with(move state, on_headless_init, build_tree, clear_color_of) {
+                .Ok(rep) => {
+                    if !self.quiet {
+                        print(rep.summary(self.title.clone()) + "\n")
+                    }
+                    0
+                },
+                .Err(e) => {
+                    print(f"{self.title} headless snapshot failed: {e}\n")
+                    1
+                },
+            }
+        } else {
+            match self.run_windowed_with(move state, on_windowed_init, on_event, build_tree, build_resize_tree, clear_color_of) {
+                .Ok(_) => 0,
+                .Err(e) => {
+                    print(f"{self.title} window error: {e}\n")
+                    1
+                },
+            }
+        }
+    }
+}
+
+// Top-level headless snapshot runner with warmup frames, optional `--devtools` inspector capture,
+// layout invariant verification, and Retina PNG export.
+@requires(filesystem)
+pub fn run_headless_snapshot_with<S>(
+    runner: &AppRunner,
+    move mut state: S,
+    on_init: fn(&mut S, &mut hd.HeadlessApp, &AppCliArgs),
+    build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<SnapshotReport, string> {
+    if runner.args.snapshot_path.len == 0 {
+        return .Err("missing --headless-snapshot output path")
+    }
+    w := runner.args.width
+    h_px := runner.args.height
+    mut app := hd.HeadlessApp::new(w, h_px, runner.args.scale)?
+    defer { app.dispose() }
+
+    on_init(&mut state, &mut app, &runner.args)
+    app.set_clear_color(clear_color_of(&state))
+
+    show_devtools := runner.devtools_enabled && runner.args.devtools
+    mut warmups := runner.warmup_frames
+    if show_devtools && warmups < 1 {
+        warmups = 1
+    }
+
+    mut dt := dt_insp.DevToolsState::new()
+    if show_devtools {
+        dt.set_open(true)
+    }
+
+    for _ in 0..warmups {
+        tree_w := build_tree(&mut state, app.renderer_mut(), w, h_px)
+        app.render_frame(&tree_w)?
+        if show_devtools {
+            dt.capture_from_headless(&app, &tree_w)
+        }
+    }
+
+    app_tree := build_tree(&mut state, app.renderer_mut(), w, h_px)
+    final_tree := if show_devtools {
+        dt_th := theme.Theme::dark()
+        dt_ov.wrap_with_devtools(move app_tree, &dt, &dt_th)
+    } else {
+        move app_tree
+    }
+
+    app.render_frame(&final_tree)?
+    if runner.assert_invariants {
+        app.assert_layout_invariants()?
+    }
+
+    out_path := runner.args.snapshot_path.clone()
+    (pw, ph) := app.snapshot_png(out_path.clone())?
+    t := app.last_timings()
+    .Ok(SnapshotReport {
+        path: out_path,
+        pixel_width: pw,
+        pixel_height: ph,
+        instance_count: t.instance_count,
+        node_count: t.node_count,
+        warmup_frames: warmups,
+        devtools_open: show_devtools,
+    })
+}
+
+// Top-level 120Hz windowed runner with live-resize wiring, F12 / Cmd+Shift+I DevTools support,
+// and automatic clear-color / dark-appearance synchronization.
+pub fn run_windowed_with<S>(
+    runner: &AppRunner,
+    move mut state: S,
+    on_init: fn(&mut S, &mut win.WindowedApp, &AppCliArgs),
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+    build_resize_tree: fn(&mut S, f32, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<(), string> {
+    cfg := runner.windowed_config()
+    mut window := win.WindowedApp::new(&cfg)?
+    defer { window.dispose() }
+
+    on_init(&mut state, &mut window, &runner.args)
+
+    mut last_bg := clear_color_of(&state)
+    window.set_clear_color(last_bg)
+
+    mut dt := dt_insp.DevToolsState::new()
+    if runner.devtools_enabled && runner.args.devtools {
+        dt.set_open(true)
+    }
+
+    mut live := RunnerLiveState<S> {
+        user: move state,
+        devtools: move dt,
+        devtools_enabled: runner.devtools_enabled,
+        on_resize: build_resize_tree,
+    }
+
+    mut events: []ui.UiEvent = []
+    dt_th := theme.Theme::dark()
+
+    while window.is_running() {
+        cont := window.pump_events_responsive(&mut live, &mut events, runner_live_resize_cb<S>)?
+        if !cont { break }
+
+        for i in 0..events.len {
+            ev := &events[i]
+            if live.devtools_enabled && live.devtools.handle_event(ev) {
+                window.request_redraw()
+                continue
+            }
+            if on_event(&mut live.user, ev) {
+                window.request_redraw()
+            }
+        }
+
+        cur_bg := clear_color_of(&live.user)
+        if !color_approx_eq(cur_bg, last_bg) {
+            last_bg = cur_bg
+            window.set_clear_color(cur_bg)
+            window.request_redraw()
+        }
+
+        if window.needs_redraw() {
+            sz := window.window_size()
+            app_tree := build_tree(&mut live.user, window.renderer_mut(), sz.w, sz.h)
+            if live.devtools_enabled && live.devtools.is_open() {
+                if window.frame_count() > 0 {
+                    live.devtools.capture_from_windowed(&window, &app_tree)
+                }
+                wrapped := dt_ov.wrap_with_devtools(move app_tree, &live.devtools, &dt_th)
+                window.render_tree(&wrapped)?
+            } else {
+                window.render_tree(&app_tree)?
+            }
+        }
+    }
+    .Ok
+}

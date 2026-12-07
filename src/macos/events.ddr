@@ -4,6 +4,7 @@
 capability unsafe
 
 import .display_link as dl
+import .window as win
 import ..core.input as input
 import ..objc as objc
 import std.ffi as ffi
@@ -190,14 +191,31 @@ pub fn is_printable_text(text: &str) -> bool {
     true
 }
 
+// Returns true when logical point `(x, y)` lies inside the unified titlebar interior
+// (leaving a 4px top/left/right border so native macOS window edge resizing still works).
+pub fn is_in_unified_titlebar_interior(x: f32, y: f32, view_w: f32, titlebar_h: f32) -> bool {
+    if titlebar_h <= 0.0 { return false }
+    if y < 4.0 || y >= titlebar_h { return false }
+    if x < 4.0 { return false }
+    if view_w > 8.0 && x > view_w - 4.0 { return false }
+    true
+}
+
 // Converts NSEvent.locationInWindow (bottom-left origin) to Stilrent top-left logical coordinates
-// using the view's live bounds height (falling back to `view_height`).
-unsafe fn event_view_coords(ev: objc.Id, view: objc.Id, view_height: f64) -> (f32, f32) {
+// using the view's live bounds height (falling back to `view_height`), returning `(x, y, view_w)`.
+unsafe fn event_view_coords_and_width(ev: objc.Id, view: objc.Id, view_height: f64) -> (f32, f32, f32) {
     win_pt := objc.msg_get_point(ev, objc.sel(c"locationInWindow"))
     pt := objc.msg_convert_point(view, objc.sel(c"convertPoint:fromView:"), win_pt, ffi.null_mut<ffi.c_void>())
     bounds := objc.msg_get_rect(view, objc.sel(c"bounds"))
     h := if bounds.size.height > 0.0 { bounds.size.height } else { view_height }
-    (f32(pt.x), f32(h - pt.y))
+    (f32(pt.x), f32(h - pt.y), f32(bounds.size.width))
+}
+
+// Converts NSEvent.locationInWindow (bottom-left origin) to Stilrent top-left logical coordinates
+// using the view's live bounds height (falling back to `view_height`).
+unsafe fn event_view_coords(ev: objc.Id, view: objc.Id, view_height: f64) -> (f32, f32) {
+    (x, y, _) := event_view_coords_and_width(ev, view, view_height)
+    (x, y)
 }
 
 // Translates a single NSEvent belonging to `view` into zero or more Stilrent InputEvents.
@@ -232,6 +250,15 @@ pub unsafe fn translate_ns_event(
         kind == NSEVENT_RIGHT_MOUSE_DRAGGED ||
         kind == NSEVENT_OTHER_MOUSE_DRAGGED
     {
+        if kind == NSEVENT_LEFT_MOUSE_DRAGGED {
+            (is_unified, _, ns_win) := win.view_titlebar_info(view)
+            if is_unified && !ns_win.is_null() {
+                win_pt := objc.msg_get_point(ev, objc.sel(c"locationInWindow"))
+                if win.point_hits_traffic_lights(ns_win, win_pt) {
+                    return true
+                }
+            }
+        }
         (x, y) := event_view_coords(ev, view, view_height)
         out.push(.MouseMove(x, y, mods))
         return true
@@ -241,7 +268,19 @@ pub unsafe fn translate_ns_event(
         kind == NSEVENT_RIGHT_MOUSE_DOWN ||
         kind == NSEVENT_OTHER_MOUSE_DOWN
     {
-        (x, y) := event_view_coords(ev, view, view_height)
+        (is_unified, tb_h, ns_win) := win.view_titlebar_info(view)
+        if kind == NSEVENT_LEFT_MOUSE_DOWN {
+            if is_unified && !ns_win.is_null() {
+                win_pt := objc.msg_get_point(ev, objc.sel(c"locationInWindow"))
+                if win.point_hits_traffic_lights(ns_win, win_pt) {
+                    // Let AppKit handle native close / minimize / zoom & tiling menu natively.
+                    return true
+                }
+            }
+            win.record_view_left_mouse_down(view, ev)
+        }
+
+        (x, y, view_w) := event_view_coords_and_width(ev, view, view_height)
         clicks := i32(objc.msg_get_isize(ev, objc.sel(c"clickCount")))
         btn := if kind == NSEVENT_LEFT_MOUSE_DOWN {
             input.MouseButton.Left
@@ -252,6 +291,19 @@ pub unsafe fn translate_ns_event(
             if bn == 2 { input.MouseButton.Middle } else { input.MouseButton.Other(u16(bn)) }
         }
         out.push(.MouseDown(x, y, btn, clicks, mods))
+
+        // Inside a unified titlebar, consume Left/Right MouseDown instead of forwarding to AppKit's
+        // NSTitlebarView so interactive buttons/tabs/inputs are never stolen by AppKit drags or
+        // toolbar context menus; WindowedApp triggers native performWindowDragWithEvent:/performZoom:
+        // when hit-testing confirms empty titlebar space.
+        if is_unified && (kind == NSEVENT_LEFT_MOUSE_DOWN || kind == NSEVENT_RIGHT_MOUSE_DOWN) &&
+            is_in_unified_titlebar_interior(x, y, view_w, tb_h)
+        {
+            if !ns_win.is_null() && objc.msg_get_u8(ns_win, objc.sel(c"isKeyWindow")) == 0 {
+                objc.msg_set_ptr(ns_win, objc.sel(c"makeKeyAndOrderFront:"), ffi.null_mut<ffi.c_void>())
+            }
+            return false
+        }
         return true
     }
 
@@ -259,6 +311,16 @@ pub unsafe fn translate_ns_event(
         kind == NSEVENT_RIGHT_MOUSE_UP ||
         kind == NSEVENT_OTHER_MOUSE_UP
     {
+        if kind == NSEVENT_LEFT_MOUSE_UP {
+            win.record_view_left_mouse_up(view)
+            (is_unified, _, ns_win) := win.view_titlebar_info(view)
+            if is_unified && !ns_win.is_null() {
+                win_pt := objc.msg_get_point(ev, objc.sel(c"locationInWindow"))
+                if win.point_hits_traffic_lights(ns_win, win_pt) {
+                    return true
+                }
+            }
+        }
         (x, y) := event_view_coords(ev, view, view_height)
         btn := if kind == NSEVENT_LEFT_MOUSE_UP {
             input.MouseButton.Left

@@ -13,6 +13,8 @@ import .charts as charts
 import .formula as formula
 import .markdown as md
 import .sqlite as sql
+import .storage as storage
+import std.sys as sys
 
 fn approx64(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-4
@@ -554,4 +556,109 @@ fn main() { }
         }
         .Err(_) => assert(false),
     }
+}
+
+// --- 5. AppStorage Persistence Tests (JSON round-trip, atomic save, safe fallbacks) ---
+
+@test fn test_app_storage_types_json_and_special_chars() {
+    mut st := storage.AppStorage::in_memory()
+    assert(st.is_empty() && !st.is_dirty())
+
+    st.set_str("theme", "dark")
+    st.set_str("room_label", "Vardagsrum \"Nordic\" — 21.5°C\nLine\\2")
+    st.set_bool("sidebar_open", true)
+    st.set_bool("reduced_motion", false)
+    st.set_i32("selected_room", 3)
+    st.set_i32("offset_x", -42)
+    st.set_f64("zoom_scale", 1.75)
+
+    assert(st.is_dirty() && st.len() == 7)
+    assert(st.get_str("theme") == .Some("dark"))
+    assert(st.get_str_or("missing", "fallback") == "fallback")
+    assert(st.get_bool("sidebar_open") == .Some(true))
+    assert(st.get_bool("reduced_motion") == .Some(false))
+    assert(st.get_bool_or("missing_bool", true) == true)
+    assert(st.get_i32("selected_room") == .Some(3))
+    assert(st.get_i32("offset_x") == .Some(-42))
+    assert(st.get_i32_or("missing_i32", 99) == 99)
+    assert(approx64(st.get_f64_or("zoom_scale", 1.0), 1.75))
+
+    // Type-safe mismatches return .None
+    assert(st.get_i32("theme").is_none())
+    assert(st.get_str("sidebar_open").is_none())
+    assert(st.get_bool("selected_room").is_none())
+
+    // JSON round-trip preserves all types, escaping, and UTF-8
+    serialized := st.to_json()
+    reloaded := storage.AppStorage::from_json("", serialized).unwrap()
+    assert(!reloaded.is_dirty() && reloaded.len() == 7)
+    assert(reloaded.get_str("theme") == .Some("dark"))
+    assert(reloaded.get_str("room_label") == .Some("Vardagsrum \"Nordic\" — 21.5°C\nLine\\2"))
+    assert(reloaded.get_bool("sidebar_open") == .Some(true))
+    assert(reloaded.get_bool("reduced_motion") == .Some(false))
+    assert(reloaded.get_i32("selected_room") == .Some(3))
+    assert(reloaded.get_i32("offset_x") == .Some(-42))
+    assert(approx64(reloaded.get_f64_or("zoom_scale", 0.0), 1.75))
+
+    // Overwrite, remove, keys, clear
+    st.set_str("theme", "light")
+    assert(st.get_str("theme") == .Some("light") && st.len() == 7)
+    assert(st.contains("offset_x") && st.remove("offset_x") && !st.contains("offset_x"))
+    assert(!st.remove("offset_x"))
+    ks := st.keys()
+    assert(ks.len == 6)
+    st.clear()
+    assert(st.is_empty())
+}
+
+@test fn test_app_storage_atomic_save_reload_and_fallbacks() {
+    dir := "/tmp/stilrent_storage_dx_test/nested"
+    path := dir + "/prefs.json"
+
+    mut st := storage.AppStorage::new(path.clone())
+    st.set_str("active_tab", "energy")
+    st.set_bool("light_mode", true)
+    st.set_i32("active_room", 2)
+    st.set_i32("window_w", 1440)
+    st.set_f64("target_temp", 21.5)
+
+    // Atomic save creates parent dirs, writes .tmp and renames cleanly
+    assert(st.save_if_dirty().unwrap() == true)
+    assert(!st.is_dirty() && st.loaded_from_disk())
+    assert(st.save_if_dirty().unwrap() == false)
+    assert(sys.metadata(path.clone()).ok)
+    assert(!sys.metadata(path.clone() + ".tmp").ok, "atomic rename should leave no .tmp file")
+
+    // Directory listing via std.fs finds prefs.json
+    files := storage.list_storage_files(dir)
+    mut found_prefs := false
+    for i in 0..files.len {
+        if files[i] == "prefs.json" { found_prefs = true }
+    }
+    assert(found_prefs)
+
+    // Reload via both safe `load` and strict `try_load`
+    loaded := storage.AppStorage::load(path.clone())
+    assert(loaded.loaded_from_disk() && loaded.last_error().len == 0)
+    assert(loaded.get_str("active_tab") == .Some("energy"))
+    assert(loaded.get_bool("light_mode") == .Some(true))
+    assert(loaded.get_i32("active_room") == .Some(2))
+    assert(loaded.get_i32("window_w") == .Some(1440))
+    assert(approx64(loaded.get_f64_or("target_temp", 0.0), 21.5))
+
+    strict := storage.AppStorage::try_load(path.clone()).unwrap()
+    assert(strict.get_i32("active_room") == .Some(2))
+
+    // Missing file fallback: `load` safely returns empty store; `try_load` returns .Err
+    missing_path := "/tmp/stilrent_storage_dx_missing_987654.json"
+    fb_missing := storage.AppStorage::load(missing_path.clone())
+    assert(fb_missing.is_empty() && !fb_missing.loaded_from_disk() && fb_missing.last_error().len > 0)
+    assert(storage.AppStorage::try_load(missing_path).is_err())
+
+    // Corrupted JSON fallback: `load` safely returns empty store; `try_load` returns .Err
+    corrupt_path := "/tmp/stilrent_storage_dx_test/corrupt.json"
+    _ := sys.write(corrupt_path.clone(), "{ not valid json !!!")
+    fb_corrupt := storage.AppStorage::load(corrupt_path.clone())
+    assert(fb_corrupt.is_empty() && !fb_corrupt.loaded_from_disk() && fb_corrupt.last_error().len > 0)
+    assert(storage.AppStorage::try_load(corrupt_path).is_err())
 }

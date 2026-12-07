@@ -29,6 +29,18 @@ const NS_VIEW_AUTORESIZE_WH: usize = 18
 const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80
 // NSWindowTitleHidden = 1, NSWindowTitleVisible = 0
 const NS_WINDOW_TITLE_HIDDEN: isize = 1
+// NSWindowToolbarStyleUnified = 3, NSWindowToolbarStyleUnifiedCompact = 4 (macOS 11+)
+const NS_WINDOW_TOOLBAR_STYLE_UNIFIED: isize = 3
+const NS_WINDOW_TOOLBAR_STYLE_UNIFIED_COMPACT: isize = 4
+// NSTitlebarSeparatorStyleNone = 2 (macOS 11+)
+const NS_TITLEBAR_SEPARATOR_STYLE_NONE: isize = 2
+// NSWindowButton indices
+const NS_WINDOW_BUTTON_CLOSE: usize = 0
+const NS_WINDOW_BUTTON_MINIATURIZE: usize = 1
+const NS_WINDOW_BUTTON_ZOOM: usize = 2
+// Default unified header height & traffic light horizontal inset
+pub const DEFAULT_UNIFIED_TITLEBAR_HEIGHT: f32 = 52.0
+pub const DEFAULT_TRAFFIC_LIGHT_INSET: f32 = 80.0
 // NSDragOperationCopy = 1
 const NS_DRAG_OP_COPY: usize = 1
 
@@ -60,6 +72,10 @@ pub struct WindowCallbackState {
     scale: f32,
     pixel_width: i32,
     pixel_height: i32,
+    full_size_content_view: u32,
+    titlebar_height: f32,
+    left_mouse_down: u32,
+    last_left_down_event: objc.Id,
     drop_len: i32,
     drop_buf: [u8; 4096],
 }
@@ -75,6 +91,7 @@ pub struct WindowConfig {
     miniaturizable: bool,
     full_size_content_view: bool,
     transparent_titlebar: bool,
+    titlebar_height: f32,
     framebuffer_only: bool,
     display_sync: bool,
     maximum_drawable_count: usize,
@@ -95,6 +112,7 @@ impl WindowConfig {
             miniaturizable: true,
             full_size_content_view: false,
             transparent_titlebar: false,
+            titlebar_height: DEFAULT_UNIFIED_TITLEBAR_HEIGHT,
             framebuffer_only: true,
             display_sync: true,
             maximum_drawable_count: 3,
@@ -117,6 +135,21 @@ impl WindowConfig {
     pub fn with_unified_titlebar(move mut self) -> Self {
         self.full_size_content_view = true
         self.transparent_titlebar = true
+        if self.titlebar_height <= 0.0 {
+            self.titlebar_height = DEFAULT_UNIFIED_TITLEBAR_HEIGHT
+        }
+        self
+    }
+
+    pub fn with_classic_titlebar(move mut self) -> Self {
+        self.full_size_content_view = false
+        self.transparent_titlebar = false
+        self.titlebar_height = 0.0
+        self
+    }
+
+    pub fn with_titlebar_height(move mut self, height: f32) -> Self {
+        self.titlebar_height = if height > 0.0 { height } else { 0.0 }
         self
     }
 
@@ -148,6 +181,176 @@ impl WindowConfig {
         if self.full_size_content_view { mask = mask.bit_or(NS_STYLE_FULL_SIZE_CONTENT_VIEW) }
         mask
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unified macOS Titlebar Helpers (NSToolbar + Traffic Light Alignment + Hit Testing)
+// ---------------------------------------------------------------------------
+
+unsafe fn attach_unified_toolbar(win: objc.Id, titlebar_height: f32) {
+    if win.is_null() { return }
+    // Attach a clean, hidden-baseline NSToolbar so macOS expands NSTitlebarContainerView to
+    // 52pt (Unified) or 38pt (UnifiedCompact) and natively centers the traffic lights.
+    tb_cls := objc.cls(c"NSToolbar")
+    if !tb_cls.is_null() {
+        ident := objc.nsstring_cstr(c"StilrentUnifiedToolbar")
+        tb_alloc := objc.msg_ptr(tb_cls, objc.sel(c"alloc"))
+        toolbar := objc.msg_ptr_ptr(tb_alloc, objc.sel(c"initWithIdentifier:"), ident)
+        if !toolbar.is_null() {
+            objc.msg_set_bool(toolbar, objc.sel(c"setShowsBaselineSeparator:"), 0)
+            objc.msg_set_bool(toolbar, objc.sel(c"setAllowsUserCustomization:"), 0)
+            objc.msg_set_bool(toolbar, objc.sel(c"setAutosavesConfiguration:"), 0)
+            objc.msg_set_ptr(win, objc.sel(c"setToolbar:"), toolbar)
+            objc.release(toolbar)
+        }
+    }
+    update_unified_toolbar_style(win, titlebar_height)
+    // Suppress AppKit's hairline titlebar separator (macOS 11+) so Stilrent renders its own crisp hairline.
+    sep_sel := objc.sel(c"setTitlebarSeparatorStyle:")
+    if objc.msg_get_bool_ptr(win, objc.sel(c"respondsToSelector:"), sep_sel) != 0 {
+        objc.msg_set_isize(win, sep_sel, NS_TITLEBAR_SEPARATOR_STYLE_NONE)
+    }
+    // Keep movableByWindowBackground OFF so interactive widgets never accidentally drag the window;
+    // empty titlebar dragging is driven explicitly via hit-tested performWindowDragWithEvent:.
+    objc.msg_set_bool(win, objc.sel(c"setMovableByWindowBackground:"), 0)
+}
+
+unsafe fn update_unified_toolbar_style(win: objc.Id, titlebar_height: f32) {
+    if win.is_null() { return }
+    style_sel := objc.sel(c"setToolbarStyle:")
+    if objc.msg_get_bool_ptr(win, objc.sel(c"respondsToSelector:"), style_sel) != 0 {
+        tb_style := if titlebar_height > 0.0 && titlebar_height < 44.0 {
+            NS_WINDOW_TOOLBAR_STYLE_UNIFIED_COMPACT
+        } else {
+            NS_WINDOW_TOOLBAR_STYLE_UNIFIED
+        }
+        objc.msg_set_isize(win, style_sel, tb_style)
+    }
+}
+
+// Fine-tunes standardWindowButton vertical alignment when a custom titlebar height differs
+// from AppKit's native toolbar container height (52pt Unified / 38pt UnifiedCompact).
+unsafe fn align_traffic_lights_for_height(win: objc.Id, titlebar_height: f32) {
+    if win.is_null() || titlebar_height <= 0.0 { return }
+    close_btn := objc.msg_ptr_usize(win, objc.sel(c"standardWindowButton:"), NS_WINDOW_BUTTON_CLOSE)
+    if close_btn.is_null() { return }
+    sv := objc.msg_ptr(close_btn, objc.sel(c"superview"))
+    if sv.is_null() { return }
+    sv_bounds := objc.msg_get_rect(sv, objc.sel(c"bounds"))
+    sv_h := sv_bounds.size.height
+    if sv_h <= 16.0 { return }
+
+    is_flipped := objc.msg_get_u8(sv, objc.sel(c"isFlipped")) != 0
+    target_center_from_top := f64(titlebar_height) * 0.5
+
+    for idx in 0..3 {
+        btn := objc.msg_ptr_usize(win, objc.sel(c"standardWindowButton:"), usize(idx))
+        if btn.is_null() { continue }
+        frame := objc.msg_get_rect(btn, objc.sel(c"frame"))
+        btn_h := frame.size.height
+        if btn_h <= 0.0 { continue }
+
+        mut new_y := if is_flipped {
+            target_center_from_top - btn_h * 0.5
+        } else {
+            sv_h - target_center_from_top - btn_h * 0.5
+        }
+        max_y := sv_h - btn_h - 2.0
+        if max_y >= 2.0 {
+            if new_y < 2.0 { new_y = 2.0 }
+            if new_y > max_y { new_y = max_y }
+        }
+        if (frame.origin.y - new_y).abs() > 1.0 {
+            objc.msg_set_point(btn, objc.sel(c"setFrameOrigin:"), objc.CGPoint { x: frame.origin.x, y: new_y })
+        }
+    }
+}
+
+// Measures the horizontal right edge of the native macOS zoom button + breathing room (~78-84px).
+unsafe fn measure_traffic_light_inset(win: objc.Id) -> f32 {
+    if win.is_null() { return DEFAULT_TRAFFIC_LIGHT_INSET }
+    zoom_btn := objc.msg_ptr_usize(win, objc.sel(c"standardWindowButton:"), NS_WINDOW_BUTTON_ZOOM)
+    if zoom_btn.is_null() { return DEFAULT_TRAFFIC_LIGHT_INSET }
+    b_bounds := objc.msg_get_rect(zoom_btn, objc.sel(c"bounds"))
+    right_pt_local := objc.CGPoint {
+        x: b_bounds.origin.x + b_bounds.size.width,
+        y: b_bounds.origin.y + b_bounds.size.height * 0.5,
+    }
+    right_pt_win := objc.msg_convert_point(
+        zoom_btn,
+        objc.sel(c"convertPoint:toView:"),
+        right_pt_local,
+        ffi.null_mut<ffi.c_void>(),
+    )
+    raw := f32(right_pt_win.x) + 12.0
+    if raw < 78.0 {
+        78.0
+    } else if raw > 84.0 {
+        84.0
+    } else {
+        raw
+    }
+}
+
+// Returns `(is_unified, titlebar_height, ns_window)` for a StilrentMetalView.
+pub unsafe fn view_titlebar_info(view: objc.Id) -> (bool, f32, objc.Id) {
+    if view.is_null() {
+        return (false, 0.0, ffi.null_mut<ffi.c_void>())
+    }
+    st_raw := objc.get_ivar_ptr(view, c"_state_ptr")
+    if st_raw.is_null() {
+        return (false, 0.0, ffi.null_mut<ffi.c_void>())
+    }
+    st := st_raw.cast<WindowCallbackState>().read()
+    (st.full_size_content_view != 0, st.titlebar_height, st.ns_window)
+}
+
+// Retains the latest Left MouseDown NSEvent for deferred hit-tested performWindowDragWithEvent:.
+pub unsafe fn record_view_left_mouse_down(view: objc.Id, ev: objc.Id) {
+    if view.is_null() || ev.is_null() { return }
+    st_raw := objc.get_ivar_ptr(view, c"_state_ptr")
+    if st_raw.is_null() { return }
+    st := st_raw.cast<WindowCallbackState>()
+    mut v := st.read()
+    new_ev := objc.retain(ev)
+    if !v.last_left_down_event.is_null() {
+        objc.release(v.last_left_down_event)
+    }
+    v.last_left_down_event = new_ev
+    v.left_mouse_down = 1
+    st.write(v)
+}
+
+pub unsafe fn record_view_left_mouse_up(view: objc.Id) {
+    if view.is_null() { return }
+    st_raw := objc.get_ivar_ptr(view, c"_state_ptr")
+    if st_raw.is_null() { return }
+    st := st_raw.cast<WindowCallbackState>()
+    mut v := st.read()
+    v.left_mouse_down = 0
+    st.write(v)
+}
+
+// Returns true when `win_pt` (NSEvent.locationInWindow) lands inside any visible native traffic light button.
+pub unsafe fn point_hits_traffic_lights(win: objc.Id, win_pt: objc.CGPoint) -> bool {
+    if win.is_null() { return false }
+    for idx in 0..3 {
+        btn := objc.msg_ptr_usize(win, objc.sel(c"standardWindowButton:"), usize(idx))
+        if btn.is_null() { continue }
+        if objc.msg_get_u8(btn, objc.sel(c"isHidden")) != 0 { continue }
+        pt := objc.msg_convert_point(
+            btn,
+            objc.sel(c"convertPoint:fromView:"),
+            win_pt,
+            ffi.null_mut<ffi.c_void>(),
+        )
+        b := objc.msg_get_rect(btn, objc.sel(c"bounds"))
+        if pt.x >= b.origin.x - 2.0 && pt.x <= b.origin.x + b.size.width + 2.0 &&
+            pt.y >= b.origin.y - 2.0 && pt.y <= b.origin.y + b.size.height + 2.0 {
+            return true
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +417,9 @@ extern "C" fn on_window_did_resize(self_obj: objc.Id, _sel: objc.Sel, _note: obj
         st := st_raw.cast<WindowCallbackState>()
         mut v := st.read()
         (lw, lh, sc, pw, ph) := sync_layer_handles(v.ns_window, v.ns_view, v.ns_layer, v.width, v.height)
+        if v.full_size_content_view != 0 && v.titlebar_height > 0.0 {
+            align_traffic_lights_for_height(v.ns_window, v.titlebar_height)
+        }
         v.width = lw
         v.height = lh
         v.scale = sc
@@ -249,6 +455,9 @@ extern "C" fn on_window_did_change_backing(self_obj: objc.Id, _sel: objc.Sel, _n
         st := st_raw.cast<WindowCallbackState>()
         mut v := st.read()
         (lw, lh, sc, pw, ph) := sync_layer_handles(v.ns_window, v.ns_view, v.ns_layer, v.width, v.height)
+        if v.full_size_content_view != 0 && v.titlebar_height > 0.0 {
+            align_traffic_lights_for_height(v.ns_window, v.titlebar_height)
+        }
         v.width = lw
         v.height = lh
         v.scale = sc
@@ -303,6 +512,9 @@ extern "C" fn on_window_end_live_resize(self_obj: objc.Id, _sel: objc.Sel, _note
         mut v := st.read()
         v.live_resize = 0
         v.resized = 1
+        if v.full_size_content_view != 0 && v.titlebar_height > 0.0 {
+            align_traffic_lights_for_height(v.ns_window, v.titlebar_height)
+        }
         st.write(v)
     }
 }
@@ -439,6 +651,7 @@ pub opaque struct MacWindow {
     closed: bool,
     focused: bool,
     full_size_content_view: bool,
+    titlebar_height: f32,
     window_number: isize,
     current_cursor: input.CursorKind,
 }
@@ -500,9 +713,20 @@ impl MacWindow {
                 )
             }
 
-            if cfg.transparent_titlebar {
-                objc.msg_set_bool(win, objc.sel(c"setTitlebarAppearsTransparent:"), 1)
+            eff_tb_h := if cfg.full_size_content_view {
+                if cfg.titlebar_height > 0.0 { cfg.titlebar_height } else { DEFAULT_UNIFIED_TITLEBAR_HEIGHT }
+            } else {
+                0.0
+            }
+
+            if cfg.transparent_titlebar || cfg.full_size_content_view {
+                if cfg.transparent_titlebar {
+                    objc.msg_set_bool(win, objc.sel(c"setTitlebarAppearsTransparent:"), 1)
+                }
                 objc.msg_set_isize(win, objc.sel(c"setTitleVisibility:"), NS_WINDOW_TITLE_HIDDEN)
+            }
+            if cfg.full_size_content_view {
+                attach_unified_toolbar(win, eff_tb_h)
             }
 
             view_rect := objc.CGRect {
@@ -552,6 +776,10 @@ impl MacWindow {
             init_st.scale = 1.0
             init_st.pixel_width = i32(w_f64)
             init_st.pixel_height = i32(h_f64)
+            init_st.full_size_content_view = if cfg.full_size_content_view { 1 } else { 0 }
+            init_st.titlebar_height = eff_tb_h
+            init_st.left_mouse_down = 0
+            init_st.last_left_down_event = ffi.null_mut<ffi.c_void>()
             state_ptr.write(init_st)
 
             // Attach CAMetalLayer BEFORE setWantsLayer:YES (layer-hosting view pattern).
@@ -576,6 +804,9 @@ impl MacWindow {
             }
 
             objc.msg_void(win, objc.sel(c"center"))
+            if cfg.full_size_content_view {
+                align_traffic_lights_for_height(win, eff_tb_h)
+            }
             if cfg.visible {
                 objc.msg_set_ptr(win, objc.sel(c"makeKeyAndOrderFront:"), ffi.null_mut<ffi.c_void>())
             }
@@ -595,6 +826,7 @@ impl MacWindow {
                 closed: false,
                 focused: cfg.visible,
                 full_size_content_view: cfg.full_size_content_view,
+                titlebar_height: eff_tb_h,
                 window_number: win_num,
                 current_cursor: .Arrow,
             }
@@ -741,8 +973,111 @@ impl MacWindow {
     pub fn scale(&self) -> f32 { self.scale }
     pub fn is_closed(&self) -> bool { self.closed }
     pub fn is_focused(&self) -> bool { self.focused }
+    pub fn is_unified_titlebar(&self) -> bool { self.full_size_content_view }
+    pub fn titlebar_height(&self) -> f32 {
+        if self.full_size_content_view { self.titlebar_height } else { 0.0 }
+    }
+
+    pub fn set_titlebar_height(&mut self, height: f32) {
+        eff := if self.full_size_content_view && height > 0.0 { height } else { 0.0 }
+        self.titlebar_height = eff
+        if !self.state_ptr.is_null() {
+            unsafe {
+                mut st := self.state_ptr.read()
+                st.titlebar_height = eff
+                self.state_ptr.write(st)
+            }
+        }
+        if target_is("macos") && self.full_size_content_view && !self.window.is_null() {
+            unsafe {
+                pool := objc.pool_push()
+                defer { objc.pool_pop(pool) }
+                update_unified_toolbar_style(self.window, eff)
+                align_traffic_lights_for_height(self.window, eff)
+            }
+        }
+    }
+
     pub fn traffic_light_inset(&self) -> f32 {
-        if self.full_size_content_view { 78.0 } else { 0.0 }
+        if !self.full_size_content_view { return 0.0 }
+        if !target_is("macos") || self.window.is_null() {
+            return DEFAULT_TRAFFIC_LIGHT_INSET
+        }
+        unsafe { measure_traffic_light_inset(self.window) }
+    }
+
+    pub fn is_left_mouse_down(&self) -> bool {
+        if self.state_ptr.is_null() { return false }
+        unsafe { self.state_ptr.read().left_mouse_down != 0 }
+    }
+
+    // Triggers native AppKit window drag (`[nsWindow performWindowDragWithEvent:]`) using the
+    // most recent Left MouseDown event, guarded so an already-released click never stalls.
+    pub fn perform_window_drag(&self) -> bool {
+        if !target_is("macos") || self.window.is_null() || self.state_ptr.is_null() {
+            return false
+        }
+        unsafe {
+            st := self.state_ptr.read()
+            if st.left_mouse_down == 0 || st.last_left_down_event.is_null() {
+                return false
+            }
+            ev_cls := objc.cls(c"NSEvent")
+            if !ev_cls.is_null() {
+                pressed := objc.msg_get_usize(ev_cls, objc.sel(c"pressedMouseButtons"))
+                if pressed.bit_and(usize(1)) == 0 {
+                    return false
+                }
+            }
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            ev := objc.retain(st.last_left_down_event)
+            objc.msg_set_ptr(self.window, objc.sel(c"performWindowDragWithEvent:"), ev)
+            objc.release(ev)
+            mut after := self.state_ptr.read()
+            after.left_mouse_down = 0
+            self.state_ptr.write(after)
+            true
+        }
+    }
+
+    // Triggers native macOS `[nsWindow performZoom:nil]`.
+    pub fn perform_zoom(&self) {
+        if !target_is("macos") || self.window.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            objc.msg_set_ptr(self.window, objc.sel(c"performZoom:"), ffi.null_mut<ffi.c_void>())
+        }
+    }
+
+    // Handles a double-click in empty titlebar space respecting macOS `AppleActionOnDoubleClick`
+    // (Maximize/Zoom by default, Minimize if user chose Minimize, no-op if None).
+    pub fn perform_titlebar_double_click(&self) {
+        if !target_is("macos") || self.window.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            ud_cls := objc.cls(c"NSUserDefaults")
+            if !ud_cls.is_null() {
+                ud := objc.msg_ptr(ud_cls, objc.sel(c"standardUserDefaults"))
+                if !ud.is_null() {
+                    key := objc.nsstring_cstr(c"AppleActionOnDoubleClick")
+                    val := objc.msg_ptr_ptr(ud, objc.sel(c"stringForKey:"), key)
+                    if !val.is_null() {
+                        action := objc.nsstring_to_string(val)
+                        if action == "None" {
+                            return
+                        }
+                        if action == "Minimize" {
+                            objc.msg_set_ptr(self.window, objc.sel(c"performMiniaturize:"), ffi.null_mut<ffi.c_void>())
+                            return
+                        }
+                    }
+                }
+            }
+            objc.msg_set_ptr(self.window, objc.sel(c"performZoom:"), ffi.null_mut<ffi.c_void>())
+        }
     }
 
     // Matches native macOS titlebar & window chrome appearance to Dark or Light app themes.
@@ -889,6 +1224,11 @@ impl MacWindow {
                     st.ns_window = ffi.null_mut<ffi.c_void>()
                     st.ns_view = ffi.null_mut<ffi.c_void>()
                     st.ns_layer = ffi.null_mut<ffi.c_void>()
+                    if !st.last_left_down_event.is_null() {
+                        objc.release(st.last_left_down_event)
+                        st.last_left_down_event = ffi.null_mut<ffi.c_void>()
+                    }
+                    st.left_mouse_down = 0
                     self.state_ptr.write(st)
                 }
                 if !self.delegate.is_null() {
@@ -958,6 +1298,7 @@ fn test_drain_delegate_events_preserves_synced_state_ptr() {
             closed: false,
             focused: true,
             full_size_content_view: false,
+            titlebar_height: 0.0,
             window_number: 0,
             current_cursor: .Arrow,
         }

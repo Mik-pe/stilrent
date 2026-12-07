@@ -718,6 +718,629 @@ pub fn rotary_knob(
     col
 }
 
+// --- Reusable Drag-to-Scrub Controller (`DragTrackState`) ---
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@derive(Eq, Hash, Display)
+pub enum DragAxis {
+    Auto,       // +dx (right) or -dy (up) increases value — works naturally for dials and sliders
+    Horizontal, // +dx (right) increases value — horizontal dimmers and faders
+    Vertical,   // -dy (up) increases value — pro DAW rotary knobs and vertical faders
+}
+
+// Compact reusable drag-to-scrub & wheel controller for rotary dials, dimmers, sliders, and faders.
+// One instance in app state cleanly tracks DragStart / DragMove / DragEnd / Wheel / Scroll across
+// any number of target IDs with anchor-based smooth delta computation and range clamping.
+pub struct DragTrackState {
+    drag_id: u64,
+    anchor_pos: geom.Vec2,
+    anchor_val: f32,
+    wheel_step_frac: f32, // fraction of (max_v - min_v) per 12px wheel detent (default 0.025)
+}
+
+impl DragTrackState {
+    pub fn new() -> Self {
+        Self {
+            drag_id: u64(0),
+            anchor_pos: geom.Vec2::zero(),
+            anchor_val: 0.0,
+            wheel_step_frac: 0.025,
+        }
+    }
+
+    pub fn with_wheel_step_frac(move mut self, frac: f32) -> Self {
+        self.wheel_step_frac = if frac > 0.0001 { frac } else { 0.025 }
+        self
+    }
+
+    pub fn is_dragging(&self, target_id: u64) -> bool {
+        target_id != u64(0) && self.drag_id == target_id
+    }
+
+    pub fn is_any_dragging(&self) -> bool {
+        self.drag_id != u64(0)
+    }
+
+    pub fn reset(&mut self) {
+        self.drag_id = u64(0)
+        self.anchor_pos = geom.Vec2::zero()
+        self.anchor_val = 0.0
+    }
+
+    // 1-line drag & scroll/wheel handler for any scrubbable control (Auto axis: +dx / -dy increases).
+    pub fn handle_drag(
+        &mut self,
+        ev: &ui.UiEvent,
+        target_id: u64,
+        cur_val: f32,
+        min_v: f32,
+        max_v: f32,
+        px_range: f32,
+    ) -> Option<f32> {
+        self.handle_drag_full(ev, target_id, cur_val, min_v, max_v, px_range, .Auto, 0.0)
+    }
+
+    // Horizontal-only variant (+dx increases value; ideal for linear sliders and dimmers).
+    pub fn handle_drag_x(
+        &mut self,
+        ev: &ui.UiEvent,
+        target_id: u64,
+        cur_val: f32,
+        min_v: f32,
+        max_v: f32,
+        px_range: f32,
+    ) -> Option<f32> {
+        self.handle_drag_full(ev, target_id, cur_val, min_v, max_v, px_range, .Horizontal, 0.0)
+    }
+
+    // Vertical-only variant (-dy increases value; standard pro DAW rotary knob convention).
+    pub fn handle_drag_y(
+        &mut self,
+        ev: &ui.UiEvent,
+        target_id: u64,
+        cur_val: f32,
+        min_v: f32,
+        max_v: f32,
+        px_range: f32,
+    ) -> Option<f32> {
+        self.handle_drag_full(ev, target_id, cur_val, min_v, max_v, px_range, .Vertical, 0.0)
+    }
+
+    // Variant with explicit absolute value step per 12px wheel click (e.g. 0.5 degC per notch).
+    pub fn handle_drag_step(
+        &mut self,
+        ev: &ui.UiEvent,
+        target_id: u64,
+        cur_val: f32,
+        min_v: f32,
+        max_v: f32,
+        px_range: f32,
+        wheel_step: f32,
+    ) -> Option<f32> {
+        self.handle_drag_full(ev, target_id, cur_val, min_v, max_v, px_range, .Auto, wheel_step)
+    }
+
+    pub fn handle_drag_full(
+        &mut self,
+        ev: &ui.UiEvent,
+        target_id: u64,
+        cur_val: f32,
+        min_v: f32,
+        max_v: f32,
+        px_range: f32,
+        axis: DragAxis,
+        wheel_step_abs: f32,
+    ) -> Option<f32> {
+        if target_id == u64(0) { return .None }
+        lo := if min_v <= max_v { min_v } else { max_v }
+        hi := if min_v <= max_v { max_v } else { min_v }
+        span := hi - lo
+        eff_range := if px_range > 1.0 { px_range } else { 140.0 }
+        cur := clamp_f32(cur_val, lo, hi)
+
+        match ev {
+            .DragStart(did, pos) => {
+                if did == target_id {
+                    self.drag_id = did
+                    self.anchor_pos = pos
+                    self.anchor_val = cur
+                }
+                .None
+            },
+            .DragMove(did, pos, delta) => {
+                if did != target_id { return .None }
+                if self.drag_id != target_id {
+                    // Graceful start if DragMove arrives without a preceding DragStart
+                    self.drag_id = target_id
+                    self.anchor_pos = pos.sub(delta)
+                    self.anchor_val = cur
+                }
+                mut dx := pos.x - self.anchor_pos.x
+                mut dy := pos.y - self.anchor_pos.y
+                mut base_val := self.anchor_val
+                if dx == 0.0 && dy == 0.0 && (delta.x != 0.0 || delta.y != 0.0) {
+                    dx = delta.x
+                    dy = delta.y
+                    base_val = cur
+                }
+                px_delta := match axis {
+                    .Auto => dx - dy,
+                    .Horizontal => dx,
+                    .Vertical => -dy,
+                }
+                if span <= 1e-7 { return .Some(lo) }
+                next := clamp_f32(base_val + (px_delta / eff_range) * span, lo, hi)
+                .Some(next)
+            },
+            .DragEnd(did, _) => {
+                if did == target_id && self.drag_id == target_id {
+                    self.drag_id = u64(0)
+                }
+                .None
+            },
+            .Wheel(hid, delta, _, mods) => {
+                if hid != target_id { return .None }
+                // Runtime convention: +delta.y = scroll down; scroll up (-delta.y) increases value.
+                raw := if delta.y.abs() >= delta.x.abs() { -delta.y } else { delta.x }
+                if raw.abs() <= 1e-6 { return .None }
+                fine: f32 = if mods.shift() { 0.25 } else { 1.0 }
+                step_per_notch := if wheel_step_abs > 0.0 {
+                    wheel_step_abs
+                } else {
+                    span * self.wheel_step_frac
+                }
+                next := clamp_f32(cur + (raw / 12.0) * step_per_notch * fine, lo, hi)
+                .Some(next)
+            },
+            .Scroll(sid, scroll_vec) => {
+                if sid != target_id { return .None }
+                raw := if scroll_vec.y.abs() >= scroll_vec.x.abs() { -scroll_vec.y } else { scroll_vec.x }
+                if raw.abs() <= 1e-6 { return .None }
+                step_per_notch := if wheel_step_abs > 0.0 {
+                    wheel_step_abs
+                } else {
+                    span * self.wheel_step_frac
+                }
+                next := clamp_f32(cur + (raw / 12.0) * step_per_notch, lo, hi)
+                .Some(next)
+            },
+            _ => .None,
+        }
+    }
+}
+
+// --- Braun / Teenage-Engineering-Grade GPU Arc Rotary Dial (`dial_pro`) ---
+
+pub struct DialProOptions {
+    diameter: f32,
+    accent: color.Color,
+    tick_count: i32,      // <= 0 auto-scales cleanly with diameter (20..44 radial bezel ticks)
+    arc_thickness: f32,   // <= 0 auto-scales cleanly with diameter
+    bipolar: bool,        // false = sweep from 7:30 clockwise; true = sweep from 12 o'clock center
+    show_glow: bool,      // luminous ambient halo behind active GPU Arc
+    show_ticks: bool,     // precision radial hardware ticks around outer bezel
+    aria_label: string,
+}
+
+impl DialProOptions {
+    pub fn default(th: &theme.Theme) -> Self {
+        Self {
+            diameter: 184.0,
+            accent: th.accent,
+            tick_count: 0,
+            arc_thickness: 0.0,
+            bipolar: false,
+            show_glow: true,
+            show_ticks: true,
+            aria_label: "",
+        }
+    }
+
+    pub fn with_diameter(move mut self, d: f32) -> Self { self.diameter = d; self }
+    pub fn with_accent(move mut self, c: color.Color) -> Self { self.accent = c; self }
+    pub fn with_ticks(move mut self, count: i32) -> Self { self.tick_count = count; self.show_ticks = count > 0; self }
+    pub fn with_arc_thickness(move mut self, px: f32) -> Self { self.arc_thickness = px; self }
+    pub fn with_bipolar(move mut self, bipolar: bool) -> Self { self.bipolar = bipolar; self }
+    pub fn with_glow(move mut self, show: bool) -> Self { self.show_glow = show; self }
+    pub fn with_aria_label(move mut self, label: string) -> Self { self.aria_label = label.clone(); self }
+}
+
+// 1-line Braun / Teenage-Engineering-grade GPU Arc tactile rotary dial with radial hardware ticks,
+// glowing active arc, recessed knob face, centered primary readout + subtitle, luminous tip indicator,
+// and integrated `on_drag(drag_id)` + scroll/wheel scrub support.
+pub fn dial_pro(
+    th: &theme.Theme,
+    value_01: f32,
+    diameter: f32,
+    accent: color.Color,
+    primary_text: string,
+    subtitle_text: string,
+    drag_id: u64,
+) -> ui.Node {
+    opts := DialProOptions::default(th)
+        .with_diameter(diameter)
+        .with_accent(accent)
+    dial_pro_with(th, value_01, primary_text, subtitle_text, drag_id, &opts)
+}
+
+pub fn dial_pro_with(
+    th: &theme.Theme,
+    value_01: f32,
+    primary_text: string,
+    subtitle_text: string,
+    drag_id: u64,
+    opts: &DialProOptions,
+) -> ui.Node {
+    v := clamp01(value_01)
+    d := if opts.diameter >= 56.0 { opts.diameter } else if opts.diameter > 0.0 { 56.0 } else { 184.0 }
+    scale := d / 204.0
+    cx := d * 0.5
+    cy := d * 0.5
+    center := geom.Vec2::new(cx, cy)
+    accent := opts.accent
+    is_light := th.mode == .Light
+
+    // 270-degree hardware sweep: bottom-left (135 deg) clockwise to bottom-right (405 deg)
+    start_rad: f32 = 2.3561945
+    sweep_rad: f32 = 4.7123890
+    end_rad: f32 = start_rad + sweep_rad
+    mid_rad: f32 = start_rad + sweep_rad * 0.5
+    val_rad: f32 = start_rad + sweep_rad * v
+
+    arc_r := d * 0.363
+    arc_w := if opts.arc_thickness > 1.0 {
+        opts.arc_thickness
+    } else {
+        clamp_f32(d * 0.0345, 3.2, 8.5)
+    }
+    glow_w := arc_w * 2.05
+    face_r := d * 0.284
+    r_out := d * 0.464
+    r_in_major := d * 0.412
+    r_in_minor := d * 0.430
+
+    track_c := if is_light { color.Color::rgba(0.12, 0.11, 0.10, 0.11) } else { color.Color::rgba(1.0, 1.0, 1.0, 0.085) }
+    tick_dim := if is_light { color.Color::rgba(0.12, 0.11, 0.10, 0.20) } else { color.Color::rgba(1.0, 1.0, 1.0, 0.15) }
+    face_bg := if is_light { th.bg_base.darken(0.02) } else { th.bg_base.darken(0.04) }
+    face_shadow := if is_light { color.Color::rgba(0.0, 0.0, 0.0, 0.07) } else { color.Color::rgba(0.0, 0.0, 0.0, 0.38) }
+    face_rim := if is_light { color.Color::rgba(0.10, 0.09, 0.08, 0.16) } else { color.Color::rgba(1.0, 1.0, 1.0, 0.13) }
+
+    mut ops: []ui.CanvasOp = []
+
+    // 1. Precision radial hardware tick marks around outer bezel
+    if opts.show_ticks {
+        tick_count := if opts.tick_count > 0 {
+            opts.tick_count
+        } else if d >= 156.0 {
+            44
+        } else if d >= 104.0 {
+            32
+        } else {
+            20
+        }
+        major_step := if tick_count >= 32 { 4 } else { 5 }
+        major_w := clamp_f32(1.6 * scale, 1.0, 2.0)
+        minor_w := clamp_f32(1.0 * scale, 0.75, 1.3)
+        for i in 0..=tick_count {
+            t := f32(i) / f32(tick_count)
+            ang := start_rad + sweep_rad * t
+            ca := f32(math.cos(f64(ang)))
+            sa := f32(math.sin(f64(ang)))
+            is_major := (i % major_step) == 0
+            r_in := if is_major { r_in_major } else { r_in_minor }
+            lit := if opts.bipolar {
+                if v >= 0.5 {
+                    t >= 0.5 - 0.004 && t <= v + 0.004
+                } else {
+                    t >= v - 0.004 && t <= 0.5 + 0.004
+                }
+            } else {
+                v > 0.003 && t <= v + 0.003
+            }
+            tc := if lit { accent.with_alpha(if is_major { 0.88 } else { 0.48 }) } else { tick_dim }
+            ops.push(.Line(
+                geom.Vec2::new(cx + ca * r_in, cy + sa * r_in),
+                geom.Vec2::new(cx + ca * r_out, cy + sa * r_out),
+                if is_major { major_w } else { minor_w },
+                tc,
+            ))
+        }
+    }
+
+    // 2. Single-instance GPU SDF Arc: recessed track + ambient glow halo + crisp foreground active arc
+    ops.push(.Arc(center, arc_r, arc_w, start_rad, end_rad, track_c, true))
+    a0 := if opts.bipolar {
+        if val_rad < mid_rad { val_rad } else { mid_rad }
+    } else {
+        start_rad
+    }
+    a1 := if opts.bipolar {
+        if val_rad > mid_rad { val_rad } else { mid_rad }
+    } else {
+        val_rad
+    }
+    if a1 - a0 > 0.012 {
+        if opts.show_glow {
+            ops.push(.Arc(center, arc_r, glow_w, a0, a1, accent.with_alpha(if is_light { 0.14 } else { 0.18 }), true))
+        }
+        ops.push(.Arc(center, arc_r, arc_w, a0, a1, accent, true))
+    }
+
+    // 3. Recessed anodized tactile inner knob face + double precision bevel ring
+    ops.push(.FillCircle(center, face_r + 1.2, face_shadow))
+    ops.push(.FillCircle(center, face_r, face_bg))
+    ops.push(.StrokeCircle(center, face_r, clamp_f32(1.25 * scale, 1.0, 1.6), face_rim))
+    ops.push(.StrokeCircle(center, face_r * 0.915, 0.85, accent.with_alpha(0.20)))
+
+    // 4. Luminous indicator tip pip on active arc endpoint
+    tip_x := cx + f32(math.cos(f64(val_rad))) * arc_r
+    tip_y := cy + f32(math.sin(f64(val_rad))) * arc_r
+    tip := geom.Vec2::new(tip_x, tip_y)
+    tip_r := clamp_f32(d * 0.0255, 2.8, 6.2)
+    if opts.show_glow {
+        ops.push(.FillCircle(tip, tip_r * 1.7, accent.with_alpha(0.22)))
+    }
+    ops.push(.FillCircle(tip, tip_r, color.Color::white()))
+    ops.push(.StrokeCircle(tip, tip_r, clamp_f32(1.6 * scale, 1.1, 2.0), accent))
+
+    // 5. Pixel-perfect flex-centered primary readout + subtitle over the GPU canvas
+    aria := if opts.aria_label.len > 0 {
+        opts.aria_label.clone()
+    } else if subtitle_text.len > 0 {
+        subtitle_text.clone() + " " + primary_text.clone()
+    } else {
+        primary_text.clone()
+    }
+
+    mut box := ui.col()
+        .size(d, d)
+        .gap(if d >= 140.0 { 2.0 } else { 1.0 })
+        .items(.Center)
+        .justify(.Center)
+        .cursor(.ResizeNS)
+        .on_drag(drag_id)
+        .on_scroll(drag_id)
+        .focusable(drag_id, 0)
+        .role(.Slider)
+        .aria_label(aria)
+        .child(ui.canvas(move ops).size(d, d).absolute().inset_px(0.0, 0.0, 0.0, 0.0))
+
+    primary_fs := clamp_f32(d * 0.142, 10.5, 32.0)
+    subtitle_fs := clamp_f32(d * 0.056, 8.5, 13.0)
+    if primary_text.len > 0 {
+        box.push_child(
+            ui.text(primary_text)
+                .font_size(primary_fs)
+                .bold()
+                .text_color(th.text_primary)
+                .no_wrap()
+        )
+    }
+    if subtitle_text.len > 0 && d >= 88.0 {
+        box.push_child(
+            ui.text(subtitle_text)
+                .font_size(subtitle_fs)
+                .mono()
+                .text_color(th.text_muted)
+                .no_wrap()
+        )
+    }
+    box
+}
+
+// --- Tactile Dimmer / Parameter Slider with Live Value Pill (`slider_pro`) ---
+
+pub struct SliderProOptions {
+    width: f32,
+    track_height: f32,
+    accent: color.Color,
+    use_tint_ramp: bool,      // warm-to-cool / multi-stop OKLab track tint (e.g. Kelvin dimmer)
+    tint_start: color.Color,  // left color of track tint ramp
+    tint_end: color.Color,    // right color of track tint ramp
+    show_ticks: bool,         // subtle 25% / 50% / 75% calibration notches
+    aria_label: string,
+}
+
+impl SliderProOptions {
+    pub fn default(th: &theme.Theme) -> Self {
+        Self {
+            width: 220.0,
+            track_height: 10.0,
+            accent: th.accent,
+            use_tint_ramp: false,
+            tint_start: color.Color::hex(0xF59E0B), // warm 2700K tungsten amber
+            tint_end: color.Color::hex(0x60A5FA),   // cool 6500K Nordic daylight
+            show_ticks: true,
+            aria_label: "",
+        }
+    }
+
+    pub fn with_width(move mut self, w: f32) -> Self { self.width = w; self }
+    pub fn with_track_height(move mut self, h: f32) -> Self { self.track_height = h; self }
+    pub fn with_accent(move mut self, c: color.Color) -> Self { self.accent = c; self }
+    pub fn with_tint_ramp(move mut self, start_c: color.Color, end_c: color.Color) -> Self {
+        self.use_tint_ramp = true
+        self.tint_start = start_c
+        self.tint_end = end_c
+        self
+    }
+    pub fn with_ticks(move mut self, show: bool) -> Self { self.show_ticks = show; self }
+    pub fn with_aria_label(move mut self, label: string) -> Self { self.aria_label = label.clone(); self }
+}
+
+// Tactile dimmer / parameter slider with live value pill, machined thumb cap, and `on_drag(drag_id)`.
+pub fn slider_pro(
+    th: &theme.Theme,
+    value_01: f32,
+    width: f32,
+    label: string,
+    value_text: string,
+    accent: color.Color,
+    drag_id: u64,
+) -> ui.Node {
+    opts := SliderProOptions::default(th)
+        .with_width(width)
+        .with_accent(accent)
+    slider_pro_with(th, value_01, label, value_text, drag_id, &opts)
+}
+
+// Warm-to-cool (or custom perceptual OKLab dual-tint) tactile slider with live color-synced value pill.
+pub fn slider_pro_tinted(
+    th: &theme.Theme,
+    value_01: f32,
+    width: f32,
+    label: string,
+    value_text: string,
+    tint_start: color.Color,
+    tint_end: color.Color,
+    drag_id: u64,
+) -> ui.Node {
+    opts := SliderProOptions::default(th)
+        .with_width(width)
+        .with_tint_ramp(tint_start, tint_end)
+    slider_pro_with(th, value_01, label, value_text, drag_id, &opts)
+}
+
+pub fn slider_pro_with(
+    th: &theme.Theme,
+    value_01: f32,
+    label: string,
+    value_text: string,
+    drag_id: u64,
+    opts: &SliderProOptions,
+) -> ui.Node {
+    v := clamp01(value_01)
+    w := if opts.width >= 80.0 { opts.width } else if opts.width > 0.0 { 80.0 } else { 220.0 }
+    rail_h := clamp_f32(opts.track_height, 6.0, 16.0)
+    thumb_r := clamp_f32(rail_h * 0.82, 7.5, 11.5)
+    h := thumb_r * 2.0 + 6.0
+    rail_y := (h - rail_h) * 0.5
+    rail_x := thumb_r
+    usable := if w - thumb_r * 2.0 > 12.0 { w - thumb_r * 2.0 } else { 12.0 }
+    cx := rail_x + usable * v
+    cy := h * 0.5
+    is_light := th.mode == .Light
+
+    active_c := if opts.use_tint_ramp {
+        opts.tint_start.lerp_oklab(opts.tint_end, v)
+    } else {
+        opts.accent
+    }
+
+    mut ops: []ui.CanvasOp = []
+    rail_rect := geom.Rect::new(rail_x, rail_y, usable, rail_h)
+    rail_radii := geom.CornerRadii::all(rail_h * 0.5)
+
+    if opts.use_tint_ramp {
+        // Smooth perceptual OKLab warm-to-cool track ramp clipped cleanly inside rounded pill groove
+        ops.push(.PushClip(rail_rect, rail_h * 0.5))
+        segs: i32 = 20
+        seg_w := usable / f32(segs) + 0.8
+        for i in 0..segs {
+            t := (f32(i) + 0.5) / f32(segs)
+            sc := opts.tint_start.lerp_oklab(opts.tint_end, t)
+            ops.push(.FillRect(geom.Rect::new(rail_x + f32(i) * (usable / f32(segs)), rail_y, seg_w, rail_h), sc.with_alpha(if is_light { 0.82 } else { 0.78 })))
+        }
+        // Subtle top specular glass band across tint ramp
+        ops.push(.FillRect(geom.Rect::new(rail_x, rail_y, usable, rail_h * 0.32), color.Color::white().with_alpha(0.16)))
+        ops.push(.PopClip)
+        ops.push(.StrokeRoundedRect(rail_rect, rail_radii, 1.0, if is_light { color.Color::rgba(0.10, 0.09, 0.08, 0.18) } else { color.Color::rgba(1.0, 1.0, 1.0, 0.16) }))
+    } else {
+        // Recessed anodized dimmer groove
+        groove_bg := if is_light { th.bg_active.with_alpha(0.75) } else { th.bg_subtle }
+        ops.push(.FillRoundedRect(rail_rect, rail_radii, groove_bg))
+        ops.push(.StrokeRoundedRect(rail_rect, rail_radii, 1.0, th.border_default))
+
+        // Subtle calibrated quarter ticks inside groove
+        if opts.show_ticks && usable >= 72.0 {
+            tick_c := if is_light { color.Color::rgba(0.12, 0.11, 0.10, 0.22) } else { color.Color::rgba(1.0, 1.0, 1.0, 0.16) }
+            for ti in 1..4 {
+                tx := rail_x + usable * (f32(ti) * 0.25)
+                ops.push(.Line(geom.Vec2::new(tx, rail_y + 2.0), geom.Vec2::new(tx, rail_y + rail_h - 2.0), 1.0, tick_c))
+            }
+        }
+
+        // Luminous active fill bar with subtle ambient halo & top specular edge
+        fill_w := usable * v
+        if fill_w > 1.5 {
+            fill_r := geom.Rect::new(rail_x, rail_y, fill_w, rail_h)
+            ops.push(.FillRoundedRect(geom.Rect::new(rail_x, rail_y - 1.5, fill_w, rail_h + 3.0), geom.CornerRadii::all((rail_h + 3.0) * 0.5), active_c.with_alpha(0.16)))
+            ops.push(.FillRoundedRect(fill_r, rail_radii, active_c))
+            if rail_h >= 6.0 && fill_w > rail_h {
+                ops.push(.FillRoundedRect(
+                    geom.Rect::new(rail_x + 2.0, rail_y + 1.0, fill_w - 4.0, rail_h * 0.30),
+                    geom.CornerRadii::all(rail_h * 0.15),
+                    active_c.lighten(0.22).with_alpha(0.42),
+                ))
+            }
+        }
+    }
+
+    // Machined tactile thumb cap (ambient ring + soft shadow + white face + accent rim + center dimple)
+    thumb_c := geom.Vec2::new(cx, cy)
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy + 1.2), thumb_r + 1.0, color.Color::rgba(0.0, 0.0, 0.0, if is_light { 0.16 } else { 0.36 })))
+    ops.push(.FillCircle(thumb_c, thumb_r + 2.8, active_c.with_alpha(0.20)))
+    ops.push(.FillCircle(thumb_c, thumb_r, color.Color::white()))
+    ops.push(.StrokeCircle(thumb_c, thumb_r, 1.6, active_c))
+    ops.push(.FillCircle(thumb_c, 2.2, active_c.with_alpha(0.88)))
+
+    aria := if opts.aria_label.len > 0 {
+        opts.aria_label.clone()
+    } else if label.len > 0 {
+        label.clone()
+    } else {
+        "Slider"
+    }
+
+    mut col := ui.col().gap(5.0).w(w)
+    if label.len > 0 || value_text.len > 0 {
+        mut hdr := ui.row().w(w).items(.Center).gap(6.0)
+        if label.len > 0 {
+            hdr.push_child(
+                ui.text(label)
+                    .font_size(th.font_size_xs + 0.5)
+                    .bold()
+                    .text_color(th.text_primary)
+                    .no_wrap()
+            )
+        }
+        hdr.push_child(ui.spacer())
+        if value_text.len > 0 {
+            hdr.push_child(
+                ui.row()
+                    .px_py(7.0, 2.0)
+                    .items(.Center)
+                    .rounded(999.0)
+                    .bg(active_c.with_alpha(if is_light { 0.14 } else { 0.18 }))
+                    .border(1.0, active_c.with_alpha(0.42))
+                    .child(
+                        ui.text(value_text)
+                            .font_size(th.font_size_xs)
+                            .bold()
+                            .mono()
+                            .text_color(active_c)
+                            .no_wrap()
+                    )
+            )
+        }
+        col.push_child(move hdr)
+    }
+    col.push_child(
+        ui.canvas(move ops)
+            .size(w, h)
+            .cursor(.ResizeEW)
+            .on_drag(drag_id)
+            .on_scroll(drag_id)
+            .focusable(drag_id, 0)
+            .role(.Slider)
+            .aria_label(aria)
+    )
+    col
+}
+
 // --- Segmented Control (with Morphing Spring Pill Indicator) ---
 
 pub fn segmented_control(

@@ -24,6 +24,8 @@ import .reconciler as rec
 
 pub type FrameTimings = pipe.FrameTimings
 
+pub const DEFAULT_TITLEBAR_HEIGHT: f32 = 52.0
+
 pub struct WindowedConfig {
     title: string,
     width: f32,
@@ -33,6 +35,7 @@ pub struct WindowedConfig {
     clear_color: color.Color,
     unified_titlebar: bool,
     transparent_titlebar: bool,
+    titlebar_height: f32,
     resizable: bool,
 }
 
@@ -45,10 +48,43 @@ impl WindowedConfig {
             min_width: 360.0,
             min_height: 400.0,
             clear_color: color.Color::hex(0x111317),
-            unified_titlebar: false,
-            transparent_titlebar: false,
+            unified_titlebar: true,
+            transparent_titlebar: true,
+            titlebar_height: DEFAULT_TITLEBAR_HEIGHT,
             resizable: true,
         }
+    }
+
+    pub fn with_classic_titlebar(move mut self) -> Self {
+        self.unified_titlebar = false
+        self.transparent_titlebar = false
+        self.titlebar_height = 0.0
+        self
+    }
+
+    pub fn with_unified_titlebar(move mut self) -> Self {
+        self.unified_titlebar = true
+        self.transparent_titlebar = true
+        if self.titlebar_height <= 0.0 {
+            self.titlebar_height = DEFAULT_TITLEBAR_HEIGHT
+        }
+        self
+    }
+
+    pub fn with_titlebar_height(move mut self, height: f32) -> Self {
+        self.titlebar_height = if height > 0.0 { height } else { 0.0 }
+        self
+    }
+
+    pub fn with_min_size(move mut self, min_w: f32, min_h: f32) -> Self {
+        self.min_width = min_w
+        self.min_height = min_h
+        self
+    }
+
+    pub fn with_clear_color(move mut self, c: color.Color) -> Self {
+        self.clear_color = c
+        self
     }
 }
 
@@ -145,6 +181,29 @@ pub struct WindowedApp {
     continuous_redraw: bool,
     running: bool,
     dirty: bool,
+    unified_titlebar: bool,
+    titlebar_height: f32,
+}
+
+// Pure hit-test predicate: returns true when logical point `p` lies inside the unified titlebar
+// band (`0 <= p.y < titlebar_height`) AND hits no interactive control or active modal trap.
+pub fn titlebar_hit_is_draggable(
+    interaction: &inter.InteractionState,
+    p: geom.Vec2,
+    titlebar_height: f32,
+) -> bool {
+    if titlebar_height <= 0.0 || p.y < 0.0 || p.y >= titlebar_height {
+        return false
+    }
+    if interaction.modal_trap_z > -1_000_000 {
+        return false
+    }
+    idx := interaction.hit_test_index(p)
+    if idx < 0 {
+        return true
+    }
+    hb := &interaction.hitboxes[idx]
+    hb.click_id == 0 && hb.drag_id == 0 && hb.focus_id == 0 && !hb.focusable && !hb.blocks_pointer
 }
 
 fn color_is_dark(c: color.Color) -> bool {
@@ -208,6 +267,8 @@ impl WindowedApp {
                 continuous_redraw: false,
                 running: true,
                 dirty: true,
+                unified_titlebar: false,
+                titlebar_height: 0.0,
             })
         } else if target_is("macos") {
             mut renderer := mren.MetalRenderer::new()?
@@ -217,8 +278,15 @@ impl WindowedApp {
                 .with_min_size(cfg.min_width, cfg.min_height)
                 .with_resizable(cfg.resizable)
                 .with_framebuffer_only(true)
-            if cfg.unified_titlebar { wcfg = wcfg.with_unified_titlebar() }
-            if cfg.transparent_titlebar { wcfg = wcfg.with_transparent_titlebar(true) }
+            if cfg.unified_titlebar {
+                eff_tb_h := if cfg.titlebar_height > 0.0 { cfg.titlebar_height } else { DEFAULT_TITLEBAR_HEIGHT }
+                wcfg = wcfg.with_unified_titlebar().with_titlebar_height(eff_tb_h)
+                if !cfg.transparent_titlebar {
+                    wcfg = wcfg.with_transparent_titlebar(false)
+                }
+            } else {
+                wcfg = wcfg.with_classic_titlebar()
+            }
 
             window := app.create_window(renderer.device(), &wcfg)?
             window.set_dark_appearance(color_is_dark(cfg.clear_color))
@@ -237,6 +305,8 @@ impl WindowedApp {
             init_w := if window.width() > 0.0 { window.width() } else { cfg.width }
             init_h := if window.height() > 0.0 { window.height() } else { cfg.height }
             init_scale := if window.scale() > 0.0 { window.scale() } else { 2.0 }
+            win_tb_h := window.titlebar_height()
+            win_unified := window.is_unified_titlebar()
 
             now_ns := clock.monotonic_ns()
             return .Ok(Self {
@@ -261,6 +331,8 @@ impl WindowedApp {
                 continuous_redraw: false,
                 running: true,
                 dirty: true,
+                unified_titlebar: win_unified,
+                titlebar_height: win_tb_h,
             })
         }
         .Err("WindowedApp is only supported on macOS and Linux")
@@ -330,6 +402,71 @@ impl WindowedApp {
             }
         }
         0.0
+    }
+
+    pub fn titlebar_height(&self) -> f32 {
+        if target_is("macos") {
+            return match &self.window {
+                .Some(w) => w.titlebar_height(),
+                .None => self.titlebar_height,
+            }
+        }
+        0.0
+    }
+
+    pub fn set_titlebar_height(&mut self, height: f32) {
+        clamped := if height > 0.0 { height } else { 0.0 }
+        if target_is("macos") {
+            match &mut self.window {
+                .Some(w) => {
+                    w.set_titlebar_height(clamped)
+                    self.titlebar_height = w.titlebar_height()
+                },
+                .None => {
+                    self.titlebar_height = if self.unified_titlebar { clamped } else { 0.0 }
+                },
+            }
+        } else {
+            self.titlebar_height = 0.0
+        }
+    }
+
+    pub fn is_unified_titlebar(&self) -> bool {
+        self.unified_titlebar
+    }
+
+    // Intercepts Left MouseDown in empty unified titlebar areas (`y < titlebar_height` with no
+    // interactive hit) to initiate native macOS window dragging or double-click-to-zoom without
+    // ever stealing clicks from interactive buttons, tabs, or inputs inside the header.
+    fn try_handle_titlebar_mouse_down(&self, ev: &input.InputEvent) -> bool {
+        if !target_is("macos") || !self.unified_titlebar || self.titlebar_height <= 0.0 {
+            return false
+        }
+        match ev {
+            .MouseDown(x, y, btn, clicks, mods) => {
+                if btn != .Left || mods.ctrl() {
+                    return false
+                }
+                p := geom.Vec2::new(x, y)
+                if !titlebar_hit_is_draggable(&self.interaction, p, self.titlebar_height) {
+                    return false
+                }
+                match &self.window {
+                    .Some(w) => {
+                        if clicks >= 2 {
+                            w.perform_titlebar_double_click()
+                            return true
+                        }
+                        if w.perform_window_drag() {
+                            return true
+                        }
+                    },
+                    .None => {},
+                }
+                false
+            },
+            _ => false,
+        }
     }
 
     pub fn window_size(&self) -> geom.Size {
@@ -659,6 +796,9 @@ impl WindowedApp {
                 },
                 _ => {},
             }
+            if self.try_handle_titlebar_mouse_down(ev) {
+                continue
+            }
             self.interaction.process_input(ev, &mut self.surface, now_ms, out)
         }
 
@@ -954,6 +1094,9 @@ impl WindowedApp {
                 },
                 _ => {},
             }
+            if self.try_handle_titlebar_mouse_down(ev) {
+                continue
+            }
             self.interaction.process_input(ev, &mut self.surface, now_ms, &mut self.ui_events_scratch)
         }
 
@@ -1092,6 +1235,20 @@ fn compile_check_responsive_monomorphization(wapp: &mut WindowedApp, st: &mut Du
     cfg := WindowedConfig::default("Responsive Test", 960.0, 640.0)
     assert(cfg.min_width == 360.0 && cfg.min_height == 400.0)
     assert(cfg.resizable)
+    // Modern unified titlebar is enabled by default at 52px
+    assert(cfg.unified_titlebar)
+    assert(cfg.transparent_titlebar)
+    assert((cfg.titlebar_height - 52.0).abs() < 0.01)
+
+    // Classic opt-out & custom titlebar height builders
+    classic := WindowedConfig::default("Classic", 800.0, 600.0).with_classic_titlebar()
+    assert(!classic.unified_titlebar)
+    assert(!classic.transparent_titlebar)
+    assert(classic.titlebar_height == 0.0)
+
+    compact := WindowedConfig::default("Compact", 800.0, 600.0).with_titlebar_height(44.0)
+    assert(compact.unified_titlebar)
+    assert((compact.titlebar_height - 44.0).abs() < 0.01)
 
     // Verify `addr_of(&mut st)` on a `&mut S` parameter points to the exact same `DummyResizeState`
     // and that `windowed_live_resize_trampoline` dispatches exact dimensions + scale!
@@ -1114,6 +1271,111 @@ fn compile_check_responsive_monomorphization(wapp: &mut WindowedApp, st: &mut Du
     // Reference monomorphized generic wrappers without creating a window (0 AppKit calls)
     keep_fn: fn(&mut WindowedApp, &mut DummyResizeState) = compile_check_responsive_monomorphization
     _ := keep_fn
+}
+
+@test fn windowed_titlebar_drag_hit_test_respects_controls_and_modals() {
+    mut inter_st := inter.InteractionState::new()
+    inter_st.begin_prepaint()
+
+    // Button in header (click_id != 0)
+    inter_st.push_hitbox(inter.Hitbox {
+        stable_key: u64(1),
+        key_name: "hdr_btn",
+        rect: geom.Rect::new(100.0, 10.0, 80.0, 32.0),
+        clip_rect: geom.Rect::new(0.0, 0.0, 1200.0, 800.0),
+        z_layer: 0,
+        order: 1,
+        click_id: u64(101),
+        drag_id: 0,
+        scroll_id: 0,
+        hover_id: 0,
+        context_menu_id: 0,
+        focus_id: 0,
+        focusable: false,
+        tab_index: 0,
+        cursor: .Pointer,
+        blocks_pointer: false,
+        max_scroll: geom.Vec2::zero(),
+        show_scrollbar: false,
+    })
+    // Draggable slider/scrubber in header (drag_id != 0)
+    inter_st.push_hitbox(inter.Hitbox {
+        stable_key: u64(2),
+        key_name: "hdr_drag",
+        rect: geom.Rect::new(220.0, 10.0, 80.0, 32.0),
+        clip_rect: geom.Rect::new(0.0, 0.0, 1200.0, 800.0),
+        z_layer: 0,
+        order: 2,
+        click_id: 0,
+        drag_id: u64(202),
+        scroll_id: 0,
+        hover_id: 0,
+        context_menu_id: 0,
+        focus_id: 0,
+        focusable: false,
+        tab_index: 0,
+        cursor: .Grab,
+        blocks_pointer: false,
+        max_scroll: geom.Vec2::zero(),
+        show_scrollbar: false,
+    })
+    // Search input in header (focus_id != 0 & focusable)
+    inter_st.push_hitbox(inter.Hitbox {
+        stable_key: u64(3),
+        key_name: "hdr_input",
+        rect: geom.Rect::new(340.0, 10.0, 160.0, 32.0),
+        clip_rect: geom.Rect::new(0.0, 0.0, 1200.0, 800.0),
+        z_layer: 0,
+        order: 3,
+        click_id: 0,
+        drag_id: 0,
+        scroll_id: 0,
+        hover_id: 0,
+        context_menu_id: 0,
+        focus_id: u64(303),
+        focusable: true,
+        tab_index: 0,
+        cursor: .IBeam,
+        blocks_pointer: false,
+        max_scroll: geom.Vec2::zero(),
+        show_scrollbar: false,
+    })
+    // Decorative hover-only badge in header (click_id==0 && drag_id==0 && focus_id==0)
+    inter_st.push_hitbox(inter.Hitbox {
+        stable_key: u64(4),
+        key_name: "hdr_badge",
+        rect: geom.Rect::new(540.0, 12.0, 60.0, 28.0),
+        clip_rect: geom.Rect::new(0.0, 0.0, 1200.0, 800.0),
+        z_layer: 0,
+        order: 4,
+        click_id: 0,
+        drag_id: 0,
+        scroll_id: 0,
+        hover_id: u64(404),
+        context_menu_id: 0,
+        focus_id: 0,
+        focusable: false,
+        tab_index: 0,
+        cursor: .Arrow,
+        blocks_pointer: false,
+        max_scroll: geom.Vec2::zero(),
+        show_scrollbar: false,
+    })
+
+    // Empty header space -> draggable
+    assert(titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(700.0, 24.0), 52.0))
+    // Decorative hover-only badge -> still draggable
+    assert(titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(560.0, 24.0), 52.0))
+    // Interactive button / drag control / focusable input -> NOT draggable (controls keep clicks!)
+    assert(!titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(140.0, 24.0), 52.0))
+    assert(!titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(260.0, 24.0), 52.0))
+    assert(!titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(400.0, 24.0), 52.0))
+    // Below titlebar height or classic (height=0) -> NOT draggable
+    assert(!titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(700.0, 56.0), 52.0))
+    assert(!titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(700.0, 24.0), 0.0))
+    // Active modal trap (e.g. command palette) -> NOT draggable
+    inter_st.set_modal_trap(500)
+    assert(!titlebar_hit_is_draggable(&inter_st, geom.Vec2::new(700.0, 24.0), 52.0))
 }
 
 @test fn windowed_dt_clamp_and_backing_round_parity() {

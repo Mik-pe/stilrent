@@ -1,0 +1,130 @@
+// Deterministic, collision-safe interaction ID helpers for Stilrent apps.
+// Eliminates error-prone manual `const ID_*: u64` offset arithmetic while guaranteeing
+// non-zero IDs that never collide with legacy 32-bit IDs, DevTools, or ContextMenu namespaces.
+
+import ..core.id as id
+
+// High-byte domain tags (bits 56..63) ensure:
+// 1. Every generated ID is strictly non-zero (0 means "no handler" in Stilrent).
+// 2. Zero overlap with manual 32-bit IDs (0..0xFFFF_FFFF), DevTools (0xD7xx_xxxx),
+//    ContextMenu (0xC7Ex_xxxx), or overlay hover IDs (0x5711_xxxx).
+// 3. Disjoint namespaces between single IDs, indexed IDs, and contiguous IdRanges.
+const TAG_SINGLE: u64   = u64(0x5300_0000_0000_0000) // 'S'
+const TAG_INDEXED: u64  = u64(0x4900_0000_0000_0000) // 'I'
+const TAG_RANGE: u64    = u64(0x5200_0000_0000_0000) // 'R'
+const PAYLOAD_MASK: u64 = u64(0x00ff_ffff_ffff_ffff)
+
+// Each IdRange owns a 2^20 (1,048,576) contiguous slot block keyed by a 36-bit hash in bits [20..56).
+const RANGE_HASH_MASK: u64 = u64(0x0000_000f_ffff_ffff)
+pub const RANGE_MAX_LEN: i32 = 1_048_576
+
+// Deterministic 64-bit interaction ID for a named control (e.g. `ui_id("theme_toggle")`).
+pub fn ui_id(name: string) -> u64 {
+    ui_id_str(name.as_str())
+}
+
+// Zero-allocation `&str` variant of `ui_id`.
+pub fn ui_id_str(name: &str) -> u64 {
+    h := id.hash_u64(id.hash_str(name))
+    TAG_SINGLE.bit_or(h.bit_and(PAYLOAD_MASK))
+}
+
+// Scoped interaction ID for reusable components (e.g. `ui_id_scoped("inspector", "close")`).
+pub fn ui_id_scoped(scope: string, name: string) -> u64 {
+    h := id.hash_u64(id.hash_combine(id.hash_string(scope), id.hash_string(name)))
+    TAG_SINGLE.bit_or(h.bit_and(PAYLOAD_MASK))
+}
+
+// Deterministic interaction ID for an indexed control (e.g. `ui_id_idx("room_card", i)`).
+pub fn ui_id_idx(name: string, idx: i32) -> u64 {
+    h := id.hash_u64(id.hash_combine(id.hash_string(name), id.hash_u64(u64(i64(idx)))))
+    TAG_INDEXED.bit_or(h.bit_and(PAYLOAD_MASK))
+}
+
+// Deterministic interaction ID for a 2D indexed control (e.g. grid cell `(row, col)`).
+pub fn ui_id_pair(name: string, row: i32, col: i32) -> u64 {
+    pair := id.hash_combine(id.hash_u64(u64(i64(row))), id.hash_u64(u64(i64(col))))
+    h := id.hash_u64(id.hash_combine(id.hash_string(name), pair))
+    TAG_INDEXED.bit_or(h.bit_and(PAYLOAD_MASK))
+}
+
+fn clamp_range_count(count: i32) -> i32 {
+    if count <= 0 { return 0 }
+    if count > RANGE_MAX_LEN { return RANGE_MAX_LEN }
+    count
+}
+
+// Contiguous, collision-safe block of interaction IDs for lists, tabs, grids, and dynamic items.
+// Example:
+//   rooms := IdRange::new("room_row", state.rooms.len)
+//   node.on_click(rooms.at(i))
+//   match rooms.index_of(cid) { .Some(idx) => ..., .None => {} }
+@derive(Eq, Hash, Display)
+pub struct IdRange {
+    base: u64,
+    count: i32,
+}
+
+impl IdRange {
+    pub fn new(name: string, count: i32) -> Self {
+        Self::from_str(name.as_str(), count)
+    }
+
+    pub fn from_str(name: &str, count: i32) -> Self {
+        h36 := id.hash_u64(id.hash_str(name)).bit_and(RANGE_HASH_MASK)
+        base := TAG_RANGE.bit_or(h36.shl(20))
+        Self {
+            base: base,
+            count: clamp_range_count(count),
+        }
+    }
+
+    // Dynamic-capacity range (up to 1,048,576 slots) when item count changes at runtime.
+    pub fn unbounded(name: string) -> Self {
+        Self::new(name, RANGE_MAX_LEN)
+    }
+
+    // Interop helper for wrapping an existing legacy base ID range.
+    pub fn from_base(base: u64, count: i32) -> Self {
+        Self {
+            base: base,
+            count: if count > 0 { count } else { 0 },
+        }
+    }
+
+    pub fn base(&self) -> u64 { self.base }
+    pub fn len(&self) -> i32 { self.count }
+    pub fn is_empty(&self) -> bool { self.count <= 0 }
+
+    // Returns the ID at `idx`, or `0` (no-op) if `idx` is outside `0..self.count`.
+    pub fn at(&self, idx: i32) -> u64 {
+        if idx < 0 || idx >= self.count {
+            return 0
+        }
+        self.base + u64(idx)
+    }
+
+    // Returns true iff `cid` belongs to this range.
+    pub fn contains(&self, cid: u64) -> bool {
+        if self.count <= 0 || cid == 0 {
+            return false
+        }
+        cid >= self.base && (cid - self.base) < u64(self.count)
+    }
+
+    // Recovers the 0-based index of `cid` within this range, or `.None` if outside.
+    pub fn index_of(&self, cid: u64) -> Option<i32> {
+        if !self.contains(cid) {
+            return .None
+        }
+        .Some(i32(cid - self.base))
+    }
+
+    // Returns a resized view of the same range base (preserves existing slot IDs).
+    pub fn resized(&self, new_count: i32) -> Self {
+        Self {
+            base: self.base,
+            count: clamp_range_count(new_count),
+        }
+    }
+}

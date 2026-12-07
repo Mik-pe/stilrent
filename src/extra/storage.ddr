@@ -1,0 +1,440 @@
+// Lightweight JSON-backed key-value local app state persistence for Stilrent apps.
+// Uses Dunder `std.fs` + `std.json` + atomic temp-file write-and-rename with safe direct-write fallback.
+
+capability filesystem
+
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.sys as sys
+
+const STORAGE_MAX_FILE_BYTES: i64 = 4_194_304
+
+pub enum StorageValue {
+    Str(string),
+    Bool(bool),
+    Int(i32),
+    Float(f64),
+}
+
+struct StorageEntry {
+    key: string,
+    value: StorageValue,
+}
+
+fn parent_dir_of(path: &string) -> string {
+    if path.len == 0 { return "" }
+    mut end := path.len
+    while end > 1 && path[end - 1] == u8(47) {
+        end -= 1
+    }
+    mut last_slash: i32 = -1
+    for i in 0..end {
+        if path[i] == u8(47) {
+            last_slash = i
+        }
+    }
+    if last_slash <= 0 { return "" }
+    path[0..last_slash]
+}
+
+@requires(filesystem)
+fn ensure_parent_dirs(path: &string) {
+    dir := parent_dir_of(path)
+    if dir.len == 0 { return }
+    meta := sys.metadata(dir.clone())
+    if meta.ok && meta.is_dir { return }
+
+    // Create each prefix segment from root downwards
+    mut pos: i32 = 0
+    if dir[0] == u8(47) { pos = 1 }
+    while pos <= dir.len {
+        if pos == dir.len || dir[pos] == u8(47) {
+            if pos > 0 {
+                prefix := dir[0..pos]
+                pm := sys.metadata(prefix.clone())
+                if !pm.ok {
+                    _ := sys.mkdir(prefix)
+                }
+            }
+        }
+        pos += 1
+    }
+}
+
+@requires(filesystem)
+fn read_text_file(path: string) -> Result<string, string> {
+    match sys.read_limit(path.clone(), STORAGE_MAX_FILE_BYTES) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(f"unable to read storage file: {path}"),
+    }
+}
+
+@requires(filesystem)
+fn write_text_file(path: string, content: string) -> Result<(), string> {
+    match sys.write(path.clone(), content) {
+        .Ok(_) => .Ok,
+        .Err(_) => .Err(f"unable to write storage file: {path}"),
+    }
+}
+
+// Lists `.json` storage files inside `dir` using `std.fs`.
+@requires(filesystem)
+pub fn list_storage_files(dir: string) -> []string {
+    mut out: []string = []
+    names := match fs.list_dir(dir) {
+        .Ok(ns) => ns,
+        .Err(_) => return out,
+    }
+    for i in 0..names.len {
+        nm := &names[i]
+        if nm.len > 5 && nm.as_str()[(nm.len - 5)..nm.len] == ".json" {
+            out.push(nm.clone())
+        }
+    }
+    out
+}
+
+fn format_storage_json(entries: &[]StorageEntry) -> string {
+    mut out: []u8 = []
+    bytes.append_utf8(&mut out, "{\n")
+    for i in 0..entries.len {
+        e := &entries[i]
+        bytes.append_utf8(&mut out, "  ")
+        json.write_str(&mut out, e.key.clone())
+        bytes.append_utf8(&mut out, ": ")
+        match &e.value {
+            .Str(s) => json.write_str(&mut out, s.clone()),
+            .Bool(b) => json.write_bool(&mut out, b),
+            .Int(v) => json.write_i64(&mut out, i64(v)),
+            .Float(v) => { _ := json.write_f64(&mut out, v) },
+        }
+        if i + 1 < entries.len {
+            bytes.append_utf8(&mut out, ",\n")
+        } else {
+            bytes.append_utf8(&mut out, "\n")
+        }
+    }
+    bytes.append_utf8(&mut out, "}\n")
+    match bytes.decode(&out) {
+        .Ok(s) => s,
+        .Err(_) => "{}\n",
+    }
+}
+
+fn is_integral_number_span(raw: &string) -> bool {
+    if raw.len == 0 { return false }
+    for i in 0..raw.len {
+        b := raw[i]
+        if b == u8(46) || b == u8(101) || b == u8(69) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct AppStorage {
+    path: string,
+    entries: []StorageEntry,
+    dirty: bool,
+    loaded_from_disk: bool,
+    last_error: string,
+}
+
+impl AppStorage {
+    pub fn new(path: string) -> Self {
+        Self {
+            path: path.clone(),
+            entries: [],
+            dirty: false,
+            loaded_from_disk: false,
+            last_error: "",
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self::new("")
+    }
+
+    // Loads JSON state from `path`, safely falling back to an empty store if the file
+    // does not exist yet or contains malformed JSON.
+    @requires(filesystem)
+    pub fn load(path: string) -> Self {
+        match Self::try_load(path.clone()) {
+            .Ok(store) => store,
+            .Err(err) => {
+                mut fallback := Self::new(path)
+                fallback.last_error = err
+                fallback
+            },
+        }
+    }
+
+    // Strict loader that returns an error when the file is missing or invalid JSON.
+    @requires(filesystem)
+    pub fn try_load(path: string) -> Result<Self, string> {
+        if path.len == 0 {
+            return .Err("storage path is empty")
+        }
+        meta := sys.metadata(path.clone())
+        if !meta.ok || !meta.is_file {
+            return .Err(f"storage file not found: {path}")
+        }
+        raw := read_text_file(path.clone())?
+        mut store := Self::from_json(path, raw)?
+        store.loaded_from_disk = true
+        .Ok(move store)
+    }
+
+    pub fn from_json(path: string, text: string) -> Result<Self, string> {
+        doc := match json.Doc::parse(text) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(f"invalid storage JSON: {e}"),
+        }
+        if doc.kind(doc.root) != .Object {
+            return .Err("storage JSON root must be an object")
+        }
+        mut store := Self::new(path)
+        cnt := doc.count(doc.root)
+        for i in 0..cnt {
+            k := match doc.key_at(doc.root, i) {
+                .Some(s) => s,
+                .None => continue,
+            }
+            vnode := doc.val_at(doc.root, i)
+            match doc.kind(vnode) {
+                .String => {
+                    match doc.as_str(vnode) {
+                        .Some(s) => store.put_internal(k, .Str(s)),
+                        .None => {},
+                    }
+                },
+                .Bool => {
+                    match doc.as_bool(vnode) {
+                        .Some(b) => store.put_internal(k, .Bool(b)),
+                        .None => {},
+                    }
+                },
+                .Number => {
+                    span := doc.raw_span(vnode)
+                    if is_integral_number_span(&span) {
+                        match doc.as_i64(vnode) {
+                            .Some(iv) => store.put_internal(k, .Int(i32(iv))),
+                            .None => {
+                                match doc.as_f64(vnode) {
+                                    .Some(fv) => store.put_internal(k, .Float(fv)),
+                                    .None => {},
+                                }
+                            },
+                        }
+                    } else {
+                        match doc.as_f64(vnode) {
+                            .Some(fv) => store.put_internal(k, .Float(fv)),
+                            .None => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        store.dirty = false
+        .Ok(move store)
+    }
+
+    fn find_idx(&self, key: &string) -> i32 {
+        for i in 0..self.entries.len {
+            if self.entries[i].key == key {
+                return i
+            }
+        }
+        -1
+    }
+
+    fn put_internal(&mut self, key: string, move value: StorageValue) {
+        idx := self.find_idx(&key)
+        if idx >= 0 {
+            self.entries[idx].value = move value
+        } else {
+            self.entries.push(StorageEntry {
+                key: key.clone(),
+                value: move value,
+            })
+        }
+    }
+
+    // --- Typed Getters & Setters ---
+
+    pub fn get_str(&self, key: string) -> Option<string> {
+        idx := self.find_idx(&key)
+        if idx < 0 { return .None }
+        match &self.entries[idx].value {
+            .Str(s) => .Some(s.clone()),
+            _ => .None,
+        }
+    }
+
+    pub fn get_str_or(&self, key: string, default: string) -> string {
+        match self.get_str(key) {
+            .Some(v) => v,
+            .None => default.clone(),
+        }
+    }
+
+    pub fn set_str(&mut self, key: string, val: string) {
+        self.put_internal(key, .Str(val.clone()))
+        self.dirty = true
+    }
+
+    pub fn get_bool(&self, key: string) -> Option<bool> {
+        idx := self.find_idx(&key)
+        if idx < 0 { return .None }
+        match &self.entries[idx].value {
+            .Bool(b) => .Some(b),
+            _ => .None,
+        }
+    }
+
+    pub fn get_bool_or(&self, key: string, default: bool) -> bool {
+        match self.get_bool(key) {
+            .Some(v) => v,
+            .None => default,
+        }
+    }
+
+    pub fn set_bool(&mut self, key: string, val: bool) {
+        self.put_internal(key, .Bool(val))
+        self.dirty = true
+    }
+
+    pub fn get_i32(&self, key: string) -> Option<i32> {
+        idx := self.find_idx(&key)
+        if idx < 0 { return .None }
+        match &self.entries[idx].value {
+            .Int(v) => .Some(v),
+            .Float(fv) => .Some(i32(fv)),
+            _ => .None,
+        }
+    }
+
+    pub fn get_i32_or(&self, key: string, default: i32) -> i32 {
+        match self.get_i32(key) {
+            .Some(v) => v,
+            .None => default,
+        }
+    }
+
+    pub fn set_i32(&mut self, key: string, val: i32) {
+        self.put_internal(key, .Int(val))
+        self.dirty = true
+    }
+
+    pub fn get_f64(&self, key: string) -> Option<f64> {
+        idx := self.find_idx(&key)
+        if idx < 0 { return .None }
+        match &self.entries[idx].value {
+            .Float(v) => .Some(v),
+            .Int(iv) => .Some(f64(iv)),
+            _ => .None,
+        }
+    }
+
+    pub fn get_f64_or(&self, key: string, default: f64) -> f64 {
+        match self.get_f64(key) {
+            .Some(v) => v,
+            .None => default,
+        }
+    }
+
+    pub fn set_f64(&mut self, key: string, val: f64) {
+        self.put_internal(key, .Float(val))
+        self.dirty = true
+    }
+
+    // --- Collection & Metadata Helpers ---
+
+    pub fn contains(&self, key: string) -> bool { self.find_idx(&key) >= 0 }
+
+    pub fn remove(&mut self, key: string) -> bool {
+        idx := self.find_idx(&key)
+        if idx < 0 { return false }
+        _ := self.entries.remove(idx)
+        self.dirty = true
+        true
+    }
+
+    pub fn clear(&mut self) {
+        if self.entries.len > 0 {
+            self.entries.clear()
+            self.dirty = true
+        }
+    }
+
+    pub fn len(&self) -> i32 { self.entries.len }
+    pub fn is_empty(&self) -> bool { self.entries.len == 0 }
+    pub fn is_dirty(&self) -> bool { self.dirty }
+    pub fn loaded_from_disk(&self) -> bool { self.loaded_from_disk }
+    pub fn last_error(&self) -> string { self.last_error.clone() }
+    pub fn path(&self) -> string { self.path.clone() }
+    pub fn set_path(&mut self, path: string) { self.path = path.clone() }
+
+    pub fn keys(&self) -> []string {
+        mut ks: []string = []
+        for i in 0..self.entries.len {
+            ks.push(self.entries[i].key.clone())
+        }
+        ks
+    }
+
+    pub fn to_json(&self) -> string {
+        format_storage_json(&self.entries)
+    }
+
+    // --- Atomic Save with Safe Direct-Write Fallback ---
+
+    @requires(filesystem)
+    pub fn save(&mut self) -> Result<(), string> {
+        if self.path.len == 0 {
+            return .Err("AppStorage::save called with empty path")
+        }
+        ensure_parent_dirs(&self.path)
+        payload := self.to_json()
+        tmp_path := self.path.clone() + ".tmp"
+
+        // Step 1: Atomic write via sibling `.tmp` + rename.
+        mut atomic_ok := false
+        match write_text_file(tmp_path.clone(), payload.clone()) {
+            .Ok(_) => {
+                ren := sys.rename(tmp_path.clone(), self.path.clone())
+                if ren.ok {
+                    atomic_ok = true
+                }
+            },
+            .Err(_) => {},
+        }
+
+        // Step 2: Safe fallback to direct write if atomic rename could not complete.
+        if !atomic_ok {
+            write_text_file(self.path.clone(), payload)?
+        }
+
+        self.dirty = false
+        self.loaded_from_disk = true
+        self.last_error = ""
+        .Ok
+    }
+
+    @requires(filesystem)
+    pub fn save_to(&mut self, path: string) -> Result<(), string> {
+        self.path = path.clone()
+        self.save()
+    }
+
+    @requires(filesystem)
+    pub fn save_if_dirty(&mut self) -> Result<bool, string> {
+        if !self.dirty {
+            return .Ok(false)
+        }
+        self.save()?
+        .Ok(true)
+    }
+}

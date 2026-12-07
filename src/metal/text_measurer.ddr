@@ -4,7 +4,7 @@ import ..layout.text_setter as ts
 import .coretext as ct
 import std.ffi as ffi
 
-fn resolve_family_id(spec: ts.FontSpec) -> u32 {
+pub fn resolve_family_id(spec: ts.FontSpec) -> u32 {
     base := spec.font_id.raw
     if base == ct.FONT_UI_REGULAR {
         if spec.weight >= 600 && spec.italic { return ct.FONT_UI_BOLD_ITALIC }
@@ -18,59 +18,25 @@ fn resolve_family_id(spec: ts.FontSpec) -> u32 {
     base
 }
 
-fn decode_utf8_str_next(text: &str, pos: &mut i32) -> u32 {
-    if pos >= text.len { return 0 }
-    b0 := u32(text[pos])
-    pos += 1
-    if b0 < 0x80 { return b0 }
-    if b0.bit_and(0xe0) == 0xc0 && pos < text.len {
-        b1 := u32(text[pos]).bit_and(0x3f)
-        pos += 1
-        return b0.bit_and(0x1f).shl(6).bit_or(b1)
-    }
-    if b0.bit_and(0xf0) == 0xe0 && pos + 1 < text.len {
-        b1 := u32(text[pos]).bit_and(0x3f)
-        b2 := u32(text[pos + 1]).bit_and(0x3f)
-        pos += 2
-        return b0.bit_and(0x0f).shl(12).bit_or(b1.shl(6)).bit_or(b2)
-    }
-    if b0.bit_and(0xf8) == 0xf0 && pos + 2 < text.len {
-        b1 := u32(text[pos]).bit_and(0x3f)
-        b2 := u32(text[pos + 1]).bit_and(0x3f)
-        b3 := u32(text[pos + 2]).bit_and(0x3f)
-        pos += 3
-        return b0.bit_and(0x07).shl(18).bit_or(b1.shl(12)).bit_or(b2.shl(6)).bit_or(b3)
-    }
-    0xfffd
+fn fallback_measure(text: &str, spec: ts.FontSpec) -> f32 {
+    n := ts.count_codepoints(text)
+    if n <= 0 { return 0.0 }
+    w := f32(n) * spec.size * 0.55 + f32(n - 1) * spec.letter_spacing
+    if w < 0.0 { 0.0 } else { w }
 }
 
 fn coretext_measure_fn(ctx: usize, text: &str, spec: ts.FontSpec) -> f32 {
     if text.len == 0 { return 0.0 }
     if ctx == 0 {
-        return f32(text.len) * spec.size * 0.55
+        return fallback_measure(text, spec)
     }
     family := resolve_family_id(spec)
     mut dummy_owner: i32 = 0
     unsafe {
         p := ffi.from_addr_mut<ct.FontSystem>(ctx)
         match p.as_mut(&mut dummy_owner) {
-            .Some(fonts) => {
-                mut width: f32 = 0.0
-                mut count: i32 = 0
-                mut pos: i32 = 0
-                while pos < text.len {
-                    cp := decode_utf8_str_next(text, &mut pos)
-                    if cp == 0 { break }
-                    (_gid, adv) := fonts.lookup_glyph_and_advance(family, spec.size, cp)
-                    width += adv
-                    count += 1
-                }
-                if count > 1 && spec.letter_spacing != 0.0 {
-                    width += f32(count - 1) * spec.letter_spacing
-                }
-                width
-            },
-            .None => f32(text.len) * spec.size * 0.55,
+            .Some(fonts) => fonts.measure_str_ex(family, spec.size, text, spec.letter_spacing, spec.tabular_nums),
+            .None => fallback_measure(text, spec),
         }
     }
 }
@@ -123,4 +89,62 @@ fn test_coretext_text_measurer_bridge() {
 
     fm := m.metrics(ts.FontSpec::ui(16.0))
     assert(fm.ascent > 8.0 && fm.descent > 1.0 && fm.line_height >= 16.0)
+}
+
+@test
+fn test_coretext_tracking_tabular_nums_and_ellipsis() {
+    mut fonts := ct.FontSystem::new()
+    defer { fonts.dispose() }
+    m := unsafe { make_text_measurer(addr_of(&mut fonts)) }
+
+    // 1. Tracking (letter_spacing) in measurement & glyph emission
+    ui16 := ts.FontSpec::ui(16.0)
+    w_base := m.measure("KPI 42", ui16)
+    w_wide := m.measure("KPI 42", ui16.with_letter_spacing(2.5))
+    // 6 chars => 5 inter-glyph gaps * 2.5px = +12.5px
+    assert((w_wide - (w_base + 12.5)).abs() < 0.05)
+
+    w_tight := m.measure("KPI 42", ui16.with_letter_spacing(-0.5))
+    assert((w_tight - (w_base - 2.5)).abs() < 0.05)
+
+    // layout_glyphs matches measure_text_ex 1:1 with tracking
+    sample := "ABCD"
+    (glyphs, gw) := fonts.layout_glyphs(ct.FONT_UI_REGULAR, 16.0, &sample, 2.0, false)
+    assert(glyphs.len == 4)
+    mw := fonts.measure_text_ex(ct.FONT_UI_REGULAR, 16.0, &sample, 2.0, false)
+    assert((gw - mw).abs() < 0.05)
+    assert((glyphs[1].x - (glyphs[0].x + glyphs[0].advance + 2.0)).abs() < 0.05)
+
+    // 2. Tabular numerals on regular UI font (without switching to monospace!)
+    tab_ui := ui16.tabular()
+    w_1111 := m.measure("1111.11", tab_ui)
+    w_8888 := m.measure("8888.88", tab_ui)
+    w_1234 := m.measure("1234.56", tab_ui)
+    w_9087 := m.measure("9087.65", tab_ui)
+    assert((w_1111 - w_8888).abs() < 0.05)
+    assert((w_1111 - w_1234).abs() < 0.05)
+    assert((w_1111 - w_9087).abs() < 0.05)
+
+    // Non-digits stay proportional in tabular_nums mode (still UI font, not monospace)
+    assert(m.measure("WWWW", tab_ui) > m.measure("iiii", tab_ui) * 1.5)
+
+    // Every digit 0..9 gets the exact tabular_digit_advance in layout_glyphs
+    tab_adv := fonts.tabular_digit_advance(ct.FONT_UI_REGULAR, 16.0)
+    digits := "0123456789"
+    (dglyphs, dtotal) := fonts.layout_glyphs(ct.FONT_UI_REGULAR, 16.0, &digits, 0.0, true)
+    assert(dglyphs.len == 10)
+    assert((dtotal - tab_adv * 10.0).abs() < 0.05)
+    for i in 0..10 {
+        assert((dglyphs[i].advance - tab_adv).abs() < 0.01)
+    }
+
+    // 3. Single-line ellipsis truncation with CoreText
+    long_title := "Göteborgs Stadshus — Klocktorn och Utsikt"
+    trunc := fonts.truncate_ellipsis(ct.FONT_UI_REGULAR, 16.0, &long_title, 120.0, 0.0, false)
+    assert(trunc != long_title)
+    assert(fonts.measure_text_ex(ct.FONT_UI_REGULAR, 16.0, &trunc, 0.0, false) <= 120.1)
+
+    short_title := "Hem"
+    same := fonts.truncate_ellipsis(ct.FONT_UI_REGULAR, 16.0, &short_title, 120.0, 0.0, false)
+    assert(same == short_title)
 }
