@@ -1,8 +1,10 @@
 // Unit & component-composition tests for src/kit/**.
 
+import ..core.color as color
 import ..core.geom as geom
 import ..core.input as input
 import ..edit.editor as edit_ed
+import ..extra.charts as charts
 import ..runtime.headless as hd
 import ..runtime.node as ui
 import ..style.theme as theme
@@ -10,6 +12,7 @@ import .controls as ctrl
 import .data as data
 import .inputs as inputs
 import .overlays as overlays
+import .responsive as resp_kit
 
 @test
 fn test_text_input_editing_and_selection() {
@@ -444,4 +447,379 @@ fn test_context_menu_pro_headless_edge_flip_submenu_scrim_and_scroll_clamp() {
     }
     assert(st.is_open() && st.target_id == u64(4242), "right-click on .on_context_menu must open ContextMenuState via handle_ui_event")
     assert((st.anchor_x - 80.0).abs() < 0.5 && (st.anchor_y - 50.0).abs() < 0.5)
+}
+
+@test
+fn test_drag_track_state_start_move_end_clamping_and_scroll() {
+    mut drag := ctrl.DragTrackState::new()
+    id_a := u64(7001)
+    id_b := u64(7002)
+    assert(!drag.is_any_dragging() && !drag.is_dragging(id_a))
+
+    // 1. DragStart anchors current value & tracks active drag_id without emitting a premature delta
+    r_start := drag.handle_drag(&ui.UiEvent.DragStart(id_a, geom.Vec2::new(100.0, 200.0)), id_a, 20.0, 15.0, 26.0, 110.0)
+    assert(r_start.is_none() && drag.is_dragging(id_a) && !drag.is_dragging(id_b))
+
+    // 2. Unrelated target_id queries ignore active drag
+    r_other := drag.handle_drag(&ui.UiEvent.DragMove(id_a, geom.Vec2::new(100.0, 180.0), geom.Vec2::new(0.0, -20.0)), id_b, 50.0, 0.0, 100.0, 100.0)
+    assert(r_other.is_none() && drag.is_dragging(id_a))
+
+    // 3. Drag UP (-dy = +30px out of 110px range over span 11.0 => +3.0 => 23.0)
+    r_up := drag.handle_drag(&ui.UiEvent.DragMove(id_a, geom.Vec2::new(100.0, 170.0), geom.Vec2::new(0.0, -30.0)), id_a, 20.0, 15.0, 26.0, 110.0)
+    assert(r_up.is_some() && (r_up.unwrap() - 23.0).abs() < 0.01)
+
+    // 4. Clamping at upper and lower bounds (dragging far past min/max stays strictly in [15.0, 26.0])
+    r_max := drag.handle_drag(&ui.UiEvent.DragMove(id_a, geom.Vec2::new(100.0, -400.0), geom.Vec2::new(0.0, -570.0)), id_a, 23.0, 15.0, 26.0, 110.0)
+    assert(r_max == .Some(f32(26.0)))
+    r_min := drag.handle_drag(&ui.UiEvent.DragMove(id_a, geom.Vec2::new(100.0, 700.0), geom.Vec2::new(0.0, 1100.0)), id_a, 26.0, 15.0, 26.0, 110.0)
+    assert(r_min == .Some(f32(15.0)))
+
+    // 5. DragEnd releases drag_id cleanly
+    r_end := drag.handle_drag(&ui.UiEvent.DragEnd(id_a, geom.Vec2::new(100.0, 700.0)), id_a, 15.0, 15.0, 26.0, 110.0)
+    assert(r_end.is_none() && !drag.is_any_dragging())
+
+    // 6. Horizontal-only (`handle_drag_x`) ignores vertical jitter; Vertical-only (`handle_drag_y`) ignores horizontal jitter
+    _ := drag.handle_drag_x(&ui.UiEvent.DragStart(id_b, geom.Vec2::new(20.0, 50.0)), id_b, 25.0, 0.0, 100.0, 200.0)
+    rx := drag.handle_drag_x(&ui.UiEvent.DragMove(id_b, geom.Vec2::new(120.0, 190.0), geom.Vec2::new(100.0, 140.0)), id_b, 25.0, 0.0, 100.0, 200.0)
+    assert(rx.is_some() && (rx.unwrap() - 75.0).abs() < 0.01)
+    _ := drag.handle_drag_x(&ui.UiEvent.DragEnd(id_b, geom.Vec2::new(120.0, 190.0)), id_b, 75.0, 0.0, 100.0, 200.0)
+
+    _ := drag.handle_drag_y(&ui.UiEvent.DragStart(id_a, geom.Vec2::new(50.0, 100.0)), id_a, 0.5, 0.0, 1.0, 100.0)
+    ry := drag.handle_drag_y(&ui.UiEvent.DragMove(id_a, geom.Vec2::new(250.0, 75.0), geom.Vec2::new(200.0, -25.0)), id_a, 0.5, 0.0, 1.0, 100.0)
+    assert(ry.is_some() && (ry.unwrap() - 0.75).abs() < 0.01)
+    drag.reset()
+    assert(!drag.is_any_dragging())
+
+    // 7. Wheel & Scroll events with explicit step + Shift fine precision + clamping
+    mods_none := input.Modifiers::none()
+    mods_shift := input.Modifiers { bits: input.MOD_SHIFT }
+    w_up := drag.handle_drag_step(
+        &ui.UiEvent.Wheel(id_a, geom.Vec2::new(0.0, -12.0), geom.Vec2::zero(), mods_none),
+        id_a, 21.0, 15.0, 26.0, 140.0, 0.5,
+    )
+    assert(w_up.is_some() && (w_up.unwrap() - 21.5).abs() < 0.01)
+
+    w_fine := drag.handle_drag_step(
+        &ui.UiEvent.Wheel(id_a, geom.Vec2::new(0.0, -12.0), geom.Vec2::zero(), mods_shift),
+        id_a, 21.5, 15.0, 26.0, 140.0, 0.5,
+    )
+    assert(w_fine.is_some() && (w_fine.unwrap() - 21.625).abs() < 0.01)
+
+    w_clamp := drag.handle_drag_step(
+        &ui.UiEvent.Wheel(id_a, geom.Vec2::new(0.0, 120.0), geom.Vec2::zero(), mods_none),
+        id_a, 16.0, 15.0, 26.0, 140.0, 0.5,
+    )
+    assert(w_clamp == .Some(f32(15.0)))
+
+    sc_up := drag.handle_drag(
+        &ui.UiEvent.Scroll(id_a, geom.Vec2::new(0.0, -12.0)),
+        id_a, 50.0, 0.0, 100.0, 140.0,
+    )
+    assert(sc_up.is_some() && (sc_up.unwrap() - 52.5).abs() < 0.01)
+}
+
+@test
+fn test_dial_pro_headless_render_arcs_drag_and_wheel() {
+    th_dark := theme.Theme::dark()
+    th_light := theme.Theme::light()
+    amber := color.Color::hex(0xE89B38)
+    teal := color.Color::hex(0x34D399)
+    dial_id := u64(7101)
+
+    // Verify GPU Arc, radial tick marks, recessed face, tip indicator, and drag/scroll hooks
+    dial_node := ctrl.dial_pro(&th_dark, 0.60, 204.0, amber, "21.5°", "Now 21.4°", dial_id).key("test_dial_pro")
+    assert(dial_node.drag_id == dial_id && dial_node.scroll_id == dial_id && dial_node.focus_id == dial_id)
+    assert(dial_node.cursor == .ResizeNS)
+    assert(dial_node.children.len == 3, "dial_pro must contain canvas + primary text + subtitle text")
+
+    mut arc_count := 0
+    mut tick_count := 0
+    mut fill_circle_count := 0
+    mut stroke_circle_count := 0
+    match &dial_node.children[0].kind {
+        .Canvas(cp) => {
+            for i in 0..cp.ops.len {
+                match &cp.ops[i] {
+                    .Arc(_, _, _, _, _, _, _) => { arc_count += 1 },
+                    .Line(_, _, _, _) => { tick_count += 1 },
+                    .FillCircle(_, _, _) => { fill_circle_count += 1 },
+                    .StrokeCircle(_, _, _, _) => { stroke_circle_count += 1 },
+                    _ => {},
+                }
+            }
+        },
+        _ => assert(false, "first child of dial_pro must be GPU Canvas"),
+    }
+    assert(arc_count == 3, f"expected track + glow + active GPU Arc ops, got {arc_count}")
+    assert(tick_count == 45, f"expected 45 radial bezel ticks (0..=44), got {tick_count}")
+    assert(fill_circle_count >= 4 && stroke_circle_count >= 3)
+
+    // Bipolar custom dial + compact light-mode dial render cleanly in HeadlessApp with zero invariant issues
+    bipolar_opts := ctrl.DialProOptions::default(&th_dark).with_diameter(120.0).with_accent(teal).with_bipolar(true)
+    bipolar_node := ctrl.dial_pro_with(&th_dark, 0.25, "L25", "PAN", u64(7102), &bipolar_opts).key("test_dial_bipolar")
+    light_node := ctrl.dial_pro(&th_light, 0.72, 96.0, teal, "72%", "ECO", u64(7103)).key("test_dial_light")
+
+    mut app := hd.HeadlessApp::new(560.0, 320.0, 2.0).unwrap()
+    defer { app.dispose() }
+    tree := ui.row()
+        .size_full()
+        .p(16.0)
+        .gap(16.0)
+        .items(.Center)
+        .bg(th_dark.bg_base)
+        .child(move dial_node)
+        .child(move bipolar_node)
+        .child(move light_node)
+    app.render_frame(&tree).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    dial_r := app.rect_of("test_dial_pro").unwrap()
+    assert((dial_r.w - 204.0).abs() < 0.5 && (dial_r.h - 204.0).abs() < 0.5)
+
+    // End-to-end headless vertical drag over dial_pro wired directly to DragTrackState
+    mut drag := ctrl.DragTrackState::new()
+    mut temp_c: f32 = 21.5
+    cx := dial_r.x + dial_r.w * 0.5
+    cy := dial_r.y + dial_r.h * 0.5
+    _ := app.dispatch_input(input.InputEvent.MouseDown(cx, cy, .Left, 1, input.Modifiers::none()))
+    evs_move := app.dispatch_input(input.InputEvent.MouseMove(cx, cy - 40.0, input.Modifiers::none()))
+    for i in 0..evs_move.len {
+        match drag.handle_drag(&evs_move[i], dial_id, temp_c, 15.0, 26.0, 160.0) {
+            .Some(v) => { temp_c = v },
+            .None => {},
+        }
+    }
+    assert(temp_c > 24.0 && temp_c <= 26.0, f"dragging dial up must raise temp_c, got {temp_c}")
+    evs_up := app.dispatch_input(input.InputEvent.MouseUp(cx, cy - 40.0, .Left, input.Modifiers::none()))
+    for i in 0..evs_up.len {
+        _ := drag.handle_drag(&evs_up[i], dial_id, temp_c, 15.0, 26.0, 160.0)
+    }
+    assert(!drag.is_any_dragging())
+
+    // End-to-end headless wheel scroll over dial_pro steps value smoothly
+    before_wheel := temp_c
+    evs_wheel := app.dispatch_input(input.InputEvent.Scroll(cx, cy, 0.0, 12.0, false, .None, input.Modifiers::none()))
+    for i in 0..evs_wheel.len {
+        match drag.handle_drag_step(&evs_wheel[i], dial_id, temp_c, 15.0, 26.0, 160.0, 0.5) {
+            .Some(v) => { temp_c = v },
+            .None => {},
+        }
+    }
+    assert((before_wheel - temp_c - 0.5).abs() < 0.02, f"scroll down must decrease by 0.5, before={before_wheel} after={temp_c}")
+}
+
+@test
+fn test_slider_pro_headless_render_pill_tinted_and_drag() {
+    th_dark := theme.Theme::dark()
+    th_light := theme.Theme::light()
+    amber := color.Color::hex(0xF59E0B)
+    sky := color.Color::hex(0x60A5FA)
+    dim_id := u64(7201)
+    kelvin_id := u64(7202)
+
+    s_dim := ctrl.slider_pro(&th_dark, 0.65, 220.0, "Oak Pendant Dimmer", "65%", amber, dim_id).key("test_slider_dim")
+    s_kelvin := ctrl.slider_pro_tinted(&th_light, 0.35, 220.0, "Color Temperature", "3800K", amber, sky, kelvin_id).key("test_slider_kelvin")
+
+    // Verify header row (label + spacer + value pill) + interactive canvas with on_drag & on_scroll
+    assert(s_dim.children.len == 2 && s_dim.children[0].children.len == 3)
+    assert(s_dim.children[1].drag_id == dim_id && s_dim.children[1].scroll_id == dim_id && s_dim.children[1].cursor == .ResizeEW)
+    assert(s_kelvin.children[1].drag_id == kelvin_id && s_kelvin.children[1].scroll_id == kelvin_id)
+
+    // Verify tinted slider emits clipped OKLab gradient ramp segments + thumb
+    mut saw_clip := false
+    mut ramp_rects := 0
+    match &s_kelvin.children[1].kind {
+        .Canvas(cp) => {
+            for i in 0..cp.ops.len {
+                match &cp.ops[i] {
+                    .PushClip(_, _) => { saw_clip = true },
+                    .FillRect(_, _) => { ramp_rects += 1 },
+                    _ => {},
+                }
+            }
+        },
+        _ => assert(false, "slider_pro_tinted second child must be GPU Canvas"),
+    }
+    assert(saw_clip && ramp_rects >= 20, f"expected clipped OKLab ramp segments, got clip={saw_clip} rects={ramp_rects}")
+
+    mut app := hd.HeadlessApp::new(400.0, 260.0, 2.0).unwrap()
+    defer { app.dispose() }
+    tree := ui.col()
+        .size_full()
+        .p(16.0)
+        .gap(16.0)
+        .bg(th_dark.bg_base)
+        .child(move s_dim)
+        .child(move s_kelvin)
+    app.render_frame(&tree).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    dim_r := app.rect_of("test_slider_dim").unwrap()
+    assert((dim_r.w - 220.0).abs() < 0.5)
+
+    // End-to-end headless horizontal drag across slider track canvas
+    mut drag := ctrl.DragTrackState::new()
+    mut pct: f32 = 65.0
+    sx := dim_r.x + 80.0
+    sy := dim_r.bottom() - 10.0
+    _ := app.dispatch_input(input.InputEvent.MouseDown(sx, sy, .Left, 1, input.Modifiers::none()))
+    evs_m := app.dispatch_input(input.InputEvent.MouseMove(sx + 55.0, sy + 18.0, input.Modifiers::none()))
+    for i in 0..evs_m.len {
+        match drag.handle_drag_x(&evs_m[i], dim_id, pct, 0.0, 100.0, 220.0) {
+            .Some(v) => { pct = v },
+            .None => {},
+        }
+    }
+    assert((pct - 90.0).abs() < 0.5, f"dragging +55px on 220px range should move 65 -> 90, got {pct}")
+    evs_u := app.dispatch_input(input.InputEvent.MouseUp(sx + 55.0, sy + 18.0, .Left, input.Modifiers::none()))
+    for i in 0..evs_u.len {
+        _ := drag.handle_drag_x(&evs_u[i], dim_id, pct, 0.0, 100.0, 220.0)
+    }
+    assert(!drag.is_any_dragging())
+}
+
+fn assert_canvas_text_ops_within_bounds(node: &ui.Node, w: f32, h: f32) {
+    match &node.kind {
+        .Canvas(cp) => {
+            mut text_seen := 0
+            for i in 0..cp.ops.len {
+                match &cp.ops[i] {
+                    .Text(pos, txt, _, _, _) => {
+                        text_seen += 1
+                        assert(pos.x >= -0.5 && pos.x < w, f"text '{txt}' x={pos.x} out of [0..{w}]")
+                        assert(pos.y >= -0.5 && pos.y < h, f"text '{txt}' y={pos.y} out of [0..{h}]")
+                    },
+                    _ => {},
+                }
+            }
+            assert(text_seen > 0, "expected at least one chart text label op")
+        },
+        _ => assert(false, "expected chart Canvas node"),
+    }
+}
+
+@test
+fn test_responsive_charts_compact_widths_and_viewport_helper() {
+    // 1. Verify chart_width_for_viewport math across wide, odd, compact, and tiny viewports
+    assert(resp_kit.chart_width_for_viewport(1000.0, 2, 16.0) == 492.0)
+    assert(resp_kit.chart_width_for_viewport(601.0, 2, 14.0) == 293.0)
+    assert(resp_kit.chart_width_for_viewport(320.0, 1, 12.0) == 320.0)
+    assert(resp_kit.chart_width_for_viewport(180.0, 2, 12.0) == 120.0)
+    assert(resp_kit.chart_width_for_viewport(90.0, 1, 8.0) == 90.0)
+    assert(resp_kit.chart_width_for_viewport(0.0, 2, 12.0) == 120.0)
+
+    // 2. Verify UTF-8-safe chart label truncation preserves Swedish codepoints & adds ellipsis
+    short_ok := charts.truncate_chart_label(&"Kök", 40.0, 6.0)
+    assert(short_ok == "Kök")
+    trunc_sv := charts.truncate_chart_label(&"Kök & Vardagsrum Telemetry", 36.0, 6.0)
+    assert(charts.utf8_char_count(&trunc_sv) <= 6 && trunc_sv.len > 0)
+
+    th := theme.Theme::dark()
+
+    // 3. Build rich LineAreaChart, BarChartPro, and DonutChart with long titles, legends, and hover tooltip
+    mut lac := charts.LineAreaChart::new("Solar Production vs. Home Load Telemetry (kW)", .Decimal(1))
+    lac.subtitle = "18% less grid draw than yesterday across Nordic microgrid"
+    lac.x_labels = ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00", "17:00", "18:00", "19:00"]
+    lac.add_series(charts.LineSeries::new("Solar Photovoltaic", [0.8, 1.9, 3.4, 4.7, 5.6, 5.9, 5.4, 4.8, 3.9, 2.8, 1.6, 0.9], th.success))
+    lac.add_series(charts.LineSeries::new("Residential Load", [1.4, 1.8, 1.6, 1.9, 2.2, 2.4, 2.1, 2.4, 2.9, 3.2, 2.6, 2.1], th.warning))
+    lac.hover_index = 10
+
+    mut bcp := charts.BarChartPro::new("Nord Pool SE3 Spot Tariff Comparison (kr/kWh)", .Decimal(2))
+    bcp.subtitle = "AI shifts EV & hydronic heating into off-peak valley"
+    bcp.categories = ["00:00", "03:00", "06:00", "09:00", "12:00", "15:00", "18:00", "21:00"]
+    bcp.add_series(charts.BarSeries::new("Today Spot", [0.34, 0.42, 0.88, 1.12, 0.76, 1.35, 2.16, 0.62], th.warning))
+    bcp.add_series(charts.BarSeries::new("Yesterday", [0.40, 0.51, 0.94, 1.05, 0.82, 1.20, 1.95, 0.70], th.info))
+
+    mut dc := charts.DonutChart::new("Daily Energy Self-Sufficiency Breakdown", "78%", "Self-Powered")
+    dc.add_slice(charts.DonutSlice::new("Solar Direct", 56.0, th.success))
+    dc.add_slice(charts.DonutSlice::new("Home Battery", 22.0, th.warning))
+    dc.add_slice(charts.DonutSlice::new("Grid Import", 22.0, th.info))
+
+    // 4. Compact width (180px) checks: exact honored width (no 480px explosion), all text in bounds, donut centered!
+    lac_compact := data.line_area_chart_node(&th, &lac, 180.0, 180.0).key("chart_lac_compact")
+    bcp_compact := data.bar_chart_pro_node(&th, &bcp, 180.0, 180.0).key("chart_bcp_compact")
+    dc_compact := data.donut_chart_node(&th, &dc, 180.0, 190.0).key("chart_dc_compact")
+
+    assert_canvas_text_ops_within_bounds(&lac_compact, 180.0, 180.0)
+    assert_canvas_text_ops_within_bounds(&bcp_compact, 180.0, 180.0)
+    assert_canvas_text_ops_within_bounds(&dc_compact, 180.0, 190.0)
+
+    // Verify compact donut Arc is centered horizontally at w * 0.5 == 90.0 (not offset +14px!)
+    mut saw_centered_arc := false
+    match &dc_compact.kind {
+        .Canvas(cp) => {
+            for i in 0..cp.ops.len {
+                match &cp.ops[i] {
+                    .Arc(ctr, rad, _, _, _, _, _) => {
+                        assert((ctr.x - 90.0).abs() < 0.5, f"compact donut arc must be centered at 90.0, got {ctr.x}")
+                        assert(ctr.x - rad >= 0.0 && ctr.x + rad <= 180.0, "donut arc must stay inside compact card width")
+                        saw_centered_arc = true
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => assert(false, "expected Canvas"),
+    }
+    assert(saw_centered_arc)
+
+    // Verify compact LineAreaChart hover tooltip rect stays strictly inside [8 .. 172]
+    mut saw_tooltip := false
+    match &lac_compact.kind {
+        .Canvas(cp) => {
+            for i in 0..cp.ops.len {
+                match &cp.ops[i] {
+                    .DropShadow(r, _, _) => {
+                        assert(r.x >= 7.5 && r.right() <= 172.5, f"compact tooltip must stay inside card: {r.x}..{r.right()}")
+                        assert(r.y >= 7.5 && r.bottom() <= 172.5, f"compact tooltip y must stay inside card: {r.y}..{r.bottom()}")
+                        saw_tooltip = true
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => assert(false, "expected Canvas"),
+    }
+    assert(saw_tooltip)
+
+    // 5. Render compact charts in a tight 220px HeadlessApp viewport and wide charts in a 980px viewport
+    mut app := hd.HeadlessApp::new(220.0, 640.0, 2.0).unwrap()
+    defer { app.dispose() }
+    compact_tree := ui.col()
+        .size_full()
+        .p(12.0)
+        .gap(12.0)
+        .bg(th.bg_base)
+        .child(move lac_compact)
+        .child(move bcp_compact)
+        .child(move dc_compact)
+    app.render_frame(&compact_tree).unwrap()
+    app.assert_layout_invariants().unwrap()
+
+    r_lac := app.rect_of("chart_lac_compact").unwrap()
+    r_bcp := app.rect_of("chart_bcp_compact").unwrap()
+    r_dc := app.rect_of("chart_dc_compact").unwrap()
+    assert((r_lac.w - 180.0).abs() < 0.5 && (r_bcp.w - 180.0).abs() < 0.5 && (r_dc.w - 180.0).abs() < 0.5)
+
+    // Wide 2-column viewport using chart_width_for_viewport
+    app.resize(980.0, 560.0)
+    avail: f32 = 980.0 - 32.0
+    half_w := resp_kit.chart_width_for_viewport(avail, 2, 16.0)
+    wide_tree := ui.col()
+        .size_full()
+        .p(16.0)
+        .gap(16.0)
+        .bg(th.bg_base)
+        .child(data.line_area_chart_node(&th, &lac, avail, 240.0).key("chart_lac_wide"))
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .gap(16.0)
+                .child(data.donut_chart_node(&th, &dc, half_w, 220.0).key("chart_dc_wide"))
+                .child(data.bar_chart_pro_node(&th, &bcp, half_w, 220.0).key("chart_bcp_wide"))
+        )
+    app.render_frame(&wide_tree).unwrap()
+    app.assert_layout_invariants().unwrap()
+    assert((app.rect_of("chart_dc_wide").unwrap().w - half_w).abs() < 0.5)
+    assert((app.rect_of("chart_bcp_wide").unwrap().w - half_w).abs() < 0.5)
 }

@@ -700,68 +700,154 @@ fn chart_card_frame(th: &theme.Theme, ops: &mut []ui.CanvasOp, w: f32, h: f32) {
     ops.push(.StrokeRoundedRect(r, geom.CornerRadii::all(th.radius_md), 1.0, th.border_default))
 }
 
+fn measure_legend_row(names: &[]string) -> f32 {
+    if names.len == 0 { return 0.0 }
+    mut total: f32 = 0.0
+    for i in 0..names.len {
+        if i > 0 { total += 10.0 }
+        total += 15.0 + charts.estimate_label_px(&names[i], 5.8)
+    }
+    total
+}
+
+// Right-aligned inline legend strictly clamped within `[min_x .. right_x]` so it never overlaps the title.
 fn push_legend_row(
     th: &theme.Theme,
     ops: &mut []ui.CanvasOp,
     names: &[]string,
     colors: &[]color.Color,
+    min_x: f32,
     right_x: f32,
     y: f32,
 ) {
+    if names.len == 0 || right_x - min_x < 28.0 { return }
     mut cur_right := right_x
     mut idx := names.len - 1
     while idx >= 0 {
         nm := &names[idx]
         col := colors[idx]
-        tw := f32(nm.len) * 6.0
-        item_w := tw + 16.0
+        avail := cur_right - min_x
+        if avail < 26.0 { break }
+        max_lbl_px := avail - 15.0
+        lbl := charts.truncate_chart_label(nm, max_lbl_px, 5.8)
+        if lbl.len == 0 { break }
+        tw := charts.estimate_label_px(&lbl, 5.8)
+        item_w := tw + 15.0
         x0 := cur_right - item_w
-        ops.push(.FillCircle(geom.Vec2::new(x0 + 4.0, y + 6.0), 3.5, col))
-        ops.push(.Text(geom.Vec2::new(x0 + 11.0, y), nm.clone(), 10.5, 0, th.text_secondary))
-        cur_right = x0 - 12.0
+        if x0 < min_x { break }
+        ops.push(.FillCircle(geom.Vec2::new(x0 + 4.0, y + 6.0), 3.4, col))
+        ops.push(.Text(geom.Vec2::new(x0 + 11.0, y), lbl, 10.0, 0, th.text_secondary))
+        cur_right = x0 - 10.0
         idx -= 1
     }
 }
 
+// Left-aligned compact legend row strictly clamped within `[left_x .. right_x]`, auto-truncating labels
+// and eliding overflowing items cleanly so nothing clips outside tight chart widths.
+fn push_legend_row_left(
+    th: &theme.Theme,
+    ops: &mut []ui.CanvasOp,
+    names: &[]string,
+    colors: &[]color.Color,
+    left_x: f32,
+    right_x: f32,
+    y: f32,
+) {
+    avail_total := right_x - left_x
+    if names.len == 0 || avail_total < 28.0 { return }
+    per_slot := if names.len > 1 {
+        (avail_total - f32(names.len - 1) * 8.0) / f32(names.len)
+    } else {
+        avail_total
+    }
+    mut cur_x := left_x
+    for i in 0..names.len {
+        rem := right_x - cur_x
+        if rem < 28.0 {
+            if rem >= 18.0 {
+                more_n := names.len - i
+                ops.push(.Text(geom.Vec2::new(cur_x, y), f"+{more_n}", 9.5, 4, th.text_muted))
+            }
+            break
+        }
+        budget := if per_slot > 44.0 {
+            if rem < per_slot + 18.0 { rem } else { per_slot + 18.0 }
+        } else {
+            if rem < 64.0 { rem } else { 64.0 }
+        }
+        max_lbl_px := budget - 13.0
+        lbl := charts.truncate_chart_label(&names[i], max_lbl_px, 5.5)
+        if lbl.len == 0 { break }
+        tw := charts.estimate_label_px(&lbl, 5.5)
+        if cur_x + 13.0 + tw > right_x + 1.0 { break }
+        ops.push(.FillCircle(geom.Vec2::new(cur_x + 3.5, y + 5.5), 3.0, colors[i]))
+        ops.push(.Text(geom.Vec2::new(cur_x + 10.0, y), lbl, 9.5, 0, th.text_secondary))
+        cur_x += 13.0 + tw + 8.0
+    }
+}
+
 // Apple Stocks / Stripe-grade Multi-Series Smooth Spline + GPU Gradient Area Chart + Crosshair Tooltip.
+// Handles tight/compact widths gracefully with auto-clamped titles, stacked/clamped legend, and decimated axes.
 pub fn line_area_chart_node(
     th: &theme.Theme,
     chart: &charts.LineAreaChart,
     width: f32,
     height: f32,
 ) -> ui.Node {
-    w := if width >= 200.0 { width } else { 480.0 }
-    h := if height >= 140.0 { height } else { 260.0 }
+    w: f32 = if width <= 0.0 { 480.0 } else if width < 120.0 { 120.0 } else { width }
+    h: f32 = if height <= 0.0 { 260.0 } else if height < 100.0 { 100.0 } else { height }
+    is_compact := w < 280.0
+    pad_x: f32 = if is_compact { 10.0 } else { 16.0 }
+    title_fs: f32 = if is_compact { 11.5 } else { 13.0 }
+    title_cw: f32 = if is_compact { 6.4 } else { 7.2 }
+
     mut ops: []ui.CanvasOp = []
     chart_card_frame(th, &mut ops, w, h)
 
-    // Header: Title + Subtitle + Series Legend
-    top_g: f32 = if chart.title.len > 0 && chart.subtitle.len > 0 {
-        54.0
-    } else if chart.title.len > 0 {
-        42.0
-    } else {
-        18.0
-    }
-    if chart.title.len > 0 {
-        ops.push(.Text(geom.Vec2::new(16.0, 12.0), chart.title.clone(), 13.0, 1, th.text_primary))
-        if chart.subtitle.len > 0 {
-            ops.push(.Text(geom.Vec2::new(16.0, 27.0), chart.subtitle.clone(), 10.0, 0, th.text_muted))
-        }
-        mut lnames: []string = []
-        mut lcols: []color.Color = []
-        for si in 0..chart.series.len {
-            lnames.push(chart.series[si].name.clone())
-            lcols.push(chart.series[si].color)
-        }
-        push_legend_row(th, &mut ops, &lnames, &lcols, w - 16.0, 14.0)
+    mut lnames: []string = []
+    mut lcols: []color.Color = []
+    for si in 0..chart.series.len {
+        lnames.push(chart.series[si].name.clone())
+        lcols.push(chart.series[si].color)
     }
 
-    area := charts.PlotArea::compute(geom.Rect::new(0.0, 0.0, w, h), 56.0, 18.0, top_g, 28.0)
-    scale := chart.compute_y_scale(5)
+    title_w := charts.estimate_label_px(&chart.title, title_cw)
+    legend_w := measure_legend_row(&lnames)
+    has_title := chart.title.len > 0
+    has_sub := has_title && chart.subtitle.len > 0
+    legend_inline := has_title && lnames.len > 0 && (pad_x + title_w + 14.0 + legend_w <= w - pad_x)
+    legend_below := has_title && lnames.len > 0 && !legend_inline && h >= 140.0
+
+    // Header: auto-clamped Title + Subtitle + adaptive Series Legend (inline when spacious, stacked row when compact)
+    if has_title {
+        title_max_w := if legend_inline {
+            (w - pad_x * 2.0) - legend_w - 14.0
+        } else {
+            w - pad_x * 2.0
+        }
+        t_lbl := charts.truncate_chart_label(&chart.title, title_max_w, title_cw)
+        title_y: f32 = if h < 165.0 { 9.0 } else { 12.0 }
+        ops.push(.Text(geom.Vec2::new(pad_x, title_y), t_lbl, title_fs, 1, th.text_primary))
+        if has_sub {
+            sub_lbl := charts.truncate_chart_label(&chart.subtitle, w - pad_x * 2.0, 5.5)
+            ops.push(.Text(geom.Vec2::new(pad_x, title_y + 14.0), sub_lbl, 9.5, 0, th.text_muted))
+        }
+        if legend_inline {
+            push_legend_row(th, &mut ops, &lnames, &lcols, pad_x + title_w + 10.0, w - pad_x, title_y + 2.0)
+        } else if legend_below {
+            leg_y := if has_sub { title_y + 28.0 } else { title_y + 16.0 }
+            push_legend_row_left(th, &mut ops, &lnames, &lcols, pad_x, w - pad_x, leg_y)
+        }
+    }
+
+    area := charts.PlotArea::compute_responsive(geom.Rect::new(0.0, 0.0, w, h), has_title, has_sub, legend_below)
+    target_ticks := if h < 150.0 { 3 } else if is_compact { 4 } else { 5 }
+    scale := chart.compute_y_scale(target_ticks)
     p := area.plot
 
-    // 1. Dashed Y-axis gridlines + crisp tabular mono Y-axis tick labels
+    // 1. Dashed Y-axis gridlines + crisp tabular mono Y-axis tick labels (clamped inside left gutter)
+    y_lbl_fs: f32 = if is_compact { 9.0 } else { 10.0 }
+    y_lbl_cw: f32 = if is_compact { 5.4 } else { 6.0 }
     for ti in 0..scale.ticks.len {
         tk := &scale.ticks[ti]
         y := p.bottom() - tk.norm_t * p.h
@@ -772,29 +858,39 @@ pub fn line_area_chart_node(
                 ops.push(.DashedLine(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, th.border_subtle, 4.0, 4.0))
             }
         }
-        lw := f32(tk.label.len) * 6.0
-        lx := if p.x - 10.0 - lw > 6.0 { p.x - 10.0 - lw } else { 6.0 }
-        ops.push(.Text(geom.Vec2::new(lx, y - 5.5), tk.label.clone(), 10.0, 4, th.text_muted))
+        ylbl := charts.truncate_chart_label(&tk.label, p.x - 10.0, y_lbl_cw)
+        lw := charts.estimate_label_px(&ylbl, y_lbl_cw)
+        lx := if p.x - 8.0 - lw > 4.0 { p.x - 8.0 - lw } else { 4.0 }
+        ops.push(.Text(geom.Vec2::new(lx, y - 5.5), ylbl, y_lbl_fs, 4, th.text_muted))
     }
 
-    // 2. X-axis category labels (auto-decimated to avoid crowding)
+    // 2. X-axis category labels (auto-decimated & overlap-guarded for compact widths)
     mut max_pts: i32 = 0
     for si in 0..chart.series.len {
         if chart.series[si].values.len > max_pts { max_pts = chart.series[si].values.len }
     }
     if chart.x_labels.len > 0 && max_pts >= 2 {
-        max_lbls := if i32(p.w / 62.0) > 2 { i32(p.w / 62.0) } else { 2 }
-        stride := if chart.x_labels.len > max_lbls { (chart.x_labels.len + max_lbls - 1) / max_lbls } else { 1 }
+        min_x_px: f32 = if is_compact { 48.0 } else { 62.0 }
+        stride := charts.compact_axis_stride(chart.x_labels.len, p.w, min_x_px)
+        x_fs: f32 = if is_compact { 9.0 } else { 10.0 }
+        x_cw: f32 = if is_compact { 5.2 } else { 5.8 }
+        max_x_lbl_px := if p.w * 0.45 < 74.0 { p.w * 0.45 } else { 74.0 }
+        mut last_lbl_right: f32 = -1000.0
         for i in 0..chart.x_labels.len {
-            if i % stride != 0 && i != chart.x_labels.len - 1 { continue }
+            is_last := i == chart.x_labels.len - 1
+            if i % stride != 0 && !is_last { continue }
             tx := f32(i) / f32(max_pts - 1)
             cx := area.x_at(tx)
-            lbl := &chart.x_labels[i]
-            lw := f32(lbl.len) * 5.8
+            lbl := charts.truncate_chart_label(&chart.x_labels[i], max_x_lbl_px, x_cw)
+            if lbl.len == 0 { continue }
+            lw := charts.estimate_label_px(&lbl, x_cw)
             mut lx := cx - lw * 0.5
             if lx < p.x { lx = p.x }
             if lx + lw > p.right() { lx = p.right() - lw }
-            ops.push(.Text(geom.Vec2::new(lx, p.bottom() + 8.0), lbl.clone(), 10.0, 4, th.text_muted))
+            if lx < p.x { lx = p.x }
+            if lx < last_lbl_right + 5.0 { continue }
+            ops.push(.Text(geom.Vec2::new(lx, p.bottom() + 6.0), lbl, x_fs, 4, th.text_muted))
+            last_lbl_right = lx + lw
         }
     }
 
@@ -839,7 +935,8 @@ pub fn line_area_chart_node(
             }
         }
 
-        if sr.show_dots && n <= 24 {
+        show_all_dots := sr.show_dots && n <= 24 && (!is_compact || n <= 12)
+        if show_all_dots {
             for i in 0..n {
                 pt := pts[i]
                 if i == chart.hover_index {
@@ -847,8 +944,8 @@ pub fn line_area_chart_node(
                     ops.push(.FillCircle(pt, 4.2, th.bg_surface))
                     ops.push(.StrokeCircle(pt, 4.2, 2.2, sr.color))
                 } else {
-                    ops.push(.FillCircle(pt, 3.0, th.bg_surface))
-                    ops.push(.StrokeCircle(pt, 3.0, 1.8, sr.color))
+                    ops.push(.FillCircle(pt, 2.8, th.bg_surface))
+                    ops.push(.StrokeCircle(pt, 2.8, 1.7, sr.color))
                 }
             }
         } else if chart.hover_index >= 0 && chart.hover_index < n {
@@ -859,40 +956,52 @@ pub fn line_area_chart_node(
         }
     }
 
-    // 4. Vertical Dashed Crosshair + Floating Tooltip Card when `hover_index >= 0`
+    // 4. Vertical Dashed Crosshair + Clamped Floating Tooltip Card when `hover_index >= 0`
     if chart.hover_index >= 0 && chart.hover_index < max_pts && max_pts >= 2 {
         hx := area.x_at(f32(chart.hover_index) / f32(max_pts - 1))
         ops.push(.DashedLine(geom.Vec2::new(hx, p.y), geom.Vec2::new(hx, p.bottom()), 1.1, th.border_strong, 4.0, 3.0))
         ops.push(.PopClip)
 
-        // Compute floating tooltip card placement (auto-flip left if close to right edge)
-        tip_w: f32 = 148.0
+        // Clamp floating tooltip strictly inside card bounds `[8 .. w - 8]`
+        max_tip_w := if w - 16.0 > 76.0 { w - 16.0 } else { 76.0 }
+        tip_w: f32 = if f32(148.0) < max_tip_w { f32(148.0) } else { max_tip_w }
         tip_h: f32 = 24.0 + f32(chart.series.len) * 18.0 + 8.0
-        tip_x := if hx + 12.0 + tip_w <= p.right() { hx + 12.0 } else { hx - tip_w - 12.0 }
-        tip_y := p.y + 6.0
+        mut tip_x := if hx + 12.0 + tip_w <= w - 8.0 { hx + 12.0 } else { hx - tip_w - 12.0 }
+        if tip_x < 8.0 { tip_x = 8.0 }
+        if tip_x + tip_w > w - 8.0 { tip_x = w - 8.0 - tip_w }
+        mut tip_y := p.y + 6.0
+        if tip_y + tip_h > h - 8.0 { tip_y = h - 8.0 - tip_h }
+        if tip_y < 8.0 { tip_y = 8.0 }
         tip_r := geom.Rect::new(tip_x, tip_y, tip_w, tip_h)
 
         ops.push(.DropShadow(tip_r, geom.CornerRadii::all(7.0), st.DropShadow::new(0.0, 4.0, 12.0, 0.0, th.shadow_color)))
         ops.push(.FillRoundedRect(tip_r, geom.CornerRadii::all(7.0), th.bg_elevated))
         ops.push(.StrokeRoundedRect(tip_r, geom.CornerRadii::all(7.0), 1.0, th.border_strong))
 
-        hdr_lbl := if chart.hover_index < chart.x_labels.len {
+        raw_hdr := if chart.hover_index < chart.x_labels.len {
             chart.x_labels[chart.hover_index].clone()
         } else {
             "Point #" + (chart.hover_index + 1).to_string()
         }
+        hdr_lbl := charts.truncate_chart_label(&raw_hdr, tip_w - 20.0, 6.0)
         ops.push(.Text(geom.Vec2::new(tip_x + 10.0, tip_y + 7.0), hdr_lbl, 10.5, 1, th.text_primary))
         ops.push(.Line(geom.Vec2::new(tip_x + 8.0, tip_y + 22.0), geom.Vec2::new(tip_x + tip_w - 8.0, tip_y + 22.0), 1.0, th.border_subtle))
 
         for si in 0..chart.series.len {
             sr := &chart.series[si]
             ry := tip_y + 27.0 + f32(si) * 18.0
-            ops.push(.FillCircle(geom.Vec2::new(tip_x + 14.0, ry + 5.5), 3.5, sr.color))
-            ops.push(.Text(geom.Vec2::new(tip_x + 22.0, ry), sr.name.clone(), 10.0, 0, th.text_secondary))
+            if ry + 14.0 > tip_y + tip_h { break }
+            mut vw: f32 = 0.0
             if chart.hover_index < sr.values.len {
                 vstr := charts.format_axis_value(sr.values[chart.hover_index], chart.y_format)
-                vw := f32(vstr.len) * 6.1
-                ops.push(.Text(geom.Vec2::new(tip_x + tip_w - 10.0 - vw, ry), vstr, 10.5, 4, th.text_primary))
+                vw = charts.estimate_label_px(&vstr, 6.1)
+                ops.push(.Text(geom.Vec2::new(tip_x + tip_w - 10.0 - vw, ry), vstr, 10.0, 4, th.text_primary))
+            }
+            ops.push(.FillCircle(geom.Vec2::new(tip_x + 14.0, ry + 5.5), 3.5, sr.color))
+            name_max := tip_w - 36.0 - vw
+            sname := charts.truncate_chart_label(&sr.name, name_max, 5.6)
+            if sname.len > 0 {
+                ops.push(.Text(geom.Vec2::new(tip_x + 22.0, ry), sname, 10.0, 0, th.text_secondary))
             }
         }
     } else {
@@ -902,43 +1011,66 @@ pub fn line_area_chart_node(
     ui.canvas(move ops).size(w, h)
 }
 
-// Grouped Multi-Series Rounded-Top Bar Chart with Nice Y-Axis, Dashed Gridlines & Value Callouts.
+// Grouped Multi-Series Rounded-Top Bar Chart with Nice Y-Axis, Dashed Gridlines, Value Callouts,
+// and automatic compact-width clamping for title, legend, bars, and category labels.
 pub fn bar_chart_pro_node(
     th: &theme.Theme,
     chart: &charts.BarChartPro,
     width: f32,
     height: f32,
 ) -> ui.Node {
-    w := if width >= 200.0 { width } else { 440.0 }
-    h := if height >= 140.0 { height } else { 250.0 }
+    w: f32 = if width <= 0.0 { 440.0 } else if width < 120.0 { 120.0 } else { width }
+    h: f32 = if height <= 0.0 { 250.0 } else if height < 100.0 { 100.0 } else { height }
+    is_compact := w < 280.0
+    pad_x: f32 = if is_compact { 10.0 } else { 16.0 }
+    title_fs: f32 = if is_compact { 11.5 } else { 13.0 }
+    title_cw: f32 = if is_compact { 6.4 } else { 7.2 }
+
     mut ops: []ui.CanvasOp = []
     chart_card_frame(th, &mut ops, w, h)
 
-    top_g: f32 = if chart.title.len > 0 && chart.subtitle.len > 0 {
-        54.0
-    } else if chart.title.len > 0 {
-        42.0
-    } else {
-        18.0
-    }
-    if chart.title.len > 0 {
-        ops.push(.Text(geom.Vec2::new(16.0, 12.0), chart.title.clone(), 13.0, 1, th.text_primary))
-        if chart.subtitle.len > 0 {
-            ops.push(.Text(geom.Vec2::new(16.0, 27.0), chart.subtitle.clone(), 10.0, 0, th.text_muted))
-        }
-        mut lnames: []string = []
-        mut lcols: []color.Color = []
-        for si in 0..chart.series.len {
-            lnames.push(chart.series[si].name.clone())
-            lcols.push(chart.series[si].color)
-        }
-        push_legend_row(th, &mut ops, &lnames, &lcols, w - 16.0, 14.0)
+    mut lnames: []string = []
+    mut lcols: []color.Color = []
+    for si in 0..chart.series.len {
+        lnames.push(chart.series[si].name.clone())
+        lcols.push(chart.series[si].color)
     }
 
-    area := charts.PlotArea::compute(geom.Rect::new(0.0, 0.0, w, h), 54.0, 16.0, top_g, 28.0)
-    scale := chart.compute_y_scale(5)
+    title_w := charts.estimate_label_px(&chart.title, title_cw)
+    legend_w := measure_legend_row(&lnames)
+    has_title := chart.title.len > 0
+    has_sub := has_title && chart.subtitle.len > 0
+    legend_inline := has_title && lnames.len > 0 && (pad_x + title_w + 14.0 + legend_w <= w - pad_x)
+    legend_below := has_title && lnames.len > 0 && !legend_inline && h >= 140.0
+
+    if has_title {
+        title_max_w := if legend_inline {
+            (w - pad_x * 2.0) - legend_w - 14.0
+        } else {
+            w - pad_x * 2.0
+        }
+        t_lbl := charts.truncate_chart_label(&chart.title, title_max_w, title_cw)
+        title_y: f32 = if h < 165.0 { 9.0 } else { 12.0 }
+        ops.push(.Text(geom.Vec2::new(pad_x, title_y), t_lbl, title_fs, 1, th.text_primary))
+        if has_sub {
+            sub_lbl := charts.truncate_chart_label(&chart.subtitle, w - pad_x * 2.0, 5.5)
+            ops.push(.Text(geom.Vec2::new(pad_x, title_y + 14.0), sub_lbl, 9.5, 0, th.text_muted))
+        }
+        if legend_inline {
+            push_legend_row(th, &mut ops, &lnames, &lcols, pad_x + title_w + 10.0, w - pad_x, title_y + 2.0)
+        } else if legend_below {
+            leg_y := if has_sub { title_y + 28.0 } else { title_y + 16.0 }
+            push_legend_row_left(th, &mut ops, &lnames, &lcols, pad_x, w - pad_x, leg_y)
+        }
+    }
+
+    area := charts.PlotArea::compute_responsive(geom.Rect::new(0.0, 0.0, w, h), has_title, has_sub, legend_below)
+    target_ticks := if h < 150.0 { 3 } else if is_compact { 4 } else { 5 }
+    scale := chart.compute_y_scale(target_ticks)
     p := area.plot
 
+    y_lbl_fs: f32 = if is_compact { 9.0 } else { 10.0 }
+    y_lbl_cw: f32 = if is_compact { 5.4 } else { 6.0 }
     for ti in 0..scale.ticks.len {
         tk := &scale.ticks[ti]
         y := p.bottom() - tk.norm_t * p.h
@@ -947,9 +1079,10 @@ pub fn bar_chart_pro_node(
         } else {
             ops.push(.DashedLine(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, th.border_subtle, 4.0, 4.0))
         }
-        lw := f32(tk.label.len) * 6.0
-        lx := if p.x - 10.0 - lw > 6.0 { p.x - 10.0 - lw } else { 6.0 }
-        ops.push(.Text(geom.Vec2::new(lx, y - 5.5), tk.label.clone(), 10.0, 4, th.text_muted))
+        ylbl := charts.truncate_chart_label(&tk.label, p.x - 10.0, y_lbl_cw)
+        lw := charts.estimate_label_px(&ylbl, y_lbl_cw)
+        lx := if p.x - 8.0 - lw > 4.0 { p.x - 8.0 - lw } else { 4.0 }
+        ops.push(.Text(geom.Vec2::new(lx, y - 5.5), ylbl, y_lbl_fs, 4, th.text_muted))
     }
 
     mut n_cats := chart.categories.len
@@ -959,16 +1092,20 @@ pub fn bar_chart_pro_node(
     if n_cats > 0 && chart.series.len > 0 {
         n_ser := chart.series.len
         group_w := p.w / f32(n_cats)
-        inner_pad := group_w * 0.16
-        avail_w := if group_w - inner_pad * 2.0 > 4.0 { group_w - inner_pad * 2.0 } else { 4.0 }
-        bar_gap: f32 = if n_ser > 1 { 4.0 } else { 0.0 }
-        bar_w := if (avail_w - bar_gap * f32(n_ser - 1)) / f32(n_ser) > 3.0 {
-            (avail_w - bar_gap * f32(n_ser - 1)) / f32(n_ser)
+        inner_pad := group_w * (if group_w < 18.0 { 0.10 } else { 0.16 })
+        avail_w := if group_w - inner_pad * 2.0 > 2.0 { group_w - inner_pad * 2.0 } else { 2.0 }
+        bar_gap: f32 = if n_ser <= 1 {
+            0.0
+        } else if avail_w < f32(n_ser) * 8.0 {
+            1.5
         } else {
-            3.0
+            4.0
         }
+        raw_bw := (avail_w - bar_gap * f32(n_ser - 1)) / f32(n_ser)
+        bar_w := if raw_bw > 1.5 { raw_bw } else { 1.5 }
         zero_y := area.y_for_value(0.0, scale.nice_min, scale.nice_max)
 
+        ops.push(.PushClip(p.expand(2.0), 0.0))
         for ci in 0..n_cats {
             gx := p.x + f32(ci) * group_w + inner_pad
             for si in 0..n_ser {
@@ -981,7 +1118,6 @@ pub fn bar_chart_pro_node(
                 bh := if (zero_y - vy).abs() > 1.0 { (zero_y - vy).abs() } else { 1.0 }
                 rad := if chart.bar_radius < bar_w * 0.45 { chart.bar_radius } else { bar_w * 0.45 }
                 ops.push(.FillRoundedRect(geom.Rect::new(bx, top_y, bar_w, bh), geom.CornerRadii::top(rad), sr.color))
-                // Subtle top specular brightness band
                 if bh > 5.0 {
                     ops.push(.FillRoundedRect(
                         geom.Rect::new(bx, top_y, bar_w, 3.0),
@@ -989,52 +1125,94 @@ pub fn bar_chart_pro_node(
                         sr.color.lighten(0.18),
                     ))
                 }
-                // Crisp value callout above bar
                 if chart.show_values && bar_w >= 20.0 && top_y > p.y + 12.0 {
                     vstr := charts.format_axis_value(val, chart.y_format)
-                    vw := f32(vstr.len) * 5.6
-                    ops.push(.Text(geom.Vec2::new(bx + (bar_w - vw) * 0.5, top_y - 13.0), vstr, 9.5, 4, th.text_secondary))
+                    vw := charts.estimate_label_px(&vstr, 5.6)
+                    if vw <= bar_w + 10.0 {
+                        mut vx := bx + (bar_w - vw) * 0.5
+                        if vx < p.x { vx = p.x }
+                        if vx + vw > p.right() { vx = p.right() - vw }
+                        ops.push(.Text(geom.Vec2::new(vx, top_y - 13.0), vstr, 9.5, 4, th.text_secondary))
+                    }
                 }
             }
-            if ci < chart.categories.len {
-                clbl := &chart.categories[ci]
-                cw := f32(clbl.len) * 5.8
-                cx := p.x + (f32(ci) + 0.5) * group_w - cw * 0.5
-                ops.push(.Text(geom.Vec2::new(cx, p.bottom() + 8.0), clbl.clone(), 10.0, 0, th.text_muted))
-            }
+        }
+        ops.push(.PopClip)
+
+        // Auto-decimated & clamped category X-axis labels
+        cat_stride := charts.compact_axis_stride(n_cats, p.w, if is_compact { 38.0 } else { 48.0 })
+        cat_fs: f32 = if is_compact { 9.0 } else { 10.0 }
+        cat_cw: f32 = if is_compact { 5.2 } else { 5.8 }
+        max_cat_px := if group_w * f32(cat_stride) - 4.0 > 22.0 { group_w * f32(cat_stride) - 4.0 } else { 22.0 }
+        mut last_cat_right: f32 = -1000.0
+        for ci in 0..chart.categories.len {
+            if ci % cat_stride != 0 && ci != chart.categories.len - 1 { continue }
+            clbl := charts.truncate_chart_label(&chart.categories[ci], max_cat_px, cat_cw)
+            if clbl.len == 0 { continue }
+            cw := charts.estimate_label_px(&clbl, cat_cw)
+            mut cx := p.x + (f32(ci) + 0.5) * group_w - cw * 0.5
+            if cx < p.x { cx = p.x }
+            if cx + cw > p.right() { cx = p.right() - cw }
+            if cx < p.x { cx = p.x }
+            if cx < last_cat_right + 4.0 { continue }
+            ops.push(.Text(geom.Vec2::new(cx, p.bottom() + 6.0), clbl, cat_fs, 0, th.text_muted))
+            last_cat_right = cx + cw
         }
     }
 
     ui.canvas(move ops).size(w, h)
 }
 
-// Single-Instance GPU Arc Donut Chart with Center KPI Callout & Color-Dot Percentage Legend.
+// Single-Instance GPU Arc Donut Chart with Center KPI Callout & Responsive Color-Dot Percentage Legend.
+// Wide (>= 310px): donut + right legend; Compact (< 310px): centered donut + stacked compact bottom legend.
 pub fn donut_chart_node(
     th: &theme.Theme,
     chart: &charts.DonutChart,
     width: f32,
     height: f32,
 ) -> ui.Node {
-    w := if width >= 220.0 { width } else { 360.0 }
-    h := if height >= 140.0 { height } else { 220.0 }
+    w: f32 = if width <= 0.0 { 360.0 } else if width < 120.0 { 120.0 } else { width }
+    h: f32 = if height <= 0.0 { 220.0 } else if height < 100.0 { 100.0 } else { height }
+    is_side_legend := w >= 310.0 && chart.slices.len > 0
+    is_bottom_legend := !is_side_legend && chart.slices.len > 0 && h >= 175.0
+    pad_x: f32 = if w < 240.0 { 10.0 } else { 16.0 }
+
     mut ops: []ui.CanvasOp = []
     chart_card_frame(th, &mut ops, w, h)
 
-    top_off: f32 = if chart.title.len > 0 { 36.0 } else { 12.0 }
+    top_off: f32 = if chart.title.len > 0 {
+        if h < 155.0 { 28.0 } else { 36.0 }
+    } else {
+        10.0
+    }
     if chart.title.len > 0 {
-        ops.push(.Text(geom.Vec2::new(16.0, 12.0), chart.title.clone(), 13.0, 1, th.text_primary))
+        t_fs: f32 = if w < 240.0 { 11.5 } else { 13.0 }
+        t_cw: f32 = if w < 240.0 { 6.4 } else { 7.2 }
+        t_lbl := charts.truncate_chart_label(&chart.title, w - pad_x * 2.0, t_cw)
+        ops.push(.Text(geom.Vec2::new(pad_x, if h < 155.0 { 9.0 } else { 12.0 }), t_lbl, t_fs, 1, th.text_primary))
     }
 
-    body_h := h - top_off - 12.0
-    ring_zone_w := if w >= 310.0 { w * 0.50 } else { w }
-    max_r := (if ring_zone_w < body_h { ring_zone_w } else { body_h }) * 0.5 - chart.thickness * 0.5 - 8.0
-    radius := if max_r > 22.0 { max_r } else { 22.0 }
-    center := geom.Vec2::new(14.0 + ring_zone_w * 0.5, top_off + body_h * 0.5)
+    bot_leg_h: f32 = if is_bottom_legend { 24.0 } else { 0.0 }
+    body_h := if h - top_off - bot_leg_h - 10.0 > 44.0 { h - top_off - bot_leg_h - 10.0 } else { 44.0 }
+    ring_zone_w := if is_side_legend { (w - pad_x * 2.0) * 0.48 } else { w - pad_x * 2.0 }
+    ring_dim := if ring_zone_w < body_h { ring_zone_w } else { body_h }
+    eff_thick := if chart.thickness < ring_dim * 0.19 {
+        if chart.thickness >= 6.0 { chart.thickness } else { 6.0 }
+    } else {
+        if ring_dim * 0.19 >= 6.0 { ring_dim * 0.19 } else { 6.0 }
+    }
+    max_r := ring_dim * 0.5 - eff_thick * 0.5 - 5.0
+    radius := if max_r > 18.0 { max_r } else { 18.0 }
+    center := if is_side_legend {
+        geom.Vec2::new(pad_x + ring_zone_w * 0.5, top_off + body_h * 0.5)
+    } else {
+        geom.Vec2::new(w * 0.5, top_off + body_h * 0.5)
+    }
 
     // Background track ring + single-instance GPU Arc segments
     two_pi: f32 = 6.2831853
     start_top: f32 = -1.5707963
-    ops.push(.Arc(center, radius, chart.thickness, 0.0, two_pi, th.bg_elevated, false))
+    ops.push(.Arc(center, radius, eff_thick, 0.0, two_pi, th.bg_elevated, false))
 
     tot := chart.total()
     if tot > 0.0 {
@@ -1042,8 +1220,8 @@ pub fn donut_chart_node(
         for i in 0..chart.slices.len {
             if chart.slices[i].value > 0.0 { active_n += 1 }
         }
-        // Account for circular round-cap protrusion (half thickness / radius) so segments have crisp visible gaps!
-        cap_rad := if chart.round_caps && radius > 1.0 { (chart.thickness * 0.54) / radius } else { 0.0 }
+        // Account for circular round-cap protrusion (half thickness / radius) so segments have crisp visible gaps
+        cap_rad := if chart.round_caps && radius > 1.0 { (eff_thick * 0.54) / radius } else { 0.0 }
         eff_gap := if active_n > 1 { chart.gap_rad + cap_rad * 2.0 } else { 0.0 }
         mut angle := start_top
         for i in 0..chart.slices.len {
@@ -1054,41 +1232,86 @@ pub fn donut_chart_node(
             a0 := angle + pad
             a1 := angle + sweep - pad
             if a1 > a0 + 0.01 {
-                ops.push(.Arc(center, radius, chart.thickness, a0, a1, sl.color, chart.round_caps))
+                ops.push(.Arc(center, radius, eff_thick, a0, a1, sl.color, chart.round_caps))
             }
             angle += sweep
         }
     }
 
-    // Centered KPI Value + Subtitle inside Donut Hole
+    // Auto-scaled & hole-clamped Centered KPI Value + Subtitle inside Donut Hole
+    inner_r := if radius - eff_thick * 0.5 > 8.0 { radius - eff_thick * 0.5 } else { 8.0 }
+    hole_w := inner_r * 1.68
+    val_fs: f32 = if inner_r >= 38.0 { 16.0 } else if inner_r >= 26.0 { 13.0 } else { 10.5 }
+    val_cw := val_fs * 0.54
+    sub_fs: f32 = if inner_r >= 34.0 { 10.0 } else { 8.5 }
+    sub_cw := sub_fs * 0.54
+
     if chart.center_value.len > 0 {
-        vw := f32(chart.center_value.len) * 8.4
-        ops.push(.Text(geom.Vec2::new(center.x - vw * 0.5, center.y - 12.0), chart.center_value.clone(), 16.0, 1, th.text_primary))
+        vlbl := charts.truncate_chart_label(&chart.center_value, hole_w, val_cw)
+        if vlbl.len > 0 {
+            vw := charts.estimate_label_px(&vlbl, val_cw)
+            vy := if chart.center_subtitle.len > 0 && inner_r >= 22.0 {
+                center.y - val_fs * 0.72
+            } else {
+                center.y - val_fs * 0.45
+            }
+            ops.push(.Text(geom.Vec2::new(center.x - vw * 0.5, vy), vlbl, val_fs, 1, th.text_primary))
+        }
     }
-    if chart.center_subtitle.len > 0 {
-        sw := f32(chart.center_subtitle.len) * 5.2
-        ops.push(.Text(geom.Vec2::new(center.x - sw * 0.5, center.y + 7.0), chart.center_subtitle.clone(), 10.0, 0, th.text_muted))
+    if chart.center_subtitle.len > 0 && inner_r >= 22.0 {
+        slbl := charts.truncate_chart_label(&chart.center_subtitle, hole_w, sub_cw)
+        if slbl.len > 0 {
+            sw := charts.estimate_label_px(&slbl, sub_cw)
+            ops.push(.Text(geom.Vec2::new(center.x - sw * 0.5, center.y + val_fs * 0.36), slbl, sub_fs, 0, th.text_muted))
+        }
     }
 
-    // Right-side Color-Dot Legend with Percentages
-    if w >= 310.0 && chart.slices.len > 0 {
-        leg_x: f32 = 16.0 + ring_zone_w + 8.0
-        leg_w := w - leg_x - 16.0
-        row_h: f32 = 24.0
+    // Right-side Color-Dot Legend with Auto-Clamped Labels & Percentages (Wide >= 310px)
+    if is_side_legend {
+        leg_x: f32 = pad_x + ring_zone_w + 10.0
+        leg_w := w - leg_x - pad_x
+        row_h: f32 = if body_h / f32(chart.slices.len) < 24.0 {
+            if body_h / f32(chart.slices.len) > 16.0 { body_h / f32(chart.slices.len) } else { 16.0 }
+        } else {
+            24.0
+        }
         total_leg_h := f32(chart.slices.len) * row_h
-        start_y := top_off + (body_h - total_leg_h) * 0.5
+        raw_sy := top_off + (body_h - total_leg_h) * 0.5
+        start_y := if raw_sy > top_off { raw_sy } else { top_off }
         for i in 0..chart.slices.len {
-            sl := &chart.slices[i]
             ry := start_y + f32(i) * row_h
-            ops.push(.FillCircle(geom.Vec2::new(leg_x + 5.0, ry + 7.0), 4.2, sl.color))
-            ops.push(.Text(geom.Vec2::new(leg_x + 15.0, ry + 1.0), sl.label.clone(), 11.0, 0, th.text_primary))
+            if ry + 14.0 > h - 6.0 { break }
+            sl := &chart.slices[i]
+            mut pw: f32 = 0.0
             if tot > 0.0 {
                 pct := i32(((sl.value / tot) * 100.0).round())
                 pstr := pct.to_string() + "%"
-                pw := f32(pstr.len) * 6.2
+                pw = charts.estimate_label_px(&pstr, 6.2)
                 ops.push(.Text(geom.Vec2::new(leg_x + leg_w - pw, ry + 1.0), pstr, 10.5, 4, th.text_secondary))
             }
+            lbl_max := leg_w - 20.0 - pw
+            slbl := charts.truncate_chart_label(&sl.label, lbl_max, 6.0)
+            ops.push(.FillCircle(geom.Vec2::new(leg_x + 5.0, ry + 7.0), 4.0, sl.color))
+            if slbl.len > 0 {
+                ops.push(.Text(geom.Vec2::new(leg_x + 15.0, ry + 1.0), slbl, 10.5, 0, th.text_primary))
+            }
         }
+    } else if is_bottom_legend {
+        // Compact horizontal bottom legend strip with color dots + clamped labels
+        mut lnames: []string = []
+        mut lcols: []color.Color = []
+        for i in 0..chart.slices.len {
+            sl := &chart.slices[i]
+            item_lbl := if tot > 0.0 {
+                pct := i32(((sl.value / tot) * 100.0).round())
+                sl.label.clone() + " " + pct.to_string() + "%"
+            } else {
+                sl.label.clone()
+            }
+            lnames.push(move item_lbl)
+            lcols.push(sl.color)
+        }
+        push_legend_row_left(th, &mut ops, &lnames, &lcols, pad_x, w - pad_x, h - 22.0)
     }
 
     ui.canvas(move ops).size(w, h)
@@ -1101,8 +1324,10 @@ pub fn histogram_pro_node(
     width: f32,
     height: f32,
 ) -> ui.Node {
-    w := if width >= 220.0 { width } else { 440.0 }
-    h := if height >= 140.0 { height } else { 230.0 }
+    w: f32 = if width <= 0.0 { 440.0 } else if width < 120.0 { 120.0 } else { width }
+    h: f32 = if height <= 0.0 { 230.0 } else if height < 100.0 { 100.0 } else { height }
+    is_compact := w < 280.0
+    pad_x: f32 = if is_compact { 10.0 } else { 16.0 }
     mut ops: []ui.CanvasOp = []
     chart_card_frame(th, &mut ops, w, h)
 
@@ -1114,14 +1339,18 @@ pub fn histogram_pro_node(
         30.0
     }
     if chart.title.len > 0 {
-        ops.push(.Text(geom.Vec2::new(16.0, 12.0), chart.title.clone(), 13.0, 1, th.text_primary))
+        t_lbl := charts.truncate_chart_label(&chart.title, w - pad_x * 2.0, if is_compact { 6.4 } else { 7.2 })
+        ops.push(.Text(geom.Vec2::new(pad_x, 12.0), t_lbl, if is_compact { 11.5 } else { 13.0 }, 1, th.text_primary))
         if chart.subtitle.len > 0 {
-            ops.push(.Text(geom.Vec2::new(16.0, 27.0), chart.subtitle.clone(), 10.0, 0, th.text_muted))
+            sub_lbl := charts.truncate_chart_label(&chart.subtitle, w - pad_x * 2.0, 5.5)
+            ops.push(.Text(geom.Vec2::new(pad_x, 27.0), sub_lbl, 9.5, 0, th.text_muted))
         }
     }
 
-    area := charts.PlotArea::compute(geom.Rect::new(0.0, 0.0, w, h), 48.0, 18.0, top_g, 28.0)
-    scale := chart.compute_y_scale(4)
+    left_g: f32 = if is_compact { 38.0 } else { 48.0 }
+    right_g: f32 = if is_compact { 10.0 } else { 18.0 }
+    area := charts.PlotArea::compute(geom.Rect::new(0.0, 0.0, w, h), left_g, right_g, top_g, 28.0)
+    scale := chart.compute_y_scale(if h < 150.0 { 3 } else { 4 })
     p := area.plot
 
     // 1. Nice Y-axis gridlines & labels
@@ -1133,29 +1362,35 @@ pub fn histogram_pro_node(
         } else {
             ops.push(.DashedLine(geom.Vec2::new(p.x, y), geom.Vec2::new(p.right(), y), 1.0, th.border_subtle, 4.0, 4.0))
         }
-        lw := f32(tk.label.len) * 6.0
-        lx := if p.x - 8.0 - lw > 6.0 { p.x - 8.0 - lw } else { 6.0 }
-        ops.push(.Text(geom.Vec2::new(lx, y - 5.5), tk.label.clone(), 10.0, 4, th.text_muted))
+        ylbl := charts.truncate_chart_label(&tk.label, p.x - 10.0, 6.0)
+        lw := charts.estimate_label_px(&ylbl, 6.0)
+        lx := if p.x - 8.0 - lw > 4.0 { p.x - 8.0 - lw } else { 4.0 }
+        ops.push(.Text(geom.Vec2::new(lx, y - 5.5), ylbl, 9.5, 4, th.text_muted))
     }
 
-    // 2. X-axis range ticks (5 evenly spaced bins)
+    // 2. X-axis range ticks (auto-decimated for compact widths)
     x_span := if chart.max_x - chart.min_x > 1e-9 { chart.max_x - chart.min_x } else { 1.0 }
-    for xi in 0..5 {
-        t := f32(xi) * 0.25
+    x_ticks := if is_compact { 3 } else { 5 }
+    mut last_xr: f32 = -1000.0
+    for xi in 0..x_ticks {
+        t := f32(xi) / f32(x_ticks - 1)
         xv := chart.min_x + f64(t) * x_span
         xlbl := charts.format_axis_value(xv, chart.x_format)
-        lw := f32(xlbl.len) * 5.8
+        lw := charts.estimate_label_px(&xlbl, 5.8)
         mut lx := p.x + t * p.w - lw * 0.5
         if lx < p.x { lx = p.x }
         if lx + lw > p.right() { lx = p.right() - lw }
-        ops.push(.Text(geom.Vec2::new(lx, p.bottom() + 8.0), xlbl, 10.0, 4, th.text_muted))
+        if lx < last_xr + 4.0 { continue }
+        ops.push(.Text(geom.Vec2::new(lx, p.bottom() + 6.0), xlbl, 9.5, 4, th.text_muted))
+        last_xr = lx + lw
     }
 
     // 3. Rounded-top distribution bins
     if chart.bins.len > 0 {
-        gap: f32 = 2.5
+        gap: f32 = if is_compact { 1.5 } else { 2.5 }
         total_gap := if chart.bins.len > 1 { f32(chart.bins.len - 1) * gap } else { 0.0 }
         bw := if (p.w - total_gap) / f32(chart.bins.len) > 1.5 { (p.w - total_gap) / f32(chart.bins.len) } else { 1.5 }
+        ops.push(.PushClip(p.expand(2.0), 0.0))
         for i in 0..chart.bins.len {
             v := if chart.bins[i] > 0.0 { f64(chart.bins[i]) } else { 0.0 }
             vy := area.y_for_value(v, scale.nice_min, scale.nice_max)
@@ -1173,9 +1408,10 @@ pub fn histogram_pro_node(
                 }
             }
         }
+        ops.push(.PopClip)
     }
 
-    // 4. Dashed vertical percentile reference lines (p50, p95, p99) + floating pill badges!
+    // 4. Dashed vertical percentile reference lines (p50, p95, p99) + floating pill badges
     mut last_badge_right: f32 = -1000.0
     for mi in 0..chart.markers.len {
         m := &chart.markers[mi]
@@ -1184,14 +1420,15 @@ pub fn histogram_pro_node(
         mx := p.x + t * p.w
         ops.push(.DashedLine(geom.Vec2::new(mx, p.y - 2.0), geom.Vec2::new(mx, p.bottom()), 1.5, m.color, 4.5, 3.5))
 
-        btxt := m.label.clone() + " " + charts.format_axis_value(m.value, chart.x_format)
-        bw := f32(btxt.len) * 5.8 + 12.0
+        raw_btxt := m.label.clone() + " " + charts.format_axis_value(m.value, chart.x_format)
+        btxt := charts.truncate_chart_label(&raw_btxt, p.w - 12.0, 5.8)
+        bw := charts.estimate_label_px(&btxt, 5.8) + 12.0
         mut bx := mx - bw * 0.5
         if bx < p.x { bx = p.x }
         if bx + bw > p.right() { bx = p.right() - bw }
         mut by := p.y - 20.0
         if bx < last_badge_right + 4.0 {
-            by = p.y + 4.0 // smart vertical stagger when two markers sit close!
+            by = p.y + 4.0
         } else {
             last_badge_right = bx + bw
         }
