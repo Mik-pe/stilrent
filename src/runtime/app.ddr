@@ -394,6 +394,28 @@ pub struct SnapshotReport {
     devtools_open: bool,
 }
 
+pub struct WindowMetrics {
+    width: f32,
+    height: f32,
+    scale: f32,
+    traffic_light_inset: f32,
+    titlebar_height: f32,
+    unified_titlebar: bool,
+}
+
+impl WindowMetrics {
+    pub fn new(width: f32, height: f32, scale: f32, traffic_light_inset: f32, titlebar_height: f32, unified_titlebar: bool) -> Self {
+        Self {
+            width: width,
+            height: height,
+            scale: if scale > 0.0 { scale } else { 2.0 },
+            traffic_light_inset: if unified_titlebar { traffic_light_inset } else { 0.0 },
+            titlebar_height: if unified_titlebar { titlebar_height } else { 0.0 },
+            unified_titlebar: unified_titlebar,
+        }
+    }
+}
+
 impl SnapshotReport {
     pub fn summary(&self, app_name: string) -> string {
         f"{app_name} snapshot saved: {self.path} ({self.pixel_width}x{self.pixel_height}, instances={self.instance_count}, nodes={self.node_count})"
@@ -423,6 +445,26 @@ fn runner_live_resize_cb<S>(rs: &mut RunnerLiveState<S>, w: f32, h: f32, scale: 
     move root
 }
 
+struct RunnerPureLiveState<S> {
+    user: S,
+    devtools: dt_insp.DevToolsState,
+    devtools_enabled: bool,
+    traffic_light_inset: f32,
+    titlebar_height: f32,
+    unified_titlebar: bool,
+    view: fn(&S, WindowMetrics) -> ui.Node,
+}
+
+fn runner_pure_live_resize_cb<S>(rs: &mut RunnerPureLiveState<S>, w: f32, h: f32, scale: f32) -> ui.Node {
+    metrics := WindowMetrics::new(w, h, scale, rs.traffic_light_inset, rs.titlebar_height, rs.unified_titlebar)
+    root := (rs.view)(&rs.user, metrics)
+    if rs.devtools_enabled && rs.devtools.is_open() {
+        dt_th := theme.Theme::dark()
+        return dt_ov.wrap_with_devtools(move root, &rs.devtools, &dt_th)
+    }
+    move root
+}
+
 pub struct AppRunner {
     title: string,
     args: AppCliArgs,
@@ -431,6 +473,7 @@ pub struct AppRunner {
     clear_color: color.Color,
     unified_titlebar: Option<bool>,
     transparent_titlebar: Option<bool>,
+    titlebar_height: Option<f32>,
     resizable: bool,
     warmup_frames: i32,
     assert_invariants: bool,
@@ -453,6 +496,7 @@ impl AppRunner {
             clear_color: color.Color::hex(0x111317),
             unified_titlebar: .None,
             transparent_titlebar: .None,
+            titlebar_height: .None,
             resizable: true,
             warmup_frames: wf,
             assert_invariants: true,
@@ -486,8 +530,20 @@ impl AppRunner {
         self
     }
 
+    pub fn classic_titlebar(move mut self) -> Self {
+        self.unified_titlebar = .Some(false)
+        self.transparent_titlebar = .Some(false)
+        self.titlebar_height = .Some(0.0)
+        self
+    }
+
     pub fn transparent_titlebar(move mut self, on: bool) -> Self {
         self.transparent_titlebar = .Some(on)
+        self
+    }
+
+    pub fn titlebar_height(move mut self, h: f32) -> Self {
+        self.titlebar_height = .Some(if h > 0.0 { h } else { 0.0 })
         self
     }
 
@@ -525,15 +581,72 @@ impl AppRunner {
         cfg.min_height = self.min_height
         cfg.clear_color = self.clear_color
         match self.unified_titlebar {
-            .Some(v) => { cfg.unified_titlebar = v },
+            .Some(v) => {
+                if v {
+                    cfg = cfg.with_unified_titlebar()
+                } else {
+                    cfg = cfg.with_classic_titlebar()
+                }
+            },
             .None => {},
         }
         match self.transparent_titlebar {
             .Some(v) => { cfg.transparent_titlebar = v },
             .None => {},
         }
+        match self.titlebar_height {
+            .Some(h) => { cfg = cfg.with_titlebar_height(h) },
+            .None => {},
+        }
         cfg.resizable = self.resizable
         cfg
+    }
+
+    pub fn headless_metrics(&self) -> WindowMetrics {
+        cfg := self.windowed_config()
+        unified := target_is("macos") && cfg.unified_titlebar
+        inset := if unified { f32(84.0) } else { f32(0.0) }
+        tb_h := if unified {
+            if cfg.titlebar_height > 0.0 { cfg.titlebar_height } else { win.DEFAULT_TITLEBAR_HEIGHT }
+        } else {
+            f32(0.0)
+        }
+        WindowMetrics::new(self.args.width, self.args.height, self.args.scale, inset, tb_h, unified)
+    }
+
+    // Pure-view entry point: zero `&mut MetalRenderer`, zero `preload_icons`, automatic
+    // `WindowMetrics` (`traffic_light_inset` + `titlebar_height`) in both headless & 120Hz windowed modes!
+    @requires(filesystem)
+    pub fn run_pure<S>(
+        &self,
+        move state: S,
+        on_init: fn(&mut S, &AppCliArgs, WindowMetrics),
+        on_event: fn(&mut S, &ui.UiEvent) -> bool,
+        view: fn(&S, WindowMetrics) -> ui.Node,
+        clear_color_of: fn(&S) -> color.Color,
+    ) -> i32 {
+        if self.is_headless() {
+            match run_pure_headless(self, move state, on_init, view, clear_color_of) {
+                .Ok(rep) => {
+                    if !self.quiet {
+                        print(rep.summary(self.title.clone()) + "\n")
+                    }
+                    0
+                },
+                .Err(e) => {
+                    print(f"{self.title} headless snapshot failed: {e}\n")
+                    1
+                },
+            }
+        } else {
+            match run_pure_windowed(self, move state, on_init, on_event, view, clear_color_of) {
+                .Ok(_) => 0,
+                .Err(e) => {
+                    print(f"{self.title} window error: {e}\n")
+                    1
+                },
+            }
+        }
     }
 
     @requires(filesystem)
@@ -614,6 +727,8 @@ pub fn run_headless_snapshot_with<S>(
     h_px := runner.args.height
     mut app := hd.HeadlessApp::new(w, h_px, runner.args.scale)?
     defer { app.dispose() }
+    hm := runner.headless_metrics()
+    app.set_titlebar_metrics(hm.traffic_light_inset, hm.titlebar_height, hm.unified_titlebar)
 
     on_init(&mut state, &mut app, &runner.args)
     app.set_clear_color(clear_color_of(&state))
@@ -724,6 +839,170 @@ pub fn run_windowed_with<S>(
         if window.needs_redraw() {
             sz := window.window_size()
             app_tree := build_tree(&mut live.user, window.renderer_mut(), sz.w, sz.h)
+            if live.devtools_enabled && live.devtools.is_open() {
+                if window.frame_count() > 0 {
+                    live.devtools.capture_from_windowed(&window, &app_tree)
+                }
+                wrapped := dt_ov.wrap_with_devtools(move app_tree, &live.devtools, &dt_th)
+                window.render_tree(&wrapped)?
+            } else {
+                window.render_tree(&app_tree)?
+            }
+        }
+    }
+    .Ok
+}
+
+// Pure-view headless snapshot runner: passes `WindowMetrics` (including `traffic_light_inset`
+// and `titlebar_height`) without exposing `&mut MetalRenderer` to app views.
+@requires(filesystem)
+pub fn run_pure_headless<S>(
+    runner: &AppRunner,
+    move mut state: S,
+    on_init: fn(&mut S, &AppCliArgs, WindowMetrics),
+    view: fn(&S, WindowMetrics) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<SnapshotReport, string> {
+    if runner.args.snapshot_path.len == 0 {
+        return .Err("missing --headless-snapshot output path")
+    }
+    metrics := runner.headless_metrics()
+    mut app := hd.HeadlessApp::new(metrics.width, metrics.height, metrics.scale)?
+    defer { app.dispose() }
+    app.set_titlebar_metrics(metrics.traffic_light_inset, metrics.titlebar_height, metrics.unified_titlebar)
+
+    on_init(&mut state, &runner.args, metrics)
+    app.set_clear_color(clear_color_of(&state))
+
+    show_devtools := runner.devtools_enabled && runner.args.devtools
+    mut warmups := runner.warmup_frames
+    if show_devtools && warmups < 1 {
+        warmups = 1
+    }
+
+    mut dt := dt_insp.DevToolsState::new()
+    if show_devtools {
+        dt.set_open(true)
+    }
+
+    for _ in 0..warmups {
+        tree_w := view(&state, metrics)
+        app.render_frame(&tree_w)?
+        if show_devtools {
+            dt.capture_from_headless(&app, &tree_w)
+        }
+    }
+
+    app_tree := view(&state, metrics)
+    final_tree := if show_devtools {
+        dt_th := theme.Theme::dark()
+        dt_ov.wrap_with_devtools(move app_tree, &dt, &dt_th)
+    } else {
+        move app_tree
+    }
+
+    app.render_frame(&final_tree)?
+    if runner.assert_invariants {
+        app.assert_layout_invariants()?
+    }
+
+    out_path := runner.args.snapshot_path.clone()
+    (pw, ph) := app.snapshot_png(out_path.clone())?
+    t := app.last_timings()
+    .Ok(SnapshotReport {
+        path: out_path,
+        pixel_width: pw,
+        pixel_height: ph,
+        instance_count: t.instance_count,
+        node_count: t.node_count,
+        warmup_frames: warmups,
+        devtools_open: show_devtools,
+    })
+}
+
+// Pure-view 120Hz windowed runner: passes live `window.traffic_light_inset()` & `window.titlebar_height()`
+// cleanly into both regular frames and synchronous 120Hz live-resize callbacks!
+pub fn run_pure_windowed<S>(
+    runner: &AppRunner,
+    move mut state: S,
+    on_init: fn(&mut S, &AppCliArgs, WindowMetrics),
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    view: fn(&S, WindowMetrics) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<(), string> {
+    cfg := runner.windowed_config()
+    mut window := win.WindowedApp::new(&cfg)?
+    defer { window.dispose() }
+
+    init_sz := window.window_size()
+    init_metrics := WindowMetrics::new(
+        init_sz.w,
+        init_sz.h,
+        window.scale(),
+        window.traffic_light_inset(),
+        window.titlebar_height(),
+        window.is_unified_titlebar(),
+    )
+    on_init(&mut state, &runner.args, init_metrics)
+
+    mut last_bg := clear_color_of(&state)
+    window.set_clear_color(last_bg)
+
+    mut dt := dt_insp.DevToolsState::new()
+    if runner.devtools_enabled && runner.args.devtools {
+        dt.set_open(true)
+    }
+
+    mut live := RunnerPureLiveState<S> {
+        user: move state,
+        devtools: move dt,
+        devtools_enabled: runner.devtools_enabled,
+        traffic_light_inset: window.traffic_light_inset(),
+        titlebar_height: window.titlebar_height(),
+        unified_titlebar: window.is_unified_titlebar(),
+        view: view,
+    }
+
+    mut events: []ui.UiEvent = []
+    dt_th := theme.Theme::dark()
+
+    while window.is_running() {
+        live.traffic_light_inset = window.traffic_light_inset()
+        live.titlebar_height = window.titlebar_height()
+        live.unified_titlebar = window.is_unified_titlebar()
+
+        cont := window.pump_events_responsive(&mut live, &mut events, runner_pure_live_resize_cb<S>)?
+        if !cont { break }
+
+        for i in 0..events.len {
+            ev := &events[i]
+            if live.devtools_enabled && live.devtools.handle_event(ev) {
+                window.request_redraw()
+                continue
+            }
+            if on_event(&mut live.user, ev) {
+                window.request_redraw()
+            }
+        }
+
+        cur_bg := clear_color_of(&live.user)
+        if !color_approx_eq(cur_bg, last_bg) {
+            last_bg = cur_bg
+            window.set_clear_color(cur_bg)
+            window.request_redraw()
+        }
+
+        if window.needs_redraw() {
+            sz := window.window_size()
+            metrics := WindowMetrics::new(
+                sz.w,
+                sz.h,
+                window.scale(),
+                window.traffic_light_inset(),
+                window.titlebar_height(),
+                window.is_unified_titlebar(),
+            )
+            app_tree := view(&live.user, metrics)
             if live.devtools_enabled && live.devtools.is_open() {
                 if window.frame_count() > 0 {
                     live.devtools.capture_from_windowed(&window, &app_tree)

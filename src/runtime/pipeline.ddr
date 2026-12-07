@@ -1,6 +1,6 @@
 // 3-Phase Stilrent Frame Pipeline: Layout -> Prepaint (Hitboxes/Scroll/Overlays) -> Paint (GpuScene + CoreText).
 
-capability unsafe
+capability unsafe, filesystem
 
 import ..a11y.a11y as a11y
 import ..core.clock as clock
@@ -13,13 +13,17 @@ import ..layout.text_setter as ts
 import ..metal.renderer as mren
 import ..metal.text_measurer as tm
 import ..reactive.spring as spring
+import ..scene.canvas as canvas
 import ..scene.scene as sc
 import ..style.style as st
+import ..vector.icons as icons
 import .interaction as inter
 import .node as ui
 import .reconciler as rec
 import std.ffi as ffi
 import std.json as json
+import std.map as map
+import std.sys as sys
 
 pub struct FrameTimings {
     layout_us: f64,
@@ -108,8 +112,17 @@ struct FlatNodeInfo {
     scroll_x: bool,
     scroll_y: bool,
     hidden_overlay: bool,
+    is_interactive: bool,
+    is_painted_leaf: bool,
     remount_exit_progress: f32, // >= 0 when remounted mid-exit (interruptible ghost handoff)
     kind_code: u8,
+}
+
+struct CachedImageFile {
+    tex_id: id.TextureId,
+    width: f32,
+    height: f32,
+    loaded: bool,
 }
 
 struct TextMeasureCtx {
@@ -180,6 +193,9 @@ pub struct FramePipeline {
     layout_tree: larena.LayoutTree,
     flat: []FlatNodeInfo,
     measure_node_addrs: []usize,
+    icon_bank: icons.IconBank,
+    asset_roots: []string,
+    image_file_cache: map.Map<u64, CachedImageFile>,
     viewport: geom.Rect,
     scale: f32,
     order_counter: i32,
@@ -215,6 +231,8 @@ fn kind_code_of(kind: &ui.NodeKind) -> u8 {
         .Anchored(_) => u8(9),
         .Modal(_) => u8(10),
         .Spacer => u8(11),
+        .Icon(_) => u8(12),
+        .ImageFile(_) => u8(13),
     }
 }
 
@@ -231,6 +249,8 @@ fn kind_code_name(code: u8) -> string {
         8 => "CellGrid",
         9 => "Anchored",
         10 => "Modal",
+        12 => "Icon",
+        13 => "ImageFile",
         _ => "Spacer",
     }
 }
@@ -244,7 +264,114 @@ fn has_newline(s: &string) -> bool {
 }
 
 fn is_fast_single_line_text(tp: &ui.TextPayload) -> bool {
-    tp.wrap == .NoWrap && tp.overflow == .Clip && tp.align == .Left && tp.max_lines == 0 && !has_newline(&tp.content)
+    tp.wrap == .NoWrap && tp.overflow == .Clip && !tp.font.truncate_ellipsis && tp.align == .Left && tp.max_lines == 0 && !has_newline(&tp.content)
+}
+
+fn max_border_width(bw: geom.Edges) -> f32 {
+    mut w := bw.top
+    if bw.right > w { w = bw.right }
+    if bw.bottom > w { w = bw.bottom }
+    if bw.left > w { w = bw.left }
+    w
+}
+
+fn scale_radii(rr: geom.CornerRadii, s: f32) -> geom.CornerRadii {
+    geom.CornerRadii { tl: rr.tl * s, tr: rr.tr * s, br: rr.br * s, bl: rr.bl * s }
+}
+
+fn scale_drop_shadow(ds: st.DropShadow, s: f32) -> st.DropShadow {
+    st.DropShadow {
+        enabled: ds.enabled,
+        offset_x: ds.offset_x * s,
+        offset_y: ds.offset_y * s,
+        blur_radius: ds.blur_radius * s,
+        spread: ds.spread * s,
+        color: ds.color,
+    }
+}
+
+fn join_pipeline_asset_path(root: &string, rel: &string) -> string {
+    if root.len == 0 { return rel.clone() }
+    if rel.len == 0 { return root.clone() }
+    has_slash := root[root.len - 1] == u8(47)
+    rel_leading := rel[0] == u8(47)
+    if has_slash && rel_leading {
+        return root.clone() + rel.as_str()[1..rel.len].to_string()
+    }
+    if has_slash || rel_leading {
+        return root.clone() + rel.clone()
+    }
+    root.clone() + "/" + rel.clone()
+}
+
+fn resolve_pipeline_asset(roots: &[]string, rel: &string) -> Option<string> {
+    if rel.len == 0 { return .None }
+    m0 := sys.metadata(rel.clone())
+    if m0.ok && m0.is_file {
+        return .Some(rel.clone())
+    }
+    for i in 0..roots.len {
+        cand := join_pipeline_asset_path(&roots[i], rel)
+        mc := sys.metadata(cand.clone())
+        if mc.ok && mc.is_file {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+fn emit_image_fitted(
+    gpu_scene: &mut sc.GpuScene,
+    base_img_rect: geom.Rect,
+    radii: geom.CornerRadii,
+    tex_id: id.TextureId,
+    uv_in: [f32; 4],
+    tint: color.Color,
+    fit: ui.ImageFit,
+    src_w: f32,
+    src_h: f32,
+    eff_bw: f32,
+    eff_bc: color.Color,
+    op: f32,
+) {
+    if !tex_id.is_valid() { return }
+    mut draw_rect := base_img_rect
+    u_min := uv_in[0]; v_min := uv_in[1]; u_max := uv_in[2]; v_max := uv_in[3]
+    mut uv_rect: [f32; 4] = [u_min, v_min, u_max, v_max]
+    if src_w > 0.0 && src_h > 0.0 && base_img_rect.w > 0.0 && base_img_rect.h > 0.0 {
+        src_aspect := src_w / src_h
+        dst_aspect := base_img_rect.w / base_img_rect.h
+        match fit {
+            .Cover => {
+                if src_aspect > dst_aspect {
+                    keep_u := dst_aspect / src_aspect
+                    frac0 := (1.0 - keep_u) * 0.5
+                    span_u := u_max - u_min
+                    uv_rect = [u_min + span_u * frac0, v_min, u_max - span_u * frac0, v_max]
+                } else if dst_aspect > src_aspect {
+                    keep_v := src_aspect / dst_aspect
+                    frac0 := (1.0 - keep_v) * 0.5
+                    span_v := v_max - v_min
+                    uv_rect = [u_min, v_min + span_v * frac0, u_max, v_max - span_v * frac0]
+                }
+            },
+            .Contain => {
+                if src_aspect > dst_aspect {
+                    fit_h := base_img_rect.w / src_aspect
+                    draw_rect = geom.Rect::new(base_img_rect.x, base_img_rect.y + (base_img_rect.h - fit_h) * 0.5, base_img_rect.w, fit_h)
+                } else if dst_aspect > src_aspect {
+                    fit_w := base_img_rect.h * src_aspect
+                    draw_rect = geom.Rect::new(base_img_rect.x + (base_img_rect.w - fit_w) * 0.5, base_img_rect.y, fit_w, base_img_rect.h)
+                }
+            },
+            .Stretch => {},
+        }
+    }
+    if eff_bw > 0.0 || fit != .Stretch {
+        gpu_scene.push_image_tinted(draw_rect, tex_id, uv_rect, radii, tint, eff_bw, eff_bc, op)
+    } else {
+        gpu_scene.push_image(draw_rect, radii, uv_rect, tex_id, tint, op)
+    }
 }
 
 fn is_node_scrollable(node: &ui.Node) -> bool {
@@ -275,11 +402,12 @@ fn emit_text_baseline(
     fam: u32,
     size_pt: f32,
     letter_spacing: f32,
+    tabular_nums: bool,
     col: color.Color,
     op: f32,
 ) {
-    if letter_spacing.abs() > 1e-4 {
-        _ := renderer.push_text_baseline_spaced(gpu_scene, txt, x, baseline_y, fam, size_pt, letter_spacing, col, op)
+    if tabular_nums || letter_spacing.abs() > 1e-4 {
+        _ := renderer.push_text_baseline_ex(gpu_scene, txt, x, baseline_y, fam, size_pt, letter_spacing, tabular_nums, col, op)
     } else {
         _ := renderer.push_text_baseline(gpu_scene, txt, x, baseline_y, fam, size_pt, col, op)
     }
@@ -295,6 +423,16 @@ impl FramePipeline {
             layout_tree: larena.LayoutTree::new(),
             flat: [],
             measure_node_addrs: [],
+            icon_bank: icons.IconBank::new(48),
+            asset_roots: [
+                "docs/assets",
+                "assets",
+                "../docs/assets",
+                "../../docs/assets",
+                "../../../docs/assets",
+                "../../assets",
+            ],
+            image_file_cache: map.Map<u64, CachedImageFile>::new(),
             viewport: geom.Rect::new(0.0, 0.0, 800.0, 600.0),
             scale: 1.0,
             order_counter: 0,
@@ -303,6 +441,57 @@ impl FramePipeline {
             last_prepaint_us: 0.0,
             last_paint_us: 0.0,
         }
+    }
+
+    // Prepends a custom high-priority search directory for `ui.image_file(...)`.
+    pub fn add_asset_root(&mut self, root: string) {
+        if root.len == 0 { return }
+        mut next: []string = [root.clone()]
+        for i in 0..self.asset_roots.len {
+            next.push(self.asset_roots[i].clone())
+        }
+        self.asset_roots = move next
+    }
+
+    pub fn cached_icon_count(&self) -> i32 { self.icon_bank.cached_count() }
+
+    fn resolve_or_load_image_file(
+        &mut self,
+        renderer: &mut mren.MetalRenderer,
+        path: &string,
+    ) -> CachedImageFile {
+        if path.len == 0 {
+            return CachedImageFile { tex_id: id.TextureId::invalid(), width: 0.0, height: 0.0, loaded: false }
+        }
+        key := id.hash_string(path.clone())
+        match self.image_file_cache.get(key) {
+            .Some(cached) => return cached,
+            .None => {},
+        }
+        entry := match resolve_pipeline_asset(&self.asset_roots, path) {
+            .Some(resolved) => match renderer.load_image_file(resolved) {
+                .Ok((tid, w, h)) => CachedImageFile {
+                    tex_id: tid,
+                    width: f32(w),
+                    height: f32(h),
+                    loaded: true,
+                },
+                .Err(_) => CachedImageFile {
+                    tex_id: id.TextureId::invalid(),
+                    width: 0.0,
+                    height: 0.0,
+                    loaded: false,
+                },
+            },
+            .None => CachedImageFile {
+                tex_id: id.TextureId::invalid(),
+                width: 0.0,
+                height: 0.0,
+                loaded: false,
+            },
+        }
+        self.image_file_cache.put(key, entry)
+        entry
     }
 
     pub fn set_live_resize(&mut self, live: bool) { self.live_resize = live }
@@ -437,6 +626,23 @@ impl FramePipeline {
                     lid = self.layout_tree.add_node(eff_style)
                 }
             },
+            .Icon(icp) => {
+                lid = self.layout_tree.add_leaf(eff_style, geom.Size::new(icp.size, icp.size))
+            },
+            .ImageFile(ifp) => {
+                if ifp.path.len > 0 {
+                    match self.image_file_cache.get(id.hash_string(ifp.path.clone())) {
+                        .Some(c) if c.loaded && c.width > 0.0 && c.height > 0.0 => {
+                            lid = self.layout_tree.add_leaf(eff_style, geom.Size::new(c.width, c.height))
+                        },
+                        _ => {
+                            lid = self.layout_tree.add_node(eff_style)
+                        },
+                    }
+                } else {
+                    lid = self.layout_tree.add_node(eff_style)
+                }
+            },
             .CellGrid(cg) => {
                 intrinsic := geom.Size::new(f32(cg.cols) * cg.cell_w, f32(cg.rows) * cg.cell_h)
                 lid = self.layout_tree.add_leaf(eff_style, intrinsic)
@@ -479,6 +685,8 @@ impl FramePipeline {
             scroll_x: sx,
             scroll_y: sy,
             hidden_overlay: false,
+            is_interactive: false,
+            is_painted_leaf: false,
             remount_exit_progress: -1.0,
             kind_code: kind_code_of(&node.kind),
         })
@@ -888,13 +1096,26 @@ impl FramePipeline {
             return
         }
 
+        // Record visibility metadata for traffic-light safe-zone auditing (zero allocations)
+        is_modal_node := match &node.kind { .Modal(_) => true, _ => false }
+        is_full_scrim := rect.w >= self.viewport.w - 2.0 && rect.h >= self.viewport.h - 2.0
+        self.flat[fi].is_interactive = !is_modal_node && !is_full_scrim &&
+            (node.click_id != 0 || node.drag_id != 0 || node.focusable)
+        self.flat[fi].is_painted_leaf = match &node.kind {
+            .Text(tp) => tp.content.len > 0,
+            .RichText(rp) => rp.content.len > 0,
+            .Icon(_) => true,
+            .Image(_) | .ImageFile(_) => rect.w < self.viewport.w * 0.9 || rect.h < self.viewport.h * 0.9,
+            _ => false,
+        }
+
         // Resolve effective visual colors with hover/active/focus overrides
         base_bg := node.style.bg
         base_border_c := node.style.border_color
         mut bg := base_bg
         mut border_c := base_border_c
-        mut border_w := node.style.border_width.top
-        if node.style.border_width.left > border_w { border_w = node.style.border_width.left }
+        mut border_w := max_border_width(node.style.border_width)
+        mut border_edges := node.style.border_edges
         mut radii := node.style.corner_radii
         mut squircle := node.style.squircle
 
@@ -904,7 +1125,13 @@ impl FramePipeline {
 
         if is_hov {
             match node.hover_style {
-                .Some(hs) => { bg = hs.bg; border_c = hs.border_color; radii = hs.corner_radii },
+                .Some(hs) => {
+                    bg = hs.bg
+                    border_c = hs.border_color
+                    radii = hs.corner_radii
+                    hbw := max_border_width(hs.border_width)
+                    if hbw > 0.0 { border_w = hbw; border_edges = hs.border_edges }
+                },
                 .None => {},
             }
             match node.hover_bg { .Some(c) => { bg = c }, .None => {} }
@@ -912,14 +1139,23 @@ impl FramePipeline {
         }
         if is_act {
             match node.active_style {
-                .Some(as_) => { bg = as_.bg; border_c = as_.border_color },
+                .Some(as_) => {
+                    bg = as_.bg
+                    border_c = as_.border_color
+                    abw := max_border_width(as_.border_width)
+                    if abw > 0.0 { border_w = abw; border_edges = as_.border_edges }
+                },
                 .None => {},
             }
             match node.active_bg { .Some(c) => { bg = c }, .None => {} }
         }
         if is_foc {
             match node.focus_style {
-                .Some(fs) => { border_c = fs.border_color },
+                .Some(fs) => {
+                    border_c = fs.border_color
+                    fbw := max_border_width(fs.border_width)
+                    if fbw > 0.0 { border_w = fbw; border_edges = fs.border_edges }
+                },
                 .None => {},
             }
             match node.focus_border { .Some(c) => { border_c = c; if border_w < 1.5 { border_w = 1.5 } }, .None => {} }
@@ -1024,7 +1260,7 @@ impl FramePipeline {
             _ => {},
         }
 
-        // Background / border / extras (gradients, shadows, glass, patterns)
+        // Background / border / extras (gradients, shadows, glass, patterns, per-side borders)
         // Also ensures `NodeKind.Glass(kg)` renders even if `.with_extras()` overwrote `extras` without `glass.enabled`.
         match node.extras {
             .Some(ex) => {
@@ -1032,10 +1268,10 @@ impl FramePipeline {
                     .Glass(kg) if !ex.glass.enabled && kg.enabled => {
                         mut ex2 := ex
                         ex2.glass = kg
-                        gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, &ex2)
+                        gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &ex2)
                     },
                     _ => {
-                        gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, &ex)
+                        gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &ex)
                     },
                 }
             },
@@ -1044,14 +1280,19 @@ impl FramePipeline {
                     .Glass(kg) if kg.enabled => {
                         mut ex2 := st.StyleExtras::default()
                         ex2.glass = kg
-                        gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, &ex2)
+                        gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &ex2)
                     },
                     _ => {
                         if !bg.is_transparent() || (border_w > 0.0 && !border_c.is_transparent()) {
                             if squircle > 2.01 {
-                                gpu_scene.push_squircle(rect, radii, squircle, bg, border_w, border_c, op)
+                                if border_edges != st.BORDER_EDGE_ALL {
+                                    def_ex := st.StyleExtras::default()
+                                    gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &def_ex)
+                                } else {
+                                    gpu_scene.push_squircle(rect, radii, squircle, bg, border_w, border_c, op)
+                                }
                             } else {
-                                gpu_scene.push_rect(rect, radii, bg, border_w, border_c, op)
+                                gpu_scene.push_rect_bordered(rect, radii, bg, border_w, border_c, border_edges, op)
                             }
                         }
                     },
@@ -1083,6 +1324,33 @@ impl FramePipeline {
                             fam,
                             tp.font.size,
                             tp.font.letter_spacing,
+                            tp.font.tabular_nums,
+                            txt_col,
+                            op,
+                        )
+                    }
+                } else if tp.font.truncate_ellipsis && tp.align == .Left && tp.max_lines <= 1 && !has_newline(&tp.content) && content_rect.w > 0.0 {
+                    if tp.content.len > 0 {
+                        fam := resolve_font_family(tp.font)
+                        fm := renderer.font_metrics(fam, tp.font.size)
+                        trunc := renderer.fonts.truncate_ellipsis(
+                            fam,
+                            tp.font.size,
+                            &tp.content,
+                            content_rect.w,
+                            tp.font.letter_spacing,
+                            tp.font.tabular_nums,
+                        )
+                        emit_text_baseline(
+                            renderer,
+                            gpu_scene,
+                            &trunc,
+                            content_rect.x,
+                            content_rect.y + fm.ascent,
+                            fam,
+                            tp.font.size,
+                            tp.font.letter_spacing,
+                            tp.font.tabular_nums,
                             txt_col,
                             op,
                         )
@@ -1114,6 +1382,7 @@ impl FramePipeline {
                                     fam,
                                     tp.font.size,
                                     tp.font.letter_spacing,
+                                    tp.font.tabular_nums,
                                     pr.color,
                                     op,
                                 )
@@ -1161,6 +1430,7 @@ impl FramePipeline {
                                 fam,
                                 pr.font.size,
                                 pr.font.letter_spacing,
+                                pr.font.tabular_nums,
                                 pr.color,
                                 op,
                             )
@@ -1182,44 +1452,67 @@ impl FramePipeline {
             .Image(ip) => {
                 if self_clip { gpu_scene.push_clip(rect, self_clip_r) }
                 base_img_rect := if content_rect.w > 0.0 && content_rect.h > 0.0 { content_rect } else { rect }
-                mut draw_rect := base_img_rect
-                u_min := ip.uv[0]; v_min := ip.uv[1]; u_max := ip.uv[2]; v_max := ip.uv[3]
-                mut uv_rect: [f32; 4] = [u_min, v_min, u_max, v_max]
-                if ip.src_size.w > 0.0 && ip.src_size.h > 0.0 && base_img_rect.w > 0.0 && base_img_rect.h > 0.0 {
-                    src_aspect := ip.src_size.w / ip.src_size.h
-                    dst_aspect := base_img_rect.w / base_img_rect.h
-                    match ip.fit {
-                        .Cover => {
-                            if src_aspect > dst_aspect {
-                                keep_u := dst_aspect / src_aspect
-                                frac0 := (1.0 - keep_u) * 0.5
-                                span_u := u_max - u_min
-                                uv_rect = [u_min + span_u * frac0, v_min, u_max - span_u * frac0, v_max]
-                            } else if dst_aspect > src_aspect {
-                                keep_v := src_aspect / dst_aspect
-                                frac0 := (1.0 - keep_v) * 0.5
-                                span_v := v_max - v_min
-                                uv_rect = [u_min, v_min + span_v * frac0, u_max, v_max - span_v * frac0]
-                            }
-                        },
-                        .Contain => {
-                            if src_aspect > dst_aspect {
-                                fit_h := base_img_rect.w / src_aspect
-                                draw_rect = geom.Rect::new(base_img_rect.x, base_img_rect.y + (base_img_rect.h - fit_h) * 0.5, base_img_rect.w, fit_h)
-                            } else if dst_aspect > src_aspect {
-                                fit_w := base_img_rect.h * src_aspect
-                                draw_rect = geom.Rect::new(base_img_rect.x + (base_img_rect.w - fit_w) * 0.5, base_img_rect.y, fit_w, base_img_rect.h)
-                            }
-                        },
-                        .Stretch => {},
-                    }
-                }
                 eff_bw := if ip.border_w > 0.0 { ip.border_w } else { border_w }
                 eff_bc := if ip.border_w > 0.0 { ip.border_color } else { border_c }
-                if eff_bw > 0.0 || ip.fit != .Stretch {
-                    gpu_scene.push_image_tinted(draw_rect, ip.tex_id, uv_rect, radii, ip.tint, eff_bw, eff_bc, op)
-                } else {
-                    gpu_scene.push_image(draw_rect, radii, uv_rect, ip.tex_id, ip.tint, op)
+                emit_image_fitted(
+                    gpu_scene,
+                    base_img_rect,
+                    radii,
+                    ip.tex_id,
+                    ip.uv,
+                    ip.tint,
+                    ip.fit,
+                    ip.src_size.w,
+                    ip.src_size.h,
+                    eff_bw,
+                    eff_bc,
+                    op,
+                )
+                if self_clip { gpu_scene.pop_clip() }
+            },
+            .Icon(icp) => {
+                if self_clip { gpu_scene.push_clip(rect, self_clip_r) }
+                tid := self.icon_bank.get_mask_by_name(renderer, icp.name.clone())
+                if tid.is_valid() {
+                    base_icon_rect := if content_rect.w > 0.0 && content_rect.h > 0.0 { content_rect } else { rect }
+                    emit_image_fitted(
+                        gpu_scene,
+                        base_icon_rect,
+                        radii,
+                        tid,
+                        [0.0, 0.0, 1.0, 1.0],
+                        icp.tint,
+                        .Contain,
+                        48.0,
+                        48.0,
+                        0.0,
+                        color.Color::transparent(),
+                        op,
+                    )
+                }
+                if self_clip { gpu_scene.pop_clip() }
+            },
+            .ImageFile(ifp) => {
+                if self_clip { gpu_scene.push_clip(rect, self_clip_r) }
+                cached := self.resolve_or_load_image_file(renderer, &ifp.path)
+                if cached.loaded && cached.tex_id.is_valid() {
+                    base_img_rect := if content_rect.w > 0.0 && content_rect.h > 0.0 { content_rect } else { rect }
+                    eff_bw := if ifp.border_w > 0.0 { ifp.border_w } else { border_w }
+                    eff_bc := if ifp.border_w > 0.0 { ifp.border_color } else { border_c }
+                    emit_image_fitted(
+                        gpu_scene,
+                        base_img_rect,
+                        radii,
+                        cached.tex_id,
+                        [0.0, 0.0, 1.0, 1.0],
+                        ifp.tint,
+                        ifp.fit,
+                        cached.width,
+                        cached.height,
+                        eff_bw,
+                        eff_bc,
+                        op,
+                    )
                 }
                 if self_clip { gpu_scene.pop_clip() }
             },
@@ -1233,57 +1526,125 @@ impl FramePipeline {
             },
             .Canvas(cp) => {
                 gpu_scene.push_clip(rect, radii.max_radius())
+                mut vb_scale: f32 = 1.0
+                mut ox := rect.x
+                mut oy := rect.y
+                if cp.viewbox_w > 0.0 && cp.viewbox_h > 0.0 && rect.w > 0.0 && rect.h > 0.0 {
+                    sx := rect.w / cp.viewbox_w
+                    sy := rect.h / cp.viewbox_h
+                    vb_scale = if sx < sy { sx } else { sy }
+                    ox = rect.x + (rect.w - cp.viewbox_w * vb_scale) * 0.5
+                    oy = rect.y + (rect.h - cp.viewbox_h * vb_scale) * 0.5
+                }
+                mut path_cv := canvas.Canvas::with_camera(ox, oy, vb_scale)
+                path_cv.set_opacity(op)
                 mut clip_depth := 0
                 for oi in 0..cp.ops.len {
                     match &cp.ops[oi] {
                         .FillRect(r, c) => {
-                            gpu_scene.push_rect(r.translate(rect.x, rect.y), geom.CornerRadii::zero(), c, 0.0, color.Color::transparent(), op)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_rect(tr, geom.CornerRadii::zero(), c, 0.0, color.Color::transparent(), op)
                         },
                         .FillRoundedRect(r, rr, c) => {
-                            gpu_scene.push_rect(r.translate(rect.x, rect.y), rr, c, 0.0, color.Color::transparent(), op)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_rect(tr, scale_radii(rr, vb_scale), c, 0.0, color.Color::transparent(), op)
                         },
                         .FillSquircle(r, rr, sq, c) => {
-                            gpu_scene.push_squircle(r.translate(rect.x, rect.y), rr, sq, c, 0.0, color.Color::transparent(), op)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_squircle(tr, scale_radii(rr, vb_scale), sq, c, 0.0, color.Color::transparent(), op)
                         },
                         .StrokeRect(r, sw, c) => {
-                            gpu_scene.push_rect(r.translate(rect.x, rect.y), geom.CornerRadii::zero(), color.Color::transparent(), sw, c, op)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_rect(tr, geom.CornerRadii::zero(), color.Color::transparent(), sw * vb_scale, c, op)
                         },
                         .StrokeRoundedRect(r, rr, sw, c) => {
-                            gpu_scene.push_rect(r.translate(rect.x, rect.y), rr, color.Color::transparent(), sw, c, op)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_rect(tr, scale_radii(rr, vb_scale), color.Color::transparent(), sw * vb_scale, c, op)
+                        },
+                        .StrokeRectBordered(r, rr, sw, c, edges) => {
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_rect_bordered(tr, scale_radii(rr, vb_scale), color.Color::transparent(), sw * vb_scale, c, edges, op)
                         },
                         .FillCircle(center, rad, c) => {
-                            gpu_scene.push_circle(center.add(rect.origin()), rad, c, 0.0, color.Color::transparent(), op)
+                            tc := geom.Vec2::new(ox + center.x * vb_scale, oy + center.y * vb_scale)
+                            gpu_scene.push_circle(tc, rad * vb_scale, c, 0.0, color.Color::transparent(), op)
                         },
                         .StrokeCircle(center, rad, sw, c) => {
-                            gpu_scene.push_circle(center.add(rect.origin()), rad, color.Color::transparent(), sw, c, op)
+                            tc := geom.Vec2::new(ox + center.x * vb_scale, oy + center.y * vb_scale)
+                            gpu_scene.push_circle(tc, rad * vb_scale, color.Color::transparent(), sw * vb_scale, c, op)
                         },
                         .Line(p0, p1, sw, c) => {
-                            gpu_scene.push_line(p0.add(rect.origin()), p1.add(rect.origin()), sw, c, op)
+                            tp0 := geom.Vec2::new(ox + p0.x * vb_scale, oy + p0.y * vb_scale)
+                            tp1 := geom.Vec2::new(ox + p1.x * vb_scale, oy + p1.y * vb_scale)
+                            gpu_scene.push_line(tp0, tp1, sw * vb_scale, c, op)
                         },
                         .DashedLine(p0, p1, sw, c, dash, gap) => {
-                            o := rect.origin()
-                            gpu_scene.push_dashed_line(p0.add(o), p1.add(o), sw, c.with_alpha(c.a * op), dash, gap)
+                            tp0 := geom.Vec2::new(ox + p0.x * vb_scale, oy + p0.y * vb_scale)
+                            tp1 := geom.Vec2::new(ox + p1.x * vb_scale, oy + p1.y * vb_scale)
+                            gpu_scene.push_dashed_line(tp0, tp1, sw * vb_scale, c.with_alpha(c.a * op), dash * vb_scale, gap * vb_scale)
                         },
                         .CubicBezier(p0, p1, p2, p3, sw, c) => {
-                            o := rect.origin()
-                            gpu_scene.push_bezier(p0.add(o), p1.add(o), p2.add(o), p3.add(o), sw, c, op)
+                            tp0 := geom.Vec2::new(ox + p0.x * vb_scale, oy + p0.y * vb_scale)
+                            tp1 := geom.Vec2::new(ox + p1.x * vb_scale, oy + p1.y * vb_scale)
+                            tp2 := geom.Vec2::new(ox + p2.x * vb_scale, oy + p2.y * vb_scale)
+                            tp3 := geom.Vec2::new(ox + p3.x * vb_scale, oy + p3.y * vb_scale)
+                            gpu_scene.push_bezier(tp0, tp1, tp2, tp3, sw * vb_scale, c, op)
+                        },
+                        .FlowBezier(p0, p1, p2, p3, sw, c) => {
+                            tp0 := geom.Vec2::new(ox + p0.x * vb_scale, oy + p0.y * vb_scale)
+                            tp1 := geom.Vec2::new(ox + p1.x * vb_scale, oy + p1.y * vb_scale)
+                            tp2 := geom.Vec2::new(ox + p2.x * vb_scale, oy + p2.y * vb_scale)
+                            tp3 := geom.Vec2::new(ox + p3.x * vb_scale, oy + p3.y * vb_scale)
+                            gpu_scene.push_flow_bezier(
+                                tp0, tp1, tp2, tp3,
+                                sw * vb_scale,
+                                c.with_alpha(c.a * 0.30),
+                                c,
+                                1.0,
+                                2.0,
+                                0.24,
+                                op,
+                            )
+                        },
+                        .PulseCircle(center, rad, c) => {
+                            tc := geom.Vec2::new(ox + center.x * vb_scale, oy + center.y * vb_scale)
+                            gpu_scene.push_pulse_circle(tc, rad * vb_scale, c, 1.0, 2.4, op)
+                        },
+                        .RadialGradient(center, rad, inner_c, outer_c) => {
+                            tc := geom.Vec2::new(ox + center.x * vb_scale, oy + center.y * vb_scale)
+                            gpu_scene.push_radial_gradient_circle(tc, rad * vb_scale, inner_c, outer_c, op)
+                        },
+                        .RadialGlow(center, rad, c) => {
+                            tc := geom.Vec2::new(ox + center.x * vb_scale, oy + center.y * vb_scale)
+                            gpu_scene.push_radial_glow(tc, rad * vb_scale, c, op)
+                        },
+                        .LinearGradient(r, rr, angle_deg, start_c, end_c) => {
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_linear_gradient_two(tr, scale_radii(rr, vb_scale), angle_deg, start_c, end_c, op)
+                        },
+                        .FillPath(path, c) => {
+                            path_cv.fill_path(gpu_scene, path, c)
+                        },
+                        .StrokePath(path, sw, c) => {
+                            path_cv.stroke_path(gpu_scene, path, sw, c)
                         },
                         .AreaSlice(x0, yt0, x1, yt1, yb, tc, bc) => {
                             gpu_scene.push_area_slice(
-                                rect.x + x0,
-                                rect.y + yt0,
-                                rect.x + x1,
-                                rect.y + yt1,
-                                rect.y + yb,
+                                ox + x0 * vb_scale,
+                                oy + yt0 * vb_scale,
+                                ox + x1 * vb_scale,
+                                oy + yt1 * vb_scale,
+                                oy + yb * vb_scale,
                                 tc.with_alpha(tc.a * op),
                                 bc.with_alpha(bc.a * op),
                             )
                         },
                         .Arc(center, rad, thick, s_rad, e_rad, c, round_caps) => {
+                            tc := geom.Vec2::new(ox + center.x * vb_scale, oy + center.y * vb_scale)
                             gpu_scene.push_arc(
-                                center.add(rect.origin()),
-                                rad,
-                                thick,
+                                tc,
+                                rad * vb_scale,
+                                thick * vb_scale,
                                 s_rad,
                                 e_rad,
                                 c.with_alpha(c.a * op),
@@ -1291,16 +1652,19 @@ impl FramePipeline {
                             )
                         },
                         .Text(pos, txt, sz, fam, c) => {
-                            _ := renderer.push_text(gpu_scene, txt, rect.x + pos.x, rect.y + pos.y, fam, sz, c, op)
+                            _ := renderer.push_text(gpu_scene, txt, ox + pos.x * vb_scale, oy + pos.y * vb_scale, fam, sz * vb_scale, c, op)
                         },
                         .Image(r, rr, tid, tint) => {
-                            gpu_scene.push_image(r.translate(rect.x, rect.y), rr, [0.0, 0.0, 1.0, 1.0], tid, tint, op)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_image(tr, scale_radii(rr, vb_scale), [0.0, 0.0, 1.0, 1.0], tid, tint, op)
                         },
                         .DropShadow(r, rr, ds) => {
-                            gpu_scene.push_drop_shadow(r.translate(rect.x, rect.y), rr, ds)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_drop_shadow(tr, scale_radii(rr, vb_scale), scale_drop_shadow(ds, vb_scale))
                         },
                         .PushClip(r, cr) => {
-                            gpu_scene.push_clip(r.translate(rect.x, rect.y), cr)
+                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            gpu_scene.push_clip(tr, cr * vb_scale)
                             clip_depth += 1
                         },
                         .PopClip => {
@@ -1494,6 +1858,25 @@ impl FramePipeline {
         .Ok
     }
 
+    // Audits that zero visible text, icon, logo image, or interactive leaf nodes collide with the
+    // macOS unified titlebar traffic-light rect `(0..inset_w, 0..bar_h)` (defaults to `76x38`).
+    pub fn check_traffic_light_safe_zone(&self, inset_w: f32, bar_h: f32) -> Result<(), string> {
+        zw := if inset_w > 0.0 { inset_w } else { 76.0 }
+        zh := if bar_h > 0.0 { bar_h } else { 38.0 }
+        safe := geom.Rect::new(0.0, 0.0, zw, zh)
+        for i in 0..self.flat.len {
+            info := &self.flat[i]
+            if info.hidden_overlay { continue }
+            if !info.is_painted_leaf && !info.is_interactive { continue }
+            vis := info.effective_rect.intersect(info.clip_rect)
+            if vis.w <= 0.5 || vis.h <= 0.5 { continue }
+            if vis.intersects(safe) {
+                return .Err(f"traffic-light safe-zone collision: node {i} ({kind_code_name(info.kind_code)} '{info.key_name}') rect=({vis.x},{vis.y},{vis.w},{vis.h}) overlaps safe zone (0,0,{zw},{zh})")
+            }
+        }
+        .Ok
+    }
+
     pub fn dump_tree_json(&self) -> string {
         mut w := json.Writer::new()
         w.object()
@@ -1553,7 +1936,7 @@ impl FramePipeline {
         }
         match &node.kind {
             .Text(_) | .RichText(_) => .Text,
-            .Image(_) | .TextureTarget(_) => .Image,
+            .Image(_) | .ImageFile(_) | .Icon(_) | .TextureTarget(_) => .Image,
             .Canvas(_) => .Canvas,
             .Modal(_) => .Dialog,
             _ => if node.click_id != 0 { .Button } else { .Generic },
@@ -1690,7 +2073,7 @@ impl FramePipeline {
             radii: node.style.corner_radii,
             bg_color: node.style.bg,
             border_color: node.style.border_color,
-            border_w: node.style.border_width.top,
+            border_w: max_border_width(node.style.border_width),
             opacity: node.opacity,
             z_layer: info.z_layer,
             click_id: node.click_id,

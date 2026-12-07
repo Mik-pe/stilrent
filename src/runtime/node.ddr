@@ -12,6 +12,7 @@ import ..reactive.spring as spring
 import ..scene.types as stypes
 import ..style.style as st
 import ..style.theme as theme
+import ..vector.path as vpath
 
 // --- Immediate vector draw operations for Canvas nodes ---
 
@@ -31,6 +32,14 @@ pub enum CanvasOp {
     Text(geom.Vec2, string, f32, u32, color.Color), // local pos, text, font_size, family_id (0=UI,1=Bold,4=Mono), color
     Image(geom.Rect, geom.CornerRadii, id.TextureId, color.Color),
     DropShadow(geom.Rect, geom.CornerRadii, st.DropShadow),
+    RadialGradient(geom.Vec2, f32, color.Color, color.Color),               // center, radius, inner_c, outer_c
+    RadialGlow(geom.Vec2, f32, color.Color),                                // center, radius, glow_c
+    LinearGradient(geom.Rect, geom.CornerRadii, f32, color.Color, color.Color), // rect, radii, angle_deg, start_c, end_c
+    FlowBezier(geom.Vec2, geom.Vec2, geom.Vec2, geom.Vec2, f32, color.Color),   // p0, p1, p2, p3, width, c
+    PulseCircle(geom.Vec2, f32, color.Color),                               // center, radius, c
+    StrokeRectBordered(geom.Rect, geom.CornerRadii, f32, color.Color, u32), // rect, radii, width, c, border_edges
+    FillPath(vpath.Path2D, color.Color),                                    // path, fill_c
+    StrokePath(vpath.Path2D, f32, color.Color),                             // path, width, stroke_c
     PushClip(geom.Rect, f32),
     PopClip,
 }
@@ -69,6 +78,8 @@ pub struct ScrollPayload {
 pub struct CanvasPayload {
     ops: []CanvasOp,
     paint_id: u64, // optional direct GpuScene paint hook ID (0 = none)
+    viewbox_w: f32, // > 0 scales ops uniformly to fit computed layout rect
+    viewbox_h: f32,
 }
 
 @derive(Eq, Hash, Display)
@@ -84,6 +95,20 @@ pub struct ImagePayload {
     tint: color.Color,
     fit: ImageFit,
     src_size: geom.Size,
+    border_w: f32,
+    border_color: color.Color,
+}
+
+pub struct IconPayload {
+    name: string,
+    size: f32,
+    tint: color.Color,
+}
+
+pub struct ImageFilePayload {
+    path: string,
+    tint: color.Color,
+    fit: ImageFit,
     border_w: f32,
     border_color: color.Color,
 }
@@ -120,6 +145,8 @@ pub enum NodeKind {
     Scroll(ScrollPayload),
     Canvas(CanvasPayload),
     Image(ImagePayload),
+    Icon(IconPayload),
+    ImageFile(ImageFilePayload),
     TextureTarget(TextureTargetPayload),
     Glass(st.Glass),
     CellGrid(CellGridPayload),
@@ -473,13 +500,13 @@ pub fn scroll_xy(scroll_id: u64) -> Node {
 }
 
 pub fn canvas(move ops: []CanvasOp) -> Node {
-    mut n := make_base_node(.Canvas(CanvasPayload { ops: move ops, paint_id: 0 }), st.Style::default())
+    mut n := make_base_node(.Canvas(CanvasPayload { ops: move ops, paint_id: 0, viewbox_w: 0.0, viewbox_h: 0.0 }), st.Style::default())
     n.clip = true
     n
 }
 
 pub fn canvas_hook(paint_id: u64) -> Node {
-    mut n := make_base_node(.Canvas(CanvasPayload { ops: [], paint_id: paint_id }), st.Style::default())
+    mut n := make_base_node(.Canvas(CanvasPayload { ops: [], paint_id: paint_id, viewbox_w: 0.0, viewbox_h: 0.0 }), st.Style::default())
     n.clip = true
     n
 }
@@ -522,6 +549,59 @@ pub fn image_contain(tex_id: id.TextureId, src_w: f32, src_h: f32) -> Node {
             tint: color.Color::white(),
             fit: .Contain,
             src_size: geom.Size::new(src_w, src_h),
+            border_w: 0.0,
+            border_color: color.Color::transparent(),
+        }),
+        st.Style::default(),
+    )
+}
+
+// First-class declarative vector icon resolved lazily by FramePipeline's internal IconBank.
+pub fn icon(name: string, size: f32, tint: color.Color) -> Node {
+    s := if size > 0.0 { size } else { 16.0 }
+    make_base_node(
+        .Icon(IconPayload {
+            name: name.clone(),
+            size: s,
+            tint: tint,
+        }),
+        st.Style::default().size(s, s).shrink(0.0),
+    )
+}
+
+// First-class declarative file-backed image lazy-loaded & cached by FramePipeline during paint.
+pub fn image_file(path: string) -> Node {
+    make_base_node(
+        .ImageFile(ImageFilePayload {
+            path: path.clone(),
+            tint: color.Color::white(),
+            fit: .Stretch,
+            border_w: 0.0,
+            border_color: color.Color::transparent(),
+        }),
+        st.Style::default(),
+    )
+}
+
+pub fn image_file_cover(path: string) -> Node {
+    make_base_node(
+        .ImageFile(ImageFilePayload {
+            path: path.clone(),
+            tint: color.Color::white(),
+            fit: .Cover,
+            border_w: 0.0,
+            border_color: color.Color::transparent(),
+        }),
+        st.Style::default(),
+    )
+}
+
+pub fn image_file_contain(path: string) -> Node {
+    make_base_node(
+        .ImageFile(ImageFilePayload {
+            path: path.clone(),
+            tint: color.Color::white(),
+            fit: .Contain,
             border_w: 0.0,
             border_color: color.Color::transparent(),
         }),
@@ -667,8 +747,20 @@ impl Node {
     pub fn shrink(move mut self, s: f32) -> Self { self.style = self.style.shrink(s); self }
     pub fn p(move mut self, v: f32) -> Self { self.style = self.style.p(v); self }
     pub fn px_py(move mut self, h: f32, v: f32) -> Self { self.style = self.style.px_py(h, v); self }
+    pub fn pt(move mut self, v: f32) -> Self { self.style = self.style.pt(v); self }
+    pub fn pr(move mut self, v: f32) -> Self { self.style = self.style.pr(v); self }
+    pub fn pb(move mut self, v: f32) -> Self { self.style = self.style.pb(v); self }
+    pub fn pl(move mut self, v: f32) -> Self { self.style = self.style.pl(v); self }
+    pub fn px(move mut self, v: f32) -> Self { self.style = self.style.px(v); self }
+    pub fn py(move mut self, v: f32) -> Self { self.style = self.style.py(v); self }
     pub fn pad(move mut self, e: geom.Edges) -> Self { self.style.padding = e; self }
     pub fn m(move mut self, v: f32) -> Self { self.style = self.style.m(v); self }
+    pub fn mt(move mut self, v: f32) -> Self { self.style = self.style.mt(v); self }
+    pub fn mr(move mut self, v: f32) -> Self { self.style = self.style.mr(v); self }
+    pub fn mb(move mut self, v: f32) -> Self { self.style = self.style.mb(v); self }
+    pub fn ml(move mut self, v: f32) -> Self { self.style = self.style.ml(v); self }
+    pub fn mx(move mut self, v: f32) -> Self { self.style = self.style.mx(v); self }
+    pub fn my(move mut self, v: f32) -> Self { self.style = self.style.my(v); self }
     pub fn margin(move mut self, e: geom.Edges) -> Self { self.style.margin = e; self }
     pub fn gap(move mut self, v: f32) -> Self { self.style = self.style.gap(v); self }
     pub fn gaps(move mut self, row_g: f32, col_g: f32) -> Self { self.style = self.style.gaps(row_g, col_g); self }
@@ -685,6 +777,10 @@ impl Node {
     // Visual styling
     pub fn bg(move mut self, c: color.Color) -> Self { self.style = self.style.bg_color(c); self }
     pub fn border(move mut self, width: f32, c: color.Color) -> Self { self.style = self.style.border(width, c); self }
+    pub fn border_t(move mut self, width: f32, c: color.Color) -> Self { self.style = self.style.border_t(width, c); self }
+    pub fn border_r(move mut self, width: f32, c: color.Color) -> Self { self.style = self.style.border_r(width, c); self }
+    pub fn border_b(move mut self, width: f32, c: color.Color) -> Self { self.style = self.style.border_b(width, c); self }
+    pub fn border_l(move mut self, width: f32, c: color.Color) -> Self { self.style = self.style.border_l(width, c); self }
     pub fn rounded(move mut self, r: f32) -> Self { self.style = self.style.rounded(r); self }
     pub fn rounded_radii(move mut self, r: geom.CornerRadii) -> Self { self.style.corner_radii = r; self }
     pub fn squircle(move mut self, exp: f32) -> Self { self.style = self.style.with_squircle(exp); self }
@@ -831,8 +927,35 @@ impl Node {
 
     pub fn ellipsis(move mut self) -> Self {
         match &mut self.kind {
-            .Text(tp) => { tp.overflow = .Ellipsis; tp.wrap = .NoWrap },
-            .RichText(rp) => { rp.overflow = .Ellipsis; rp.wrap = .NoWrap },
+            .Text(tp) => { tp.overflow = .Ellipsis; tp.wrap = .NoWrap; tp.font.truncate_ellipsis = true },
+            .RichText(rp) => { rp.overflow = .Ellipsis; rp.wrap = .NoWrap; rp.font.truncate_ellipsis = true },
+            _ => {},
+        }
+        self
+    }
+
+    pub fn tracking(move mut self, px: f32) -> Self {
+        match &mut self.kind {
+            .Text(tp) => { tp.font.letter_spacing = px },
+            .RichText(rp) => { rp.font.letter_spacing = px },
+            _ => {},
+        }
+        self
+    }
+
+    pub fn tabular_nums(move mut self) -> Self {
+        match &mut self.kind {
+            .Text(tp) => { tp.font.tabular_nums = true },
+            .RichText(rp) => { rp.font.tabular_nums = true },
+            _ => {},
+        }
+        self
+    }
+
+    pub fn truncate(move mut self) -> Self {
+        match &mut self.kind {
+            .Text(tp) => { tp.overflow = .Ellipsis; tp.wrap = .NoWrap; tp.font.truncate_ellipsis = true },
+            .RichText(rp) => { rp.overflow = .Ellipsis; rp.wrap = .NoWrap; rp.font.truncate_ellipsis = true },
             _ => {},
         }
         self
@@ -847,10 +970,23 @@ impl Node {
         self
     }
 
-    // Image-specific builders (no-ops on non-Image nodes)
+    // Canvas responsive viewbox scaling (fits [0..vb_w, 0..vb_h] uniformly inside computed layout rect)
+    pub fn canvas_viewbox(move mut self, vb_w: f32, vb_h: f32) -> Self {
+        match &mut self.kind {
+            .Canvas(cp) => {
+                cp.viewbox_w = if vb_w > 0.0 { vb_w } else { 0.0 }
+                cp.viewbox_h = if vb_h > 0.0 { vb_h } else { 0.0 }
+            },
+            _ => {},
+        }
+        self
+    }
+
+    // Image / Icon builders (no-ops on unrelated nodes)
     pub fn image_fit(move mut self, fit: ImageFit) -> Self {
         match &mut self.kind {
             .Image(ip) => { ip.fit = fit },
+            .ImageFile(ifp) => { ifp.fit = fit },
             _ => {},
         }
         self
@@ -867,6 +1003,7 @@ impl Node {
     pub fn image_border(move mut self, w: f32, c: color.Color) -> Self {
         match &mut self.kind {
             .Image(ip) => { ip.border_w = w; ip.border_color = c },
+            .ImageFile(ifp) => { ifp.border_w = w; ifp.border_color = c },
             _ => {},
         }
         self
@@ -875,6 +1012,8 @@ impl Node {
     pub fn image_tint(move mut self, c: color.Color) -> Self {
         match &mut self.kind {
             .Image(ip) => { ip.tint = c },
+            .ImageFile(ifp) => { ifp.tint = c },
+            .Icon(icp) => { icp.tint = c },
             _ => {},
         }
         self
