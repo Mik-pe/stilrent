@@ -2,6 +2,7 @@
 
 capability unsafe
 
+import ..a11y.a11y as a11y
 import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
@@ -11,11 +12,13 @@ import ..layout.overlay as ov
 import ..layout.text_setter as ts
 import ..metal.renderer as mren
 import ..metal.text_measurer as tm
+import ..reactive.spring as spring
 import ..scene.scene as sc
 import ..style.style as st
 import .interaction as inter
 import .node as ui
 import .reconciler as rec
+import std.ffi as ffi
 import std.json as json
 
 pub struct FrameTimings {
@@ -61,6 +64,34 @@ pub fn compute_smoothed_fps(prev_fps: f64, total_us: f64) -> f64 {
     }
 }
 
+pub struct InspectNodeData {
+    index: i32,
+    parent: i32,
+    depth: i32,
+    child_count: i32,
+    kind_name: string,
+    key_name: string,
+    label: string,
+    role: a11y.A11yRole,
+    rect: geom.Rect,
+    clip_rect: geom.Rect,
+    padding: geom.Edges,
+    margin: geom.Edges,
+    radii: geom.CornerRadii,
+    bg_color: color.Color,
+    border_color: color.Color,
+    border_w: f32,
+    opacity: f32,
+    z_layer: i32,
+    click_id: u64,
+    scroll_offset: geom.Vec2,
+    is_scrollable: bool,
+    animate_layout: bool,
+    display_name: string,
+    flex_dir_name: string,
+    gap: f32,
+}
+
 struct FlatNodeInfo {
     layout_id: id.NodeId,
     stable_key: u64,
@@ -74,15 +105,85 @@ struct FlatNodeInfo {
     scroll_offset: geom.Vec2,
     fast_text_baseline: f32,
     is_scrollable: bool,
+    scroll_x: bool,
+    scroll_y: bool,
+    hidden_overlay: bool,
+    remount_exit_progress: f32, // >= 0 when remounted mid-exit (interruptible ghost handoff)
     kind_code: u8,
+}
+
+struct TextMeasureCtx {
+    setter_addr: usize,
+    addrs_addr: usize,
+}
+
+fn pipeline_leaf_measure(ctx_addr: usize, tag: u64, inner_aw: f32, _inner_ah: f32) -> (geom.Size, f32) {
+    if ctx_addr == 0 { return (geom.Size::zero(), -1.0) }
+    unsafe {
+        mctx := ffi.from_addr_mut<TextMeasureCtx>(ctx_addr).read()
+        mut s_owner: i32 = 0
+        mut a_owner: i32 = 0
+        match ffi.from_addr_mut<ts.TextSetter>(mctx.setter_addr).as_mut(&mut s_owner) {
+            .Some(setter) => {
+                match ffi.from_addr_mut<[]usize>(mctx.addrs_addr).as_mut(&mut a_owner) {
+                    .Some(addrs) => {
+                        idx := i32(tag)
+                        if idx < 0 || idx >= addrs.len { return (geom.Size::zero(), -1.0) }
+                        node_addr := addrs[idx]
+                        if node_addr == 0 { return (geom.Size::zero(), -1.0) }
+                        mut n_owner: i32 = 0
+                        match ffi.from_addr_mut<ui.Node>(node_addr).as_mut(&mut n_owner) {
+                            .Some(node) => {
+                                match &node.kind {
+                                    .Text(tp) => {
+                                        mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
+                                            .with_align(tp.align)
+                                            .with_wrap(tp.wrap)
+                                            .with_overflow(tp.overflow)
+                                            .with_line_height(tp.line_height_mult)
+                                        if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
+                                        if larena.is_constrained(inner_aw) && inner_aw > 0.0 && tp.wrap != .NoWrap {
+                                            opts = opts.with_max_width(inner_aw)
+                                        }
+                                        para := setter.layout(tp.content.clone(), opts)
+                                        return (para.size, para.first_baseline())
+                                    },
+                                    .RichText(rp) => {
+                                        mut opts := ts.ParagraphOptions::default(rp.font, rp.color)
+                                            .with_align(rp.align)
+                                            .with_wrap(rp.wrap)
+                                            .with_overflow(rp.overflow)
+                                            .with_line_height(rp.line_height_mult)
+                                        if rp.max_lines > 0 { opts = opts.with_max_lines(rp.max_lines) }
+                                        if larena.is_constrained(inner_aw) && inner_aw > 0.0 && rp.wrap != .NoWrap {
+                                            opts = opts.with_max_width(inner_aw)
+                                        }
+                                        para := setter.layout_runs(rp.content.clone(), &rp.runs, opts)
+                                        return (para.size, para.first_baseline())
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    (geom.Size::zero(), -1.0)
 }
 
 pub struct FramePipeline {
     layout_tree: larena.LayoutTree,
     flat: []FlatNodeInfo,
+    measure_node_addrs: []usize,
     viewport: geom.Rect,
     scale: f32,
     order_counter: i32,
+    live_resize: bool,
     last_layout_us: f64,
     last_prepaint_us: f64,
     last_paint_us: f64,
@@ -147,12 +248,40 @@ fn is_fast_single_line_text(tp: &ui.TextPayload) -> bool {
 }
 
 fn is_node_scrollable(node: &ui.Node) -> bool {
-    if node.scroll_id != 0 || node.style.overflow_x != .Visible || node.style.overflow_y != .Visible {
-        return true
-    }
     match &node.kind {
-        .Scroll(_) => true,
-        _ => false,
+        .Scroll(_) => return true,
+        _ => {},
+    }
+    node.style.overflow_x == .Scroll || node.style.overflow_y == .Scroll
+}
+
+fn node_scroll_axes(node: &ui.Node) -> (bool, bool) {
+    match &node.kind {
+        .Scroll(sp) => (sp.scroll_x, sp.scroll_y),
+        _ => (node.style.overflow_x == .Scroll, node.style.overflow_y == .Scroll),
+    }
+}
+
+fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+fn emit_text_baseline(
+    renderer: &mut mren.MetalRenderer,
+    gpu_scene: &mut sc.GpuScene,
+    txt: &string,
+    x: f32,
+    baseline_y: f32,
+    fam: u32,
+    size_pt: f32,
+    letter_spacing: f32,
+    col: color.Color,
+    op: f32,
+) {
+    if letter_spacing.abs() > 1e-4 {
+        _ := renderer.push_text_baseline_spaced(gpu_scene, txt, x, baseline_y, fam, size_pt, letter_spacing, col, op)
+    } else {
+        _ := renderer.push_text_baseline(gpu_scene, txt, x, baseline_y, fam, size_pt, col, op)
     }
 }
 
@@ -165,14 +294,19 @@ impl FramePipeline {
         Self {
             layout_tree: larena.LayoutTree::new(),
             flat: [],
+            measure_node_addrs: [],
             viewport: geom.Rect::new(0.0, 0.0, 800.0, 600.0),
             scale: 1.0,
             order_counter: 0,
+            live_resize: false,
             last_layout_us: 0.0,
             last_prepaint_us: 0.0,
             last_paint_us: 0.0,
         }
     }
+
+    pub fn set_live_resize(&mut self, live: bool) { self.live_resize = live }
+    pub fn is_live_resize(&self) -> bool { self.live_resize }
 
     pub fn node_count(&self) -> i32 { self.flat.len }
     pub fn last_layout_us(&self) -> f64 { self.last_layout_us }
@@ -199,7 +333,8 @@ impl FramePipeline {
         avail_w: f32,
     ) -> i32 {
         stable_key := surface.compute_key(parent_key, sibling_idx, node.key_hash)
-        scrollable := is_node_scrollable(node) || surface.has_entry(stable_key)
+        scrollable := is_node_scrollable(node)
+        (sx, sy) := node_scroll_axes(node)
         if scrollable {
             surface.touch(stable_key, if node.key.len > 0 { node.key.clone() } else { "" })
         }
@@ -247,11 +382,22 @@ impl FramePipeline {
                     }
                     if mw > 0.0 { opts = opts.with_max_width(mw) }
                     para := setter.layout(tp.content.clone(), opts)
-                    lid = self.layout_tree.add_leaf_with_baseline(
-                        eff_style,
-                        para.size,
-                        para.first_baseline(),
-                    )
+                    if tp.wrap != .NoWrap {
+                        tag := u64(self.measure_node_addrs.len)
+                        self.measure_node_addrs.push(unsafe { addr_of(&node).addr() })
+                        lid = self.layout_tree.add_measurable_leaf(
+                            eff_style,
+                            tag,
+                            para.size,
+                            para.first_baseline(),
+                        )
+                    } else {
+                        lid = self.layout_tree.add_leaf_with_baseline(
+                            eff_style,
+                            para.size,
+                            para.first_baseline(),
+                        )
+                    }
                 }
             },
             .RichText(rp) => {
@@ -267,15 +413,38 @@ impl FramePipeline {
                 }
                 if mw > 0.0 { opts = opts.with_max_width(mw) }
                 para := setter.layout_runs(rp.content.clone(), &rp.runs, opts)
-                lid = self.layout_tree.add_leaf_with_baseline(
-                    eff_style,
-                    para.size,
-                    para.first_baseline(),
-                )
+                if rp.wrap != .NoWrap {
+                    tag := u64(self.measure_node_addrs.len)
+                    self.measure_node_addrs.push(unsafe { addr_of(&node).addr() })
+                    lid = self.layout_tree.add_measurable_leaf(
+                        eff_style,
+                        tag,
+                        para.size,
+                        para.first_baseline(),
+                    )
+                } else {
+                    lid = self.layout_tree.add_leaf_with_baseline(
+                        eff_style,
+                        para.size,
+                        para.first_baseline(),
+                    )
+                }
+            },
+            .Image(ip) => {
+                if ip.src_size.w > 0.0 && ip.src_size.h > 0.0 {
+                    lid = self.layout_tree.add_leaf(eff_style, ip.src_size)
+                } else {
+                    lid = self.layout_tree.add_node(eff_style)
+                }
             },
             .CellGrid(cg) => {
                 intrinsic := geom.Size::new(f32(cg.cols) * cg.cell_w, f32(cg.rows) * cg.cell_h)
                 lid = self.layout_tree.add_leaf(eff_style, intrinsic)
+            },
+            .Modal(_) => {
+                eff_style.width = .Px(self.viewport.w)
+                eff_style.height = .Px(self.viewport.h)
+                lid = self.layout_tree.add_node(eff_style)
             },
             _ => {
                 lid = self.layout_tree.add_node(eff_style)
@@ -284,7 +453,7 @@ impl FramePipeline {
 
         // Restore persisted scroll offset onto LayoutTree node (only for scrollable nodes)
         scroll_off := if scrollable { surface.scroll_offset(stable_key) } else { geom.Vec2::zero() }
-        if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
+        if scrollable && (scroll_off.x != 0.0 || scroll_off.y != 0.0) {
             self.layout_tree.set_scroll_offset(lid, scroll_off)
         }
 
@@ -307,15 +476,23 @@ impl FramePipeline {
             scroll_offset: scroll_off,
             fast_text_baseline: fast_base,
             is_scrollable: scrollable,
+            scroll_x: sx,
+            scroll_y: sy,
+            hidden_overlay: false,
+            remount_exit_progress: -1.0,
             kind_code: kind_code_of(&node.kind),
         })
 
-        child_avail_w := match eff_style.width.resolve(avail_w) {
+        base_child_avail := match &node.kind {
+            .Anchored(_) | .Modal(_) => self.viewport.w,
+            _ => avail_w,
+        }
+        child_avail_w := match eff_style.width.resolve(base_child_avail) {
             .Some(w) => {
                 inner := w - eff_style.padding.horizontal() - eff_style.border_width.horizontal()
-                if inner > 0.0 { inner } else { avail_w }
+                if inner > 0.0 { inner } else { base_child_avail }
             },
-            .None => avail_w,
+            .None => base_child_avail,
         }
 
         for i in 0..node.children.len {
@@ -336,7 +513,7 @@ impl FramePipeline {
         my_flat
     }
 
-    // Phase 2: Prepaint — resolve final rects (incl. Anchored/Modal overlays), record SurfaceTree, build Hitboxes
+    // Phase 2: Prepaint — resolve final rects (scroll-safe FLIP, cross-subtree morph_id, Anchored/Modal overlays), record SurfaceTree, build Hitboxes
     fn prepaint_rec(
         &mut self,
         node: &ui.Node,
@@ -344,6 +521,8 @@ impl FramePipeline {
         parent_clip: geom.Rect,
         parent_clip_r: f32,
         parent_shift: geom.Vec2,
+        ancestor_scroll: geom.Vec2,
+        now_ms: f64,
         surface: &mut rec.SurfaceTree,
         interaction: &mut inter.InteractionState,
     ) {
@@ -356,58 +535,192 @@ impl FramePipeline {
 
         raw_rect := self.layout_tree.layout_rect(lid)
         content_sz := self.layout_tree.content_size(lid)
-        mut rect := raw_rect.translate(parent_shift.x + node.transform_offset.x, parent_shift.y + node.transform_offset.y)
-        mut child_extra_shift := parent_shift.add(node.transform_offset)
+        // Separate layout-space shift from ancestor scroll so FLIP & morph springs stay 1:1 with scrolling!
+        layout_rect := raw_rect.translate(parent_shift.x + node.transform_offset.x, parent_shift.y + node.transform_offset.y)
+        mut rect := layout_rect.translate(-ancestor_scroll.x, -ancestor_scroll.y)
+        mut child_layout_shift := parent_shift.add(node.transform_offset)
+        mut child_scroll := ancestor_scroll
+        mut is_overlay := false
+        mut hidden_overlay := false
 
-        // Overlay positioning for Anchored / Modal
+        // Overlay positioning for Anchored / Modal (resets ancestor scroll so overlays live cleanly in viewport space)
         match &node.kind {
             .Anchored(ap) => {
-                anchor_r := if ap.anchor_key.len > 0 {
+                is_overlay = true
+                mut found_key := false
+                mut anchor_r := ap.anchor_rect
+                if ap.anchor_key.len > 0 {
                     match surface.rect_of_key(ap.anchor_key.clone()) {
-                        .Some(r) => r,
-                        .None => ap.anchor_rect,
+                        .Some(r) => {
+                            anchor_r = r
+                            found_key = true
+                        },
+                        .None => {},
                     }
-                } else {
-                    ap.anchor_rect
                 }
-                solved := ov.solve_anchored(anchor_r, rect.size(), self.viewport, ap.placement, ap.offset).rect
-                dx := solved.x - rect.x
-                dy := solved.y - rect.y
-                rect = solved
-                child_extra_shift = child_extra_shift.add(geom.Vec2::new(dx, dy))
+                if found_key {
+                    if !surface.is_key_visible(ap.anchor_key.clone()) || !ov.is_anchor_visible(anchor_r, self.viewport) {
+                        hidden_overlay = true
+                    }
+                } else if (anchor_r.w > 0.0 || anchor_r.h > 0.0) && !ov.is_anchor_visible(anchor_r, self.viewport) {
+                    hidden_overlay = true
+                }
+                if !hidden_overlay {
+                    solved := ov.solve_anchored(anchor_r, rect.size(), self.viewport, ap.placement, ap.offset).rect
+                    child_layout_shift = geom.Vec2::new(solved.x - raw_rect.x, solved.y - raw_rect.y)
+                    child_scroll = geom.Vec2::zero()
+                    rect = solved
+                }
             },
             .Modal(_) => {
+                is_overlay = true
+                // Reset child shift & scroll so modal dialog stays viewport-centered even inside scrolled parents!
+                child_layout_shift = geom.Vec2::new(self.viewport.x - raw_rect.x, self.viewport.y - raw_rect.y)
+                child_scroll = geom.Vec2::zero()
                 rect = self.viewport
                 interaction.set_modal_trap(eff_z)
             },
             _ => {},
         }
 
-        let_clip := match &node.kind {
-            .Anchored(_) | .Modal(_) => self.viewport,
-            _ => parent_clip,
+        if hidden_overlay {
+            self.flat[fi].hidden_overlay = true
+            self.flat[fi].effective_rect = geom.Rect::zero()
+            self.skip_flat_subtree(node, flat_cursor)
+            return
         }
-        let_clip_r := match &node.kind {
-            .Anchored(_) | .Modal(_) => f32(0.0),
-            _ => parent_clip_r,
+
+        // Extract optional NodeMotion config
+        mut morph_id: u64 = 0
+        mut morph_spring := spring.SpringConfig::morph()
+        mut layout_mode := if node.animate_layout { ui.LayoutAnimMode.All } else { ui.LayoutAnimMode.None }
+        mut layout_spring := node.layout_spring
+        mut has_exit := false
+        match node.motion {
+            .Some(m) => {
+                morph_id = m.morph_id
+                morph_spring = m.morph_spring
+                if m.layout_mode != .None { layout_mode = m.layout_mode }
+                if m.has_spring_override { layout_spring = m.spring_override }
+                has_exit = m.exit.is_some()
+            },
+            .None => {},
         }
+
+        // If an exiting ghost with the same stable_key remounted mid-exit, cancel it and capture live progress
+        if has_exit {
+            match surface.cancel_ghost_if_remounted(stable_key) {
+                .Some(p) => { self.flat[fi].remount_exit_progress = p },
+                .None => {},
+            }
+        }
+
+        motion_active := surface.transitions_enabled && !surface.is_reduced_motion() && node.transition_ms != 0.0
+        eff_scroll := if is_overlay { geom.Vec2::zero() } else { ancestor_scroll }
+
+        // Cross-subtree / cross-z-layer Shared-Element Morphing (`morph_id`)
+        if morph_id != 0 {
+            morph_target := rect.translate(eff_scroll.x, eff_scroll.y)
+            mk_bounds := id.hash_combine(morph_id, u64(0x4D01))
+            if !motion_active || self.live_resize {
+                surface.motion.snap_rect_spring(mk_bounds, morph_target, morph_spring, now_ms)
+            } else {
+                match surface.get_morph(morph_id) {
+                    .Some(prev) => {
+                        if prev.last_owner_key != stable_key {
+                            // Cross-subtree or cross-scroll handoff: rebase coordinate origin while preserving velocity!
+                            surface.motion.rebase_spring4_xy(
+                                mk_bounds,
+                                eff_scroll.x - prev.last_scroll_origin.x,
+                                eff_scroll.y - prev.last_scroll_origin.y,
+                            )
+                        }
+                        anim_lr := surface.motion.animate_rect_spring(mk_bounds, morph_target, morph_spring, now_ms)
+                        anim_sr := anim_lr.translate(-eff_scroll.x, -eff_scroll.y)
+                        dx := anim_sr.x - rect.x
+                        dy := anim_sr.y - rect.y
+                        rect = anim_sr
+                        child_layout_shift = child_layout_shift.add(geom.Vec2::new(dx, dy))
+                    },
+                    .None => {
+                        // First appearance: snap to target (zero jump on initial mount)
+                        surface.motion.snap_rect_spring(mk_bounds, morph_target, morph_spring, now_ms)
+                    },
+                }
+            }
+            mut m_shadow := st.DropShadow::none()
+            match &node.extras {
+                .Some(ex) => { m_shadow = ex.drop_shadow },
+                .None => {},
+            }
+            surface.record_morph(rec.MorphRecord {
+                morph_id: morph_id,
+                last_screen_rect: rect,
+                last_layout_rect: rect.translate(eff_scroll.x, eff_scroll.y),
+                last_scroll_origin: eff_scroll,
+                last_radii: node.style.corner_radii,
+                last_squircle: node.style.squircle,
+                last_bg: node.style.bg,
+                last_border_c: node.style.border_color,
+                last_border_w: node.style.border_width.top,
+                last_shadow: m_shadow,
+                last_owner_key: stable_key,
+                last_seen_gen: 0,
+            })
+        } else if layout_mode != .None {
+            // Scroll-Safe FLIP Spring Layout Transitions (animates in scroll-compensated coordinates; snaps on live resize!)
+            flip_key := id.hash_combine(stable_key, u64(0xF119))
+            flip_target := rect.translate(eff_scroll.x, eff_scroll.y)
+            if !motion_active || self.live_resize {
+                surface.motion.snap_rect_spring(flip_key, flip_target, layout_spring, now_ms)
+            } else {
+                anim_lr := surface.motion.animate_rect_spring(flip_key, flip_target, layout_spring, now_ms)
+                anim_sr := anim_lr.translate(-eff_scroll.x, -eff_scroll.y)
+                dx := anim_sr.x - rect.x
+                dy := anim_sr.y - rect.y
+                if layout_mode == .PositionOnly {
+                    rect = geom.Rect::new(anim_sr.x, anim_sr.y, rect.w, rect.h)
+                } else {
+                    rect = anim_sr
+                }
+                child_layout_shift = child_layout_shift.add(geom.Vec2::new(dx, dy))
+            }
+        }
+
+        let_clip := if is_overlay { self.viewport } else { parent_clip }
+        let_clip_r := if is_overlay { f32(0.0) } else { parent_clip_r }
 
         self.flat[fi].effective_rect = rect
         self.flat[fi].clip_rect = let_clip
         self.flat[fi].clip_radius = let_clip_r
 
         if self.flat[fi].is_scrollable {
-            surface.record_layout(stable_key, explicit_hash, rect, content_sz)
+            iw_raw := rect.w - node.style.border_width.horizontal()
+            ih_raw := rect.h - node.style.border_width.vertical()
+            inner_vp := geom.Size::new(
+                if iw_raw > 0.0 { iw_raw } else { 0.0 },
+                if ih_raw > 0.0 { ih_raw } else { 0.0 },
+            )
+            surface.record_scroll_layout(
+                stable_key,
+                explicit_hash,
+                rect,
+                inner_vp,
+                content_sz,
+                self.flat[fi].scroll_x,
+                self.flat[fi].scroll_y,
+            )
             scroll_off := surface.scroll_offset(stable_key)
             self.flat[fi].scroll_offset = scroll_off
             if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
-                child_extra_shift = child_extra_shift.sub(scroll_off)
+                child_scroll = child_scroll.add(scroll_off)
             }
         } else if explicit_hash != 0 {
-            surface.record_key_rect(explicit_hash, rect)
+            vis_r := rect.intersect(let_clip)
+            surface.record_key_rect_vis(explicit_hash, rect, vis_r.w > 0.0 && vis_r.h > 0.0)
         }
 
-        // Register hitbox if interactive, scrollable, or modal backdrop (skip completely clipped-out offscreen nodes)
+        // Register hitbox if interactive, scrollable, or modal backdrop (keep Hitbox at unscaled layout bounds!)
         mut click_id := node.click_id
         mut eff_scroll_id := node.scroll_id
         mut show_sb := false
@@ -423,18 +736,20 @@ impl FramePipeline {
             },
             _ => {},
         }
-        if eff_scroll_id == 0 && (node.style.overflow_x == .Scroll || node.style.overflow_y == .Scroll) {
+        if eff_scroll_id == 0 && self.flat[fi].is_scrollable {
             eff_scroll_id = stable_key
-            show_sb = node.style.overflow_y == .Scroll
         }
         is_interactive := click_id != 0 || node.drag_id != 0 || eff_scroll_id != 0 ||
-            node.hover_id != 0 || node.focusable || node.cursor != .Arrow || blocks
+            node.hover_id != 0 || node.context_menu_id != 0 || node.focusable || node.cursor != .Arrow || blocks
         if is_interactive {
             vis := rect.intersect(let_clip)
             if blocks || (vis.w > 0.0 && vis.h > 0.0) {
                 self.order_counter += 1
-                mx := if content_sz.w > rect.w { content_sz.w - rect.w } else { 0.0 }
-                my := if content_sz.h > rect.h { content_sz.h - rect.h } else { 0.0 }
+                max_s := if self.flat[fi].is_scrollable {
+                    surface.max_scroll_of(stable_key)
+                } else {
+                    geom.Vec2::zero()
+                }
                 interaction.push_hitbox(inter.Hitbox {
                     stable_key: stable_key,
                     key_name: "",
@@ -446,14 +761,18 @@ impl FramePipeline {
                     drag_id: node.drag_id,
                     scroll_id: eff_scroll_id,
                     hover_id: node.hover_id,
+                    context_menu_id: node.context_menu_id,
                     focus_id: if node.focus_id != 0 { node.focus_id } else { stable_key },
                     focusable: node.focusable,
                     tab_index: node.tab_index,
                     cursor: node.cursor,
                     blocks_pointer: blocks,
-                    max_scroll: geom.Vec2::new(mx, my),
+                    max_scroll: max_s,
                     show_scrollbar: show_sb,
                 })
+                if eff_scroll_id != 0 && !self.flat[fi].is_scrollable {
+                    interaction.mark_last_hitbox_custom_scroll()
+                }
             }
         }
 
@@ -472,19 +791,23 @@ impl FramePipeline {
                 flat_cursor,
                 child_clip,
                 child_clip_r,
-                child_extra_shift,
+                child_layout_shift,
+                child_scroll,
+                now_ms,
                 surface,
                 interaction,
             )
         }
     }
 
-    // Phase 3: Paint — emit GpuScene SDF primitives, CoreText glyphs, CanvasOps, CellGrids, scrollbars
+    // Phase 3: Paint — emit GpuScene SDF primitives, CoreText glyphs, CanvasOps, CellGrids, scrollbars, scale/enter/ghosts
     fn paint_rec(
         &mut self,
         node: &ui.Node,
         flat_cursor: &mut i32,
         inherited_opacity: f32,
+        now_ms: f64,
+        surface: &mut rec.SurfaceTree,
         interaction: &inter.InteractionState,
         setter: &ts.TextSetter,
         renderer: &mut mren.MetalRenderer,
@@ -493,6 +816,10 @@ impl FramePipeline {
     ) {
         fi := flat_cursor
         flat_cursor += 1
+        if self.flat[fi].hidden_overlay || node.style.display == .None {
+            self.skip_flat_subtree(node, flat_cursor)
+            return
+        }
         rect := self.flat[fi].effective_rect
         stable_key := self.flat[fi].stable_key
         eff_z := self.flat[fi].z_layer
@@ -500,22 +827,82 @@ impl FramePipeline {
         clip_rad := self.flat[fi].clip_radius
         lid := self.flat[fi].layout_id
         scroll_off := self.flat[fi].scroll_offset
-        op := inherited_opacity * node.opacity
-        if op <= 0.0 || node.style.display == .None {
-            // Skip subtree; still advance flat_cursor for skipped descendants
+        remount_p := self.flat[fi].remount_exit_progress
+
+        // Extract NodeMotion config
+        mut morph_id: u64 = 0
+        mut morph_spring := spring.SpringConfig::morph()
+        mut prop_spring := spring.SpringConfig::ui_default()
+        mut press_sc: f32 = 1.0
+        mut hover_sc: f32 = 1.0
+        mut scale_origin := geom.Vec2::new(0.5, 0.5)
+        mut anim_props: u32 = ui.ANIM_PROP_NONE
+        mut enter_opt: Option<ui.EnterSpec> = .None
+        mut exit_opt: Option<ui.ExitSpec> = .None
+        match node.motion {
+            .Some(m) => {
+                morph_id = m.morph_id
+                morph_spring = m.morph_spring
+                if m.has_spring_override { prop_spring = m.spring_override }
+                press_sc = m.press_scale
+                hover_sc = m.hover_scale
+                scale_origin = m.scale_origin
+                anim_props = m.animate_props
+                enter_opt = m.enter
+                exit_opt = m.exit
+            },
+            .None => {},
+        }
+
+        motion_enabled := surface.transitions_enabled && !surface.is_reduced_motion() && node.transition_ms != 0.0
+
+        // Animate node opacity (via animate_props or EnterSpec)
+        mut node_op := node.opacity
+        if motion_enabled && anim_props.bit_and(ui.ANIM_PROP_OPACITY) != u32(0) {
+            op_key := id.hash_combine(stable_key, u64(0x09AC))
+            node_op = surface.motion.animate_spring(op_key, node_op, prop_spring.for_unit(), now_ms)
+        }
+
+        mut enter_scale: f32 = 1.0
+        mut enter_dx: f32 = 0.0
+        mut enter_dy: f32 = 0.0
+        if motion_enabled {
+            match enter_opt {
+                .Some(es) => {
+                    ek := id.hash_combine(stable_key, u64(0xE17E))
+                    start_t := if remount_p >= 0.0 { clamp01(1.0 - remount_p) } else { f32(0.0) }
+                    et := surface.motion.animate_spring_from(ek, start_t, 1.0, es.spring.for_unit(), now_ms)
+                    ec := clamp01(et)
+                    node_op = node_op * (es.from_opacity + (1.0 - es.from_opacity) * ec)
+                    enter_scale = es.from_scale + (1.0 - es.from_scale) * et
+                    enter_dx = es.from_dx * (1.0 - et)
+                    enter_dy = es.from_dy * (1.0 - et)
+                },
+                .None => {},
+            }
+        }
+
+        op := inherited_opacity * node_op
+        if op <= 0.0 {
             self.skip_flat_subtree(node, flat_cursor)
             return
         }
 
         // Resolve effective visual colors with hover/active/focus overrides
-        mut bg := node.style.bg
-        mut border_c := node.style.border_color
+        base_bg := node.style.bg
+        base_border_c := node.style.border_color
+        mut bg := base_bg
+        mut border_c := base_border_c
         mut border_w := node.style.border_width.top
         if node.style.border_width.left > border_w { border_w = node.style.border_width.left }
         mut radii := node.style.corner_radii
         mut squircle := node.style.squircle
 
-        if interaction.is_hovered(stable_key) {
+        is_hov := interaction.is_hovered(stable_key)
+        is_act := interaction.is_active(stable_key)
+        is_foc := interaction.is_focused(stable_key)
+
+        if is_hov {
             match node.hover_style {
                 .Some(hs) => { bg = hs.bg; border_c = hs.border_color; radii = hs.corner_radii },
                 .None => {},
@@ -523,14 +910,14 @@ impl FramePipeline {
             match node.hover_bg { .Some(c) => { bg = c }, .None => {} }
             match node.hover_border { .Some(c) => { border_c = c; if border_w <= 0.0 { border_w = 1.0 } }, .None => {} }
         }
-        if interaction.is_active(stable_key) {
+        if is_act {
             match node.active_style {
                 .Some(as_) => { bg = as_.bg; border_c = as_.border_color },
                 .None => {},
             }
             match node.active_bg { .Some(c) => { bg = c }, .None => {} }
         }
-        if interaction.is_focused(stable_key) {
+        if is_foc {
             match node.focus_style {
                 .Some(fs) => { border_c = fs.border_color },
                 .None => {},
@@ -538,8 +925,91 @@ impl FramePipeline {
             match node.focus_border { .Some(c) => { border_c = c; if border_w < 1.5 { border_w = 1.5 } }, .None => {} }
         }
 
+        // Universal property & shared-element OKLab / CornerRadii animations (zero tracks allocated on idle static nodes!)
+        if motion_enabled && morph_id != 0 {
+            radii = surface.motion.animate_radii_spring(id.hash_combine(morph_id, u64(0x4D02)), radii, morph_spring, now_ms)
+            bg = surface.motion.animate_oklab_spring(id.hash_combine(morph_id, u64(0x4D03)), bg, morph_spring, now_ms)
+            border_c = surface.motion.animate_oklab_spring(id.hash_combine(morph_id, u64(0x4D04)), border_c, morph_spring, now_ms)
+        } else if motion_enabled && anim_props != u32(0) {
+            if anim_props.bit_and(ui.ANIM_PROP_BG) != u32(0) {
+                bg = surface.motion.animate_oklab_spring(id.hash_combine(stable_key, u64(0xA101)), bg, prop_spring, now_ms)
+            }
+            if anim_props.bit_and(ui.ANIM_PROP_BORDER) != u32(0) {
+                border_c = surface.motion.animate_oklab_spring(id.hash_combine(stable_key, u64(0xA102)), border_c, prop_spring, now_ms)
+            }
+            if anim_props.bit_and(ui.ANIM_PROP_RADII) != u32(0) {
+                radii = surface.motion.animate_radii_spring(id.hash_combine(stable_key, u64(0xA103)), radii, prop_spring, now_ms)
+            }
+        } else if surface.transitions_enabled && node.transition_ms != 0.0 {
+            has_bg_anim := node.hover_bg.is_some() || node.active_bg.is_some() ||
+                node.hover_style.is_some() || node.active_style.is_some() || node.transition_ms > 0.0
+            has_bdr_anim := node.hover_border.is_some() || node.focus_border.is_some() ||
+                node.hover_style.is_some() || node.focus_style.is_some() || node.transition_ms > 0.0
+            if has_bg_anim || has_bdr_anim {
+                dur_ms := if node.transition_ms > 0.0 {
+                    f64(node.transition_ms)
+                } else if is_act {
+                    70.0
+                } else {
+                    f64(surface.default_transition_ms)
+                }
+                if dur_ms > 0.0 {
+                    if has_bg_anim {
+                        bg_key := id.hash_combine(stable_key, u64(0xB601))
+                        if is_hov || is_act || is_foc || node.transition_ms > 0.0 || surface.motion.has_track(bg_key.bit_xor(u64(0x101))) {
+                            bg = surface.motion.animate_color_from(
+                                bg_key,
+                                base_bg,
+                                bg,
+                                dur_ms,
+                                spring.CubicBezier::ease_out(),
+                                now_ms,
+                            )
+                        }
+                    }
+                    if has_bdr_anim {
+                        bdr_key := id.hash_combine(stable_key, u64(0xB602))
+                        if is_hov || is_act || is_foc || node.transition_ms > 0.0 || surface.motion.has_track(bdr_key.bit_xor(u64(0x101))) {
+                            border_c = surface.motion.animate_color_from(
+                                bdr_key,
+                                base_border_c,
+                                border_c,
+                                dur_ms,
+                                spring.CubicBezier::ease_out(),
+                                now_ms,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Visual-only scale: combines Node.transform_scale, press_scale/hover_scale spring, and enter scale!
+        mut target_sc := node.transform_scale
+        if !surface.is_reduced_motion() {
+            if is_act && press_sc != 1.0 {
+                target_sc = target_sc * press_sc
+            } else if is_hov && hover_sc != 1.0 {
+                target_sc = target_sc * hover_sc
+            }
+        }
+        mut anim_sc := target_sc
+        if motion_enabled && (press_sc != 1.0 || hover_sc != 1.0 || anim_props.bit_and(ui.ANIM_PROP_SCALE) != u32(0)) {
+            sk := id.hash_combine(stable_key, u64(0x5CA1))
+            if is_act || is_hov || (target_sc - 1.0).abs() > 1e-4 || surface.motion.has_track(sk) {
+                anim_sc = surface.motion.animate_spring_from(sk, 1.0, target_sc, spring.SpringConfig::control().for_scale(), now_ms)
+            }
+        }
+        eff_scale := anim_sc * enter_scale
+
         gpu_scene.set_layer(eff_z)
-        gpu_scene.push_clip(clip_r, clip_rad)
+        // Use push_clip_override for Anchored/Modal so overlays inside ScrollViews escape ancestor GPU clipping!
+        match &node.kind {
+            .Anchored(_) | .Modal(_) => { gpu_scene.push_clip_override(clip_r, clip_rad) },
+            _ => { gpu_scene.push_clip(clip_r, clip_rad) },
+        }
+
+        inst_start := gpu_scene.instance_count()
 
         // Modal backdrop
         match &node.kind {
@@ -555,17 +1025,36 @@ impl FramePipeline {
         }
 
         // Background / border / extras (gradients, shadows, glass, patterns)
-        match &node.extras {
+        // Also ensures `NodeKind.Glass(kg)` renders even if `.with_extras()` overwrote `extras` without `glass.enabled`.
+        match node.extras {
             .Some(ex) => {
-                gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, ex)
+                match &node.kind {
+                    .Glass(kg) if !ex.glass.enabled && kg.enabled => {
+                        mut ex2 := ex
+                        ex2.glass = kg
+                        gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, &ex2)
+                    },
+                    _ => {
+                        gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, &ex)
+                    },
+                }
             },
             .None => {
-                if !bg.is_transparent() || (border_w > 0.0 && !border_c.is_transparent()) {
-                    if squircle > 2.01 {
-                        gpu_scene.push_squircle(rect, radii, squircle, bg, border_w, border_c, op)
-                    } else {
-                        gpu_scene.push_rect(rect, radii, bg, border_w, border_c, op)
-                    }
+                match &node.kind {
+                    .Glass(kg) if kg.enabled => {
+                        mut ex2 := st.StyleExtras::default()
+                        ex2.glass = kg
+                        gpu_scene.push_rect_styled(rect, radii, squircle, bg, border_w, border_c, op, &ex2)
+                    },
+                    _ => {
+                        if !bg.is_transparent() || (border_w > 0.0 && !border_c.is_transparent()) {
+                            if squircle > 2.01 {
+                                gpu_scene.push_squircle(rect, radii, squircle, bg, border_w, border_c, op)
+                            } else {
+                                gpu_scene.push_rect(rect, radii, bg, border_w, border_c, op)
+                            }
+                        }
+                    },
                 }
             },
         }
@@ -573,24 +1062,33 @@ impl FramePipeline {
         // Kind-specific content painting
         content_rect := rect.inset(node.style.padding).inset(node.style.border_width)
         fast_base := self.flat[fi].fast_text_baseline
+        self_clip := node.clip || node.style.overflow_x != .Visible || node.style.overflow_y != .Visible
+        self_clip_r := if node.clip_radius > 0.0 { node.clip_radius } else { radii.max_radius() }
         match &node.kind {
             .Text(tp) => {
+                mut txt_col := tp.color
+                if motion_enabled && anim_props.bit_and(ui.ANIM_PROP_TEXT_COLOR) != u32(0) {
+                    txt_col = surface.motion.animate_oklab_spring(id.hash_combine(stable_key, u64(0xA104)), txt_col, prop_spring, now_ms)
+                }
+                if self_clip { gpu_scene.push_clip(rect, self_clip_r) }
                 if fast_base >= 0.0 {
                     if tp.content.len > 0 {
                         fam := resolve_font_family(tp.font)
-                        _ := renderer.push_text_baseline(
+                        emit_text_baseline(
+                            renderer,
                             gpu_scene,
                             &tp.content,
                             content_rect.x,
                             content_rect.y + fast_base,
                             fam,
                             tp.font.size,
-                            tp.color,
+                            tp.font.letter_spacing,
+                            txt_col,
                             op,
                         )
                     }
                 } else {
-                    mut opts := ts.ParagraphOptions::default(tp.font, tp.color)
+                    mut opts := ts.ParagraphOptions::default(tp.font, txt_col)
                         .with_align(tp.align)
                         .with_wrap(tp.wrap)
                         .with_overflow(tp.overflow)
@@ -607,13 +1105,15 @@ impl FramePipeline {
                                 else if pr.end > pr.start { para.text[pr.start..pr.end] }
                                 else { "" }
                             if run_txt.len > 0 {
-                                _ := renderer.push_text_baseline(
+                                emit_text_baseline(
+                                    renderer,
                                     gpu_scene,
                                     &run_txt,
                                     content_rect.x + pr.x,
                                     content_rect.y + ln.baseline,
                                     fam,
                                     tp.font.size,
+                                    tp.font.letter_spacing,
                                     pr.color,
                                     op,
                                 )
@@ -621,8 +1121,10 @@ impl FramePipeline {
                         }
                     }
                 }
+                if self_clip { gpu_scene.pop_clip() }
             },
             .RichText(rp) => {
+                if self_clip { gpu_scene.push_clip(rect, self_clip_r) }
                 mut opts := ts.ParagraphOptions::default(rp.font, rp.color)
                     .with_align(rp.align)
                     .with_wrap(rp.wrap)
@@ -650,13 +1152,15 @@ impl FramePipeline {
                             else { "" }
                         if run_txt.len > 0 {
                             fam := resolve_font_family(pr.font)
-                            _ := renderer.push_text_baseline(
+                            emit_text_baseline(
+                                renderer,
                                 gpu_scene,
                                 &run_txt,
                                 content_rect.x + pr.x,
                                 content_rect.y + ln.baseline,
                                 fam,
                                 pr.font.size,
+                                pr.font.letter_spacing,
                                 pr.color,
                                 op,
                             )
@@ -673,32 +1177,38 @@ impl FramePipeline {
                         }
                     }
                 }
+                if self_clip { gpu_scene.pop_clip() }
             },
             .Image(ip) => {
-                mut draw_rect := rect
-                mut uv_rect := ip.uv
-                if ip.src_size.w > 0.0 && ip.src_size.h > 0.0 && rect.w > 0.0 && rect.h > 0.0 {
+                if self_clip { gpu_scene.push_clip(rect, self_clip_r) }
+                base_img_rect := if content_rect.w > 0.0 && content_rect.h > 0.0 { content_rect } else { rect }
+                mut draw_rect := base_img_rect
+                u_min := ip.uv[0]; v_min := ip.uv[1]; u_max := ip.uv[2]; v_max := ip.uv[3]
+                mut uv_rect: [f32; 4] = [u_min, v_min, u_max, v_max]
+                if ip.src_size.w > 0.0 && ip.src_size.h > 0.0 && base_img_rect.w > 0.0 && base_img_rect.h > 0.0 {
                     src_aspect := ip.src_size.w / ip.src_size.h
-                    dst_aspect := rect.w / rect.h
+                    dst_aspect := base_img_rect.w / base_img_rect.h
                     match ip.fit {
                         .Cover => {
                             if src_aspect > dst_aspect {
                                 keep_u := dst_aspect / src_aspect
-                                u0 := (1.0 - keep_u) * 0.5
-                                uv_rect = [u0, 0.0, 1.0 - u0, 1.0]
+                                frac0 := (1.0 - keep_u) * 0.5
+                                span_u := u_max - u_min
+                                uv_rect = [u_min + span_u * frac0, v_min, u_max - span_u * frac0, v_max]
                             } else if dst_aspect > src_aspect {
                                 keep_v := src_aspect / dst_aspect
-                                v0 := (1.0 - keep_v) * 0.5
-                                uv_rect = [0.0, v0, 1.0, 1.0 - v0]
+                                frac0 := (1.0 - keep_v) * 0.5
+                                span_v := v_max - v_min
+                                uv_rect = [u_min, v_min + span_v * frac0, u_max, v_max - span_v * frac0]
                             }
                         },
                         .Contain => {
                             if src_aspect > dst_aspect {
-                                fit_h := rect.w / src_aspect
-                                draw_rect = geom.Rect::new(rect.x, rect.y + (rect.h - fit_h) * 0.5, rect.w, fit_h)
+                                fit_h := base_img_rect.w / src_aspect
+                                draw_rect = geom.Rect::new(base_img_rect.x, base_img_rect.y + (base_img_rect.h - fit_h) * 0.5, base_img_rect.w, fit_h)
                             } else if dst_aspect > src_aspect {
-                                fit_w := rect.h * src_aspect
-                                draw_rect = geom.Rect::new(rect.x + (rect.w - fit_w) * 0.5, rect.y, fit_w, rect.h)
+                                fit_w := base_img_rect.h * src_aspect
+                                draw_rect = geom.Rect::new(base_img_rect.x + (base_img_rect.w - fit_w) * 0.5, base_img_rect.y, fit_w, base_img_rect.h)
                             }
                         },
                         .Stretch => {},
@@ -707,10 +1217,11 @@ impl FramePipeline {
                 eff_bw := if ip.border_w > 0.0 { ip.border_w } else { border_w }
                 eff_bc := if ip.border_w > 0.0 { ip.border_color } else { border_c }
                 if eff_bw > 0.0 || ip.fit != .Stretch {
-                    gpu_scene.push_image_ex(draw_rect, ip.tex_id, uv_rect, radii, eff_bw, eff_bc, op)
+                    gpu_scene.push_image_tinted(draw_rect, ip.tex_id, uv_rect, radii, ip.tint, eff_bw, eff_bc, op)
                 } else {
                     gpu_scene.push_image(draw_rect, radii, uv_rect, ip.tex_id, ip.tint, op)
                 }
+                if self_clip { gpu_scene.pop_clip() }
             },
             .TextureTarget(ttp) => {
                 gpu_scene.push_texture_target(rect, radii, ttp.tex_id, op)
@@ -814,7 +1325,7 @@ impl FramePipeline {
 
         // Paint children
         for i in 0..node.children.len {
-            self.paint_rec(&node.children[i], flat_cursor, op, interaction, setter, renderer, gpu_scene, hook)
+            self.paint_rec(&node.children[i], flat_cursor, op, now_ms, surface, interaction, setter, renderer, gpu_scene, hook)
         }
 
         // Subtle overlay scrollbar thumb for Scroll nodes when content exceeds viewport
@@ -823,12 +1334,18 @@ impl FramePipeline {
                 if sp.show_scrollbar && sp.scroll_y {
                     csz := self.layout_tree.content_size(lid)
                     if csz.h > rect.h + 1.0 && rect.h > 20.0 {
+                        // Restore z_layer after child painting so child `.with_z()` never hijacks scrollbar z!
+                        gpu_scene.set_layer(eff_z)
                         ratio := rect.h / csz.h
                         raw_thumb := rect.h * ratio
-                        thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
-                        max_scroll := csz.h - rect.h
-                        frac := if max_scroll > 0.0 { scroll_off.y / max_scroll } else { 0.0 }
-                        thumb_y := rect.y + 3.0 + (rect.h - thumb_h - 6.0) * frac
+                        max_thumb := if rect.h > 6.0 { rect.h - 6.0 } else { rect.h }
+                        mut thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
+                        if thumb_h > max_thumb { thumb_h = max_thumb }
+                        max_scroll := surface.max_scroll_of(stable_key).y
+                        frac := if max_scroll > 0.0 { clamp01(scroll_off.y / max_scroll) } else { 0.0 }
+                        travel_raw := rect.h - thumb_h - 6.0
+                        travel := if travel_raw > 0.0 { travel_raw } else { 0.0 }
+                        thumb_y := rect.y + 3.0 + travel * frac
                         gpu_scene.push_rect(
                             geom.Rect::new(rect.right() - 8.0, thumb_y, 5.0, thumb_h),
                             geom.CornerRadii::all(2.5),
@@ -841,6 +1358,40 @@ impl FramePipeline {
                 }
             },
             _ => {},
+        }
+
+        // Post-subtree visual scale & enter translation (zero CoreText atlas thrash; hitboxes stay unscaled!)
+        pivot := geom.Vec2::new(rect.x + rect.w * scale_origin.x, rect.y + rect.h * scale_origin.y)
+        if (eff_scale - 1.0).abs() > 1e-4 {
+            gpu_scene.scale_instances_around(inst_start, pivot, eff_scale)
+        }
+        if enter_dx.abs() > 1e-3 || enter_dy.abs() > 1e-3 {
+            gpu_scene.translate_instances(inst_start, enter_dx, enter_dy)
+        }
+
+        // Capture ghost snapshot for unmount exit animation if ExitSpec is configured
+        if motion_enabled {
+            match exit_opt {
+                .Some(ex) => {
+                    end_idx := gpu_scene.instance_count()
+                    if end_idx > inst_start {
+                        surface.snapshot_ghost(
+                            stable_key,
+                            gpu_scene,
+                            inst_start,
+                            end_idx,
+                            rec.GhostExitParams {
+                                to_opacity: ex.to_opacity,
+                                to_scale: ex.to_scale,
+                                to_offset: geom.Vec2::new(ex.to_dx, ex.to_dy),
+                                pivot: pivot,
+                                duration_ms: ex.duration_ms,
+                            },
+                        )
+                    }
+                },
+                .None => {},
+            }
         }
 
         gpu_scene.pop_clip()
@@ -868,35 +1419,63 @@ impl FramePipeline {
         hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) {
         t0 := clock.monotonic_ns()
+        now_ms := f64(time_secs) * 1000.0
         self.viewport = geom.Rect::new(0.0, 0.0, viewport_w, viewport_h)
         self.scale = if scale > 0.0 { scale } else { 1.0 }
         self.layout_tree.reset_keep_capacity()
         self.flat.clear()
+        self.measure_node_addrs.clear()
         self.order_counter = 0
 
         surface.begin_frame()
         interaction.begin_prepaint()
 
         measurer := unsafe { tm.make_text_measurer(addr_of(&mut renderer.fonts)) }
-        setter := ts.TextSetter::new(measurer)
+        mut setter := ts.TextSetter::new(measurer)
 
-        // Phase 1: Layout
+        // Phase 1: Layout (with width-dependent wrapped text re-measurement hook!)
         _ := self.build_layout_rec(root, id.NodeId::invalid(), -1, u64(0x517cc1b727220a95), 0, 0, surface, interaction, measurer, &setter, viewport_w)
         if self.flat.len > 0 {
-            self.layout_tree.compute_layout(self.flat[0].layout_id, geom.Size::new(viewport_w, viewport_h), self.scale)
+            if self.measure_node_addrs.len > 0 {
+                mut mctx := TextMeasureCtx {
+                    setter_addr: unsafe { addr_of(&mut setter).addr() },
+                    addrs_addr: unsafe { addr_of(&mut self.measure_node_addrs).addr() },
+                }
+                self.layout_tree.set_leaf_measurer(
+                    unsafe { addr_of(&mut mctx).addr() },
+                    pipeline_leaf_measure,
+                )
+                self.layout_tree.compute_layout(self.flat[0].layout_id, geom.Size::new(viewport_w, viewport_h), self.scale)
+                self.layout_tree.clear_leaf_measurer()
+            } else {
+                self.layout_tree.compute_layout(self.flat[0].layout_id, geom.Size::new(viewport_w, viewport_h), self.scale)
+            }
         }
         t1 := clock.monotonic_ns()
 
         // Phase 2: Prepaint
         mut prepaint_cursor := 0
-        self.prepaint_rec(root, &mut prepaint_cursor, self.viewport, 0.0, geom.Vec2::zero(), surface, interaction)
+        self.prepaint_rec(
+            root,
+            &mut prepaint_cursor,
+            self.viewport,
+            0.0,
+            geom.Vec2::zero(),
+            geom.Vec2::zero(),
+            now_ms,
+            surface,
+            interaction,
+        )
         surface.end_frame_prune()
         t2 := clock.monotonic_ns()
 
-        // Phase 3: Paint
+        // Phase 3: Paint + Ghost Exit Promotion & Replay
+        renderer.begin_frame()
         gpu_scene.clear(viewport_w, viewport_h, self.scale, time_secs)
         mut paint_cursor := 0
-        self.paint_rec(root, &mut paint_cursor, 1.0, interaction, &setter, renderer, gpu_scene, hook)
+        self.paint_rec(root, &mut paint_cursor, 1.0, now_ms, surface, interaction, &setter, renderer, gpu_scene, hook)
+        surface.promote_exiting_ghosts(now_ms)
+        surface.replay_exiting_ghosts(gpu_scene)
         gpu_scene.sort_by_layer()
         t3 := clock.monotonic_ns()
 
@@ -944,4 +1523,308 @@ impl FramePipeline {
         w.end()
         w.finish().unwrap_or_default()
     }
+
+    // --- Semantic Accessibility & DevTools Tree Extraction (Zero-overhead on normal frames) ---
+
+    fn infer_text_label(node: &ui.Node) -> string {
+        match &node.a11y {
+            .Some(m) => if m.label.len > 0 { return m.label.clone() },
+            .None => {},
+        }
+        match &node.kind {
+            .Text(tp) => return tp.content.clone(),
+            .RichText(rp) => return rp.content.clone(),
+            _ => {},
+        }
+        // Fallback: concatenate direct child text for unlabeled buttons/containers
+        for i in 0..node.children.len {
+            match &node.children[i].kind {
+                .Text(tp) => if tp.content.len > 0 { return tp.content.clone() },
+                _ => {},
+            }
+        }
+        ""
+    }
+
+    fn infer_role(node: &ui.Node) -> a11y.A11yRole {
+        match &node.a11y {
+            .Some(m) => if m.role != .None { return m.role },
+            .None => {},
+        }
+        match &node.kind {
+            .Text(_) | .RichText(_) => .Text,
+            .Image(_) | .TextureTarget(_) => .Image,
+            .Canvas(_) => .Canvas,
+            .Modal(_) => .Dialog,
+            _ => if node.click_id != 0 { .Button } else { .Generic },
+        }
+    }
+
+    fn capture_a11y_rec(
+        &self,
+        node: &ui.Node,
+        cursor: &mut i32,
+        parent_a11y: i32,
+        depth: i32,
+        inherited_bg: color.Color,
+        out: &mut a11y.A11yTree,
+    ) {
+        if cursor >= self.flat.len { return }
+        fi := cursor
+        cursor += 1
+        info := &self.flat[fi]
+
+        eff_bg := if node.style.bg.a > 0.05 {
+            if node.style.bg.a < 0.99 {
+                inherited_bg.lerp(node.style.bg, node.style.bg.a)
+            } else {
+                node.style.bg
+            }
+        } else {
+            inherited_bg
+        }
+
+        role := FramePipeline::infer_role(node)
+        label := FramePipeline::infer_text_label(node)
+        mut desc := ""
+        mut val := ""
+        mut checked: Option<bool> = .None
+        mut expanded: Option<bool> = .None
+        mut selected := false
+        mut disabled := false
+        match &node.a11y {
+            .Some(m) => {
+                desc = m.description.clone()
+                val = m.value.clone()
+                checked = m.checked
+                expanded = m.expanded
+                selected = m.selected
+                disabled = m.disabled
+            },
+            .None => {},
+        }
+
+        mut fg := color.Color::transparent()
+        mut fsz: f32 = 0.0
+        match &node.kind {
+            .Text(tp) => { fg = tp.color; fsz = tp.font.size },
+            .RichText(rp) => { fg = rp.color; fsz = rp.font.size },
+            _ => {},
+        }
+
+        keep := role != .Generic || node.a11y.is_some() || node.click_id != 0 || node.key.len > 0 || depth == 0
+        mut my_a11y := parent_a11y
+        if keep {
+            my_a11y = out.push(a11y.A11yNode {
+                index: out.len(),
+                parent: parent_a11y,
+                depth: depth,
+                role: role,
+                label: move label,
+                description: move desc,
+                value: move val,
+                key: info.key_name.clone(),
+                click_id: node.click_id,
+                rect: info.effective_rect,
+                checked: checked,
+                expanded: expanded,
+                selected: selected,
+                disabled: disabled,
+                focusable: node.focusable,
+                fg_color: fg,
+                bg_color: eff_bg,
+                font_size: fsz,
+            })
+        }
+
+        for i in 0..node.children.len {
+            self.capture_a11y_rec(&node.children[i], cursor, my_a11y, depth + 1, eff_bg, out)
+        }
+    }
+
+    pub fn capture_a11y_tree(&self, root: &ui.Node) -> a11y.A11yTree {
+        mut tree := a11y.A11yTree::new()
+        mut cursor := 0
+        self.capture_a11y_rec(root, &mut cursor, -1, 0, color.Color::hex(0x111317), &mut tree)
+        move tree
+    }
+
+    fn capture_inspect_rec(
+        &self,
+        node: &ui.Node,
+        cursor: &mut i32,
+        parent_idx: i32,
+        depth: i32,
+        out: &mut []InspectNodeData,
+    ) {
+        if cursor >= self.flat.len { return }
+        fi := cursor
+        cursor += 1
+        info := &self.flat[fi]
+
+        disp := match node.style.display {
+            .Flex => "Flex",
+            .Grid => "Grid",
+            .None => "None",
+        }
+        fdir := match node.style.flex_direction {
+            .Row => "Row",
+            .Column => "Col",
+            .RowReverse => "RowRev",
+            .ColumnReverse => "ColRev",
+        }
+        my_idx := out.len
+        out.push(InspectNodeData {
+            index: my_idx,
+            parent: parent_idx,
+            depth: depth,
+            child_count: node.children.len,
+            kind_name: kind_code_name(info.kind_code),
+            key_name: info.key_name.clone(),
+            label: FramePipeline::infer_text_label(node),
+            role: FramePipeline::infer_role(node),
+            rect: info.effective_rect,
+            clip_rect: info.clip_rect,
+            padding: node.style.padding,
+            margin: node.style.margin,
+            radii: node.style.corner_radii,
+            bg_color: node.style.bg,
+            border_color: node.style.border_color,
+            border_w: node.style.border_width.top,
+            opacity: node.opacity,
+            z_layer: info.z_layer,
+            click_id: node.click_id,
+            scroll_offset: info.scroll_offset,
+            is_scrollable: info.is_scrollable,
+            animate_layout: node.animate_layout,
+            display_name: disp,
+            flex_dir_name: fdir,
+            gap: if node.style.row_gap > node.style.col_gap { node.style.row_gap } else { node.style.col_gap },
+        })
+        for i in 0..node.children.len {
+            self.capture_inspect_rec(&node.children[i], cursor, my_idx, depth + 1, out)
+        }
+    }
+
+    pub fn capture_inspect_tree(&self, root: &ui.Node) -> []InspectNodeData {
+        mut out: []InspectNodeData = []
+        out.reserve(self.flat.len)
+        mut cursor := 0
+        self.capture_inspect_rec(root, &mut cursor, -1, 0, &mut out)
+        move out
+    }
+}
+
+fn noop_pipe_hook(_id: u64, _r: geom.Rect, _s: &mut sc.GpuScene) {}
+
+@test fn pipeline_scroll_safe_flip_morph_scale_ghost_and_reflow() {
+    mut renderer := mren.MetalRenderer::new().unwrap()
+    mut pipe := FramePipeline::new()
+    mut surf := rec.SurfaceTree::new()
+    mut inter_st := inter.InteractionState::new()
+    mut gpu_sc := sc.GpuScene::new(400.0, 300.0, 2.0)
+    mut hook := fn(id: u64, r: geom.Rect, s: &mut sc.GpuScene) { noop_pipe_hook(id, r, s) }
+
+    // 1. Scroll-safe FLIP: `.animate_layout()` inside a ScrollView must move 1:1 with scroll (zero rubber-band lag!)
+    build_scroll_flip := fn() -> ui.Node {
+        mut s := ui.scroll_y(u64(5001)).key("sc_flip").size(200.0, 100.0)
+        s.push_child(
+            ui.div()
+                .key("flip_item")
+                .size(160.0, 40.0)
+                .bg(color.Color::hex(0x3b82f6))
+                .animate_layout()
+        )
+        s.push_child(ui.div().size(160.0, 260.0))
+        ui.col().size(400.0, 300.0).child(move s)
+    }
+
+    r1 := build_scroll_flip()
+    pipe.run_frame(&r1, 400.0, 300.0, 2.0, 0.0, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    y0 := surf.rect_of_key("flip_item").unwrap().y
+    assert(!surf.motion.is_active(), "initial mount FLIP must snap without animating")
+
+    // Scroll down by 40px -> item must immediately shift -40px with ZERO active spring lag!
+    sc_key := pipe.flat[1].stable_key
+    _ := surf.set_scroll_offset(sc_key, geom.Vec2::new(0.0, 40.0))
+    pipe.run_frame(&r1, 400.0, 300.0, 2.0, 0.016, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    y1 := surf.rect_of_key("flip_item").unwrap().y
+    assert((y1 - (y0 - 40.0)).abs() < 0.5, f"FLIP item lagged behind scroll: y0={y0} y1={y1}")
+    assert(!surf.motion.is_active(), "scrolling must NOT trigger FLIP layout springs")
+
+    // 2. Cross-subtree `morph_id` pill glides smoothly from Tab 0 to Tab 1
+    pill_mid := id.hash_string("demo_tab_pill")
+    build_tabs := fn[pill_mid](active: i32) -> ui.Node {
+        mut t0 := ui.div().key("tab0").size(80.0, 30.0)
+        mut t1 := ui.div().key("tab1").size(100.0, 30.0)
+        pill := ui.div()
+            .key("pill")
+            .size_full()
+            .rounded(if active == 0 { 6.0 } else { 14.0 })
+            .bg(if active == 0 { color.Color::hex(0x3b82f6) } else { color.Color::hex(0x22c55e) })
+            .morph_id(pill_mid)
+        if active == 0 { t0.push_child(move pill) } else { t1.push_child(move pill) }
+        ui.row().size(400.0, 300.0).gap(10.0).child(move t0).child(move t1)
+    }
+    tabs0 := build_tabs(0)
+    pipe.run_frame(&tabs0, 400.0, 300.0, 2.0, 0.100, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    p0 := surf.rect_of_key("pill").unwrap()
+    assert(p0.x < 1.0 && (p0.w - 80.0).abs() < 0.5)
+
+    // Switch active tab -> morph_id hands off across subtrees and springs smoothly!
+    tabs1 := build_tabs(1)
+    pipe.run_frame(&tabs1, 400.0, 300.0, 2.0, 0.100, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    assert(surf.motion.is_active(), "morph_id handoff must start active spring")
+    _ := surf.step_all_animations(150.0, 0.05)
+    pipe.run_frame(&tabs1, 400.0, 300.0, 2.0, 0.150, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    p_mid := surf.rect_of_key("pill").unwrap()
+    assert(p_mid.x > 10.0 && p_mid.x < 89.0, f"expected mid-flight morph x in (10..89), got {p_mid.x}")
+
+    // 3. `.scale(0.5)` scales GPU rect without shrinking Hitbox!
+    scaled_root := ui.col().size(400.0, 300.0).child(
+        ui.div()
+            .key("scaled_btn")
+            .size(100.0, 40.0)
+            .bg(color.Color::white())
+            .scale(0.5)
+            .on_click(u64(777))
+    )
+    pipe.run_frame(&scaled_root, 400.0, 300.0, 2.0, 0.200, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    assert(gpu_sc.instance_count() == 1)
+    assert((gpu_sc.instances[0].bounds[2] - 50.0).abs() < 0.5, f"expected scaled GPU width 50, got {gpu_sc.instances[0].bounds[2]}")
+    // Click near unscaled edge (x=95, y=20) still hits hitbox!
+    assert(inter_st.hit_test_index(geom.Vec2::new(95.0, 20.0)) >= 0, "visual scale must not shrink hitbox")
+
+    // 4. ExitSpec ghost snapshot promotes on unmount and replays without hitboxes
+    pop_open := ui.col().size(400.0, 300.0).child(
+        ui.div()
+            .key("pop_card")
+            .size(120.0, 60.0)
+            .bg(color.Color::hex(0x20242c))
+            .exit_fade_scale(0.92)
+    )
+    pipe.run_frame(&pop_open, 400.0, 300.0, 2.0, 0.300, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    assert(surf.active_ghost_count() == 0)
+
+    pop_closed := ui.col().size(400.0, 300.0)
+    pipe.run_frame(&pop_closed, 400.0, 300.0, 2.0, 0.316, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    assert(surf.active_ghost_count() == 1, "unmounted ExitSpec node must promote to active ghost")
+    assert(gpu_sc.instance_count() == 1, "exiting ghost must replay into GpuScene on unmount frame")
+
+    // 5. Wrapped text reflows taller when placed inside a narrow flex column
+    long_txt := "Stilrent universal motion and responsive layout engine reflows wrapped paragraphs cleanly."
+    wide_doc := ui.col().size(400.0, 300.0).child(
+        ui.col().w(360.0).child(ui.text(long_txt.clone()).key("wrap_t").font_size(14.0))
+    )
+    pipe.run_frame(&wide_doc, 400.0, 300.0, 2.0, 0.400, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    h_wide := surf.rect_of_key("wrap_t").unwrap().h
+
+    narrow_doc := ui.col().size(400.0, 300.0).child(
+        ui.col().w(120.0).child(ui.text(long_txt).key("wrap_t").font_size(14.0))
+    )
+    pipe.run_frame(&narrow_doc, 400.0, 300.0, 2.0, 0.416, &mut surf, &mut inter_st, &mut renderer, &mut gpu_sc, &mut hook)
+    h_narrow := surf.rect_of_key("wrap_t").unwrap().h
+    assert(h_narrow > h_wide * 1.8, f"wrapped text must reflow taller in narrow column: wide={h_wide} narrow={h_narrow}")
+
+    renderer.dispose()
 }

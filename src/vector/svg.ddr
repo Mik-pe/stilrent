@@ -1,0 +1,842 @@
+// Pure-Dunder SVG Document & Path `d="..."` Parser for Stilrent.
+// Supports:
+//   - Full SVG Path commands: M/m, L/l, H/h, V/v, C/c, S/s, Q/q, T/t, A/a, Z/z
+//   - Elements: <svg viewBox>, <g>, <path>, <rect>, <circle>, <ellipse>, <line>, <polyline>, <polygon>
+//   - Transforms: translate(), scale(), rotate(), matrix()
+//   - Colors: #RGB, #RRGGBB, #RRGGBBAA, rgb(...), rgba(...), currentColor, none, named CSS colors
+//   - Fill/stroke attributes, stroke-width, stroke-linecap, stroke-linejoin, stroke-dasharray, fill-rule, opacity
+
+import ..core.color as color
+import ..core.geom as geom
+import .path as vpath
+import std.math as math
+
+pub struct SvgShape {
+    path: vpath.Path2D,
+    fill: Option<color.Color>,
+    stroke: Option<color.Color>,
+    stroke_style: vpath.StrokeStyle,
+    fill_rule: vpath.FillRule,
+    opacity: f32,
+}
+
+pub struct SvgDoc {
+    view_box: geom.Rect,
+    width: f32,
+    height: f32,
+    shapes: []SvgShape,
+}
+
+impl SvgDoc {
+    pub fn empty(w: f32, h: f32) -> Self {
+        Self {
+            view_box: geom.Rect::new(0.0, 0.0, w, h),
+            width: w,
+            height: h,
+            shapes: [],
+        }
+    }
+
+    pub fn shape_count(&self) -> i32 { self.shapes.len }
+}
+
+// --- Low-level byte & number scanner ---
+
+fn is_ws(b: u8) -> bool {
+    b == u8(32) || b == u8(9) || b == u8(10) || b == u8(13)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= u8(48) && b <= u8(57)
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= u8(65) && b <= u8(90)) || (b >= u8(97) && b <= u8(122))
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= u8(48) && b <= u8(57) { return i32(b - u8(48)) }
+    if b >= u8(65) && b <= u8(70) { return i32(b - u8(65)) + 10 }
+    if b >= u8(97) && b <= u8(102) { return i32(b - u8(97)) + 10 }
+    -1
+}
+
+struct Cursor {
+    pos: i32,
+}
+
+fn skip_sep(s: &string, cur: &mut Cursor) {
+    while cur.pos < s.len {
+        b := s[cur.pos]
+        if is_ws(b) || b == u8(44) { // whitespace or ','
+            cur.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn parse_float(s: &string, cur: &mut Cursor) -> Option<f32> {
+    skip_sep(s, cur)
+    if cur.pos >= s.len { return .None }
+    start := cur.pos
+    mut neg := false
+    if s[cur.pos] == u8(45) { neg = true; cur.pos += 1 }
+    else if s[cur.pos] == u8(43) { cur.pos += 1 }
+
+    mut int_part: f64 = 0.0
+    mut any_digit := false
+    while cur.pos < s.len && is_digit(s[cur.pos]) {
+        int_part = int_part * 10.0 + f64(s[cur.pos] - u8(48))
+        any_digit = true
+        cur.pos += 1
+    }
+
+    mut frac_part: f64 = 0.0
+    mut frac_scale: f64 = 0.1
+    if cur.pos < s.len && s[cur.pos] == u8(46) { // '.'
+        cur.pos += 1
+        while cur.pos < s.len && is_digit(s[cur.pos]) {
+            frac_part += f64(s[cur.pos] - u8(48)) * frac_scale
+            frac_scale *= 0.1
+            any_digit = true
+            cur.pos += 1
+        }
+    }
+
+    if !any_digit {
+        cur.pos = start
+        return .None
+    }
+
+    mut val := int_part + frac_part
+    if cur.pos < s.len && (s[cur.pos] == u8(101) || s[cur.pos] == u8(69)) { // 'e'/'E'
+        save := cur.pos
+        cur.pos += 1
+        mut exp_neg := false
+        if cur.pos < s.len && s[cur.pos] == u8(45) { exp_neg = true; cur.pos += 1 }
+        else if cur.pos < s.len && s[cur.pos] == u8(43) { cur.pos += 1 }
+        mut exp: i32 = 0
+        mut exp_digits := false
+        while cur.pos < s.len && is_digit(s[cur.pos]) {
+            exp = exp * 10 + i32(s[cur.pos] - u8(48))
+            exp_digits = true
+            cur.pos += 1
+        }
+        if exp_digits {
+            if exp_neg { exp = -exp }
+            val = val * math.pow(10.0, f64(exp))
+        } else {
+            cur.pos = save
+        }
+    }
+
+    if neg { val = -val }
+    .Some(f32(val))
+}
+
+fn parse_flag(s: &string, cur: &mut Cursor) -> Option<bool> {
+    skip_sep(s, cur)
+    if cur.pos >= s.len { return .None }
+    b := s[cur.pos]
+    if b == u8(48) { cur.pos += 1; return .Some(false) }
+    if b == u8(49) { cur.pos += 1; return .Some(true) }
+    .None
+}
+
+fn peek_is_number(s: &string, pos: i32) -> bool {
+    mut c := Cursor { pos: pos }
+    skip_sep(s, &mut c)
+    if c.pos >= s.len { return false }
+    b := s[c.pos]
+    is_digit(b) || b == u8(45) || b == u8(43) || b == u8(46)
+}
+
+// --- Full SVG `d="..."` Path Data Parser ---
+
+pub fn parse_path_data(d: string) -> vpath.Path2D {
+    mut path := vpath.Path2D::new()
+    mut cur := Cursor { pos: 0 }
+    mut cmd: u8 = u8(0)
+    mut cx: f32 = 0.0
+    mut cy: f32 = 0.0
+    mut sx: f32 = 0.0
+    mut sy: f32 = 0.0
+    mut last_ctrl_x: f32 = 0.0
+    mut last_ctrl_y: f32 = 0.0
+    mut last_cmd: u8 = u8(0)
+
+    while cur.pos < d.len {
+        skip_sep(&d, &mut cur)
+        if cur.pos >= d.len { break }
+        b := d[cur.pos]
+        if is_alpha(b) {
+            cmd = b
+            cur.pos += 1
+        } else if cmd == u8(0) {
+            break
+        }
+
+        if cmd == u8(90) || cmd == u8(122) { // Z / z
+            path.close()
+            cx = sx
+            cy = sy
+            last_cmd = cmd
+            cmd = u8(0)
+            continue
+        }
+
+        is_rel := cmd >= u8(97)
+        uc := if is_rel { cmd - u8(32) } else { cmd }
+
+        if uc == u8(77) { // M / m
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            match ox {
+                .Some(x0) => {
+                    match oy {
+                        .Some(y0) => {
+                            nx := if is_rel { cx + x0 } else { x0 }
+                            ny := if is_rel { cy + y0 } else { y0 }
+                            path.move_to(nx, ny)
+                            cx = nx
+                            cy = ny
+                            sx = nx
+                            sy = ny
+                            last_cmd = cmd
+                            // Subsequent pairs after M/m are implicit L/l
+                            cmd = if is_rel { u8(108) } else { u8(76) }
+                        },
+                        .None => break,
+                    }
+                },
+                .None => break,
+            }
+        } else if uc == u8(76) { // L / l
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            match ox {
+                .Some(x0) => {
+                    match oy {
+                        .Some(y0) => {
+                            nx := if is_rel { cx + x0 } else { x0 }
+                            ny := if is_rel { cy + y0 } else { y0 }
+                            path.line_to(nx, ny)
+                            cx = nx
+                            cy = ny
+                            last_cmd = cmd
+                        },
+                        .None => break,
+                    }
+                },
+                .None => break,
+            }
+        } else if uc == u8(72) { // H / h
+            match parse_float(&d, &mut cur) {
+                .Some(x0) => {
+                    nx := if is_rel { cx + x0 } else { x0 }
+                    path.line_to(nx, cy)
+                    cx = nx
+                    last_cmd = cmd
+                },
+                .None => break,
+            }
+        } else if uc == u8(86) { // V / v
+            match parse_float(&d, &mut cur) {
+                .Some(y0) => {
+                    ny := if is_rel { cy + y0 } else { y0 }
+                    path.line_to(cx, ny)
+                    cy = ny
+                    last_cmd = cmd
+                },
+                .None => break,
+            }
+        } else if uc == u8(67) { // C / c
+            ox1 := parse_float(&d, &mut cur)
+            oy1 := parse_float(&d, &mut cur)
+            ox2 := parse_float(&d, &mut cur)
+            oy2 := parse_float(&d, &mut cur)
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            if ox1.is_none() || oy1.is_none() || ox2.is_none() || oy2.is_none() || ox.is_none() || oy.is_none() { break }
+            x1 := if is_rel { cx + ox1.unwrap() } else { ox1.unwrap() }
+            y1 := if is_rel { cy + oy1.unwrap() } else { oy1.unwrap() }
+            x2 := if is_rel { cx + ox2.unwrap() } else { ox2.unwrap() }
+            y2 := if is_rel { cy + oy2.unwrap() } else { oy2.unwrap() }
+            nx := if is_rel { cx + ox.unwrap() } else { ox.unwrap() }
+            ny := if is_rel { cy + oy.unwrap() } else { oy.unwrap() }
+            path.cubic_to(x1, y1, x2, y2, nx, ny)
+            last_ctrl_x = x2
+            last_ctrl_y = y2
+            cx = nx
+            cy = ny
+            last_cmd = cmd
+        } else if uc == u8(83) { // S / s
+            ox2 := parse_float(&d, &mut cur)
+            oy2 := parse_float(&d, &mut cur)
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            if ox2.is_none() || oy2.is_none() || ox.is_none() || oy.is_none() { break }
+            prev_is_c := last_cmd == u8(67) || last_cmd == u8(99) || last_cmd == u8(83) || last_cmd == u8(115)
+            x1 := if prev_is_c { 2.0 * cx - last_ctrl_x } else { cx }
+            y1 := if prev_is_c { 2.0 * cy - last_ctrl_y } else { cy }
+            x2 := if is_rel { cx + ox2.unwrap() } else { ox2.unwrap() }
+            y2 := if is_rel { cy + oy2.unwrap() } else { oy2.unwrap() }
+            nx := if is_rel { cx + ox.unwrap() } else { ox.unwrap() }
+            ny := if is_rel { cy + oy.unwrap() } else { oy.unwrap() }
+            path.cubic_to(x1, y1, x2, y2, nx, ny)
+            last_ctrl_x = x2
+            last_ctrl_y = y2
+            cx = nx
+            cy = ny
+            last_cmd = cmd
+        } else if uc == u8(81) { // Q / q
+            ox1 := parse_float(&d, &mut cur)
+            oy1 := parse_float(&d, &mut cur)
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            if ox1.is_none() || oy1.is_none() || ox.is_none() || oy.is_none() { break }
+            x1 := if is_rel { cx + ox1.unwrap() } else { ox1.unwrap() }
+            y1 := if is_rel { cy + oy1.unwrap() } else { oy1.unwrap() }
+            nx := if is_rel { cx + ox.unwrap() } else { ox.unwrap() }
+            ny := if is_rel { cy + oy.unwrap() } else { oy.unwrap() }
+            path.quad_to(x1, y1, nx, ny)
+            last_ctrl_x = x1
+            last_ctrl_y = y1
+            cx = nx
+            cy = ny
+            last_cmd = cmd
+        } else if uc == u8(84) { // T / t
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            if ox.is_none() || oy.is_none() { break }
+            prev_is_q := last_cmd == u8(81) || last_cmd == u8(113) || last_cmd == u8(84) || last_cmd == u8(116)
+            x1 := if prev_is_q { 2.0 * cx - last_ctrl_x } else { cx }
+            y1 := if prev_is_q { 2.0 * cy - last_ctrl_y } else { cy }
+            nx := if is_rel { cx + ox.unwrap() } else { ox.unwrap() }
+            ny := if is_rel { cy + oy.unwrap() } else { oy.unwrap() }
+            path.quad_to(x1, y1, nx, ny)
+            last_ctrl_x = x1
+            last_ctrl_y = y1
+            cx = nx
+            cy = ny
+            last_cmd = cmd
+        } else if uc == u8(65) { // A / a
+            orx := parse_float(&d, &mut cur)
+            ory := parse_float(&d, &mut cur)
+            orot := parse_float(&d, &mut cur)
+            olarge := parse_flag(&d, &mut cur)
+            osweep := parse_flag(&d, &mut cur)
+            ox := parse_float(&d, &mut cur)
+            oy := parse_float(&d, &mut cur)
+            if orx.is_none() || ory.is_none() || orot.is_none() || olarge.is_none() || osweep.is_none() || ox.is_none() || oy.is_none() { break }
+            nx := if is_rel { cx + ox.unwrap() } else { ox.unwrap() }
+            ny := if is_rel { cy + oy.unwrap() } else { oy.unwrap() }
+            path.arc_to(orx.unwrap(), ory.unwrap(), orot.unwrap(), olarge.unwrap(), osweep.unwrap(), nx, ny)
+            cx = nx
+            cy = ny
+            last_cmd = cmd
+        } else {
+            break
+        }
+
+        if !peek_is_number(&d, cur.pos) {
+            // Next token will be a new command letter
+            cmd = u8(0)
+        }
+    }
+    move path
+}
+
+// --- SVG Color Parser ---
+
+fn sub_str(s: &string, start: i32, end: i32) -> string {
+    mut a := if start < 0 { 0 } else { start }
+    mut b := if end > s.len { s.len } else { end }
+    if b <= a { return "" }
+    s.as_str()[a..b].to_string()
+}
+
+fn str_starts_with(s: &string, prefix: string) -> bool {
+    if s.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        if s[i] != prefix[i] { return false }
+    }
+    true
+}
+
+fn trim_str(s: string) -> string {
+    mut a: i32 = 0
+    mut b: i32 = s.len
+    while a < b && is_ws(s[a]) { a += 1 }
+    while b > a && is_ws(s[b - 1]) { b -= 1 }
+    if a == 0 && b == s.len { return s.clone() }
+    sub_str(&s, a, b)
+}
+
+pub fn parse_svg_color(raw: string, current_color: color.Color) -> Option<color.Color> {
+    s := trim_str(raw)
+    if s.len == 0 || s == "none" || s == "transparent" { return .None }
+    if s == "currentColor" || s == "currentcolor" { return .Some(current_color) }
+    if s == "white" { return .Some(color.Color::white()) }
+    if s == "black" { return .Some(color.Color::black()) }
+    if s == "red" { return .Some(color.Color::hex(0xef4444)) }
+    if s == "green" { return .Some(color.Color::hex(0x22c55e)) }
+    if s == "blue" { return .Some(color.Color::hex(0x3b82f6)) }
+    if s == "yellow" { return .Some(color.Color::hex(0xeab308)) }
+    if s == "cyan" { return .Some(color.Color::hex(0x06b6d4)) }
+    if s == "orange" { return .Some(color.Color::hex(0xf97316)) }
+    if s == "gray" || s == "grey" { return .Some(color.Color::hex(0x94a3b8)) }
+
+    if s[0] == u8(35) { // '#'
+        if s.len == 4 {
+            r := hex_val(s[1])
+            g := hex_val(s[2])
+            b := hex_val(s[3])
+            if r >= 0 && g >= 0 && b >= 0 {
+                return .Some(color.Color::rgba(f32(r * 17) / 255.0, f32(g * 17) / 255.0, f32(b * 17) / 255.0, 1.0))
+            }
+        } else if s.len == 7 || s.len == 9 {
+            r := hex_val(s[1]) * 16 + hex_val(s[2])
+            g := hex_val(s[3]) * 16 + hex_val(s[4])
+            b := hex_val(s[5]) * 16 + hex_val(s[6])
+            a := if s.len == 9 { hex_val(s[7]) * 16 + hex_val(s[8]) } else { 255 }
+            if r >= 0 && g >= 0 && b >= 0 && a >= 0 {
+                return .Some(color.Color::rgba(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0, f32(a) / 255.0))
+            }
+        }
+        return .None
+    }
+
+    if str_starts_with(&s, "rgb(") || str_starts_with(&s, "rgba(") {
+        mut cur := Cursor { pos: if str_starts_with(&s, "rgba(") { 5 } else { 4 } }
+        r := parse_float(&s, &mut cur).unwrap_or(0.0)
+        g := parse_float(&s, &mut cur).unwrap_or(0.0)
+        b := parse_float(&s, &mut cur).unwrap_or(0.0)
+        a := parse_float(&s, &mut cur).unwrap_or(1.0)
+        return .Some(color.Color::rgba(r / 255.0, g / 255.0, b / 255.0, a))
+    }
+    .None
+}
+
+// --- SVG Transform Attribute Parser ---
+
+pub fn parse_transform(raw: string) -> geom.Transform2D {
+    mut xf := geom.Transform2D::identity()
+    mut cur := Cursor { pos: 0 }
+    while cur.pos < raw.len {
+        skip_sep(&raw, &mut cur)
+        if cur.pos >= raw.len { break }
+        name_start := cur.pos
+        while cur.pos < raw.len && is_alpha(raw[cur.pos]) { cur.pos += 1 }
+        name := sub_str(&raw, name_start, cur.pos)
+        while cur.pos < raw.len && raw[cur.pos] != u8(40) { cur.pos += 1 } // '('
+        if cur.pos >= raw.len { break }
+        cur.pos += 1
+        args_start := cur.pos
+        while cur.pos < raw.len && raw[cur.pos] != u8(41) { cur.pos += 1 } // ')'
+        args := sub_str(&raw, args_start, cur.pos)
+        if cur.pos < raw.len { cur.pos += 1 }
+
+        mut ap := Cursor { pos: 0 }
+        if name == "translate" {
+            tx := parse_float(&args, &mut ap).unwrap_or(0.0)
+            ty := parse_float(&args, &mut ap).unwrap_or(0.0)
+            xf = xf.mul(geom.Transform2D::translation(tx, ty))
+        } else if name == "scale" {
+            sx := parse_float(&args, &mut ap).unwrap_or(1.0)
+            sy := parse_float(&args, &mut ap).unwrap_or(sx)
+            xf = xf.mul(geom.Transform2D::scale(sx, sy))
+        } else if name == "rotate" {
+            deg := parse_float(&args, &mut ap).unwrap_or(0.0)
+            rad := deg * f32(math.PI / 180.0)
+            ocx := parse_float(&args, &mut ap)
+            ocy := parse_float(&args, &mut ap)
+            match ocx {
+                .Some(rcx) => {
+                    rcy := ocy.unwrap_or(0.0)
+                    xf = xf.mul(geom.Transform2D::translation(rcx, rcy))
+                        .mul(geom.Transform2D::rotation(rad))
+                        .mul(geom.Transform2D::translation(-rcx, -rcy))
+                },
+                .None => {
+                    xf = xf.mul(geom.Transform2D::rotation(rad))
+                },
+            }
+        } else if name == "matrix" {
+            a := parse_float(&args, &mut ap).unwrap_or(1.0)
+            b := parse_float(&args, &mut ap).unwrap_or(0.0)
+            c := parse_float(&args, &mut ap).unwrap_or(0.0)
+            d := parse_float(&args, &mut ap).unwrap_or(1.0)
+            e := parse_float(&args, &mut ap).unwrap_or(0.0)
+            f := parse_float(&args, &mut ap).unwrap_or(0.0)
+            m := geom.Transform2D { a: a, b: b, c: c, d: d, tx: e, ty: f }
+            xf = xf.mul(m)
+        }
+    }
+    xf
+}
+
+// --- Minimal Zero-Dependency XML Tag & Attribute Scanner ---
+
+struct XmlAttr {
+    name: string,
+    value: string,
+}
+
+struct InheritedStyle {
+    transform: geom.Transform2D,
+    fill: Option<color.Color>,
+    stroke: Option<color.Color>,
+    stroke_width: f32,
+    cap: vpath.LineCap,
+    join: vpath.LineJoin,
+    fill_rule: vpath.FillRule,
+    opacity: f32,
+}
+
+impl InheritedStyle {
+    fn root() -> Self {
+        Self {
+            transform: geom.Transform2D::identity(),
+            fill: .Some(color.Color::black()),
+            stroke: .None,
+            stroke_width: 1.0,
+            cap: .Round,
+            join: .Round,
+            fill_rule: .NonZero,
+            opacity: 1.0,
+        }
+    }
+
+    fn copy_state(&self) -> Self {
+        Self {
+            transform: self.transform,
+            fill: self.fill,
+            stroke: self.stroke,
+            stroke_width: self.stroke_width,
+            cap: self.cap,
+            join: self.join,
+            fill_rule: self.fill_rule,
+            opacity: self.opacity,
+        }
+    }
+}
+
+fn find_attr(attrs: &[]XmlAttr, name: string) -> Option<string> {
+    for i in 0..attrs.len {
+        if attrs[i].name == name {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+fn parse_attr_float(attrs: &[]XmlAttr, name: string, default_val: f32) -> f32 {
+    match find_attr(attrs, name) {
+        .Some(v) => {
+            mut p := Cursor { pos: 0 }
+            parse_float(&v, &mut p).unwrap_or(default_val)
+        },
+        .None => default_val,
+    }
+}
+
+fn parse_points_attr(raw: string) -> []geom.Vec2 {
+    mut pts: []geom.Vec2 = []
+    mut cur := Cursor { pos: 0 }
+    while cur.pos < raw.len {
+        ox := parse_float(&raw, &mut cur)
+        oy := parse_float(&raw, &mut cur)
+        match ox {
+            .Some(x) => {
+                match oy {
+                    .Some(y) => pts.push(geom.Vec2::new(x, y)),
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    move pts
+}
+
+fn parse_dash_attr(raw: string) -> []f32 {
+    mut out: []f32 = []
+    mut cur := Cursor { pos: 0 }
+    while cur.pos < raw.len {
+        match parse_float(&raw, &mut cur) {
+            .Some(v) => if v > 0.0 { out.push(v) },
+            .None => break,
+        }
+    }
+    move out
+}
+
+fn apply_style_attrs(base: &InheritedStyle, attrs: &[]XmlAttr, current_color: color.Color) -> InheritedStyle {
+    mut st := base.copy_state()
+    match find_attr(attrs, "transform") {
+        .Some(tf) => { st.transform = st.transform.mul(parse_transform(tf)) },
+        .None => {},
+    }
+    match find_attr(attrs, "fill") {
+        .Some(f) => { st.fill = parse_svg_color(f, current_color) },
+        .None => {},
+    }
+    match find_attr(attrs, "stroke") {
+        .Some(s) => { st.stroke = parse_svg_color(s, current_color) },
+        .None => {},
+    }
+    match find_attr(attrs, "stroke-width") {
+        .Some(sw) => {
+            mut p := Cursor { pos: 0 }
+            st.stroke_width = parse_float(&sw, &mut p).unwrap_or(st.stroke_width)
+        },
+        .None => {},
+    }
+    match find_attr(attrs, "stroke-linecap") {
+        .Some(c) => {
+            if c == "butt" { st.cap = .Butt }
+            else if c == "square" { st.cap = .Square }
+            else if c == "round" { st.cap = .Round }
+        },
+        .None => {},
+    }
+    match find_attr(attrs, "stroke-linejoin") {
+        .Some(j) => {
+            if j == "miter" { st.join = .Miter }
+            else if j == "bevel" { st.join = .Bevel }
+            else if j == "round" { st.join = .Round }
+        },
+        .None => {},
+    }
+    match find_attr(attrs, "fill-rule") {
+        .Some(fr) => {
+            if fr == "evenodd" { st.fill_rule = .EvenOdd }
+            else if fr == "nonzero" { st.fill_rule = .NonZero }
+        },
+        .None => {},
+    }
+    match find_attr(attrs, "opacity") {
+        .Some(op) => {
+            mut p := Cursor { pos: 0 }
+            st.opacity *= parse_float(&op, &mut p).unwrap_or(1.0)
+        },
+        .None => {},
+    }
+    move st
+}
+
+pub fn parse_svg(xml: string, current_color: color.Color) -> SvgDoc {
+    mut doc := SvgDoc::empty(24.0, 24.0)
+    mut style_stack: []InheritedStyle = [InheritedStyle::root()]
+    mut pos: i32 = 0
+
+    while pos < xml.len {
+        // Find next '<'
+        while pos < xml.len && xml[pos] != u8(60) { pos += 1 }
+        if pos >= xml.len { break }
+        pos += 1
+        if pos >= xml.len { break }
+
+        // Skip comments <!-- ... --> or declarations <?...?> / <!...>
+        if xml[pos] == u8(33) || xml[pos] == u8(63) {
+            while pos < xml.len && xml[pos] != u8(62) { pos += 1 }
+            pos += 1
+            continue
+        }
+
+        // Closing tag </...>
+        if xml[pos] == u8(47) {
+            pos += 1
+            t_start := pos
+            while pos < xml.len && xml[pos] != u8(62) && !is_ws(xml[pos]) { pos += 1 }
+            closing_tag := sub_str(&xml, t_start, pos)
+            while pos < xml.len && xml[pos] != u8(62) { pos += 1 }
+            pos += 1
+            if (closing_tag == "g" || closing_tag == "svg") && style_stack.len > 1 {
+                _ := style_stack.pop()
+            }
+            continue
+        }
+
+        // Opening tag name
+        tag_start := pos
+        while pos < xml.len && !is_ws(xml[pos]) && xml[pos] != u8(62) && xml[pos] != u8(47) {
+            pos += 1
+        }
+        tag := sub_str(&xml, tag_start, pos)
+
+        // Parse attributes
+        mut attrs: []XmlAttr = []
+        mut self_closing := false
+        while pos < xml.len {
+            while pos < xml.len && is_ws(xml[pos]) { pos += 1 }
+            if pos >= xml.len { break }
+            if xml[pos] == u8(62) { pos += 1; break }
+            if xml[pos] == u8(47) {
+                self_closing = true
+                pos += 1
+                if pos < xml.len && xml[pos] == u8(62) { pos += 1 }
+                break
+            }
+            an_start := pos
+            while pos < xml.len && xml[pos] != u8(61) && !is_ws(xml[pos]) && xml[pos] != u8(62) && xml[pos] != u8(47) {
+                pos += 1
+            }
+            aname := sub_str(&xml, an_start, pos)
+            while pos < xml.len && is_ws(xml[pos]) { pos += 1 }
+            mut aval := ""
+            if pos < xml.len && xml[pos] == u8(61) {
+                pos += 1
+                while pos < xml.len && is_ws(xml[pos]) { pos += 1 }
+                if pos < xml.len && (xml[pos] == u8(34) || xml[pos] == u8(39)) {
+                    q := xml[pos]
+                    pos += 1
+                    av_start := pos
+                    while pos < xml.len && xml[pos] != q { pos += 1 }
+                    aval = sub_str(&xml, av_start, pos)
+                    if pos < xml.len { pos += 1 }
+                }
+            }
+            if aname.len > 0 {
+                attrs.push(XmlAttr { name: aname, value: aval })
+            }
+        }
+
+        parent_style := &style_stack[style_stack.len - 1]
+        cur_style := apply_style_attrs(parent_style, &attrs, current_color)
+
+        if tag == "svg" {
+            w := parse_attr_float(&attrs, "width", 0.0)
+            h := parse_attr_float(&attrs, "height", 0.0)
+            match find_attr(&attrs, "viewBox") {
+                .Some(vb) => {
+                    mut p := Cursor { pos: 0 }
+                    vx := parse_float(&vb, &mut p).unwrap_or(0.0)
+                    vy := parse_float(&vb, &mut p).unwrap_or(0.0)
+                    vw := parse_float(&vb, &mut p).unwrap_or(24.0)
+                    vh := parse_float(&vb, &mut p).unwrap_or(24.0)
+                    doc.view_box = geom.Rect::new(vx, vy, vw, vh)
+                    doc.width = if w > 0.0 { w } else { vw }
+                    doc.height = if h > 0.0 { h } else { vh }
+                },
+                .None => {
+                    if w > 0.0 && h > 0.0 {
+                        doc.view_box = geom.Rect::new(0.0, 0.0, w, h)
+                        doc.width = w
+                        doc.height = h
+                    }
+                },
+            }
+            if !self_closing { style_stack.push(move cur_style) }
+            continue
+        }
+
+        if tag == "g" {
+            if !self_closing { style_stack.push(move cur_style) }
+            continue
+        }
+
+        mut raw_path := vpath.Path2D::new()
+        mut built := false
+        if tag == "path" {
+            match find_attr(&attrs, "d") {
+                .Some(d) => { raw_path = parse_path_data(d); built = true },
+                .None => {},
+            }
+        } else if tag == "rect" {
+            x := parse_attr_float(&attrs, "x", 0.0)
+            y := parse_attr_float(&attrs, "y", 0.0)
+            w := parse_attr_float(&attrs, "width", 0.0)
+            h := parse_attr_float(&attrs, "height", 0.0)
+            rx := parse_attr_float(&attrs, "rx", 0.0)
+            ry := parse_attr_float(&attrs, "ry", rx)
+            if w > 0.0 && h > 0.0 {
+                raw_path.add_rounded_rect(geom.Rect::new(x, y, w, h), rx, ry)
+                built = true
+            }
+        } else if tag == "circle" {
+            cx := parse_attr_float(&attrs, "cx", 0.0)
+            cy := parse_attr_float(&attrs, "cy", 0.0)
+            r := parse_attr_float(&attrs, "r", 0.0)
+            if r > 0.0 {
+                raw_path.add_circle(cx, cy, r)
+                built = true
+            }
+        } else if tag == "ellipse" {
+            cx := parse_attr_float(&attrs, "cx", 0.0)
+            cy := parse_attr_float(&attrs, "cy", 0.0)
+            rx := parse_attr_float(&attrs, "rx", 0.0)
+            ry := parse_attr_float(&attrs, "ry", 0.0)
+            if rx > 0.0 && ry > 0.0 {
+                raw_path.add_ellipse(cx, cy, rx, ry)
+                built = true
+            }
+        } else if tag == "line" {
+            x1 := parse_attr_float(&attrs, "x1", 0.0)
+            y1 := parse_attr_float(&attrs, "y1", 0.0)
+            x2 := parse_attr_float(&attrs, "x2", 0.0)
+            y2 := parse_attr_float(&attrs, "y2", 0.0)
+            raw_path.move_to(x1, y1)
+            raw_path.line_to(x2, y2)
+            built = true
+        } else if tag == "polyline" || tag == "polygon" {
+            match find_attr(&attrs, "points") {
+                .Some(ps) => {
+                    pts := parse_points_attr(ps)
+                    raw_path.add_polygon(&pts, tag == "polygon")
+                    built = pts.len >= 2
+                },
+                .None => {},
+            }
+        }
+
+        if built {
+            xformed := raw_path.transformed(cur_style.transform)
+            mut sstyle := vpath.StrokeStyle::default(cur_style.stroke_width)
+                .with_cap(cur_style.cap)
+                .with_join(cur_style.join)
+            match find_attr(&attrs, "stroke-dasharray") {
+                .Some(da) => {
+                    dashes := parse_dash_attr(da)
+                    if dashes.len > 0 { sstyle = sstyle.with_dash(move dashes, 0.0) }
+                },
+                .None => {},
+            }
+            mut fill_c := cur_style.fill
+            match find_attr(&attrs, "fill-opacity") {
+                .Some(fo) => {
+                    mut p := Cursor { pos: 0 }
+                    a := parse_float(&fo, &mut p).unwrap_or(1.0)
+                    match fill_c {
+                        .Some(c) => { fill_c = .Some(c.with_alpha(c.a * a)) },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            mut stroke_c := cur_style.stroke
+            match find_attr(&attrs, "stroke-opacity") {
+                .Some(so) => {
+                    mut p := Cursor { pos: 0 }
+                    a := parse_float(&so, &mut p).unwrap_or(1.0)
+                    match stroke_c {
+                        .Some(c) => { stroke_c = .Some(c.with_alpha(c.a * a)) },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            doc.shapes.push(SvgShape {
+                path: move xformed,
+                fill: fill_c,
+                stroke: stroke_c,
+                stroke_style: move sstyle,
+                fill_rule: cur_style.fill_rule,
+                opacity: cur_style.opacity,
+            })
+        }
+    }
+    move doc
+}

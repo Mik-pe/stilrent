@@ -17,6 +17,24 @@ struct SortKey {
     idx: i32,
 }
 
+pub struct SceneSnapshot {
+    instances: []ty.SdfInstance,
+    extras: []f32,
+}
+
+impl SceneSnapshot {
+    pub fn new() -> Self {
+        Self { instances: [], extras: [] }
+    }
+
+    pub fn clear(&mut self) {
+        self.instances.clear()
+        self.extras.clear()
+    }
+
+    pub fn len(&self) -> i32 { self.instances.len }
+}
+
 pub struct GpuScene {
     viewport_w: f32,
     viewport_h: f32,
@@ -86,6 +104,8 @@ fn pattern_kind_code(k: st.SurfacePatternKind) -> f32 {
         .BayerDither => 1.0,
         .Dots => 2.0,
         .Grid => 3.0,
+        .FilmGrain => 4.0,
+        .Anodized => 5.0,
     }
 }
 
@@ -160,7 +180,27 @@ impl GpuScene {
     pub fn push_clip(&mut self, rect: geom.Rect, radius: f32) {
         top := self.clip_stack[self.clip_stack.len - 1]
         clipped := top.rect.intersect(rect)
-        self.clip_stack.push(ClipEntry { rect: clipped, radius: radius })
+        mut eff_r: f32 = 0.0
+        if !clipped.is_empty() {
+            clipped_by_parent := clipped.x > rect.x + 0.5 ||
+                clipped.y > rect.y + 0.5 ||
+                clipped.right() < rect.right() - 0.5 ||
+                clipped.bottom() < rect.bottom() - 0.5
+            raw_r := if clipped_by_parent { top.radius } else { radius }
+            max_r := (if clipped.w < clipped.h { clipped.w } else { clipped.h }) * 0.5
+            eff_r = if raw_r < 0.0 { 0.0 } else if raw_r > max_r { max_r } else { raw_r }
+        }
+        self.clip_stack.push(ClipEntry { rect: clipped, radius: eff_r })
+    }
+
+    // Pushes an un-intersected clip rect onto the stack so Anchored/Modal overlays escape ancestor scroll clipping.
+    pub fn push_clip_override(&mut self, rect: geom.Rect, radius: f32) {
+        mut eff_r: f32 = 0.0
+        if !rect.is_empty() {
+            max_r := (if rect.w < rect.h { rect.w } else { rect.h }) * 0.5
+            eff_r = if radius < 0.0 { 0.0 } else if radius > max_r { max_r } else { radius }
+        }
+        self.clip_stack.push(ClipEntry { rect: rect, radius: eff_r })
     }
 
     pub fn pop_clip(&mut self) {
@@ -698,12 +738,26 @@ impl GpuScene {
         border_color: color.Color,
         opacity: f32,
     ) {
+        self.push_image_tinted(rect, tex_id, uv_rect, radii, color.Color::white(), border_width, border_color, opacity)
+    }
+
+    pub fn push_image_tinted(
+        &mut self,
+        rect: geom.Rect,
+        tex_id: id.TextureId,
+        uv_rect: [f32; 4],
+        radii: geom.CornerRadii,
+        tint: color.Color,
+        border_width: f32,
+        border_color: color.Color,
+        opacity: f32,
+    ) {
         if opacity <= 0.0 || !tex_id.is_valid() || self.is_culled(rect) { return }
         (clip, clip_r) := self.current_clip()
         self.push_raw_instance(ty.SdfInstance {
             bounds: rect.to_array(),
             radii: radii.to_array(),
-            fill_color: [1.0, 1.0, 1.0, 1.0],
+            fill_color: tint.to_array(),
             border_color: border_color.to_array(),
             clip_rect: clip.to_array(),
             uv_or_aux: uv_rect,
@@ -930,4 +984,268 @@ impl GpuScene {
             self.instances[i] = self.sort_scratch[i]
         }
     }
+
+    // --- Zero Font-Atlas Thrash Subtree Transforms & Ghost Snapshot Replay ---
+
+    // Scales all SDF instances in `[start_idx..len)` around `pivot` in logical coordinates.
+    // Preserves CoreText glyph atlas UVs (zero glyph re-rasterization!) and Metal/Vulkan parity.
+    pub fn scale_instances_around(&mut self, start_idx: i32, pivot: geom.Vec2, scale: f32) {
+        if (scale - 1.0).abs() <= 1e-4 || scale <= 0.0 { return }
+        if start_idx < 0 || start_idx >= self.instances.len { return }
+        px := pivot.x
+        py := pivot.y
+        for i in start_idx..self.instances.len {
+            inst := &mut self.instances[i]
+            bx := inst.bounds[0]; by := inst.bounds[1]; bw := inst.bounds[2]; bh := inst.bounds[3]
+            inst.bounds = [
+                px + (bx - px) * scale,
+                py + (by - py) * scale,
+                bw * scale,
+                bh * scale,
+            ]
+            cx := inst.clip_rect[0]; cy := inst.clip_rect[1]; cw := inst.clip_rect[2]; ch := inst.clip_rect[3]
+            inst.clip_rect = [
+                px + (cx - px) * scale,
+                py + (cy - py) * scale,
+                cw * scale,
+                ch * scale,
+            ]
+            p0 := inst.params[0]; p1 := inst.params[1]; p2 := inst.params[2]; p3 := inst.params[3]
+            inst.params = [p0 * scale, p1 * scale, p2, p3]
+            k := inst.kind
+            r0 := inst.radii[0]; r1 := inst.radii[1]; r2 := inst.radii[2]; r3 := inst.radii[3]
+            if k == ty.SDF_KIND_LINE {
+                inst.radii = [
+                    px + (r0 - px) * scale,
+                    py + (r1 - py) * scale,
+                    px + (r2 - px) * scale,
+                    py + (r3 - py) * scale,
+                ]
+            } else if k == ty.SDF_KIND_CUBIC_BEZIER {
+                u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]
+                inst.radii = [
+                    px + (r0 - px) * scale,
+                    py + (r1 - py) * scale,
+                    px + (r2 - px) * scale,
+                    py + (r3 - py) * scale,
+                ]
+                inst.uv_or_aux = [
+                    px + (u0 - px) * scale,
+                    py + (u1 - py) * scale,
+                    px + (u2 - px) * scale,
+                    py + (u3 - py) * scale,
+                ]
+            } else if k == ty.SDF_KIND_AREA_SLICE {
+                u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]
+                inst.radii = [
+                    px + (r0 - px) * scale,
+                    py + (r1 - py) * scale,
+                    px + (r2 - px) * scale,
+                    py + (r3 - py) * scale,
+                ]
+                inst.uv_or_aux = [py + (u0 - py) * scale, u1, u2, u3]
+            } else if k == ty.SDF_KIND_ARC {
+                inst.radii = [
+                    px + (r0 - px) * scale,
+                    py + (r1 - py) * scale,
+                    r2 * scale,
+                    r3 * scale,
+                ]
+            } else if k != ty.SDF_KIND_GLYPH_QUAD {
+                inst.radii = [r0 * scale, r1 * scale, r2 * scale, r3 * scale]
+                if k == ty.SDF_KIND_DROP_SHADOW {
+                    u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]
+                    inst.uv_or_aux = [u0 * scale, u1 * scale, u2 * scale, u3 * scale]
+                }
+            }
+        }
+    }
+
+    // Translates all SDF instances in `[start_idx..len)` by `(dx, dy)` in logical coordinates.
+    pub fn translate_instances(&mut self, start_idx: i32, dx: f32, dy: f32) {
+        if dx.abs() <= 1e-4 && dy.abs() <= 1e-4 { return }
+        if start_idx < 0 || start_idx >= self.instances.len { return }
+        for i in start_idx..self.instances.len {
+            inst := &mut self.instances[i]
+            bx := inst.bounds[0]; by := inst.bounds[1]; bw := inst.bounds[2]; bh := inst.bounds[3]
+            inst.bounds = [bx + dx, by + dy, bw, bh]
+            cx := inst.clip_rect[0]; cy := inst.clip_rect[1]; cw := inst.clip_rect[2]; ch := inst.clip_rect[3]
+            inst.clip_rect = [cx + dx, cy + dy, cw, ch]
+            k := inst.kind
+            r0 := inst.radii[0]; r1 := inst.radii[1]; r2 := inst.radii[2]; r3 := inst.radii[3]
+            if k == ty.SDF_KIND_LINE || k == ty.SDF_KIND_AREA_SLICE {
+                inst.radii = [r0 + dx, r1 + dy, r2 + dx, r3 + dy]
+                if k == ty.SDF_KIND_AREA_SLICE {
+                    u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]
+                    inst.uv_or_aux = [u0 + dy, u1, u2, u3]
+                }
+            } else if k == ty.SDF_KIND_CUBIC_BEZIER {
+                u0 := inst.uv_or_aux[0]; u1 := inst.uv_or_aux[1]; u2 := inst.uv_or_aux[2]; u3 := inst.uv_or_aux[3]
+                inst.radii = [r0 + dx, r1 + dy, r2 + dx, r3 + dy]
+                inst.uv_or_aux = [u0 + dx, u1 + dy, u2 + dx, u3 + dy]
+            } else if k == ty.SDF_KIND_ARC {
+                inst.radii = [r0 + dx, r1 + dy, r2, r3]
+            }
+        }
+    }
+
+    // Multiplies opacity of all SDF instances in `[start_idx..len)` by `factor` (clamped to 0..1).
+    pub fn multiply_opacity(&mut self, start_idx: i32, factor: f32) {
+        if (factor - 1.0).abs() <= 1e-4 { return }
+        if start_idx < 0 || start_idx >= self.instances.len { return }
+        f := if factor < 0.0 { f32(0.0) } else if factor > 1.0 { f32(1.0) } else { factor }
+        for i in start_idx..self.instances.len {
+            inst := &mut self.instances[i]
+            p0 := inst.params[0]; p1 := inst.params[1]; p2 := inst.params[2]; p3 := inst.params[3]
+            inst.params = [p0, p1, p2, p3 * f]
+        }
+    }
+
+    // Captures into a reusable `SceneSnapshot` struct (single mutable borrow, zero aliasing).
+    pub fn snapshot_range_into(&self, start_idx: i32, end_idx: i32, dst: &mut SceneSnapshot) {
+        dst.instances.clear()
+        dst.extras.clear()
+        s := if start_idx < 0 { 0 } else { start_idx }
+        e := if end_idx > self.instances.len { self.instances.len } else { end_idx }
+        if s >= e { return }
+        for i in s..e {
+            mut inst := self.instances[i]
+            if inst.extra_count > u32(0) {
+                new_off := u32(dst.extras.len / 4)
+                src_base := i32(inst.extra_offset) * 4
+                src_len := i32(inst.extra_count) * 4
+                if src_base >= 0 && src_base + src_len <= self.extras.len {
+                    for j in 0..src_len {
+                        dst.extras.push(self.extras[src_base + j])
+                    }
+                    inst.extra_offset = new_off
+                } else {
+                    inst.extra_offset = 0
+                    inst.extra_count = 0
+                }
+            }
+            dst.instances.push(inst)
+        }
+    }
+
+    // Replays a `SceneSnapshot` into this scene with live exit scale, offset, and opacity.
+    pub fn replay_scene_snapshot(
+        &mut self,
+        snap: &SceneSnapshot,
+        pivot: geom.Vec2,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+        opacity_factor: f32,
+    ) {
+        self.replay_snapshot(&snap.instances, &snap.extras, pivot, scale, dx, dy, opacity_factor)
+    }
+
+    // Captures a self-contained snapshot of emitted instances `[start_idx..end_idx)` + their extras floats
+    // into caller-owned reusable buffers (used by SurfaceTree GhostPool for unmount exit animations).
+    pub fn snapshot_range(
+        &self,
+        start_idx: i32,
+        end_idx: i32,
+        out_insts: &mut []ty.SdfInstance,
+        out_extras: &mut []f32,
+    ) {
+        out_insts.clear()
+        out_extras.clear()
+        s := if start_idx < 0 { 0 } else { start_idx }
+        e := if end_idx > self.instances.len { self.instances.len } else { end_idx }
+        if s >= e { return }
+        for i in s..e {
+            mut inst := self.instances[i]
+            if inst.extra_count > u32(0) {
+                new_off := u32(out_extras.len / 4)
+                src_base := i32(inst.extra_offset) * 4
+                src_len := i32(inst.extra_count) * 4
+                if src_base >= 0 && src_base + src_len <= self.extras.len {
+                    for j in 0..src_len {
+                        out_extras.push(self.extras[src_base + j])
+                    }
+                    inst.extra_offset = new_off
+                } else {
+                    inst.extra_offset = 0
+                    inst.extra_count = 0
+                }
+            }
+            out_insts.push(inst)
+        }
+    }
+
+    // Replays a previously captured ghost snapshot into this scene with live exit scale, offset, and opacity.
+    pub fn replay_snapshot(
+        &mut self,
+        insts: &[]ty.SdfInstance,
+        extras: &[]f32,
+        pivot: geom.Vec2,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+        opacity_factor: f32,
+    ) {
+        if insts.len == 0 || opacity_factor <= 1e-4 { return }
+        base_extra_f4 := u32(self.extras.len / 4)
+        for i in 0..extras.len {
+            self.extras.push(extras[i])
+        }
+        start_idx := self.instances.len
+        for i in 0..insts.len {
+            mut inst := insts[i]
+            if inst.extra_count > u32(0) {
+                inst.extra_offset += base_extra_f4
+            }
+            if inst.flags.bit_and(ty.SDF_FLAG_GLASS) != u32(0) {
+                self.has_glass_flag = true
+            }
+            self.instances.push(inst)
+        }
+        if (scale - 1.0).abs() > 1e-4 {
+            self.scale_instances_around(start_idx, pivot, scale)
+        }
+        if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+            self.translate_instances(start_idx, dx, dy)
+        }
+        if (opacity_factor - 1.0).abs() > 1e-4 {
+            self.multiply_opacity(start_idx, opacity_factor)
+        }
+    }
+}
+
+@test fn scene_clip_override_and_instance_transforms() {
+    mut sc := GpuScene::new(800.0, 600.0, 2.0)
+    // Simulate a clipped scroll container
+    sc.push_clip(geom.Rect::new(20.0, 40.0, 200.0, 150.0), 8.0)
+    // Anchored overlay escapes ancestor scroll clipping via push_clip_override
+    sc.push_clip_override(geom.Rect::new(0.0, 0.0, 800.0, 600.0), 0.0)
+    (c_rect, c_rad) := sc.current_clip()
+    assert((c_rect.w - 800.0).abs() < 0.1 && (c_rect.h - 600.0).abs() < 0.1 && c_rad == 0.0)
+    // Emit a rect + glyph quad outside scroll bounds (must NOT be culled!)
+    start := sc.instance_count()
+    sc.push_rect(geom.Rect::new(300.0, 200.0, 100.0, 40.0), geom.CornerRadii::all(8.0), color.Color::white(), 2.0, color.Color::black(), 1.0)
+    sc.push_glyph(geom.Rect::new(310.0, 210.0, 20.0, 14.0), [0.1, 0.2, 0.3, 0.4], color.Color::black(), 1.0)
+    assert(sc.instance_count() == start + 2)
+
+    // Scale around center (350, 220) by 0.5 -> glyph bounds scale cleanly, glyph UV stays untouched!
+    sc.scale_instances_around(start, geom.Vec2::new(350.0, 220.0), 0.5)
+    assert((sc.instances[start].bounds[0] - 325.0).abs() < 0.01)
+    assert((sc.instances[start].bounds[2] - 50.0).abs() < 0.01)
+    assert((sc.instances[start].radii[0] - 4.0).abs() < 0.01)
+    assert((sc.instances[start + 1].uv_or_aux[0] - 0.1).abs() < 1e-5)
+    assert((sc.instances[start + 1].bounds[2] - 10.0).abs() < 0.01)
+
+    // Snapshot and replay with translate + opacity fade
+    mut snap_i: []ty.SdfInstance = []
+    mut snap_e: []f32 = []
+    sc.snapshot_range(start, sc.instance_count(), &mut snap_i, &mut snap_e)
+    assert(snap_i.len == 2)
+    sc.replay_snapshot(&snap_i, &snap_e, geom.Vec2::new(350.0, 220.0), 1.0, 10.0, -5.0, 0.5)
+    assert(sc.instance_count() == 4)
+    assert((sc.instances[2].bounds[0] - 335.0).abs() < 0.01)
+    assert((sc.instances[2].params[3] - 0.5).abs() < 1e-4)
+
+    sc.pop_clip()
+    sc.pop_clip()
 }

@@ -1,0 +1,144 @@
+// Tests for Stilrent Semantic Accessibility (`src/a11y/`) and FLIP Spring Layout Transitions.
+
+import ..core.color as color
+import ..kit.controls as ctrl
+import ..runtime.headless as hl
+import ..runtime.node as ui
+import ..style.theme as theme
+import .a11y as a11y
+
+@test fn a11y_wcag_contrast_ratios() {
+    bw := a11y.contrast_ratio(color.Color::white(), color.Color::black())
+    assert(bw > 20.9 && bw <= 21.01)
+    assert(a11y.passes_wcag_aa(color.Color::white(), color.Color::black(), false))
+    assert(a11y.passes_wcag_aaa(color.Color::white(), color.Color::black(), false))
+
+    // Same color -> 1.0:1 (fails AA)
+    same := a11y.contrast_ratio(color.Color::hex(0x334155), color.Color::hex(0x334155))
+    assert((same - 1.0).abs() < 0.01)
+    assert(!a11y.passes_wcag_aa(color.Color::hex(0x334155), color.Color::hex(0x334155), false))
+
+    // Dark theme primary text on base passes AAA
+    th := theme.Theme::dark()
+    assert(a11y.passes_wcag_aaa(th.text_primary, th.bg_base, false))
+}
+
+@test fn a11y_tree_capture_click_label_and_audit() {
+    th := theme.Theme::dark()
+    mut app := hl.HeadlessApp::new(640.0, 400.0, 1.0).unwrap()
+    defer app.dispose()
+
+    root := ui.col()
+        .size_full()
+        .p(24.0)
+        .gap(12.0)
+        .bg(th.bg_base)
+        .role(.Main)
+        .aria_label("Demo Workspace")
+        .child(ui.text("Welcome").font_size(20.0).text_color(th.text_primary).role(.Heading))
+        .child(ctrl.button(&th, "Deploy Release", .Primary, u64(42)))
+        .child(
+            // Deliberately low-contrast text to verify WCAG audit detects it
+            ui.text("Faint Hint").font_size(12.0).text_color(th.bg_base.lighten(0.05))
+        )
+        .child(
+            // Deliberately tiny clickable target to verify A11Y-TARGET warning
+            ui.div().w(10.0).h(10.0).bg(th.accent).on_click(u64(99))
+        )
+
+    app.render_frame(&root).unwrap()
+    tree := app.capture_a11y(&root)
+    assert(tree.len() >= 4)
+
+    btns := tree.find_by_role(.Button)
+    assert(btns.len >= 2)
+
+    // Semantic click_label locates "Deploy Release" and triggers click_id 42
+    evs := app.click_label(&root, "Deploy Release").unwrap()
+    mut clicked_42 := false
+    for i in 0..evs.len {
+        match &evs[i] {
+            .Click(cid, _, _) => if cid == u64(42) { clicked_42 = true },
+            _ => {},
+        }
+    }
+    assert(clicked_42)
+
+    // Audit detects both WCAG-AA contrast error and A11Y-TARGET / A11Y-LABEL warnings
+    issues := tree.audit()
+    mut saw_wcag := false
+    mut saw_target := false
+    for i in 0..issues.len {
+        if issues[i].code == "WCAG-AA" { saw_wcag = true }
+        if issues[i].code == "A11Y-TARGET" { saw_target = true }
+    }
+    assert(saw_wcag)
+    assert(saw_target)
+}
+
+@test fn flip_spring_layout_transitions_interpolate_smoothly() {
+    mut app := hl.HeadlessApp::new(600.0, 240.0, 1.0).unwrap()
+    defer app.dispose()
+    app.set_motion_enabled(true)
+
+    // Frame 1: Card sits at left (x = 20)
+    f1 := ui.div()
+        .size_full()
+        .bg(color.Color::hex(0x0f172a))
+        .child(
+            ui.div()
+                .key("hero_card")
+                .absolute()
+                .inset_px(40.0, 0.0, 0.0, 20.0)
+                .size(120.0, 80.0)
+                .bg(color.Color::hex(0x38bdf8))
+                .animate_layout()
+        )
+    app.render_frame(&f1).unwrap()
+    r1 := app.rect_of("hero_card").unwrap()
+    assert((r1.x - 20.0).abs() < 0.5)
+
+    // Frame 2: Layout target jumps to x = 260, advance 48ms -> mid-flight spring position!
+    f2 := ui.div()
+        .size_full()
+        .bg(color.Color::hex(0x0f172a))
+        .child(
+            ui.div()
+                .key("hero_card")
+                .absolute()
+                .inset_px(40.0, 0.0, 0.0, 260.0)
+                .size(160.0, 80.0)
+                .bg(color.Color::hex(0x38bdf8))
+                .animate_layout()
+        )
+    // First frame registers the new spring target at t=0
+    app.render_frame(&f2).unwrap()
+    // Advance 48ms so spring glides forward
+    app.advance_ms(48.0)
+    app.render_frame(&f2).unwrap()
+    insp_mid := app.capture_inspect(&f2)
+    mut mid_x: f32 = -1.0
+    for i in 0..insp_mid.len {
+        if insp_mid[i].key_name == "hero_card" {
+            mid_x = insp_mid[i].rect.x
+        }
+    }
+    assert(mid_x > 35.0 && mid_x < 245.0, f"expected mid-flight spring x in (35, 245), got {mid_x}")
+
+    // Advance 700ms in 50ms steps -> settles cleanly at x = 260, w = 160
+    for _ in 0..14 {
+        app.advance_ms(50.0)
+        app.render_frame(&f2).unwrap()
+    }
+    insp_end := app.capture_inspect(&f2)
+    mut end_x: f32 = -1.0
+    mut end_w: f32 = -1.0
+    for i in 0..insp_end.len {
+        if insp_end[i].key_name == "hero_card" {
+            end_x = insp_end[i].rect.x
+            end_w = insp_end[i].rect.w
+        }
+    }
+    assert((end_x - 260.0).abs() < 1.5, f"expected settled x~260, got {end_x}")
+    assert((end_w - 160.0).abs() < 1.5, f"expected settled w~160, got {end_w}")
+}

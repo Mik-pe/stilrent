@@ -1,0 +1,298 @@
+// Stilrent Semantic Accessibility Tree, WCAG 2.1 Contrast Auditor & Query Engine.
+// Zero-dependency pure-Dunder accessibility layer integrated with Node, FramePipeline, and HeadlessApp.
+
+import ..core.color as color
+import ..core.geom as geom
+import std.math as math
+
+@derive(Eq, Hash, Display)
+pub enum A11yRole {
+    None,
+    Generic,
+    Region,
+    Main,
+    Navigation,
+    Banner,
+    Toolbar,
+    Heading,
+    Text,
+    Button,
+    Toggle,
+    Checkbox,
+    Radio,
+    Slider,
+    TextInput,
+    SearchBox,
+    Tab,
+    TabList,
+    List,
+    ListItem,
+    Menu,
+    MenuItem,
+    Dialog,
+    Alert,
+    Status,
+    ProgressBar,
+    Image,
+    Canvas,
+    Link,
+    Tooltip,
+}
+
+impl A11yRole {
+    pub fn is_interactive(&self) -> bool {
+        match self {
+            .Button | .Toggle | .Checkbox | .Radio | .Slider | .TextInput |
+            .SearchBox | .Tab | .MenuItem | .Link => true,
+            _ => false,
+        }
+    }
+}
+
+pub struct A11yMeta {
+    role: A11yRole,
+    label: string,
+    description: string,
+    value: string,
+    checked: Option<bool>,
+    expanded: Option<bool>,
+    selected: bool,
+    disabled: bool,
+}
+
+impl A11yMeta {
+    pub fn empty() -> Self {
+        Self {
+            role: .None,
+            label: "",
+            description: "",
+            value: "",
+            checked: .None,
+            expanded: .None,
+            selected: false,
+            disabled: false,
+        }
+    }
+
+    pub fn clone_meta(&self) -> Self {
+        Self {
+            role: self.role,
+            label: self.label.clone(),
+            description: self.description.clone(),
+            value: self.value.clone(),
+            checked: self.checked,
+            expanded: self.expanded,
+            selected: self.selected,
+            disabled: self.disabled,
+        }
+    }
+}
+
+pub struct A11yNode {
+    index: i32,
+    parent: i32,
+    depth: i32,
+    role: A11yRole,
+    label: string,
+    description: string,
+    value: string,
+    key: string,
+    click_id: u64,
+    rect: geom.Rect,
+    checked: Option<bool>,
+    expanded: Option<bool>,
+    selected: bool,
+    disabled: bool,
+    focusable: bool,
+    fg_color: color.Color,
+    bg_color: color.Color,
+    font_size: f32,
+}
+
+@derive(Eq, Hash, Display)
+pub enum A11ySeverity {
+    Error,
+    Warning,
+}
+
+pub struct A11yIssue {
+    node_index: i32,
+    severity: A11ySeverity,
+    code: string,
+    message: string,
+    rect: geom.Rect,
+}
+
+// --- WCAG 2.1 Relative Luminance & Contrast Ratio ---
+
+fn linearize_channel(c: f32) -> f64 {
+    v := if c < 0.0 { 0.0 } else if c > 1.0 { 1.0 } else { f64(c) }
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        math.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+pub fn relative_luminance(c: color.Color) -> f64 {
+    0.2126 * linearize_channel(c.r) + 0.7152 * linearize_channel(c.g) + 0.0722 * linearize_channel(c.b)
+}
+
+// Returns WCAG 2.1 contrast ratio in [1.0, 21.0].
+pub fn contrast_ratio(fg: color.Color, bg: color.Color) -> f64 {
+    // Composite translucent fg over opaque bg
+    eff_fg := if fg.a < 0.999 {
+        bg.lerp(fg, fg.a)
+    } else {
+        fg
+    }
+    l1 := relative_luminance(eff_fg)
+    l2 := relative_luminance(bg)
+    hi := if l1 > l2 { l1 } else { l2 }
+    lo := if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn passes_wcag_aa(fg: color.Color, bg: color.Color, large_text: bool) -> bool {
+    r := contrast_ratio(fg, bg)
+    if large_text { r >= 3.0 } else { r >= 4.5 }
+}
+
+pub fn passes_wcag_aaa(fg: color.Color, bg: color.Color, large_text: bool) -> bool {
+    r := contrast_ratio(fg, bg)
+    if large_text { r >= 4.5 } else { r >= 7.0 }
+}
+
+// --- Case-insensitive substring helper ---
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= u8(65) && b <= u8(90) { b + u8(32) } else { b }
+}
+
+fn contains_ci(hay: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    limit := hay.len - needle.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..needle.len {
+            if to_lower_ascii(hay[i + j]) != to_lower_ascii(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+pub struct A11yTree {
+    nodes: []A11yNode,
+}
+
+impl A11yTree {
+    pub fn new() -> Self {
+        Self { nodes: [] }
+    }
+
+    pub fn len(&self) -> i32 { self.nodes.len }
+
+    pub fn push(&mut self, move node: A11yNode) -> i32 {
+        idx := self.nodes.len
+        self.nodes.push(move node)
+        idx
+    }
+
+    pub fn find_by_role(&self, role: A11yRole) -> []i32 {
+        mut out: []i32 = []
+        for i in 0..self.nodes.len {
+            if self.nodes[i].role == role {
+                out.push(i)
+            }
+        }
+        move out
+    }
+
+    pub fn find_by_label(&self, query: string) -> Option<i32> {
+        // Prefer exact match first, then case-insensitive substring
+        for i in 0..self.nodes.len {
+            if self.nodes[i].label == query {
+                return .Some(i)
+            }
+        }
+        for i in 0..self.nodes.len {
+            if self.nodes[i].label.len > 0 && contains_ci(&self.nodes[i].label, &query) {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn find_by_click_id(&self, cid: u64) -> Option<i32> {
+        if cid == 0 { return .None }
+        for i in 0..self.nodes.len {
+            if self.nodes[i].click_id == cid {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+
+    pub fn interactive_count(&self) -> i32 {
+        mut n := 0
+        for i in 0..self.nodes.len {
+            if self.nodes[i].role.is_interactive() || self.nodes[i].click_id != 0 {
+                n += 1
+            }
+        }
+        n
+    }
+
+    // Audits the accessibility tree for missing labels, tiny hit targets, and WCAG AA contrast violations.
+    pub fn audit(&self) -> []A11yIssue {
+        mut issues: []A11yIssue = []
+        for i in 0..self.nodes.len {
+            nd := &self.nodes[i]
+            if nd.rect.w <= 0.5 || nd.rect.h <= 0.5 { continue }
+
+            // 1. Interactive element missing accessible label
+            if (nd.role.is_interactive() || nd.click_id != 0) && nd.label.len == 0 && nd.key.len == 0 {
+                issues.push(A11yIssue {
+                    node_index: i,
+                    severity: .Warning,
+                    code: "A11Y-LABEL",
+                    message: f"{nd.role} has no accessible label",
+                    rect: nd.rect,
+                })
+            }
+
+            // 2. Small click target (< 18x18 logical px)
+            if (nd.role.is_interactive() || nd.click_id != 0) && (nd.rect.w < 18.0 || nd.rect.h < 18.0) {
+                issues.push(A11yIssue {
+                    node_index: i,
+                    severity: .Warning,
+                    code: "A11Y-TARGET",
+                    message: f"Small hit target ({i32(nd.rect.w)}x{i32(nd.rect.h)}px < 18px) on '{nd.label}'",
+                    rect: nd.rect,
+                })
+            }
+
+            // 3. Text contrast check when both fg & bg are opaque
+            if nd.role == .Text && nd.fg_color.a > 0.5 && nd.bg_color.a > 0.5 {
+                large := nd.font_size >= 18.0
+                ratio := contrast_ratio(nd.fg_color, nd.bg_color)
+                min_r := if large { 3.0 } else { 4.5 }
+                if ratio < min_r {
+                    issues.push(A11yIssue {
+                        node_index: i,
+                        severity: .Error,
+                        code: "WCAG-AA",
+                        message: f"Low contrast {ratio:.1f}:1 (min {min_r:.1f}:1) on '{nd.label}'",
+                        rect: nd.rect,
+                    })
+                }
+            }
+        }
+        move issues
+    }
+}

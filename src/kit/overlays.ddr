@@ -1,15 +1,31 @@
-// Pro overlay widgets for Stilrent: Modal (with blurred/dimmed backdrop + focus trap),
-// Popover, Tooltip, ContextMenu, ToastStack, and Spotlight/Zed-grade CommandPalette
+// Pro overlay widgets for Stilrent: Modal (with clean scrim + focus trap),
+// Popover, MorphPopover (shared-element `.morph_id` trigger -> popover),
+// Tooltip, ContextMenu, ToastStack, and Spotlight/Zed-grade CommandPalette
 // backed by `edit.search.fuzzy_score`.
+//
+// All overlay surfaces use `.overlay_surface(th)` so MaterialPreset (.Clean,
+// .Vibrancy, .LiquidGlass) and `reduce_transparency` work automatically without
+// forced double-glass or hardcoded blurs.
 
 import ..core.color as color
 import ..core.geom as geom
+import ..core.id as id
+import ..core.input as input
 import ..edit.search as search
 import ..layout.overlay as ov
+import ..metal.renderer as mren
 import ..runtime.node as ui
-import ..style.style as st
 import ..style.theme as theme
+import ..vector.icons as icons
 import .controls as ctrl
+
+fn modal_scrim_color(th: &theme.Theme) -> color.Color {
+    if th.mode == .Light {
+        color.Color::rgba(0.05, 0.07, 0.11, 0.32)
+    } else {
+        color.Color::rgba(0.0, 0.0, 0.0, 0.54)
+    }
+}
 
 // --- Modal Dialog ---
 
@@ -23,25 +39,26 @@ pub fn modal(
 ) -> ui.Node {
     w := if width >= 280.0 { width } else { 440.0 }
     mut card := ui.col()
-        .w(w)
-        .rounded(th.radius_lg)
-        .squircle(4.5)
-        .bg(th.bg_surface)
+        .key(f"modal_card_{dismiss_id}")
+        .w_pct(92.0)
+        .max_w(w)
+        .overlay_surface(th)
         .border(1.0, th.border_strong)
-        .shadow(st.DropShadow::new(0.0, 20.0, 40.0, 0.0, th.shadow_color))
+        .shadow(th.shadow_lg())
         .clip_rounded(th.radius_lg)
+        .on_hover(u64(0x5711_00DA))
         .child(
             ui.row()
                 .w_pct(100.0)
                 .px_py(16.0, 12.0)
                 .items(.Center)
-                .bg(th.bg_elevated)
+                .bg(th.bg_elevated.with_alpha(if th.material_preset == .Clean || th.reduce_transparency { 1.0 } else { 0.55 }))
                 .border(1.0, th.border_subtle)
                 .child(ui.text(title).font_size(th.font_size_lg).bold().text_color(th.text_primary).no_wrap())
                 .child(ui.spacer())
                 .child(ctrl.icon_button(th, "×", false, dismiss_id))
         )
-        .child(ui.col().w_pct(100.0).p(16.0).gap(10.0).child(move body))
+        .child(ui.col().w_pct(100.0).min_w(0.0).p(16.0).gap(10.0).child(move body))
 
     if footer_actions.len > 0 {
         card.push_child(
@@ -51,17 +68,24 @@ pub fn modal(
                 .gap(8.0)
                 .justify(.End)
                 .items(.Center)
-                .bg(th.bg_elevated.with_alpha(0.6))
+                .bg(th.bg_elevated.with_alpha(if th.material_preset == .Clean || th.reduce_transparency { 0.72 } else { 0.42 }))
                 .border(1.0, th.border_subtle)
                 .children(move footer_actions)
         )
     }
 
-    ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.56), 10.0, dismiss_id)
+    if !th.motion.is_instant() {
+        card = card
+            .enter_fade_scale(0.96)
+            .exit_fade_scale(0.96)
+            .motion_spring(th.motion.overlay_spring)
+    }
+
+    ui.modal(modal_scrim_color(th), 0.0, dismiss_id)
         .child(move card)
 }
 
-// --- Popover & Tooltip ---
+// --- Popover, MorphPopover & Tooltip ---
 
 pub fn popover(
     th: &theme.Theme,
@@ -71,99 +95,1469 @@ pub fn popover(
     move content: ui.Node,
 ) -> ui.Node {
     mut card := ui.col()
+        .key(f"popover_{anchor_key}")
         .p(10.0)
         .gap(6.0)
+        .overlay_surface(th)
         .rounded(th.radius_md + 2.0)
-        .squircle(4.0)
-        .bg(th.bg_overlay)
         .border(1.0, th.border_strong)
-        .shadow(st.DropShadow::new(0.0, 12.0, 26.0, 0.0, th.shadow_color))
+        .on_hover(u64(0x5711_9090))
         .child(move content)
     if width > 0.0 {
         card = card.w(width)
     }
+    if !th.motion.is_instant() {
+        card = card
+            .enter_fade_scale(0.96)
+            .exit_fade_scale(0.96)
+            .motion_spring(th.motion.overlay_spring)
+    }
     ui.anchored_to_key(anchor_key, placement, 6.0).child(move card)
 }
 
-pub fn tooltip(th: &theme.Theme, anchor_key: string, placement: ov.Placement, label: string) -> ui.Node {
-    ui.anchored_to_key(anchor_key, placement, 6.0)
-        .with_z(400)
-        .child(
-            ui.div()
-                .px_py(8.0, 4.0)
-                .rounded(th.radius_sm + 1.0)
-                .bg(th.bg_overlay)
-                .border(1.0, th.border_strong)
-                .shadow(st.DropShadow::new(0.0, 4.0, 12.0, 0.0, th.shadow_color))
-                .child(ui.text(label).font_size(th.font_size_xs).text_color(th.text_primary).no_wrap())
+// Shared-element morphing popover with a custom trigger node.
+// When `open == false`, `trigger` owns `morph_id`; when `open == true`, ownership
+// hands off across z-layers to the anchored `.overlay_surface(th)` card so it
+// springs seamlessly out of the trigger button/chip and collapses back on close.
+pub fn morph_popover_with(
+    th: &theme.Theme,
+    morph_key: string,
+    open: bool,
+    placement: ov.Placement,
+    width: f32,
+    move trigger: ui.Node,
+    move content: ui.Node,
+) -> ui.Node {
+    mid := id.hash_combine(u64(0x4D0F_9090), id.hash_string(morph_key.clone()))
+    mut trig := trigger.key(morph_key.clone())
+    if !th.motion.is_instant() {
+        if !open {
+            trig = trig.morph_with(mid, th.motion.morph_spring)
+        }
+    }
+
+    mut wrapper := ui.div().child(move trig)
+
+    if open {
+        mut card := ui.col()
+            .key(f"morph_popover_{morph_key}")
+            .p(10.0)
+            .gap(6.0)
+            .overlay_surface(th)
+            .rounded(th.radius_md + 2.0)
+            .border(1.0, th.border_strong)
+            .on_hover(u64(0x5711_9091))
+            .child(move content)
+        if width > 0.0 {
+            card = card.w(width)
+        }
+        if !th.motion.is_instant() {
+            card = card.morph_with(mid, th.motion.morph_spring)
+        }
+        wrapper.push_child(
+            ui.anchored_to_key(morph_key, placement, 6.0)
+                .child(move card)
         )
+    }
+    wrapper
 }
 
-// --- Context Menu ---
+// Button/chip -> expanded menu/popover via shared `.morph_id` + `.overlay_surface(th)`.
+pub fn morph_popover(
+    th: &theme.Theme,
+    morph_key: string,
+    trigger_label: string,
+    open: bool,
+    trigger_click_id: u64,
+    placement: ov.Placement,
+    width: f32,
+    move content: ui.Node,
+) -> ui.Node {
+    mut trigger := ui.row()
+        .px_py(12.0, 6.0)
+        .gap(6.0)
+        .items(.Center)
+        .rounded(th.radius_md)
+        .squircle(th.squircle_exp)
+        .bg(if open { th.accent_muted } else { th.bg_elevated })
+        .border(1.0, if open { th.accent.with_alpha(0.55) } else { th.border_default })
+        .hover_bg(if open { th.accent_muted } else { th.bg_hover })
+        .active_bg(th.bg_active)
+        .cursor(.Pointer)
+        .on_click(trigger_click_id)
+        .child(
+            ui.text(trigger_label)
+                .font_size(th.font_size_sm)
+                .bold()
+                .text_color(if open { th.accent } else { th.text_primary })
+                .no_wrap()
+        )
+        .child(
+            ui.text(if open { "▴" } else { "▾" })
+                .font_size(th.font_size_xs)
+                .text_color(if open { th.accent } else { th.text_muted })
+                .no_wrap()
+        )
+
+    if !th.motion.is_instant() {
+        trigger = trigger.press_scale(th.motion.press_scale)
+    }
+
+    morph_popover_with(th, morph_key, open, placement, width, move trigger, move content)
+}
+
+pub fn tooltip(th: &theme.Theme, anchor_key: string, placement: ov.Placement, label: string) -> ui.Node {
+    mut tip := ui.div()
+        .key(f"tooltip_{anchor_key}")
+        .px_py(8.0, 4.0)
+        .overlay_surface(th)
+        .rounded(th.radius_sm + 1.0)
+        .border(1.0, th.border_strong)
+        .shadow(th.shadow_sm())
+        .child(ui.text(label).font_size(th.font_size_xs).text_color(th.text_primary).no_wrap())
+
+    if !th.motion.is_instant() {
+        tip = tip
+            .enter_fade_scale(0.95)
+            .exit_fade_scale(0.95)
+            .motion_spring(th.motion.overlay_spring)
+    }
+
+    ui.anchored_to_key(anchor_key, placement, 6.0)
+        .with_z(400)
+        .child(move tip)
+}
+
+// --- Context Menu (Pro Controller + Viewport-Safe Nested Submenus + Silky Motion) ---
+
+pub const CTX_MENU_DISMISS_ID: u64 = u64(0xC7E0_0001)
+pub const CTX_MENU_HOVER_ROOT_BASE: u64 = u64(0xC7E1_0000)
+pub const CTX_MENU_HOVER_SUB_BASE: u64 = u64(0xC7E2_0000)
+pub const CTX_MENU_SUB_TOGGLE_BASE: u64 = u64(0xC7E3_0000)
+pub const CTX_MENU_SCROLL_ROOT_ID: u64 = u64(0xC7E4_0001)
+pub const CTX_MENU_SCROLL_SUB_ID: u64 = u64(0xC7E4_0002)
+
+const CTX_MENU_PAD: f32 = 5.0
+const CTX_MENU_ROW_H: f32 = 28.0
+const CTX_MENU_HEADER_H: f32 = 22.0
+const CTX_MENU_SEP_H: f32 = 9.0
+const CTX_MENU_GAP: f32 = 1.0
+const CTX_MENU_DEFAULT_W: f32 = 236.0
+const CTX_MENU_SUB_W: f32 = 216.0
+const CTX_MENU_MARGIN: f32 = 8.0
+
+@derive(Eq, Hash, Display)
+pub enum ContextMenuItemKind {
+    Action,
+    Header,
+    Separator,
+    Submenu,
+}
 
 pub struct ContextMenuItem {
+    kind: ContextMenuItemKind,
     label: string,
+    icon: string,
     shortcut: string,
+    badge: string,
     action_id: u64,
     danger: bool,
     disabled: bool,
     checked: bool,
+    radio: bool,
     is_separator: bool,
+    children: []ContextMenuItem,
 }
 
 impl ContextMenuItem {
     pub fn item(label: string, shortcut: string, action_id: u64) -> Self {
         Self {
+            kind: .Action,
             label: label.clone(),
+            icon: "",
             shortcut: shortcut.clone(),
+            badge: "",
             action_id: action_id,
             danger: false,
             disabled: false,
             checked: false,
+            radio: false,
             is_separator: false,
+            children: [],
         }
     }
 
     pub fn danger_item(label: string, shortcut: string, action_id: u64) -> Self {
         Self {
+            kind: .Action,
             label: label.clone(),
+            icon: "",
             shortcut: shortcut.clone(),
+            badge: "",
             action_id: action_id,
             danger: true,
             disabled: false,
             checked: false,
+            radio: false,
             is_separator: false,
+            children: [],
+        }
+    }
+
+    pub fn check_item(label: string, shortcut: string, checked: bool, action_id: u64) -> Self {
+        Self {
+            kind: .Action,
+            label: label.clone(),
+            icon: "",
+            shortcut: shortcut.clone(),
+            badge: "",
+            action_id: action_id,
+            danger: false,
+            disabled: false,
+            checked: checked,
+            radio: false,
+            is_separator: false,
+            children: [],
+        }
+    }
+
+    pub fn radio_item(label: string, shortcut: string, selected: bool, action_id: u64) -> Self {
+        Self {
+            kind: .Action,
+            label: label.clone(),
+            icon: "",
+            shortcut: shortcut.clone(),
+            badge: "",
+            action_id: action_id,
+            danger: false,
+            disabled: false,
+            checked: false,
+            radio: selected,
+            is_separator: false,
+            children: [],
+        }
+    }
+
+    pub fn header(label: string) -> Self {
+        Self {
+            kind: .Header,
+            label: label.clone(),
+            icon: "",
+            shortcut: "",
+            badge: "",
+            action_id: 0,
+            danger: false,
+            disabled: true,
+            checked: false,
+            radio: false,
+            is_separator: false,
+            children: [],
         }
     }
 
     pub fn separator() -> Self {
         Self {
+            kind: .Separator,
             label: "",
+            icon: "",
             shortcut: "",
+            badge: "",
+            action_id: 0,
+            danger: false,
+            disabled: true,
+            checked: false,
+            radio: false,
+            is_separator: true,
+            children: [],
+        }
+    }
+
+    pub fn submenu(label: string, icon: string, move children: []ContextMenuItem) -> Self {
+        Self {
+            kind: .Submenu,
+            label: label.clone(),
+            icon: icon.clone(),
+            shortcut: "",
+            badge: "",
             action_id: 0,
             danger: false,
             disabled: false,
             checked: false,
-            is_separator: true,
+            radio: false,
+            is_separator: false,
+            children: move children,
+        }
+    }
+
+    pub fn with_icon(move mut self, icon: string) -> Self { self.icon = icon.clone(); self }
+    pub fn with_shortcut(move mut self, shortcut: string) -> Self { self.shortcut = shortcut.clone(); self }
+    pub fn with_badge(move mut self, badge: string) -> Self { self.badge = badge.clone(); self }
+    pub fn with_checked(move mut self, checked: bool) -> Self { self.checked = checked; self }
+    pub fn with_radio(move mut self, selected: bool) -> Self { self.radio = selected; self }
+    pub fn with_danger(move mut self, danger: bool) -> Self { self.danger = danger; self }
+    pub fn with_disabled(move mut self, disabled: bool) -> Self { self.disabled = disabled; self }
+
+    pub fn is_selectable(&self) -> bool {
+        if self.disabled || self.is_separator { return false }
+        self.kind == .Action || self.kind == .Submenu
+    }
+
+    pub fn is_submenu(&self) -> bool {
+        self.kind == .Submenu && !self.disabled && !self.is_separator
+    }
+}
+
+fn ctx_first_selectable(items: &[]ContextMenuItem) -> i32 {
+    for i in 0..items.len {
+        if items[i].is_selectable() { return i }
+    }
+    -1
+}
+
+fn ctx_last_selectable(items: &[]ContextMenuItem) -> i32 {
+    mut i := items.len - 1
+    while i >= 0 {
+        if items[i].is_selectable() { return i }
+        i -= 1
+    }
+    -1
+}
+
+fn ctx_step_selectable(items: &[]ContextMenuItem, current: i32, delta: i32) -> i32 {
+    n := items.len
+    if n == 0 { return -1 }
+    if current < 0 || current >= n {
+        return if delta >= 0 { ctx_first_selectable(items) } else { ctx_last_selectable(items) }
+    }
+    for step in 1..(n + 1) {
+        raw := current + delta * step
+        idx := ((raw % n) + n) % n
+        if items[idx].is_selectable() { return idx }
+    }
+    current
+}
+
+fn ctx_vk_to_ascii_lower(vk: u16) -> u8 {
+    // Support ASCII character codes directly (e.g. unit tests) as well as macOS virtual keycodes.
+    if vk >= u16(65) && vk <= u16(90) { return u8(vk + u16(32)) }
+    if vk >= u16(97) && vk <= u16(122) { return u8(vk) }
+    if vk == input.KEY_A { return u8(97) }
+    if vk == input.KEY_B { return u8(98) }
+    if vk == input.KEY_C { return u8(99) }
+    if vk == input.KEY_D { return u8(100) }
+    if vk == input.KEY_E { return u8(101) }
+    if vk == input.KEY_F { return u8(102) }
+    if vk == input.KEY_G { return u8(103) }
+    if vk == input.KEY_H { return u8(104) }
+    if vk == input.KEY_I { return u8(105) }
+    if vk == input.KEY_J { return u8(106) }
+    if vk == input.KEY_K { return u8(107) }
+    if vk == input.KEY_L { return u8(108) }
+    if vk == input.KEY_M { return u8(109) }
+    if vk == input.KEY_N { return u8(110) }
+    if vk == input.KEY_O { return u8(111) }
+    if vk == input.KEY_P { return u8(112) }
+    if vk == input.KEY_Q { return u8(113) }
+    if vk == input.KEY_R { return u8(114) }
+    if vk == input.KEY_S { return u8(115) }
+    if vk == input.KEY_T { return u8(116) }
+    if vk == input.KEY_U { return u8(117) }
+    if vk == input.KEY_V { return u8(118) }
+    if vk == input.KEY_W { return u8(119) }
+    if vk == input.KEY_X { return u8(120) }
+    if vk == input.KEY_Y { return u8(121) }
+    if vk == input.KEY_Z { return u8(122) }
+    if vk == input.KEY_0 { return u8(48) }
+    if vk == input.KEY_1 { return u8(49) }
+    if vk == input.KEY_2 { return u8(50) }
+    if vk == input.KEY_3 { return u8(51) }
+    if vk == input.KEY_4 { return u8(52) }
+    if vk == input.KEY_5 { return u8(53) }
+    if vk == input.KEY_6 { return u8(54) }
+    if vk == input.KEY_7 { return u8(55) }
+    if vk == input.KEY_8 { return u8(56) }
+    if vk == input.KEY_9 { return u8(57) }
+    u8(0)
+}
+
+fn ctx_typeahead_find(items: &[]ContextMenuItem, current: i32, ch_lower: u8) -> i32 {
+    n := items.len
+    if n == 0 || ch_lower == u8(0) { return -1 }
+    start := if current >= 0 && current < n { current } else { -1 }
+    for step in 1..(n + 1) {
+        idx := (start + step) % n
+        it := &items[idx]
+        if !it.is_selectable() || it.label.len == 0 { continue }
+        b := it.label[0]
+        bl := if b >= u8(65) && b <= u8(90) { b + u8(32) } else { b }
+        if bl == ch_lower { return idx }
+    }
+    -1
+}
+
+fn ctx_find_action_recursive(items: &[]ContextMenuItem, click_id: u64) -> bool {
+    if click_id == 0 { return false }
+    for i in 0..items.len {
+        it := &items[i]
+        if it.is_selectable() && it.kind == .Action && it.action_id == click_id {
+            return true
+        }
+        if it.is_submenu() && ctx_find_action_recursive(&it.children, click_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub struct ContextMenuState {
+    open: bool,
+    anchor_x: f32,
+    anchor_y: f32,
+    target_id: u64,
+    active_idx: i32,
+    open_submenu_idx: i32,
+    sub_active_idx: i32,
+    viewport_w: f32,
+    viewport_h: f32,
+    dismiss_id: u64,
+}
+
+impl ContextMenuState {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+            target_id: 0,
+            active_idx: -1,
+            open_submenu_idx: -1,
+            sub_active_idx: -1,
+            viewport_w: 1280.0,
+            viewport_h: 800.0,
+            dismiss_id: CTX_MENU_DISMISS_ID,
+        }
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        if w > 0.0 { self.viewport_w = w }
+        if h > 0.0 { self.viewport_h = h }
+    }
+
+    pub fn open_at(&mut self, x: f32, y: f32, target_id: u64) {
+        self.open = true
+        self.anchor_x = x
+        self.anchor_y = y
+        self.target_id = target_id
+        self.active_idx = -1
+        self.open_submenu_idx = -1
+        self.sub_active_idx = -1
+    }
+
+    pub fn open_at_in_viewport(&mut self, x: f32, y: f32, target_id: u64, vw: f32, vh: f32) {
+        self.set_viewport(vw, vh)
+        self.open_at(x, y, target_id)
+    }
+
+    pub fn close(&mut self) {
+        self.open = false
+        self.active_idx = -1
+        self.open_submenu_idx = -1
+        self.sub_active_idx = -1
+    }
+
+    pub fn is_open(&self) -> bool { self.open }
+
+    pub fn handle_key(&mut self, key: input.KeyCode, items: &[]ContextMenuItem) -> Option<u64> {
+        if !self.open { return .None }
+
+        // If keyboard focus is inside an open submenu, navigate its children first.
+        if self.open_submenu_idx >= 0 && self.open_submenu_idx < items.len && self.sub_active_idx >= 0 {
+            sub := &items[self.open_submenu_idx].children
+            match key {
+                .Down => {
+                    self.sub_active_idx = ctx_step_selectable(sub, self.sub_active_idx, 1)
+                    return .None
+                },
+                .Up => {
+                    self.sub_active_idx = ctx_step_selectable(sub, self.sub_active_idx, -1)
+                    return .None
+                },
+                .Left | .Escape => {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                    return .None
+                },
+                .Return | .Space => {
+                    if self.sub_active_idx >= 0 && self.sub_active_idx < sub.len {
+                        it := &sub[self.sub_active_idx]
+                        if it.is_selectable() && it.kind == .Action && it.action_id != 0 {
+                            aid := it.action_id
+                            self.close()
+                            return .Some(aid)
+                        }
+                    }
+                    return .None
+                },
+                .Char(vk) => {
+                    found := ctx_typeahead_find(sub, self.sub_active_idx, ctx_vk_to_ascii_lower(vk))
+                    if found >= 0 { self.sub_active_idx = found }
+                    return .None
+                },
+                _ => return .None,
+            }
+        }
+
+        // Root menu keyboard navigation
+        match key {
+            .Down => {
+                self.active_idx = ctx_step_selectable(items, self.active_idx, 1)
+                if self.open_submenu_idx != self.active_idx {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                }
+                .None
+            },
+            .Up => {
+                self.active_idx = ctx_step_selectable(items, self.active_idx, -1)
+                if self.open_submenu_idx != self.active_idx {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                }
+                .None
+            },
+            .Right => {
+                if self.active_idx >= 0 && self.active_idx < items.len && items[self.active_idx].is_submenu() {
+                    self.open_submenu_idx = self.active_idx
+                    self.sub_active_idx = ctx_first_selectable(&items[self.active_idx].children)
+                }
+                .None
+            },
+            .Left => {
+                if self.open_submenu_idx >= 0 {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                }
+                .None
+            },
+            .Escape => {
+                if self.open_submenu_idx >= 0 {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                } else {
+                    self.close()
+                }
+                .None
+            },
+            .Return | .Space => {
+                if self.active_idx >= 0 && self.active_idx < items.len {
+                    it := &items[self.active_idx]
+                    if it.is_submenu() {
+                        self.open_submenu_idx = self.active_idx
+                        self.sub_active_idx = ctx_first_selectable(&it.children)
+                        return .None
+                    }
+                    if it.is_selectable() && it.kind == .Action && it.action_id != 0 {
+                        aid := it.action_id
+                        self.close()
+                        return .Some(aid)
+                    }
+                }
+                .None
+            },
+            .Char(vk) => {
+                found := ctx_typeahead_find(items, self.active_idx, ctx_vk_to_ascii_lower(vk))
+                if found >= 0 {
+                    self.active_idx = found
+                    if self.open_submenu_idx != found {
+                        self.open_submenu_idx = -1
+                        self.sub_active_idx = -1
+                    }
+                }
+                .None
+            },
+            _ => .None,
+        }
+    }
+
+    pub fn handle_hover(&mut self, hover_id: u64, items: &[]ContextMenuItem) -> bool {
+        if !self.open { return false }
+        if hover_id >= CTX_MENU_HOVER_ROOT_BASE && hover_id < CTX_MENU_HOVER_ROOT_BASE + u64(4096) {
+            idx := i32(hover_id - CTX_MENU_HOVER_ROOT_BASE)
+            if idx >= 0 && idx < items.len && items[idx].is_selectable() {
+                changed := self.active_idx != idx
+                self.active_idx = idx
+                if items[idx].is_submenu() {
+                    sub_changed := self.open_submenu_idx != idx || self.sub_active_idx != -1
+                    self.open_submenu_idx = idx
+                    self.sub_active_idx = -1
+                    return changed || sub_changed
+                } else {
+                    sub_changed := self.open_submenu_idx != -1 || self.sub_active_idx != -1
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                    return changed || sub_changed
+                }
+            }
+            return false
+        }
+        if hover_id >= CTX_MENU_HOVER_SUB_BASE && hover_id < CTX_MENU_HOVER_SUB_BASE + u64(4096) {
+            sidx := i32(hover_id - CTX_MENU_HOVER_SUB_BASE)
+            if self.open_submenu_idx >= 0 && self.open_submenu_idx < items.len {
+                sub := &items[self.open_submenu_idx].children
+                if sidx >= 0 && sidx < sub.len && sub[sidx].is_selectable() {
+                    changed := self.sub_active_idx != sidx
+                    self.sub_active_idx = sidx
+                    return changed
+                }
+            }
+            return false
+        }
+        false
+    }
+
+    pub fn handle_click(&mut self, click_id: u64, items: &[]ContextMenuItem) -> Option<u64> {
+        if !self.open { return .None }
+        if click_id == self.dismiss_id {
+            self.close()
+            return .None
+        }
+        if click_id >= CTX_MENU_SUB_TOGGLE_BASE && click_id < CTX_MENU_SUB_TOGGLE_BASE + u64(4096) {
+            idx := i32(click_id - CTX_MENU_SUB_TOGGLE_BASE)
+            if idx >= 0 && idx < items.len && items[idx].is_submenu() {
+                self.active_idx = idx
+                if self.open_submenu_idx == idx {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                } else {
+                    self.open_submenu_idx = idx
+                    self.sub_active_idx = -1
+                }
+            }
+            return .None
+        }
+        if ctx_find_action_recursive(items, click_id) {
+            self.close()
+            return .Some(click_id)
+        }
+        .None
+    }
+
+    pub fn handle_ui_event(&mut self, ev: &ui.UiEvent, items: &[]ContextMenuItem) -> Option<u64> {
+        match ev {
+            .Resize(sz, _) => {
+                self.set_viewport(sz.w, sz.h)
+                .None
+            },
+            .ContextMenu(tid, x, y) => {
+                self.open_at(x, y, tid)
+                .None
+            },
+            .Key(kc, _, _) => self.handle_key(kc, items),
+            .Hover(hid, entered) if entered => {
+                _ := self.handle_hover(hid, items)
+                .None
+            },
+            .Click(cid, btn, _) if btn == .Left => self.handle_click(cid, items),
+            _ => .None,
         }
     }
 }
 
-pub fn context_menu(th: &theme.Theme, anchor_pos: geom.Vec2, items: &[]ContextMenuItem) -> ui.Node {
-    mut menu := ui.col()
-        .w(210.0)
-        .p(4.0)
-        .gap(1.0)
-        .rounded(th.radius_md)
-        .squircle(4.0)
-        .bg(th.bg_overlay)
-        .border(1.0, th.border_strong)
-        .shadow(st.DropShadow::new(0.0, 12.0, 28.0, 0.0, th.shadow_color))
+fn ctx_item_height(it: &ContextMenuItem) -> f32 {
+    if it.is_separator || it.kind == .Separator { return CTX_MENU_SEP_H }
+    if it.kind == .Header { return CTX_MENU_HEADER_H }
+    CTX_MENU_ROW_H
+}
+
+fn ctx_estimate_height(items: &[]ContextMenuItem) -> f32 {
+    mut h: f32 = CTX_MENU_PAD * 2.0 + 2.0
+    for i in 0..items.len {
+        h += ctx_item_height(&items[i])
+        if i + 1 < items.len { h += CTX_MENU_GAP }
+    }
+    h
+}
+
+fn ctx_estimate_item_y(items: &[]ContextMenuItem, target_idx: i32) -> f32 {
+    mut y: f32 = CTX_MENU_PAD + 1.0
+    lim := if target_idx < items.len { target_idx } else { items.len }
+    for i in 0..lim {
+        y += ctx_item_height(&items[i]) + CTX_MENU_GAP
+    }
+    y
+}
+
+fn ctx_clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+struct CtxSolvedRect {
+    rect: geom.Rect,
+    flipped_x: bool,
+    flipped_y: bool,
+    overflows_y: bool,
+}
+
+fn ctx_solve_root_rect(anchor_x: f32, anchor_y: f32, menu_w: f32, raw_h: f32, vp_w: f32, vp_h: f32) -> CtxSolvedRect {
+    vw := if vp_w > 0.0 { vp_w } else { 1280.0 }
+    vh := if vp_h > 0.0 { vp_h } else { 800.0 }
+    max_w := if vw - CTX_MENU_MARGIN * 2.0 > 120.0 { vw - CTX_MENU_MARGIN * 2.0 } else { 120.0 }
+    max_h := if vh - CTX_MENU_MARGIN * 2.0 > 80.0 { vh - CTX_MENU_MARGIN * 2.0 } else { 80.0 }
+    eff_w := if menu_w > max_w { max_w } else { menu_w }
+    overflows_y := raw_h > max_h
+    eff_h := if overflows_y { max_h } else { raw_h }
+
+    mut flipped_x := false
+    mut x := anchor_x
+    if x + eff_w > vw - CTX_MENU_MARGIN {
+        alt_x := anchor_x - eff_w
+        if alt_x >= CTX_MENU_MARGIN || (vw - CTX_MENU_MARGIN - anchor_x) < anchor_x {
+            x = alt_x
+            flipped_x = true
+        }
+    }
+    x = ctx_clamp_f(x, CTX_MENU_MARGIN, vw - CTX_MENU_MARGIN - eff_w)
+
+    mut flipped_y := false
+    mut y := anchor_y
+    if y + eff_h > vh - CTX_MENU_MARGIN {
+        alt_y := anchor_y - eff_h
+        if alt_y >= CTX_MENU_MARGIN || (vh - CTX_MENU_MARGIN - anchor_y) < anchor_y {
+            y = alt_y
+            flipped_y = true
+        }
+    }
+    y = ctx_clamp_f(y, CTX_MENU_MARGIN, vh - CTX_MENU_MARGIN - eff_h)
+
+    CtxSolvedRect {
+        rect: geom.Rect::new(x, y, eff_w, eff_h),
+        flipped_x: flipped_x,
+        flipped_y: flipped_y,
+        overflows_y: overflows_y,
+    }
+}
+
+fn ctx_solve_submenu_rect(root_rect: geom.Rect, row_y_offset: f32, sub_w: f32, raw_h: f32, vp_w: f32, vp_h: f32) -> CtxSolvedRect {
+    vw := if vp_w > 0.0 { vp_w } else { 1280.0 }
+    vh := if vp_h > 0.0 { vp_h } else { 800.0 }
+    max_w := if vw - CTX_MENU_MARGIN * 2.0 > 120.0 { vw - CTX_MENU_MARGIN * 2.0 } else { 120.0 }
+    max_h := if vh - CTX_MENU_MARGIN * 2.0 > 80.0 { vh - CTX_MENU_MARGIN * 2.0 } else { 80.0 }
+    eff_w := if sub_w > max_w { max_w } else { sub_w }
+    overflows_y := raw_h > max_h
+    eff_h := if overflows_y { max_h } else { raw_h }
+
+    mut flipped_x := false
+    mut x := root_rect.right() - 2.0
+    if x + eff_w > vw - CTX_MENU_MARGIN {
+        x = root_rect.x - eff_w + 2.0
+        flipped_x = true
+    }
+    x = ctx_clamp_f(x, CTX_MENU_MARGIN, vw - CTX_MENU_MARGIN - eff_w)
+
+    raw_y := root_rect.y + row_y_offset - CTX_MENU_PAD
+    y := ctx_clamp_f(raw_y, CTX_MENU_MARGIN, vh - CTX_MENU_MARGIN - eff_h)
+
+    CtxSolvedRect {
+        rect: geom.Rect::new(x, y, eff_w, eff_h),
+        flipped_x: flipped_x,
+        flipped_y: false,
+        overflows_y: overflows_y,
+    }
+}
+
+fn ctx_has_left_gutter(items: &[]ContextMenuItem) -> bool {
+    for i in 0..items.len {
+        it := &items[i]
+        if it.checked || it.radio || it.icon.len > 0 { return true }
+    }
+    false
+}
+
+fn ctx_build_items_list(
+    th: &theme.Theme,
+    items: &[]ContextMenuItem,
+    active_idx: i32,
+    open_sub_idx: i32,
+    is_sub: bool,
+    hover_base: u64,
+    morph_id: u64,
+    pill_key: string,
+    row_key_prefix: string,
+    overflows_y: bool,
+    inner_max_h: f32,
+    scroll_id: u64,
+) -> ui.Node {
+    has_gutter := ctx_has_left_gutter(items)
+    mut list := if overflows_y {
+        ui.scroll_y(scroll_id)
+            .key(if is_sub { "ctx_sub_scroll" } else { "ctx_root_scroll" })
+            .w_pct(100.0)
+            .h(inner_max_h)
+            .min_w(0.0)
+            .gap(CTX_MENU_GAP)
+    } else {
+        ui.col()
+            .w_pct(100.0)
+            .min_w(0.0)
+            .gap(CTX_MENU_GAP)
+    }
 
     for i in 0..items.len {
         it := &items[i]
-        if it.is_separator {
+        if it.is_separator || it.kind == .Separator {
+            list.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(CTX_MENU_SEP_H)
+                    .px_py(6.0, 0.0)
+                    .items(.Center)
+                    .child(ui.div().w_pct(100.0).h(1.0).bg(th.border_subtle))
+            )
+            continue
+        }
+        if it.kind == .Header {
+            list.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(CTX_MENU_HEADER_H)
+                    .px_py(10.0, 2.0)
+                    .items(.Center)
+                    .child(
+                        ui.text(it.label.clone())
+                            .font_size(th.font_size_xs - 0.5)
+                            .bold()
+                            .text_color(th.text_muted)
+                            .ellipsis()
+                            .flex_1()
+                            .min_w(0.0)
+                    )
+            )
+            continue
+        }
+
+        is_active := i == active_idx || (!is_sub && i == open_sub_idx)
+        fg := if it.disabled {
+            th.text_disabled
+        } else if it.danger {
+            th.danger
+        } else {
+            th.text_primary
+        }
+
+        mut row := ui.row()
+            .key(f"{row_key_prefix}{i}")
+            .w_pct(100.0)
+            .h(CTX_MENU_ROW_H)
+            .min_w(0.0)
+            .px_py(8.0, 0.0)
+            .gap(8.0)
+            .items(.Center)
+            .rounded(th.radius_sm + 1.0)
+            .with_opacity(if it.disabled { 0.45 } else { 1.0 })
+
+        if is_active && !it.disabled {
+            mut pill := ui.div()
+                .key(pill_key.clone())
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .rounded(th.radius_sm + 1.0)
+                .squircle(th.squircle_exp)
+                .bg(if it.danger { th.danger.with_alpha(0.16) } else { th.bg_selected })
+            if !th.motion.is_instant() {
+                pill = pill.morph_with(morph_id, th.motion.morph_spring)
+            }
+            row.push_child(move pill)
+        }
+
+        if !it.disabled {
+            row = row
+                .hover_bg(if it.danger { th.danger.with_alpha(0.14) } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_hover(hover_base + u64(i))
+            if it.is_submenu() {
+                row = row.on_click(CTX_MENU_SUB_TOGGLE_BASE + u64(i))
+            } else if it.action_id != 0 {
+                row = row.on_click(it.action_id)
+            }
+        }
+
+        if has_gutter {
+            mut gutter := ui.row().w(16.0).h(16.0).shrink(0.0).items(.Center).justify(.Center)
+            if it.checked {
+                gutter.push_child(
+                    ui.text("✓")
+                        .font_size(th.font_size_xs)
+                        .bold()
+                        .text_color(if it.danger { th.danger } else { th.accent })
+                        .no_wrap()
+                )
+            } else if it.radio {
+                gutter.push_child(
+                    ui.text("●")
+                        .font_size(th.font_size_xs - 2.0)
+                        .text_color(if it.danger { th.danger } else { th.accent })
+                        .no_wrap()
+                )
+            } else if it.icon.len > 0 {
+                gutter.push_child(
+                    ui.text(it.icon.clone())
+                        .font_size(th.font_size_xs)
+                        .text_color(if it.danger { th.danger } else if is_active { th.text_primary } else { th.text_secondary })
+                        .no_wrap()
+                )
+            }
+            row.push_child(move gutter)
+        }
+
+        row.push_child(
+            ui.text(it.label.clone())
+                .font_size(th.font_size_sm)
+                .text_color(fg)
+                .ellipsis()
+                .flex_1()
+                .min_w(0.0)
+        )
+
+        if it.badge.len > 0 {
+            row.push_child(
+                ui.div()
+                    .px_py(5.0, 1.0)
+                    .shrink(0.0)
+                    .rounded(4.0)
+                    .bg(if it.danger { th.danger.with_alpha(0.16) } else { th.accent_muted })
+                    .child(
+                        ui.text(it.badge.clone())
+                            .font_size(th.font_size_xs - 0.5)
+                            .bold()
+                            .text_color(if it.danger { th.danger } else { th.accent })
+                            .no_wrap()
+                    )
+            )
+        }
+
+        if it.is_submenu() {
+            row.push_child(
+                ui.text("▸")
+                    .font_size(th.font_size_xs)
+                    .text_color(if is_active { th.text_primary } else { th.text_muted })
+                    .no_wrap()
+            )
+        } else if it.shortcut.len > 0 {
+            row.push_child(
+                ui.text(it.shortcut.clone())
+                    .font_size(th.font_size_xs)
+                    .mono()
+                    .text_color(if is_active { th.text_secondary } else { th.text_muted })
+                    .no_wrap()
+            )
+        }
+
+        list.push_child(move row)
+    }
+
+    list
+}
+
+// High-craft Context Menu renderer with viewport edge flipping, scrollable overflow clamping,
+// nested submenus, modal focus/scroll trap scrim, `.overlay_surface(th)`, and 120Hz motion.
+pub fn context_menu_pro_with_width(
+    th: &theme.Theme,
+    state: &ContextMenuState,
+    items: &[]ContextMenuItem,
+    width: f32,
+) -> ui.Node {
+    if !state.open {
+        return ui.div().w(0.0).h(0.0)
+    }
+
+    eff_menu_w := if width >= 140.0 { width } else { CTX_MENU_DEFAULT_W }
+    raw_h := ctx_estimate_height(items)
+    solved := ctx_solve_root_rect(state.anchor_x, state.anchor_y, eff_menu_w, raw_h, state.viewport_w, state.viewport_h)
+    inner_max_h := if solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0 > 40.0 {
+        solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0
+    } else {
+        40.0
+    }
+
+    root_list := ctx_build_items_list(
+        th,
+        items,
+        state.active_idx,
+        state.open_submenu_idx,
+        false,
+        CTX_MENU_HOVER_ROOT_BASE,
+        u64(0xC7E5_0001),
+        "ctx_root_active_pill",
+        "ctx_item_",
+        solved.overflows_y,
+        inner_max_h,
+        CTX_MENU_SCROLL_ROOT_ID,
+    )
+
+    mut root_card := ui.col()
+        .key("context_menu_pro_root")
+        .absolute()
+        .left(solved.rect.x)
+        .top(solved.rect.y)
+        .w(solved.rect.w)
+        .p(CTX_MENU_PAD)
+        .overlay_surface(th)
+        .rounded(th.radius_md + 2.0)
+        .border(1.0, th.border_strong)
+        .shadow(th.shadow_lg())
+        .on_hover(u64(0x5711_CE41))
+        .child(move root_list)
+
+    if solved.overflows_y {
+        root_card = root_card.max_h(solved.rect.h).clip_rounded(th.radius_md + 2.0)
+    }
+
+    if !th.motion.is_instant() {
+        ox: f32 = if solved.flipped_x { 1.0 } else { 0.0 }
+        oy: f32 = if solved.flipped_y { 1.0 } else { 0.0 }
+        root_card = root_card
+            .scale_origin(ox, oy)
+            .enter_fade_scale(0.95)
+            .exit_fade_scale(0.96)
+            .motion_spring(th.motion.overlay_spring)
+    }
+
+    mut backdrop := ui.modal(color.Color::transparent(), 0.0, state.dismiss_id)
+        .key("context_menu_backdrop")
+        .with_z(550)
+        .child(move root_card)
+
+    // Render active nested submenu (auto-flipped left/right & vertically clamped to viewport)
+    if state.open_submenu_idx >= 0 && state.open_submenu_idx < items.len {
+        parent_it := &items[state.open_submenu_idx]
+        if parent_it.is_submenu() && parent_it.children.len > 0 {
+            sub_raw_h := ctx_estimate_height(&parent_it.children)
+            row_y := ctx_estimate_item_y(items, state.open_submenu_idx)
+            sub_solved := ctx_solve_submenu_rect(solved.rect, row_y, CTX_MENU_SUB_W, sub_raw_h, state.viewport_w, state.viewport_h)
+            sub_inner_max_h := if sub_solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0 > 40.0 {
+                sub_solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0
+            } else {
+                40.0
+            }
+
+            sub_list := ctx_build_items_list(
+                th,
+                &parent_it.children,
+                state.sub_active_idx,
+                -1,
+                true,
+                CTX_MENU_HOVER_SUB_BASE,
+                u64(0xC7E5_0002),
+                "ctx_sub_active_pill",
+                "ctx_sub_item_",
+                sub_solved.overflows_y,
+                sub_inner_max_h,
+                CTX_MENU_SCROLL_SUB_ID,
+            )
+
+            mut sub_card := ui.col()
+                .key("context_menu_pro_sub")
+                .absolute()
+                .left(sub_solved.rect.x)
+                .top(sub_solved.rect.y)
+                .w(sub_solved.rect.w)
+                .p(CTX_MENU_PAD)
+                .overlay_surface(th)
+                .rounded(th.radius_md + 2.0)
+                .border(1.0, th.border_strong)
+                .shadow(th.shadow_lg())
+                .on_hover(u64(0x5711_CE42))
+                .child(move sub_list)
+
+            if sub_solved.overflows_y {
+                sub_card = sub_card.max_h(sub_solved.rect.h).clip_rounded(th.radius_md + 2.0)
+            }
+
+            if !th.motion.is_instant() {
+                sdx: f32 = if sub_solved.flipped_x { 8.0 } else { -8.0 }
+                sox: f32 = if sub_solved.flipped_x { 1.0 } else { 0.0 }
+                sub_card = sub_card
+                    .scale_origin(sox, 0.0)
+                    .enter_slide_x(sdx)
+                    .exit_slide_x(sdx * 0.75)
+                    .motion_spring(th.motion.overlay_spring)
+            }
+
+            backdrop.push_child(move sub_card)
+        }
+    }
+
+    backdrop
+}
+
+pub fn context_menu_pro(
+    th: &theme.Theme,
+    state: &ContextMenuState,
+    items: &[]ContextMenuItem,
+) -> ui.Node {
+    context_menu_pro_with_width(th, state, items, CTX_MENU_DEFAULT_W)
+}
+
+fn ctx_build_items_list_with_icons(
+    th: &theme.Theme,
+    items: &[]ContextMenuItem,
+    active_idx: i32,
+    open_sub_idx: i32,
+    is_sub: bool,
+    hover_base: u64,
+    morph_id: u64,
+    pill_key: string,
+    row_key_prefix: string,
+    overflows_y: bool,
+    inner_max_h: f32,
+    scroll_id: u64,
+    bank: &mut icons.IconBank,
+    renderer: &mut mren.MetalRenderer,
+) -> ui.Node {
+    has_gutter := ctx_has_left_gutter(items)
+    mut list := if overflows_y {
+        ui.scroll_y(scroll_id)
+            .key(if is_sub { "ctx_sub_scroll" } else { "ctx_root_scroll" })
+            .w_pct(100.0)
+            .h(inner_max_h)
+            .min_w(0.0)
+            .gap(CTX_MENU_GAP)
+    } else {
+        ui.col()
+            .w_pct(100.0)
+            .min_w(0.0)
+            .gap(CTX_MENU_GAP)
+    }
+
+    for i in 0..items.len {
+        it := &items[i]
+        if it.is_separator || it.kind == .Separator {
+            list.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(CTX_MENU_SEP_H)
+                    .px_py(6.0, 0.0)
+                    .items(.Center)
+                    .child(ui.div().w_pct(100.0).h(1.0).bg(th.border_subtle))
+            )
+            continue
+        }
+        if it.kind == .Header {
+            list.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .h(CTX_MENU_HEADER_H)
+                    .px_py(10.0, 2.0)
+                    .items(.Center)
+                    .child(
+                        ui.text(it.label.clone())
+                            .font_size(th.font_size_xs - 0.5)
+                            .bold()
+                            .text_color(th.text_muted)
+                            .ellipsis()
+                            .flex_1()
+                            .min_w(0.0)
+                    )
+            )
+            continue
+        }
+
+        is_active := i == active_idx || (!is_sub && i == open_sub_idx)
+        fg := if it.disabled {
+            th.text_disabled
+        } else if it.danger {
+            th.danger
+        } else {
+            th.text_primary
+        }
+
+        mut row := ui.row()
+            .key(f"{row_key_prefix}{i}")
+            .w_pct(100.0)
+            .h(CTX_MENU_ROW_H)
+            .min_w(0.0)
+            .px_py(8.0, 0.0)
+            .gap(8.0)
+            .items(.Center)
+            .rounded(th.radius_sm + 1.0)
+            .with_opacity(if it.disabled { 0.45 } else { 1.0 })
+
+        if is_active && !it.disabled {
+            mut pill := ui.div()
+                .key(pill_key.clone())
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .rounded(th.radius_sm + 1.0)
+                .squircle(th.squircle_exp)
+                .bg(if it.danger { th.danger.with_alpha(0.16) } else { th.bg_selected })
+            if !th.motion.is_instant() {
+                pill = pill.morph_with(morph_id, th.motion.morph_spring)
+            }
+            row.push_child(move pill)
+        }
+
+        if !it.disabled {
+            row = row
+                .hover_bg(if it.danger { th.danger.with_alpha(0.14) } else { th.bg_hover })
+                .cursor(.Pointer)
+                .on_hover(hover_base + u64(i))
+            if it.is_submenu() {
+                row = row.on_click(CTX_MENU_SUB_TOGGLE_BASE + u64(i))
+            } else if it.action_id != 0 {
+                row = row.on_click(it.action_id)
+            }
+        }
+
+        if has_gutter {
+            mut gutter := ui.row().w(16.0).h(16.0).shrink(0.0).items(.Center).justify(.Center)
+            if it.checked {
+                chk_tint := if it.disabled { th.text_muted } else if it.danger { th.danger } else { th.accent }
+                gutter.push_child(bank.node_by_name(renderer, "check", 13.0, chk_tint))
+            } else if it.radio {
+                rad_tint := if it.disabled { th.text_muted } else if it.danger { th.danger } else { th.accent }
+                gutter.push_child(ui.div().size(6.0, 6.0).rounded(3.0).bg(rad_tint))
+            } else if it.icon.len > 0 {
+                ic_tint := if it.disabled {
+                    th.text_muted
+                } else if it.danger {
+                    th.danger
+                } else if is_active {
+                    th.accent
+                } else {
+                    th.text_secondary
+                }
+                if icons.icon_svg_by_name(it.icon.clone()).is_some() {
+                    gutter.push_child(bank.node_by_name(renderer, it.icon.clone(), 14.0, ic_tint))
+                } else {
+                    gutter.push_child(
+                        ui.text(it.icon.clone())
+                            .font_size(th.font_size_xs)
+                            .text_color(ic_tint)
+                            .no_wrap()
+                    )
+                }
+            }
+            row.push_child(move gutter)
+        }
+
+        row.push_child(
+            ui.text(it.label.clone())
+                .font_size(th.font_size_sm)
+                .text_color(fg)
+                .ellipsis()
+                .flex_1()
+                .min_w(0.0)
+        )
+
+        if it.badge.len > 0 {
+            row.push_child(
+                ui.div()
+                    .px_py(5.0, 1.0)
+                    .shrink(0.0)
+                    .rounded(4.0)
+                    .bg(if it.danger { th.danger.with_alpha(0.16) } else { th.accent_muted })
+                    .child(
+                        ui.text(it.badge.clone())
+                            .font_size(th.font_size_xs - 0.5)
+                            .bold()
+                            .text_color(if it.danger { th.danger } else { th.accent })
+                            .no_wrap()
+                    )
+            )
+        }
+
+        if it.is_submenu() {
+            chev_tint := if it.disabled { th.text_muted } else if is_active { th.text_primary } else { th.text_muted }
+            row.push_child(bank.node_by_name(renderer, "chevron-right", 13.0, chev_tint))
+        } else if it.shortcut.len > 0 {
+            row.push_child(
+                ui.text(it.shortcut.clone())
+                    .font_size(th.font_size_xs)
+                    .mono()
+                    .text_color(if is_active { th.text_secondary } else { th.text_muted })
+                    .no_wrap()
+            )
+        }
+
+        list.push_child(move row)
+    }
+
+    list
+}
+
+// High-craft Context Menu renderer with theme-aware GPU vector icons from the 184-icon Stilrent library
+// (plus real vector `check` and `chevron-right` glyphs, falling back cleanly to text if `item.icon` is a custom glyph).
+pub fn context_menu_pro_with_icons_and_width(
+    th: &theme.Theme,
+    state: &ContextMenuState,
+    items: &[]ContextMenuItem,
+    bank: &mut icons.IconBank,
+    renderer: &mut mren.MetalRenderer,
+    width: f32,
+) -> ui.Node {
+    if !state.open {
+        return ui.div().w(0.0).h(0.0)
+    }
+
+    eff_menu_w := if width >= 140.0 { width } else { CTX_MENU_DEFAULT_W }
+    raw_h := ctx_estimate_height(items)
+    solved := ctx_solve_root_rect(state.anchor_x, state.anchor_y, eff_menu_w, raw_h, state.viewport_w, state.viewport_h)
+    inner_max_h := if solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0 > 40.0 {
+        solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0
+    } else {
+        40.0
+    }
+
+    root_list := ctx_build_items_list_with_icons(
+        th,
+        items,
+        state.active_idx,
+        state.open_submenu_idx,
+        false,
+        CTX_MENU_HOVER_ROOT_BASE,
+        u64(0xC7E5_0001),
+        "ctx_root_active_pill",
+        "ctx_item_",
+        solved.overflows_y,
+        inner_max_h,
+        CTX_MENU_SCROLL_ROOT_ID,
+        bank,
+        renderer,
+    )
+
+    mut root_card := ui.col()
+        .key("context_menu_pro_root")
+        .absolute()
+        .left(solved.rect.x)
+        .top(solved.rect.y)
+        .w(solved.rect.w)
+        .p(CTX_MENU_PAD)
+        .overlay_surface(th)
+        .rounded(th.radius_md + 2.0)
+        .border(1.0, th.border_strong)
+        .shadow(th.shadow_lg())
+        .on_hover(u64(0x5711_CE41))
+        .child(move root_list)
+
+    if solved.overflows_y {
+        root_card = root_card.max_h(solved.rect.h).clip_rounded(th.radius_md + 2.0)
+    }
+
+    if !th.motion.is_instant() {
+        ox: f32 = if solved.flipped_x { 1.0 } else { 0.0 }
+        oy: f32 = if solved.flipped_y { 1.0 } else { 0.0 }
+        root_card = root_card
+            .scale_origin(ox, oy)
+            .enter_fade_scale(0.95)
+            .exit_fade_scale(0.96)
+            .motion_spring(th.motion.overlay_spring)
+    }
+
+    mut backdrop := ui.modal(color.Color::transparent(), 0.0, state.dismiss_id)
+        .key("context_menu_backdrop")
+        .with_z(550)
+        .child(move root_card)
+
+    if state.open_submenu_idx >= 0 && state.open_submenu_idx < items.len {
+        parent_it := &items[state.open_submenu_idx]
+        if parent_it.is_submenu() && parent_it.children.len > 0 {
+            sub_raw_h := ctx_estimate_height(&parent_it.children)
+            row_y := ctx_estimate_item_y(items, state.open_submenu_idx)
+            sub_solved := ctx_solve_submenu_rect(solved.rect, row_y, CTX_MENU_SUB_W, sub_raw_h, state.viewport_w, state.viewport_h)
+            sub_inner_max_h := if sub_solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0 > 40.0 {
+                sub_solved.rect.h - CTX_MENU_PAD * 2.0 - 2.0
+            } else {
+                40.0
+            }
+
+            sub_list := ctx_build_items_list_with_icons(
+                th,
+                &parent_it.children,
+                state.sub_active_idx,
+                -1,
+                true,
+                CTX_MENU_HOVER_SUB_BASE,
+                u64(0xC7E5_0002),
+                "ctx_sub_active_pill",
+                "ctx_sub_item_",
+                sub_solved.overflows_y,
+                sub_inner_max_h,
+                CTX_MENU_SCROLL_SUB_ID,
+                bank,
+                renderer,
+            )
+
+            mut sub_card := ui.col()
+                .key("context_menu_pro_sub")
+                .absolute()
+                .left(sub_solved.rect.x)
+                .top(sub_solved.rect.y)
+                .w(sub_solved.rect.w)
+                .p(CTX_MENU_PAD)
+                .overlay_surface(th)
+                .rounded(th.radius_md + 2.0)
+                .border(1.0, th.border_strong)
+                .shadow(th.shadow_lg())
+                .on_hover(u64(0x5711_CE42))
+                .child(move sub_list)
+
+            if sub_solved.overflows_y {
+                sub_card = sub_card.max_h(sub_solved.rect.h).clip_rounded(th.radius_md + 2.0)
+            }
+
+            if !th.motion.is_instant() {
+                sdx: f32 = if sub_solved.flipped_x { 8.0 } else { -8.0 }
+                sox: f32 = if sub_solved.flipped_x { 1.0 } else { 0.0 }
+                sub_card = sub_card
+                    .scale_origin(sox, 0.0)
+                    .enter_slide_x(sdx)
+                    .exit_slide_x(sdx * 0.75)
+                    .motion_spring(th.motion.overlay_spring)
+            }
+
+            backdrop.push_child(move sub_card)
+        }
+    }
+
+    backdrop
+}
+
+pub fn context_menu_pro_with_icons(
+    th: &theme.Theme,
+    state: &ContextMenuState,
+    items: &[]ContextMenuItem,
+    bank: &mut icons.IconBank,
+    renderer: &mut mren.MetalRenderer,
+) -> ui.Node {
+    context_menu_pro_with_icons_and_width(th, state, items, bank, renderer, CTX_MENU_DEFAULT_W)
+}
+
+// Legacy stateless Context Menu (100% backward-compatible).
+pub fn context_menu(th: &theme.Theme, anchor_pos: geom.Vec2, items: &[]ContextMenuItem) -> ui.Node {
+    mut menu := ui.col()
+        .key("context_menu_card")
+        .w(210.0)
+        .p(4.0)
+        .gap(1.0)
+        .overlay_surface(th)
+        .rounded(th.radius_md)
+        .border(1.0, th.border_strong)
+        .on_hover(u64(0x5711_CE40))
+
+    for i in 0..items.len {
+        it := &items[i]
+        if it.is_separator || it.kind == .Separator {
             menu.push_child(ui.div().w_pct(100.0).h(1.0).m(3.0).bg(th.border_subtle))
+            continue
+        }
+        if it.kind == .Header {
+            menu.push_child(
+                ui.row()
+                    .w_pct(100.0)
+                    .px_py(8.0, 3.0)
+                    .child(ui.text(it.label.clone()).font_size(th.font_size_xs - 0.5).bold().text_color(th.text_muted).no_wrap())
+            )
             continue
         }
         fg := if it.disabled {
@@ -188,10 +1582,16 @@ pub fn context_menu(th: &theme.Theme, anchor_pos: geom.Vec2, items: &[]ContextMe
         }
         if it.checked {
             row.push_child(ui.text("✓").font_size(th.font_size_xs).bold().text_color(th.accent).no_wrap())
+        } else if it.radio {
+            row.push_child(ui.text("●").font_size(th.font_size_xs - 2.0).text_color(th.accent).no_wrap())
+        } else if it.icon.len > 0 {
+            row.push_child(ui.text(it.icon.clone()).font_size(th.font_size_xs).text_color(fg).no_wrap())
         }
         row.push_child(ui.text(it.label.clone()).font_size(th.font_size_sm).text_color(fg).no_wrap())
         row.push_child(ui.spacer())
-        if it.shortcut.len > 0 {
+        if it.is_submenu() {
+            row.push_child(ui.text("▸").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+        } else if it.shortcut.len > 0 {
             row.push_child(
                 ui.text(it.shortcut.clone())
                     .font_size(th.font_size_xs)
@@ -201,6 +1601,13 @@ pub fn context_menu(th: &theme.Theme, anchor_pos: geom.Vec2, items: &[]ContextMe
             )
         }
         menu.push_child(move row)
+    }
+
+    if !th.motion.is_instant() {
+        menu = menu
+            .enter_fade_scale(0.96)
+            .exit_fade_scale(0.96)
+            .motion_spring(th.motion.overlay_spring)
     }
 
     ui.anchored(geom.Rect::new(anchor_pos.x, anchor_pos.y, 1.0, 1.0), .BottomStart, 2.0)
@@ -219,9 +1626,12 @@ pub struct Toast {
 
 pub fn toast_stack(th: &theme.Theme, toasts: &[]Toast, dismiss_base_id: u64) -> ui.Node {
     mut stack := ui.col()
+        .key("toast_stack")
         .absolute()
-        .inset_px(0.0, 16.0, 16.0, 0.0)
-        .w(320.0)
+        .bottom(16.0)
+        .right(16.0)
+        .w_pct(90.0)
+        .max_w(320.0)
         .gap(8.0)
         .with_z(600)
 
@@ -229,24 +1639,33 @@ pub fn toast_stack(th: &theme.Theme, toasts: &[]Toast, dismiss_base_id: u64) -> 
         t := &toasts[i]
         tc := ctrl.tone_color(th, t.tone)
         mut card := ui.row()
-            .w(320.0)
+            .key(f"toast_{t.id}")
+            .w_pct(100.0)
             .p(10.0)
             .gap(10.0)
             .items(.Start)
+            .overlay_surface(th)
             .rounded(th.radius_md)
-            .squircle(4.0)
-            .bg(th.bg_overlay)
             .border(1.0, th.border_strong)
-            .shadow(st.DropShadow::new(0.0, 8.0, 20.0, 0.0, th.shadow_color))
-            .child(ui.div().w(3.0).h(32.0).rounded(2.0).bg(tc))
+            .child(ui.div().w(3.0).h(32.0).shrink(0.0).rounded(2.0).bg(tc))
             .child(
                 ui.col()
                     .flex_1()
+                    .min_w(0.0)
                     .gap(2.0)
                     .child(ui.text(t.title.clone()).font_size(th.font_size_sm).bold().text_color(th.text_primary).no_wrap())
                     .child(ui.text(t.message.clone()).font_size(th.font_size_xs).text_color(th.text_secondary))
             )
             .child(ctrl.icon_button(th, "×", false, dismiss_base_id + t.id))
+
+        if !th.motion.is_instant() {
+            card = card
+                .animate_layout_position()
+                .enter_slide_y(16.0)
+                .exit_slide_x(28.0)
+                .motion_spring(th.motion.layout_spring)
+        }
+
         stack.push_child(move card)
     }
     stack
@@ -384,8 +1803,9 @@ pub fn command_palette(
         return ui.div().w(0.0).h(0.0)
     }
 
-    mut list := ui.col().w_pct(100.0).p(6.0).gap(2.0).max_h(340.0)
+    mut list := ui.col().w_pct(100.0).min_w(0.0).p(6.0).gap(2.0).max_h(340.0)
     shown := if state.ranked_indices.len > 10 { 10 } else { state.ranked_indices.len }
+    sel_morph_id := id.hash_combine(u64(0xC0AD_5E11), item_base_click_id)
     if shown == 0 {
         list.push_child(
             ui.row()
@@ -400,15 +1820,30 @@ pub fn command_palette(
             it := &items[item_idx]
             is_sel := r == state.selected_idx
             mut row := ui.row()
+                .key(f"cmd_item_{it.id}")
                 .w_pct(100.0)
+                .min_w(0.0)
                 .px_py(10.0, 7.0)
                 .gap(8.0)
                 .items(.Center)
                 .rounded(th.radius_sm + 2.0)
-                .bg(if is_sel { th.bg_selected } else { color.Color::transparent() })
                 .hover_bg(th.bg_hover)
                 .cursor(.Pointer)
                 .on_click(item_base_click_id + it.id)
+
+            if is_sel {
+                mut sel_pill := ui.div()
+                    .key("cmd_pal_sel_pill")
+                    .absolute()
+                    .inset_px(0.0, 0.0, 0.0, 0.0)
+                    .rounded(th.radius_sm + 2.0)
+                    .squircle(th.squircle_exp)
+                    .bg(th.bg_selected)
+                if !th.motion.is_instant() {
+                    sel_pill = sel_pill.morph_with(sel_morph_id, th.motion.morph_spring)
+                }
+                row.push_child(move sel_pill)
+            }
 
             if it.category.len > 0 {
                 row.push_child(ctrl.badge(th, it.category.clone(), if is_sel { .Accent } else { .Neutral }))
@@ -419,6 +1854,7 @@ pub fn command_palette(
                     .text_color(if is_sel { th.text_primary } else { th.text_secondary })
                     .ellipsis()
                     .flex_1()
+                    .min_w(0.0)
             )
             if it.shortcut.len > 0 {
                 row.push_child(
@@ -435,24 +1871,17 @@ pub fn command_palette(
     }
 
     query_empty := state.query.len == 0
-    g := st.Glass {
-        enabled: true,
-        blur_sigma: 22.0,
-        saturation: 1.5,
-        refraction: 0.2,
-        dispersion: 0.15,
-        tint: th.glass_tint,
-        rim: th.glass_rim,
-    }
+    header_alpha: f32 = if th.material_preset == .Clean || th.reduce_transparency { 1.0 } else { 0.55 }
 
-    card := ui.col()
-        .w(560.0)
-        .rounded(th.radius_lg)
-        .squircle(4.5)
-        .with_glass(g)
+    mut card := ui.col()
+        .key(f"cmd_palette_{dismiss_id}")
+        .w_pct(92.0)
+        .max_w(560.0)
+        .overlay_surface(th)
         .border(1.0, th.border_strong)
-        .shadow(st.DropShadow::new(0.0, 24.0, 48.0, 0.0, th.shadow_color))
+        .shadow(th.shadow_lg())
         .clip_rounded(th.radius_lg)
+        .on_hover(u64(0x5711_C0AD))
         .child(
             ui.row()
                 .w_pct(100.0)
@@ -460,7 +1889,7 @@ pub fn command_palette(
                 .px_py(14.0, 8.0)
                 .gap(10.0)
                 .items(.Center)
-                .bg(th.bg_elevated.with_alpha(0.75))
+                .bg(th.bg_elevated.with_alpha(header_alpha))
                 .border(1.0, th.border_subtle)
                 .focusable(input_focus_id, 0)
                 .on_click(input_focus_id)
@@ -471,11 +1900,144 @@ pub fn command_palette(
                         .text_color(if query_empty { th.text_muted } else { th.text_primary })
                         .no_wrap()
                         .flex_1()
+                        .min_w(0.0)
                 )
                 .child(ctrl.badge(th, f"{state.ranked_indices.len}", .Neutral))
         )
         .child(move list)
 
-    ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.45), 8.0, dismiss_id)
+    if !th.motion.is_instant() {
+        card = card
+            .enter_fade_scale(0.96)
+            .exit_fade_scale(0.96)
+            .motion_spring(th.motion.overlay_spring)
+    }
+
+    // Clean scrim (no blur) + `.overlay_surface(th)` card prevents glass-over-glass.
+    ui.modal(modal_scrim_color(th), 0.0, dismiss_id)
         .child(move card)
+}
+
+@test fn overlays_material_presets_toast_insets_and_morph_popover() {
+    th_clean := theme.Theme::dark()
+    th_glass := theme.Theme::dark().with_material_preset(.LiquidGlass)
+    th_reduce := theme.Theme::dark().with_material_preset(.LiquidGlass).with_reduce_transparency(true)
+    th_instant := theme.Theme::dark().with_motion_preset(.Instant)
+
+    // 1. Toast stack uses bottom-right anchoring (top/left remain Auto)
+    mut toasts: []Toast = []
+    toasts.push(Toast { id: 1, title: "Saved", message: "All changes synced", tone: .Success })
+    ts := toast_stack(&th_clean, &toasts, 900)
+    match ts.style.inset_top { .Auto => {}, _ => assert(false, "toast_stack inset_top must be Auto") }
+    match ts.style.inset_left { .Auto => {}, _ => assert(false, "toast_stack inset_left must be Auto") }
+    match ts.style.inset_bottom { .Px(v) => assert(v == 16.0), _ => assert(false, "toast_stack inset_bottom must be 16px") }
+    match ts.style.inset_right { .Px(v) => assert(v == 16.0), _ => assert(false, "toast_stack inset_right must be 16px") }
+    assert(ts.children.len == 1 && ts.children[0].key == "toast_1")
+
+    // 2. Modal & CommandPalette: zero scrim blur, responsive w_pct(92)+max_w, preset-driven overlay_surface
+    m_clean := modal(&th_clean, "Confirm", 480.0, 10, ui.div(), [])
+    match &m_clean.kind {
+        .Modal(mp) => assert(mp.blur_sigma == 0.0, "modal scrim must not force blur"),
+        _ => assert(false, "expected Modal node"),
+    }
+    match m_clean.children[0].style.width { .Pct(p) => assert(p == 92.0), _ => assert(false, "modal width must be Pct(92)") }
+    match m_clean.children[0].style.max_width { .Px(v) => assert(v == 480.0), _ => assert(false, "modal max_width must be Px(480)") }
+    match m_clean.children[0].extras {
+        .Some(ex) => assert(!ex.glass.enabled, "Clean preset modal card must not enable glass"),
+        .None => {},
+    }
+
+    m_glass := modal(&th_glass, "Confirm", 480.0, 10, ui.div(), [])
+    match m_glass.children[0].extras {
+        .Some(ex) => assert(ex.glass.enabled, "LiquidGlass preset modal card must enable glass"),
+        .None => assert(false, "expected glass extras on LiquidGlass modal"),
+    }
+
+    m_reduce := modal(&th_reduce, "Confirm", 480.0, 10, ui.div(), [])
+    match m_reduce.children[0].extras {
+        .Some(ex) => assert(!ex.glass.enabled, "reduce_transparency must disable glass"),
+        .None => {},
+    }
+
+    // 3. CommandPalette: no glass-over-glass + sliding morph_id selection pill
+    mut cmds: []CommandItem = []
+    cmds.push(CommandItem::new(1, "Open File", "File", "Cmd+O"))
+    cmds.push(CommandItem::new(2, "Reload", "App", "Cmd+R"))
+    mut pal := CommandPaletteState::new()
+    pal.toggle(&cmds)
+    cp := command_palette(&th_glass, &pal, &cmds, 100, 101, 200)
+    match &cp.kind {
+        .Modal(mp) => assert(mp.blur_sigma == 0.0, "command_palette scrim must be clean (no glass-over-glass)"),
+        _ => assert(false, "expected Modal node"),
+    }
+    cp_card := &cp.children[0]
+    match cp_card.style.width { .Pct(p) => assert(p == 92.0), _ => assert(false, "command_palette width must be Pct(92)") }
+    match cp_card.style.max_width { .Px(v) => assert(v == 560.0), _ => assert(false, "command_palette max_width must be Px(560)") }
+    sel_row := &cp_card.children[1].children[0]
+    assert(sel_row.children[0].key == "cmd_pal_sel_pill")
+    match sel_row.children[0].motion {
+        .Some(m) => assert(m.morph_id != 0, "selected command row must carry morph_id"),
+        .None => assert(false, "expected motion on cmd_pal_sel_pill"),
+    }
+
+    // 4. morph_popover: hands off exact same morph_id from trigger (closed) -> anchored card (open)
+    mp_closed := morph_popover(&th_clean, "filter_menu", "Filter", false, 500, .BottomStart, 220.0, ui.div())
+    mp_open := morph_popover(&th_clean, "filter_menu", "Filter", true, 500, .BottomStart, 220.0, ui.div())
+    assert(mp_closed.children.len == 1 && mp_open.children.len == 2)
+    closed_mid := match mp_closed.children[0].motion {
+        .Some(m) => m.morph_id,
+        .None => u64(0),
+    }
+    open_trig_mid := match mp_open.children[0].motion {
+        .Some(m) => m.morph_id,
+        .None => u64(0),
+    }
+    open_card_mid := match mp_open.children[1].children[0].motion {
+        .Some(m) => m.morph_id,
+        .None => u64(0),
+    }
+    assert(closed_mid != 0 && open_trig_mid == 0 && open_card_mid == closed_mid, "morph_popover must hand off morph_id from trigger to card")
+
+    // 5. Instant motion preset disables enter/exit/morph motion cleanly
+    mp_inst := morph_popover(&th_instant, "filter_menu", "Filter", true, 500, .BottomStart, 220.0, ui.div())
+    assert(mp_inst.children[0].motion.is_none() && mp_inst.children[1].children[0].motion.is_none())
+}
+
+@test fn overlays_context_menu_pro_with_icons_vector_and_fallback() {
+    mut ren := match mren.MetalRenderer::new() {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    defer { ren.dispose() }
+
+    mut bank := icons.IconBank::new(48)
+    th := theme.Theme::dark()
+
+    mut sub_items: []ContextMenuItem = []
+    sub_items.push(ContextMenuItem::item("Export PNG", "", 301).with_icon("download"))
+    sub_items.push(ContextMenuItem::item("Custom Star", "", 302).with_icon("★")) // fallback text glyph
+
+    mut items: []ContextMenuItem = []
+    items.push(ContextMenuItem::item("Copy", "⌘C", 101).with_icon("copy"))
+    items.push(ContextMenuItem::check_item("Grid", "⌘'", true, 102))
+    items.push(ContextMenuItem::submenu("Export", "share", move sub_items))
+    items.push(ContextMenuItem::separator())
+    items.push(ContextMenuItem::danger_item("Delete", "⌫", 103).with_icon("trash"))
+    items.push(ContextMenuItem::item("Locked", "", 104).with_icon("lock").with_disabled(true))
+
+    mut st := ContextMenuState::new()
+    st.open_at_in_viewport(120.0, 140.0, 1, 1280.0, 800.0)
+    st.active_idx = 2
+    st.open_submenu_idx = 2
+    st.sub_active_idx = 0
+
+    menu := context_menu_pro_with_icons(&th, &st, &items, &mut bank, &mut ren)
+    assert(menu.children.len == 2, "root card + open submenu card expected")
+    // Uploaded vector masks: copy, check, share, chevron-right, trash, lock, download (7 unique icons; ★ falls back to text!)
+    assert(bank.cached_count() == 7, "expected 7 unique vector icon masks cached (custom text glyph skips IconBank)")
+
+    // Re-rendering in Light theme reuses the exact same 7 cached white masks (zero re-rasterization!)
+    th_light := theme.Theme::light()
+    _ := context_menu_pro_with_icons(&th_light, &st, &items, &mut bank, &mut ren)
+    assert(bank.cached_count() == 7, "theme switch must reuse cached icon masks with zero re-rasterization")
 }

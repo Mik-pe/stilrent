@@ -11,6 +11,7 @@ import ..objc as objc
 import ..rhi.rhi as rhi
 import ..scene.scene as scene
 import ..scene.types as stypes
+import ..style.style as st
 import .atlas as atlas
 import .coretext as ct
 import .custom_shader as custom_shader
@@ -35,6 +36,7 @@ struct MetalSels {
     set_compute_pso: objc.Sel,
     set_tex_at_index: objc.Sel,
     dispatch_tg: objc.Sel,
+    memory_barrier_scope: objc.Sel,
     end_encoding: objc.Sel,
     rpd_new: objc.Sel,
     color_attachments: objc.Sel,
@@ -71,6 +73,7 @@ unsafe fn init_metal_sels() -> MetalSels {
         set_compute_pso: objc.sel(c"setComputePipelineState:"),
         set_tex_at_index: objc.sel(c"setTexture:atIndex:"),
         dispatch_tg: objc.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
+        memory_barrier_scope: objc.sel(c"memoryBarrierWithScope:"),
         end_encoding: objc.sel(c"endEncoding"),
         rpd_new: objc.sel(c"renderPassDescriptor"),
         color_attachments: objc.sel(c"colorAttachments"),
@@ -125,15 +128,20 @@ pub struct MetalRenderer {
     last_encode_us: f64,
     last_gpu_submit_us: f64,
     last_readback_us: f64,
+    last_glass_blur_passes: i32,
 
-    // Offscreen render & blur targets (lazily sized to physical pixels)
+    // Offscreen render & 5-mip Dual-Kawase backdrop targets (lazily sized to physical pixels)
     canvas_tex: objc.Id,
     canvas_w: i32,
     canvas_h: i32,
-    blur_a: objc.Id,
-    blur_b: objc.Id,
-    blur_w: i32,
-    blur_h: i32,
+    backdrop_tex: objc.Id,
+    backdrop_mips: [objc.Id; 5],
+    backdrop_mip_w: [i32; 5],
+    backdrop_mip_h: [i32; 5],
+    backdrop_mip_count: i32,
+    blur_scratch: objc.Id,
+    backdrop_w: i32,
+    backdrop_h: i32,
 
     // Subsystems
     fonts: ct.FontSystem,
@@ -170,11 +178,188 @@ fn is_glass_inst(inst: &stypes.SdfInstance) -> bool {
     inst.kind == stypes.SDF_KIND_GLASS_RECT || inst.flags.bit_and(stypes.SDF_FLAG_GLASS) != 0
 }
 
+fn compute_backdrop_mip_count(w: i32, h: i32) -> i32 {
+    mut m := if w > h { w } else { h }
+    mut levels: i32 = 1
+    while m > 1 && levels < stypes.BACKDROP_MIP_LEVELS {
+        m = m / 2
+        levels += 1
+    }
+    levels
+}
+
+fn rects_overlap_strict(ax0: f32, ay0: f32, ax1: f32, ay1: f32, bx0: f32, by0: f32, bx1: f32, by1: f32) -> bool {
+    !(ax1 <= bx0 + 0.5 || ax0 >= bx1 - 0.5 || ay1 <= by0 + 0.5 || ay0 >= by1 - 0.5)
+}
+
+fn inst_overlap_strict(a: &stypes.SdfInstance, b: &stypes.SdfInstance) -> bool {
+    rects_overlap_strict(
+        a.bounds[0], a.bounds[1], a.bounds[0] + a.bounds[2], a.bounds[1] + a.bounds[3],
+        b.bounds[0], b.bounds[1], b.bounds[0] + b.bounds[2], b.bounds[1] + b.bounds[3],
+    )
+}
+
+fn rect_inside_inst(rx0: f32, ry0: f32, rx1: f32, ry1: f32, inst: &stypes.SdfInstance) -> bool {
+    ix0 := inst.bounds[0]
+    iy0 := inst.bounds[1]
+    ix1 := ix0 + inst.bounds[2]
+    iy1 := iy0 + inst.bounds[3]
+    rx0 >= ix0 - 1.0 && ry0 >= iy0 - 1.0 && rx1 <= ix1 + 1.0 && ry1 <= iy1 + 1.0
+}
+
+// Zero-overflow per-glass-panel dirty tracker:
+// Pre-scans upcoming glass rects once per frame (reusing `glass_slots_scratch`, zero per-frame alloc)
+// and tracks exact clipped overlap per remaining upcoming glass panel. Never overflows even with 100k+
+// glyph quads, and skips all work in O(1) when `undirty_count == 0` or outside `union`.
+struct GlassSlot {
+    inst_idx: i32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dirty: bool,
+}
+
+struct GlassDirtyTracker {
+    cursor: i32,
+    undirty_count: i32,
+    union_x0: f32,
+    union_y0: f32,
+    union_x1: f32,
+    union_y1: f32,
+}
+
+impl GlassDirtyTracker {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            undirty_count: 0,
+            union_x0: 0.0,
+            union_y0: 0.0,
+            union_x1: 0.0,
+            union_y1: 0.0,
+        }
+    }
+
+    fn prepare(&mut self, slots: &mut []GlassSlot, instances: &[]stypes.SdfInstance) {
+        slots.clear()
+        self.cursor = 0
+        self.undirty_count = 0
+        for i in 0..instances.len {
+            if is_glass_inst(&instances[i]) {
+                b := instances[i].bounds
+                slots.push(GlassSlot {
+                    inst_idx: i,
+                    x0: b[0],
+                    y0: b[1],
+                    x1: b[0] + b[2],
+                    y1: b[1] + b[3],
+                    dirty: true,
+                })
+            }
+        }
+    }
+
+    fn advance_to(&mut self, slots: &[]GlassSlot, inst_idx: i32) {
+        while self.cursor < slots.len && slots[self.cursor].inst_idx < inst_idx {
+            if !slots[self.cursor].dirty {
+                self.undirty_count -= 1
+            }
+            self.cursor += 1
+        }
+    }
+
+    fn is_inst_dirty(&self, slots: &[]GlassSlot, inst_idx: i32) -> bool {
+        mut k := self.cursor
+        while k < slots.len {
+            if slots[k].inst_idx == inst_idx {
+                return slots[k].dirty
+            }
+            if slots[k].inst_idx > inst_idx { break }
+            k += 1
+        }
+        true
+    }
+
+    fn mark_all_clean(&mut self, slots: &mut []GlassSlot) {
+        n := slots.len
+        if self.cursor >= n {
+            self.undirty_count = 0
+            return
+        }
+        self.undirty_count = n - self.cursor
+        mut ux0 := slots[self.cursor].x0
+        mut uy0 := slots[self.cursor].y0
+        mut ux1 := slots[self.cursor].x1
+        mut uy1 := slots[self.cursor].y1
+        for k in self.cursor..n {
+            slots[k].dirty = false
+            if slots[k].x0 < ux0 { ux0 = slots[k].x0 }
+            if slots[k].y0 < uy0 { uy0 = slots[k].y0 }
+            if slots[k].x1 > ux1 { ux1 = slots[k].x1 }
+            if slots[k].y1 > uy1 { uy1 = slots[k].y1 }
+        }
+        self.union_x0 = ux0
+        self.union_y0 = uy0
+        self.union_x1 = ux1
+        self.union_y1 = uy1
+    }
+
+    fn mark_rect(&mut self, slots: &mut []GlassSlot, x0: f32, y0: f32, x1: f32, y1: f32) {
+        if self.undirty_count <= 0 || x1 <= x0 || y1 <= y0 { return }
+        if !rects_overlap_strict(x0, y0, x1, y1, self.union_x0, self.union_y0, self.union_x1, self.union_y1) {
+            return
+        }
+        for k in self.cursor..slots.len {
+            if !slots[k].dirty && rects_overlap_strict(x0, y0, x1, y1, slots[k].x0, slots[k].y0, slots[k].x1, slots[k].y1) {
+                slots[k].dirty = true
+                self.undirty_count -= 1
+                if self.undirty_count <= 0 { return }
+            }
+        }
+    }
+
+    fn mark_inst(&mut self, slots: &mut []GlassSlot, inst: &stypes.SdfInstance) {
+        if self.undirty_count <= 0 { return }
+        b := inst.bounds
+        c := inst.clip_rect
+        bx0 := if b[0] > c[0] { b[0] } else { c[0] }
+        by0 := if b[1] > c[1] { b[1] } else { c[1] }
+        bx1_raw := b[0] + b[2]
+        cx1 := c[0] + c[2]
+        bx1 := if bx1_raw < cx1 { bx1_raw } else { cx1 }
+        by1_raw := b[1] + b[3]
+        cy1 := c[1] + c[3]
+        by1 := if by1_raw < cy1 { by1_raw } else { cy1 }
+        self.mark_rect(slots, bx0, by0, bx1, by1)
+    }
+}
+
 fn inst_tex_id(inst: &stypes.SdfInstance) -> u32 {
     if inst.kind == stypes.SDF_KIND_IMAGE_QUAD || inst.kind == stypes.SDF_KIND_TEXTURE_TARGET {
         return inst.texture_id
     }
     0
+}
+
+// Resolves a canonical rasterization point size + smooth GPU quad scale factor.
+// Keeps standard UI text (<= 28pt at 0.5pt increments) 1:1 pixel-crisp while preventing
+// continuous zoom sessions (e.g. 10%..1600% vector canvases) from thrashing the glyph atlas
+// or exceeding CoreText's 512px per-glyph raster limit.
+fn resolve_glyph_raster_tier(size_pt: f32) -> (f32, f32) {
+    sz: f32 = if size_pt < 4.0 { 4.0 } else { size_pt }
+    if sz <= 28.0 {
+        q := (sz * 2.0).round_ties_even() * 0.5
+        raster_pt: f32 = if q < 4.0 { 4.0 } else { q }
+        if (sz - raster_pt).abs() < 0.01 {
+            return (raster_pt, 1.0)
+        }
+        return (raster_pt, sz / raster_pt)
+    }
+    if sz <= 36.0 { return (32.0, sz / 32.0) }
+    if sz <= 48.0 { return (44.0, sz / 44.0) }
+    if sz <= 68.0 { return (60.0, sz / 60.0) }
+    (72.0, sz / 72.0)
 }
 
 impl MetalRenderer {
@@ -226,13 +411,18 @@ impl MetalRenderer {
                 last_encode_us: 0.0,
                 last_gpu_submit_us: 0.0,
                 last_readback_us: 0.0,
+                last_glass_blur_passes: 0,
                 canvas_tex: nil,
                 canvas_w: 0,
                 canvas_h: 0,
-                blur_a: nil,
-                blur_b: nil,
-                blur_w: 0,
-                blur_h: 0,
+                backdrop_tex: nil,
+                backdrop_mips: [nil, nil, nil, nil, nil],
+                backdrop_mip_w: [0, 0, 0, 0, 0],
+                backdrop_mip_h: [0, 0, 0, 0, 0],
+                backdrop_mip_count: 0,
+                blur_scratch: nil,
+                backdrop_w: 0,
+                backdrop_h: 0,
                 fonts: ct.FontSystem::new(),
                 atlas: move glyph_atlas,
                 images: move img_cache,
@@ -339,13 +529,18 @@ impl MetalRenderer {
                     last_encode_us: 0.0,
                     last_gpu_submit_us: 0.0,
                     last_readback_us: 0.0,
+                    last_glass_blur_passes: 0,
                     canvas_tex: nil,
                     canvas_w: 0,
                     canvas_h: 0,
-                    blur_a: nil,
-                    blur_b: nil,
-                    blur_w: 0,
-                    blur_h: 0,
+                    backdrop_tex: nil,
+                    backdrop_mips: [nil, nil, nil, nil, nil],
+                    backdrop_mip_w: [0, 0, 0, 0, 0],
+                    backdrop_mip_h: [0, 0, 0, 0, 0],
+                    backdrop_mip_count: 0,
+                    blur_scratch: nil,
+                    backdrop_w: 0,
+                    backdrop_h: 0,
                     fonts: ct.FontSystem::new(),
                     atlas: move glyph_atlas,
                     images: move img_cache,
@@ -379,8 +574,11 @@ impl MetalRenderer {
                     objc.release(self.extra_ring[i])
                     objc.release(self.cell_ring[i])
                 }
-                objc.release(self.blur_b)
-                objc.release(self.blur_a)
+                for i in 0..5 {
+                    objc.release(self.backdrop_mips[i])
+                }
+                objc.release(self.blur_scratch)
+                objc.release(self.backdrop_tex)
                 objc.release(self.canvas_tex)
                 objc.release(self.nearest_sampler)
                 objc.release(self.linear_sampler)
@@ -404,6 +602,7 @@ impl MetalRenderer {
     pub fn last_encode_us(&self) -> f64 { self.last_encode_us }
     pub fn last_gpu_submit_us(&self) -> f64 { self.last_gpu_submit_us }
     pub fn last_readback_us(&self) -> f64 { self.last_readback_us }
+    pub fn last_glass_blur_passes(&self) -> i32 { self.last_glass_blur_passes }
 
     // Load & GPU-upload any JPEG, compressed PNG, WebP, HEIC, GIF, or TIFF via native macOS ImageIO (path-cached O(1)).
     @requires(filesystem)
@@ -415,6 +614,15 @@ impl MetalRenderer {
     pub fn load_image_bytes(&mut self, data: &[]u8) -> Result<(id.TextureId, i32, i32), string> {
         (raw_id, w, h) := self.images.load_bytes(data)?
         .Ok((id.TextureId::new(raw_id), w, h))
+    }
+
+    pub fn upload_rgba8(&mut self, width: i32, height: i32, rgba: &[]u8) -> Result<id.TextureId, string> {
+        raw_id := self.images.upload_rgba8(width, height, rgba)?
+        .Ok(id.TextureId::new(raw_id))
+    }
+
+    pub fn update_rgba8(&mut self, tex_id: id.TextureId, width: i32, height: i32, rgba: &[]u8) -> bool {
+        self.images.update_rgba8(tex_id.raw, width, height, rgba)
     }
 
     pub fn image_dimensions(&self, tex_id: id.TextureId) -> (i32, i32) {
@@ -469,8 +677,18 @@ impl MetalRenderer {
         self.fonts.metrics(family_id, size_pt)
     }
 
-    // Rasterize (on demand) and emit pixel-snapped GlyphQuads into `scene` with top-left origin `(x, y)`.
-    // Returns total horizontal advance in logical points.
+    // Frame-boundary glyph atlas maintenance: compacts only BEFORE any glyphs are emitted.
+    pub fn begin_frame(&mut self) {
+        if self.atlas.begin_frame() {
+            self.fonts.prune_if_oversized(96)
+        }
+    }
+
+    pub fn atlas_fill_ratio(&self) -> f32 { self.atlas.fill_ratio() }
+    pub fn atlas_generation(&self) -> u32 { self.atlas.generation }
+
+    // Rasterize (on demand) and emit pixel-snapped or smoothly GPU-scaled GlyphQuads into `scene`
+    // with top-left origin `(x, y)`. Returns total horizontal advance in logical points.
     pub fn push_text(
         &mut self,
         sc: &mut scene.GpuScene,
@@ -483,7 +701,39 @@ impl MetalRenderer {
         opacity: f32,
     ) -> f32 {
         m := self.fonts.metrics(family_id, size_pt)
-        self.push_text_baseline(sc, text, x, y + m.ascent, family_id, size_pt, tint, opacity)
+        self.push_text_baseline_spaced(sc, text, x, y + m.ascent, family_id, size_pt, 0.0, tint, opacity)
+    }
+
+    pub fn push_text_spaced(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        text: &string,
+        x: f32,
+        y: f32,
+        family_id: u32,
+        size_pt: f32,
+        letter_spacing: f32,
+        tint: color.Color,
+        opacity: f32,
+    ) -> f32 {
+        m := self.fonts.metrics(family_id, size_pt)
+        self.push_text_baseline_spaced(sc, text, x, y + m.ascent, family_id, size_pt, letter_spacing, tint, opacity)
+    }
+
+    pub fn push_text_scaled(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        text: &string,
+        x: f32,
+        y: f32,
+        family_id: u32,
+        base_size_pt: f32,
+        zoom_scale: f32,
+        tint: color.Color,
+        opacity: f32,
+    ) -> f32 {
+        eff := base_size_pt * (if zoom_scale > 0.01 { zoom_scale } else { 0.01 })
+        self.push_text(sc, text, x, y, family_id, eff, tint, opacity)
     }
 
     pub fn push_text_baseline(
@@ -497,67 +747,146 @@ impl MetalRenderer {
         tint: color.Color,
         opacity: f32,
     ) -> f32 {
+        self.push_text_baseline_spaced(sc, text, x, baseline_y, family_id, size_pt, 0.0, tint, opacity)
+    }
+
+    // Matches `text_measurer.ddr` glyph advances & `letter_spacing` 1:1 (including scaled raster tiers > 28pt).
+    pub fn push_text_baseline_spaced(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        text: &string,
+        x: f32,
+        baseline_y: f32,
+        family_id: u32,
+        size_pt: f32,
+        letter_spacing: f32,
+        tint: color.Color,
+        opacity: f32,
+    ) -> f32 {
         n := text.len
         if n == 0 { return 0.0 }
+        (raster_pt, qscale) := resolve_glyph_raster_tier(size_pt)
+        exact_1x := (qscale - 1.0).abs() < 1e-4
         if opacity <= 0.0 || tint.is_transparent() {
-            return self.fonts.measure_ascii(family_id, size_pt, text)
+            mut width: f32 = 0.0
+            mut count: i32 = 0
+            mut pos: i32 = 0
+            while pos < n {
+                cp := ct.decode_utf8_next(text, &mut pos)
+                if cp == 0 { break }
+                (_gid, adv) := self.fonts.lookup_glyph_and_advance(family_id, size_pt, cp)
+                width += adv
+                count += 1
+            }
+            if count > 1 && letter_spacing != 0.0 {
+                width += f32(count - 1) * letter_spacing
+            }
+            return width
         }
         scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
         inv_scale := 1.0 / scale
+        px_to_pt := inv_scale * qscale
         baseline_px := (baseline_y * scale).round_ties_even()
-        mut page_idx := self.atlas.ensure_ascii_page(family_id, size_pt, scale)
+        mut page_idx := self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
         mut gen := self.atlas.generation
         mut pen_x := x
+        mut emitted: i32 = 0
         mut pos: i32 = 0
         while pos < n {
             b := i32(text[pos])
             if b < 128 {
                 if b == 0 { break }
                 pos += 1
+                if emitted > 0 && letter_spacing != 0.0 {
+                    pen_x += letter_spacing
+                }
                 g := if self.atlas.ascii_pages[page_idx].present[b] {
                     self.atlas.ascii_pages[page_idx].glyphs[b]
                 } else {
-                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, size_pt, scale, u32(b))
+                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, scale, u32(b))
                     if self.atlas.generation != gen {
                         gen = self.atlas.generation
-                        page_idx = self.atlas.ensure_ascii_page(family_id, size_pt, scale)
+                        page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
                     }
                     gg
                 }
                 if g.valid {
-                    gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
-                    gy := (baseline_px - g.bearing_y_px) * inv_scale
-                    gw := f32(g.width_px) * inv_scale
-                    gh := f32(g.height_px) * inv_scale
-                    sc.push_glyph(
-                        geom.Rect::new(gx, gy, gw, gh),
-                        [g.u0, g.v0, g.u1, g.v1],
-                        tint,
-                        opacity,
-                    )
+                    if exact_1x {
+                        gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
+                        gy := (baseline_px - g.bearing_y_px) * inv_scale
+                        gw := f32(g.width_px) * inv_scale
+                        gh := f32(g.height_px) * inv_scale
+                        sc.push_glyph(
+                            geom.Rect::new(gx, gy, gw, gh),
+                            [g.u0, g.v0, g.u1, g.v1],
+                            tint,
+                            opacity,
+                        )
+                    } else {
+                        gx := pen_x + g.bearing_x_px * px_to_pt
+                        gy := baseline_y - g.bearing_y_px * px_to_pt
+                        gw := f32(g.width_px) * px_to_pt
+                        gh := f32(g.height_px) * px_to_pt
+                        sc.push_glyph(
+                            geom.Rect::new(gx, gy, gw, gh),
+                            [g.u0, g.v0, g.u1, g.v1],
+                            tint,
+                            opacity,
+                        )
+                    }
                 }
-                pen_x += g.advance_pt
+                adv := if exact_1x {
+                    g.advance_pt
+                } else {
+                    (_gid, a) := self.fonts.lookup_glyph_and_advance(family_id, size_pt, u32(b))
+                    a
+                }
+                pen_x += adv
+                emitted += 1
             } else {
                 cp := ct.decode_utf8_next(text, &mut pos)
                 if cp == 0 { break }
-                g := self.atlas.get_or_rasterize(&mut self.fonts, family_id, size_pt, scale, cp)
+                if emitted > 0 && letter_spacing != 0.0 {
+                    pen_x += letter_spacing
+                }
+                g := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, scale, cp)
                 if self.atlas.generation != gen {
                     gen = self.atlas.generation
-                    page_idx = self.atlas.ensure_ascii_page(family_id, size_pt, scale)
+                    page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
                 }
                 if g.valid {
-                    gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
-                    gy := (baseline_px - g.bearing_y_px) * inv_scale
-                    gw := f32(g.width_px) * inv_scale
-                    gh := f32(g.height_px) * inv_scale
-                    sc.push_glyph(
-                        geom.Rect::new(gx, gy, gw, gh),
-                        [g.u0, g.v0, g.u1, g.v1],
-                        tint,
-                        opacity,
-                    )
+                    if exact_1x {
+                        gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
+                        gy := (baseline_px - g.bearing_y_px) * inv_scale
+                        gw := f32(g.width_px) * inv_scale
+                        gh := f32(g.height_px) * inv_scale
+                        sc.push_glyph(
+                            geom.Rect::new(gx, gy, gw, gh),
+                            [g.u0, g.v0, g.u1, g.v1],
+                            tint,
+                            opacity,
+                        )
+                    } else {
+                        gx := pen_x + g.bearing_x_px * px_to_pt
+                        gy := baseline_y - g.bearing_y_px * px_to_pt
+                        gw := f32(g.width_px) * px_to_pt
+                        gh := f32(g.height_px) * px_to_pt
+                        sc.push_glyph(
+                            geom.Rect::new(gx, gy, gw, gh),
+                            [g.u0, g.v0, g.u1, g.v1],
+                            tint,
+                            opacity,
+                        )
+                    }
                 }
-                pen_x += g.advance_pt
+                adv := if exact_1x {
+                    g.advance_pt
+                } else {
+                    (_gid, a) := self.fonts.lookup_glyph_and_advance(family_id, size_pt, cp)
+                    a
+                }
+                pen_x += adv
+                emitted += 1
             }
         }
         pen_x - x
@@ -588,78 +917,147 @@ impl MetalRenderer {
     }
 
     fn ensure_blur_targets(&mut self, w_px: i32, h_px: i32) -> bool {
-        bw := if w_px / 2 < 1 { 1 } else { w_px / 2 }
-        bh := if h_px / 2 < 1 { 1 } else { h_px / 2 }
-        if !self.blur_a.is_null() && !self.blur_b.is_null() && self.blur_w == bw && self.blur_h == bh {
+        w := if w_px < 1 { 1 } else { w_px }
+        h := if h_px < 1 { 1 } else { h_px }
+        if !self.backdrop_tex.is_null() && self.backdrop_w == w && self.backdrop_h == h {
             return true
         }
         unsafe {
+            mips := compute_backdrop_mip_count(w, h)
             usage := mffi.MTL_TEXTURE_USAGE_SHADER_READ.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_WRITE)
-            ta := mffi.new_texture_2d(self.device, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, bw, bh, usage, mffi.MTL_STORAGE_MODE_PRIVATE)
-            tb := mffi.new_texture_2d(self.device, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, bw, bh, usage, mffi.MTL_STORAGE_MODE_PRIVATE)
-            if ta.is_null() || tb.is_null() {
-                objc.release(ta)
-                objc.release(tb)
-                return false
+            bt := mffi.new_texture_2d_mips(
+                self.device,
+                mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                w,
+                h,
+                mips,
+                usage,
+                mffi.MTL_STORAGE_MODE_PRIVATE,
+            )
+            if bt.is_null() { return false }
+
+            nil := ffi.null_mut<ffi.c_void>()
+            mut views: [objc.Id; 5] = [nil, nil, nil, nil, nil]
+            mut mw: [i32; 5] = [0, 0, 0, 0, 0]
+            mut mh: [i32; 5] = [0, 0, 0, 0, 0]
+            mut cw := w
+            mut ch := h
+            for i in 0..mips {
+                v := mffi.new_texture_mip_view(bt, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, i)
+                if v.is_null() {
+                    for j in 0..i { objc.release(views[j]) }
+                    objc.release(bt)
+                    return false
+                }
+                views[i] = v
+                mw[i] = cw
+                mh[i] = ch
+                cw = if cw / 2 > 1 { cw / 2 } else { 1 }
+                ch = if ch / 2 > 1 { ch / 2 } else { 1 }
             }
-            objc.release(self.blur_a)
-            objc.release(self.blur_b)
-            self.blur_a = ta
-            self.blur_b = tb
-            self.blur_w = bw
-            self.blur_h = bh
+
+            mut scratch := nil
+            if mips >= 3 {
+                scratch = mffi.new_texture_2d(
+                    self.device,
+                    mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                    mw[2],
+                    mh[2],
+                    usage,
+                    mffi.MTL_STORAGE_MODE_PRIVATE,
+                )
+            }
+
+            for i in 0..5 {
+                objc.release(self.backdrop_mips[i])
+                self.backdrop_mips[i] = views[i]
+                self.backdrop_mip_w[i] = mw[i]
+                self.backdrop_mip_h[i] = mh[i]
+            }
+            objc.release(self.blur_scratch)
+            objc.release(self.backdrop_tex)
+            self.backdrop_tex = bt
+            self.blur_scratch = scratch
+            self.backdrop_mip_count = mips
+            self.backdrop_w = w
+            self.backdrop_h = h
             true
         }
     }
 
+    unsafe fn dispatch_compute_2d(&self, cenc: objc.Id, cpso: objc.Id, src: objc.Id, dst: objc.Id, dw: i32, dh: i32) {
+        tg := mffi.MTLSize { width: 16, height: 16, depth: 1 }
+        groups := mffi.MTLSize {
+            width: usize((dw + 15) / 16),
+            height: usize((dh + 15) / 16),
+            depth: 1,
+        }
+        objc.msg_set_ptr(cenc, self.sels.set_compute_pso, cpso)
+        mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, src, 0)
+        mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, dst, 1)
+        mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
+    }
+
     unsafe fn encode_backdrop_blur(&self, cmd: objc.Id, src_canvas: objc.Id) {
-        if self.blur_a.is_null() || self.blur_b.is_null() || src_canvas.is_null() { return }
+        if self.backdrop_tex.is_null() || self.backdrop_mip_count <= 0 || src_canvas.is_null() { return }
         cenc := objc.msg_ptr(cmd, self.sels.compute_encoder)
         if cenc.is_null() { return }
 
-        tg := mffi.MTLSize { width: 16, height: 16, depth: 1 }
-        gx := usize((self.blur_w + 15) / 16)
-        gy := usize((self.blur_h + 15) / 16)
-        groups := mffi.MTLSize { width: gx, height: gy, depth: 1 }
+        // 1. Copy full-res canvas -> backdrop mip 0 (sharp base for blur_sigma=0 & Liquid Glass rim refraction)
+        self.dispatch_compute_2d(cenc, self.reduce_cpso, src_canvas, self.backdrop_mips[0], self.backdrop_mip_w[0], self.backdrop_mip_h[0])
 
-        // 1. Reduce full-res canvas -> half-res blur_a
-        objc.msg_set_ptr(cenc, self.sels.set_compute_pso, self.reduce_cpso)
-        mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, src_canvas, 0)
-        mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_a, 1)
-        mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
-
-        // 2. Two separable Gaussian passes (H then V) for smooth frosted glass
-        for _ in 0..2 {
-            objc.msg_set_ptr(cenc, self.sels.set_compute_pso, self.blur_h_cpso)
-            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_a, 0)
-            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_b, 1)
-            mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
-
-            objc.msg_set_ptr(cenc, self.sels.set_compute_pso, self.blur_v_cpso)
-            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_b, 0)
-            mffi.msg_bind_res(cenc, self.sels.set_tex_at_index, self.blur_a, 1)
-            mffi.msg_dispatch_threadgroups(cenc, self.sels.dispatch_tg, groups, tg)
+        // 2. Build 5-level Dual-Kawase pyramid (mip 1..4) with creamy 9-tap tent polish on mip 2
+        for m in 1..self.backdrop_mip_count {
+            objc.msg_set_usize(cenc, self.sels.memory_barrier_scope, mffi.MTL_BARRIER_SCOPE_TEXTURES)
+            self.dispatch_compute_2d(
+                cenc,
+                self.blur_h_cpso,
+                self.backdrop_mips[m - 1],
+                self.backdrop_mips[m],
+                self.backdrop_mip_w[m],
+                self.backdrop_mip_h[m],
+            )
+            if m == 2 && !self.blur_scratch.is_null() {
+                objc.msg_set_usize(cenc, self.sels.memory_barrier_scope, mffi.MTL_BARRIER_SCOPE_TEXTURES)
+                self.dispatch_compute_2d(
+                    cenc,
+                    self.blur_v_cpso,
+                    self.backdrop_mips[2],
+                    self.blur_scratch,
+                    self.backdrop_mip_w[2],
+                    self.backdrop_mip_h[2],
+                )
+                objc.msg_set_usize(cenc, self.sels.memory_barrier_scope, mffi.MTL_BARRIER_SCOPE_TEXTURES)
+                self.dispatch_compute_2d(
+                    cenc,
+                    self.blur_v_cpso,
+                    self.blur_scratch,
+                    self.backdrop_mips[2],
+                    self.backdrop_mip_w[2],
+                    self.backdrop_mip_h[2],
+                )
+            }
         }
 
         objc.msg_void(cenc, self.sels.end_encoding)
     }
 
-    unsafe fn begin_pass(
+    unsafe fn begin_pass_load(
         &self,
         cmd: objc.Id,
         target_tex: objc.Id,
         w_px: i32,
         h_px: i32,
-        do_clear: bool,
+        load_action: usize,
         clear: color.Color,
     ) -> objc.Id {
         rpd := objc.msg_ptr(self.sels.rpd_cls, self.sels.rpd_new)
         atts := objc.msg_ptr(rpd, self.sels.color_attachments)
         c0 := objc.msg_ptr_usize(atts, self.sels.obj_at_idx, 0)
         objc.msg_set_ptr(c0, self.sels.set_texture, target_tex)
-        objc.msg_set_usize(c0, self.sels.set_load_action, if do_clear { mffi.MTL_LOAD_ACTION_CLEAR } else { mffi.MTL_LOAD_ACTION_LOAD })
+        objc.msg_set_usize(c0, self.sels.set_load_action, load_action)
         objc.msg_set_usize(c0, self.sels.set_store_action, mffi.MTL_STORE_ACTION_STORE)
-        if do_clear {
+        if load_action == mffi.MTL_LOAD_ACTION_CLEAR {
             mffi.msg_set_clear_color(c0, self.sels.set_clear_color, mffi.MTLClearColor {
                 red: f64(clear.r),
                 green: f64(clear.g),
@@ -679,6 +1077,19 @@ impl MetalRenderer {
             })
         }
         enc
+    }
+
+    unsafe fn begin_pass(
+        &self,
+        cmd: objc.Id,
+        target_tex: objc.Id,
+        w_px: i32,
+        h_px: i32,
+        do_clear: bool,
+        clear: color.Color,
+    ) -> objc.Id {
+        la := if do_clear { mffi.MTL_LOAD_ACTION_CLEAR } else { mffi.MTL_LOAD_ACTION_LOAD }
+        self.begin_pass_load(cmd, target_tex, w_px, h_px, la, clear)
     }
 
     unsafe fn bind_sdf_state(
@@ -714,6 +1125,8 @@ impl MetalRenderer {
         grid_cursor: &mut i32,
         max_z: i32,
         check_max: bool,
+        dirty: &mut GlassDirtyTracker,
+        glass_slots: &mut []GlassSlot,
     ) -> bool {
         if grid_cursor >= self.grid_order_scratch.len { return false }
         if check_max && sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer > max_z {
@@ -727,6 +1140,13 @@ impl MetalRenderer {
             if check_max && gd.z_layer > max_z { break }
             grid_cursor += 1
             if gd.cell_count <= 0 { continue }
+            dirty.mark_rect(
+                glass_slots,
+                gd.origin_x,
+                gd.origin_y,
+                gd.origin_x + f32(gd.cols) * gd.cell_w,
+                gd.origin_y + f32(gd.rows) * gd.cell_h,
+            )
             cu := stypes.CellGridUniforms {
                 origin_x: gd.origin_x,
                 origin_y: gd.origin_y,
@@ -828,9 +1248,12 @@ impl MetalRenderer {
                 return .Err("failed to allocate backdrop blur textures")
             }
         }
-        bd_w := if has_glass { f32(self.blur_w) } else { 0.0 }
-        bd_h := if has_glass { f32(self.blur_h) } else { 0.0 }
-        uniforms := sc.uniforms(bd_w, bd_h)
+        bd_w := if has_glass { f32(self.backdrop_w) } else { 0.0 }
+        bd_h := if has_glass { f32(self.backdrop_h) } else { 0.0 }
+        mut uniforms := sc.uniforms(bd_w, bd_h)
+        if has_glass && self.backdrop_mip_count > 0 {
+            uniforms.pad = u32(self.backdrop_mip_count - 1)
+        }
 
         mut enc := self.begin_pass(cmd, target_tex, w_px, h_px, true, clear)
         if enc.is_null() {
@@ -839,34 +1262,69 @@ impl MetalRenderer {
 
         mut bound_tex_id: u32 = 0
         mut cur_backdrop := ffi.null_mut<ffi.c_void>()
+        mut blur_passes: i32 = 0
+        mut dirty := GlassDirtyTracker::new()
+        mut glass_slots: []GlassSlot = []
+        if has_glass {
+            glass_slots.reserve(16)
+            dirty.prepare(&mut glass_slots, &sc.instances)
+        }
         self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
 
-        // 2. Interleave SDF instance batches with z-ordered CellGrids & Glass backdrop blur passes
+        // 2. Interleave SDF instance batches with z-ordered CellGrids & zero-overflow Glass backdrop passes
         mut idx: i32 = 0
         while idx < inst_count {
             inst_z := sc.instances[idx].z_layer
             // Emit any CellGrids whose z_layer is strictly below this SDF batch (so modals/overlays paint ON TOP!)
-            if grid_cursor < grid_count && self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z - 1, true) {
+            if grid_cursor < grid_count && self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z - 1, true, &mut dirty, &mut glass_slots) {
                 self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
                 bound_tex_id = 0
             }
 
             if has_glass && is_glass_inst(&sc.instances[idx]) {
-                // Also flush any CellGrids at this same z_layer before blurring so glass blurs terminals cleanly!
+                dirty.advance_to(&glass_slots, idx)
+                // Flush same-z CellGrids only if not nested inside this glass panel (preserves sibling terminals while keeping child terminals ON TOP!)
                 if grid_cursor < grid_count {
-                    _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z, true)
+                    gd_next := sc.cell_grids[self.grid_order_scratch[grid_cursor]]
+                    if gd_next.z_layer == inst_z {
+                        gx1 := gd_next.origin_x + f32(gd_next.cols) * gd_next.cell_w
+                        gy1 := gd_next.origin_y + f32(gd_next.rows) * gd_next.cell_h
+                        if !rect_inside_inst(gd_next.origin_x, gd_next.origin_y, gx1, gy1, &sc.instances[idx]) {
+                            if self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z, true, &mut dirty, &mut glass_slots) {
+                                self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
+                                bound_tex_id = 0
+                            }
+                        }
+                    }
                 }
-                objc.msg_void(enc, self.sels.end_encoding)
-                self.encode_backdrop_blur(cmd, target_tex)
-                cur_backdrop = self.blur_a
-                enc = self.begin_pass(cmd, target_tex, w_px, h_px, false, clear)
-                if enc.is_null() { return .Err("failed to resume render pass after glass blur") }
-                self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
-                bound_tex_id = 0
 
-                // Draw consecutive glass rects at this z_layer sharing this blurred backdrop
+                // Refresh 5-mip Kawase backdrop ONLY when this specific glass panel is dirty!
+                if dirty.is_inst_dirty(&glass_slots, idx) {
+                    objc.msg_void(enc, self.sels.end_encoding)
+                    self.encode_backdrop_blur(cmd, target_tex)
+                    blur_passes += 1
+                    cur_backdrop = self.backdrop_tex
+                    dirty.mark_all_clean(&mut glass_slots)
+                    enc = self.begin_pass(cmd, target_tex, w_px, h_px, false, clear)
+                    if enc.is_null() {
+                        return .Err("failed to resume render pass after glass blur")
+                    }
+                    self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
+                    bound_tex_id = 0
+                }
+
+                // Batch consecutive clean non-overlapping glass rects at this z_layer sharing this captured backdrop
                 mut g_end := idx + 1
                 while g_end < inst_count && is_glass_inst(&sc.instances[g_end]) && sc.instances[g_end].z_layer == inst_z {
+                    if dirty.is_inst_dirty(&glass_slots, g_end) { break }
+                    mut overlaps_prev := false
+                    for prev in idx..g_end {
+                        if inst_overlap_strict(&sc.instances[prev], &sc.instances[g_end]) {
+                            overlaps_prev = true
+                            break
+                        }
+                    }
+                    if overlaps_prev { break }
                     g_end += 1
                 }
                 mffi.msg_draw_primitives_instanced_base(
@@ -878,6 +1336,10 @@ impl MetalRenderer {
                     usize(g_end - idx),
                     usize(idx),
                 )
+                dirty.advance_to(&glass_slots, g_end)
+                for k in idx..g_end {
+                    dirty.mark_inst(&mut glass_slots, &sc.instances[k])
+                }
                 idx = g_end
                 continue
             }
@@ -905,13 +1367,21 @@ impl MetalRenderer {
                 usize(batch_end - idx),
                 usize(idx),
             )
+            if has_glass && dirty.undirty_count > 0 {
+                for k in idx..batch_end {
+                    dirty.mark_inst(&mut glass_slots, &sc.instances[k])
+                    if dirty.undirty_count <= 0 { break }
+                }
+            }
             idx = batch_end
         }
 
         // 3. Emit any remaining CellGrids (z_layer >= last SDF instance)
         if grid_cursor < grid_count {
-            _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, 0, false)
+            _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, 0, false, &mut dirty, &mut glass_slots)
         }
+
+        self.last_glass_blur_passes = blur_passes
 
         objc.msg_void(enc, self.sels.end_encoding)
         .Ok(())
@@ -1052,14 +1522,22 @@ impl MetalRenderer {
                 out_rgba.clear()
                 bytes.pad(&mut out_rgba, self.readback_scratch.len)
             }
-            mut i: i32 = 0
-            n := self.readback_scratch.len
-            while i + 3 < n {
-                out_rgba[i] = self.readback_scratch[i + 2]
-                out_rgba[i + 1] = self.readback_scratch[i + 1]
-                out_rgba[i + 2] = self.readback_scratch[i]
-                out_rgba[i + 3] = self.readback_scratch[i + 3]
-                i += 4
+            px_count := self.readback_scratch.len / 4
+            if px_count > 0 {
+                unsafe {
+                    src_u32 := addr_of(&self.readback_scratch[0]).cast<u32>()
+                    dst_u32 := addr_of(&mut out_rgba[0]).cast<u32>()
+                    mut p: isize = 0
+                    end_p := isize(px_count)
+                    while p < end_p {
+                        v := src_u32.offset(p).read()
+                        swapped := v.bit_and(u32(0xff00ff00))
+                            .bit_or(v.bit_and(u32(0x00ff0000)).shr(u32(16)))
+                            .bit_or(v.bit_and(u32(0x000000ff)).shl(u32(16)))
+                        dst_u32.offset(p).write(swapped)
+                        p += 1
+                    }
+                }
             }
             return .Ok((w, h))
         }
@@ -1159,19 +1637,24 @@ impl MetalRenderer {
                 t_enc0 := clock.monotonic_ns()
                 draw_tex := objc.msg_ptr(drawable, self.sels.drawable_texture)
                 if draw_tex.is_null() { return .Err("CAMetalDrawable.texture is null") }
+                // Use actual drawable texture pixel dimensions when available (prevents live-resize UV mismatch!)
+                dt_w := mffi.texture_width(draw_tex)
+                dt_h := mffi.texture_height(draw_tex)
+                eff_w := if dt_w > 0 { dt_w } else { width_px }
+                eff_h := if dt_h > 0 { dt_h } else { height_px }
 
                 cmd := objc.msg_ptr(self.queue, self.sels.command_buffer)
                 if cmd.is_null() { return .Err("failed to create MTLCommandBuffer") }
 
                 if sc.has_glass() {
-                    if !self.ensure_canvas(width_px, height_px) {
+                    if !self.ensure_canvas(eff_w, eff_h) {
                         return .Err("failed to allocate offscreen canvas for glass pass")
                     }
-                    match self.encode_scene(cmd, sc, self.canvas_tex, width_px, height_px, clear, true) {
+                    match self.encode_scene(cmd, sc, self.canvas_tex, eff_w, eff_h, clear, true) {
                         .Ok(_) => {},
                         .Err(e) => { return .Err(e) },
                     }
-                    enc := self.begin_pass(cmd, draw_tex, width_px, height_px, false, clear)
+                    enc := self.begin_pass_load(cmd, draw_tex, eff_w, eff_h, mffi.MTL_LOAD_ACTION_DONT_CARE, clear)
                     if enc.is_null() { return .Err("failed to create present blit encoder") }
                     objc.msg_set_ptr(enc, self.sels.set_render_pso, self.present_pso)
                     mffi.msg_bind_res(enc, self.sels.set_ftex, self.canvas_tex, 0)
@@ -1179,7 +1662,7 @@ impl MetalRenderer {
                     mffi.msg_draw_primitives(enc, self.sels.draw_prim, mffi.MTL_PRIMITIVE_TYPE_TRIANGLE, 0, 3)
                     objc.msg_void(enc, self.sels.end_encoding)
                 } else {
-                    match self.encode_scene(cmd, sc, draw_tex, width_px, height_px, clear, false) {
+                    match self.encode_scene(cmd, sc, draw_tex, eff_w, eff_h, clear, false) {
                         .Ok(_) => {},
                         .Err(e) => { return .Err(e) },
                     }
@@ -1195,4 +1678,82 @@ impl MetalRenderer {
         }
         .Ok(())
     }
+}
+
+@test
+fn test_glass_dirty_tracker_no_overflow_and_gpu_pass_count() {
+    mut r := match MetalRenderer::new() {
+        .Ok(rr) => rr,
+        .Err(e) => { print(f"MetalRenderer::new failed: {e}"); assert(false); return },
+    }
+    defer { r.dispose() }
+
+    mut sc := scene.GpuScene::new(1440.0, 900.0, 2.0)
+    // Background aurora
+    sc.push_rect(
+        geom.Rect::new(0.0, 0.0, 1440.0, 900.0),
+        geom.CornerRadii::zero(),
+        color.Color::hex(0x0f172a),
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+
+    g := st.Glass::liquid_default(
+        color.Color::rgba(0.10, 0.13, 0.19, 0.26),
+        color.Color::rgba(1.0, 1.0, 1.0, 0.44),
+    )
+
+    // 6 disjoint glass panels interleaved with 600 non-glass child/feed instances (way over old 32-rect cap!)
+    for p in 0..6 {
+        px := 20.0 + f32(p % 3) * 470.0
+        py := 20.0 + f32(p / 3) * 430.0
+        sc.push_glass(
+            geom.Rect::new(px, py, 440.0, 400.0),
+            geom.CornerRadii::all(16.0),
+            4.5,
+            g,
+            1.0,
+            color.Color::rgba(1.0, 1.0, 1.0, 0.2),
+            1.0,
+        )
+        // 100 non-glass child rects inside each glass panel
+        for c in 0..100 {
+            cx := px + 12.0 + f32(c % 10) * 40.0
+            cy := py + 12.0 + f32(c / 10) * 36.0
+            sc.push_rect(
+                geom.Rect::new(cx, cy, 32.0, 24.0),
+                geom.CornerRadii::all(4.0),
+                color.Color::hex(0x38bdf8),
+                0.0,
+                color.Color::transparent(),
+                1.0,
+            )
+        }
+    }
+
+    // Warmup + timed render (all 6 disjoint panels -> MUST be exactly 1 blur pass!)
+    mut bgra: []u8 = []
+    _ := r.render_headless_bgra(&mut sc, color.Color::hex(0x0b0e14), &mut bgra).unwrap()
+    _ := r.render_headless_bgra(&mut sc, color.Color::hex(0x0b0e14), &mut bgra).unwrap()
+    passes_disjoint := r.last_glass_blur_passes()
+    gpu_disjoint_ms := (r.last_encode_us() + r.last_gpu_submit_us()) / 1000.0
+    assert(passes_disjoint == 1, f"expected 1 blur pass for 6 disjoint glass panels + 600 interleaved rects, got {passes_disjoint}")
+
+    // Now add an overlapping floating glass popup at z=200 over panel 0..1 -> MUST be exactly 2 blur passes!
+    sc.set_layer(200)
+    sc.push_glass(
+        geom.Rect::new(200.0, 160.0, 420.0, 300.0),
+        geom.CornerRadii::all(16.0),
+        4.5,
+        g,
+        1.0,
+        color.Color::rgba(1.0, 1.0, 1.0, 0.35),
+        1.0,
+    )
+    _ := r.render_headless_bgra(&mut sc, color.Color::hex(0x0b0e14), &mut bgra).unwrap()
+    passes_overlap := r.last_glass_blur_passes()
+    gpu_overlap_ms := (r.last_encode_us() + r.last_gpu_submit_us()) / 1000.0
+    assert(passes_overlap == 2, f"expected 2 blur passes with overlapping glass popup, got {passes_overlap}")
+    print(f"PASS: 2880x1800 Retina glass batching: disjoint={passes_disjoint} pass ({gpu_disjoint_ms}ms GPU), overlap={passes_overlap} passes ({gpu_overlap_ms}ms GPU)")
 }

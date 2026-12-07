@@ -248,6 +248,12 @@ extern "C" fn on_window_did_change_backing(self_obj: objc.Id, _sel: objc.Sel, _n
         if st_raw.is_null() { return }
         st := st_raw.cast<WindowCallbackState>()
         mut v := st.read()
+        (lw, lh, sc, pw, ph) := sync_layer_handles(v.ns_window, v.ns_view, v.ns_layer, v.width, v.height)
+        v.width = lw
+        v.height = lh
+        v.scale = sc
+        v.pixel_width = pw
+        v.pixel_height = ph
         v.scale_changed = 1
         v.resized = 1
         st.write(v)
@@ -656,45 +662,51 @@ impl MacWindow {
         if self.state_ptr.is_null() { return }
         unsafe {
             mut st := self.state_ptr.read()
-            mut changed := false
+            was_closed := st.closed != 0
+            was_scale_changed := st.scale_changed != 0
+            was_resized := st.resized != 0
+            was_focus_changed := st.focus_changed != 0
+            is_focused := st.focused != 0
+            drop_len := st.drop_len
 
-            if st.closed != 0 {
-                st.closed = 0
-                changed = true
+            if !was_closed && !was_scale_changed && !was_resized && !was_focus_changed && drop_len <= 0 {
+                return
+            }
+
+            // Clear consumed flags BEFORE calling sync_layer_size() so we never clobber
+            // freshly synced dimensions/scale written into state_ptr (or lose re-entrant flags).
+            st.closed = 0
+            st.scale_changed = 0
+            st.resized = 0
+            st.focus_changed = 0
+            st.drop_len = 0
+            self.state_ptr.write(st)
+
+            if was_closed {
                 if !self.closed {
                     self.closed = true
                     out.push(.Close)
                 }
             }
 
-            if st.scale_changed != 0 {
-                st.scale_changed = 0
-                changed = true
+            if was_scale_changed || was_resized {
                 old_scale := self.scale
                 self.sync_layer_size()
-                if self.scale != old_scale {
+                if was_scale_changed && self.scale != old_scale {
                     out.push(.ScaleChange(self.scale))
+                }
+                if was_resized {
+                    out.push(.Resize(self.width, self.height))
                 }
             }
 
-            if st.resized != 0 {
-                st.resized = 0
-                changed = true
-                self.sync_layer_size()
-                out.push(.Resize(self.width, self.height))
+            if was_focus_changed {
+                self.focused = is_focused
+                out.push(.Focus(is_focused))
             }
 
-            if st.focus_changed != 0 {
-                st.focus_changed = 0
-                changed = true
-                is_f := st.focused != 0
-                self.focused = is_f
-                out.push(.Focus(is_f))
-            }
-
-            if st.drop_len > 0 {
-                changed = true
-                total := if st.drop_len <= DROP_BUF_CAP { st.drop_len } else { DROP_BUF_CAP }
+            if drop_len > 0 {
+                total := if drop_len <= DROP_BUF_CAP { drop_len } else { DROP_BUF_CAP }
                 mut start: i32 = 0
                 mut idx: i32 = 0
                 while idx < total {
@@ -714,11 +726,6 @@ impl MacWindow {
                     }
                     idx += 1
                 }
-                st.drop_len = 0
-            }
-
-            if changed {
-                self.state_ptr.write(st)
             }
         }
     }
@@ -918,5 +925,56 @@ impl MacWindow {
                 self.closed = true
             }
         }
+    }
+}
+
+@test
+fn test_drain_delegate_events_preserves_synced_state_ptr() {
+    if !target_is("macos") { return }
+    unsafe {
+        state_ptr := fw.calloc(1, size_of(WindowCallbackState)).cast<WindowCallbackState>()
+        assert(!state_ptr.is_null())
+        mut init_st := state_ptr.read()
+        init_st.width = 320.0
+        init_st.height = 240.0
+        init_st.scale = 0.5
+        init_st.pixel_width = 160
+        init_st.pixel_height = 120
+        init_st.resized = 1
+        init_st.scale_changed = 1
+        state_ptr.write(init_st)
+
+        mut mw := MacWindow {
+            window: ffi.null_mut<ffi.c_void>(),
+            view: ffi.null_mut<ffi.c_void>(),
+            layer: ffi.null_mut<ffi.c_void>(),
+            delegate: ffi.null_mut<ffi.c_void>(),
+            state_ptr: state_ptr,
+            width: 800.0,
+            height: 600.0,
+            pixel_width: 800,
+            pixel_height: 600,
+            scale: 2.0,
+            closed: false,
+            focused: true,
+            full_size_content_view: false,
+            window_number: 0,
+            current_cursor: .Arrow,
+        }
+
+        mut evs: []input.InputEvent = []
+        mw.drain_delegate_events(&mut evs)
+
+        // sync_layer_handles falls back to (mw.width, mw.height, 1.0, 800, 600) with null ObjC handles.
+        // state_ptr MUST reflect the freshly synced values, never clobbered back to stale 320x240 / 0.5.
+        after := mw.state_ptr.read()
+        assert(after.resized == 0)
+        assert(after.scale_changed == 0)
+        assert((after.width - 800.0).abs() < 1e-3)
+        assert((after.height - 600.0).abs() < 1e-3)
+        assert((after.scale - 1.0).abs() < 1e-3)
+        assert(after.pixel_width == 800)
+        assert(after.pixel_height == 600)
+        assert(evs.len == 2)
     }
 }

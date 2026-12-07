@@ -4,6 +4,7 @@
 capability unsafe, filesystem
 
 import std.ffi as ffi
+import ..a11y.a11y as a11y
 import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
@@ -98,18 +99,20 @@ fn invoke_typed_live_resize<S>(typed_ctx_addr: usize, w: f32, h: f32, scale: f32
             .Some(wapp) => {
                 match st_ptr.as_mut(&mut s_owner) {
                     .Some(state) => {
-                        root := (tctx.build_fn)(state, w, h, scale)
+                        wapp.sync_host_window_metrics()
+                        eff_scale := if scale > 0.0 { scale } else { wapp.host_scale() }
+                        root := (tctx.build_fn)(state, w, h, eff_scale)
                         if tctx.has_hook {
                             _ := wapp.render_live_resize_frame_erased(
                                 &root,
                                 w,
                                 h,
-                                scale,
+                                eff_scale,
                                 typed_ctx_addr,
                                 invoke_typed_hook<S>,
                             )
                         } else {
-                            _ := wapp.render_live_resize_frame(&root, w, h, scale)
+                            _ := wapp.render_live_resize_frame(&root, w, h, eff_scale)
                         }
                     },
                     .None => {},
@@ -146,6 +149,17 @@ pub struct WindowedApp {
 
 fn color_is_dark(c: color.Color) -> bool {
     (c.r * 0.299 + c.g * 0.587 + c.b * 0.114) < 0.5
+}
+
+fn clamp_frame_dt_secs(now_ms: f64, last_frame_ms: f64) -> f32 {
+    if now_ms <= last_frame_ms { return 0.0 }
+    raw := f32((now_ms - last_frame_ms) * 0.001)
+    if raw > 0.1 { f32(0.1) } else { raw }
+}
+
+fn backing_pixels_round(logical: f32, scale: f32) -> i32 {
+    if logical <= 0.0 || scale <= 0.0 { return 0 }
+    i32((f64(logical) * f64(scale)).round_ties_even())
 }
 
 fn noop_window_hook(_id: u64, _rect: geom.Rect, _sc: &mut sc.GpuScene) {}
@@ -220,6 +234,10 @@ impl WindowedApp {
                 .Err(_) => .None,
             }
 
+            init_w := if window.width() > 0.0 { window.width() } else { cfg.width }
+            init_h := if window.height() > 0.0 { window.height() } else { cfg.height }
+            init_scale := if window.scale() > 0.0 { window.scale() } else { 2.0 }
+
             now_ns := clock.monotonic_ns()
             return .Ok(Self {
                 app: .Some(move app),
@@ -231,7 +249,7 @@ impl WindowedApp {
                 surface: rec.SurfaceTree::new(),
                 interaction: inter.InteractionState::new(),
                 keymap: km.Keymap::with_defaults(),
-                scene: sc.GpuScene::new(cfg.width, cfg.height, 2.0),
+                scene: sc.GpuScene::new(init_w, init_h, init_scale),
                 clear_color: cfg.clear_color,
                 contexts: [],
                 start_ns: now_ns,
@@ -360,6 +378,27 @@ impl WindowedApp {
         false
     }
 
+    fn sync_host_window_metrics(&mut self) {
+        if target_is("macos") {
+            match &mut self.window {
+                .Some(w) => w.sync_layer_size(),
+                .None => {},
+            }
+        }
+    }
+
+    pub fn set_motion_enabled(&mut self, enabled: bool) {
+        self.surface.set_transitions_enabled(enabled)
+    }
+
+    pub fn motion_enabled(&self) -> bool { self.surface.transitions_enabled() }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.surface.set_reduced_motion(reduced)
+    }
+
+    pub fn is_reduced_motion(&self) -> bool { self.surface.is_reduced_motion() }
+
     pub fn clipboard_read(&self) -> Option<string> {
         if target_is("linux") {
             return match &self.linux_host {
@@ -430,6 +469,24 @@ impl WindowedApp {
 
     pub fn load_image_bytes(&mut self, data: &[]u8) -> Result<(id.TextureId, i32, i32), string> {
         self.renderer.load_image_bytes(data)
+    }
+
+    pub fn upload_rgba8(&mut self, width: i32, height: i32, rgba: &[]u8) -> Result<id.TextureId, string> {
+        self.renderer.upload_rgba8(width, height, rgba)
+    }
+
+    pub fn update_rgba8(&mut self, tex_id: id.TextureId, width: i32, height: i32, rgba: &[]u8) -> bool {
+        self.renderer.update_rgba8(tex_id, width, height, rgba)
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut mren.MetalRenderer { &mut self.renderer }
+
+    pub fn capture_a11y(&self, root: &ui.Node) -> a11y.A11yTree {
+        self.pipeline.capture_a11y_tree(root)
+    }
+
+    pub fn capture_inspect(&self, root: &ui.Node) -> []pipe.InspectNodeData {
+        self.pipeline.capture_inspect_tree(root)
     }
     pub fn request_redraw(&mut self) { self.dirty = true }
     pub fn needs_redraw(&self) -> bool { self.dirty || self.continuous_redraw }
@@ -564,14 +621,14 @@ impl WindowedApp {
         }
 
         self.raw_events_scratch.clear()
-        animating := self.continuous_redraw || self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
+        animating := self.continuous_redraw || self.dirty || self.surface.has_active_animations()
         self.sync_display_link(animating)
         timeout := if animating { 0.008 } else { -1.0 }
         self.wait_host_events(timeout)
         if self.continuous_redraw { self.dirty = true }
 
         now_ms := self.elapsed_ms()
-        dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
+        dt_secs := clamp_frame_dt_secs(now_ms, self.last_frame_ms)
         self.last_frame_ms = now_ms
 
         for i in 0..self.raw_events_scratch.len {
@@ -605,8 +662,15 @@ impl WindowedApp {
             self.interaction.process_input(ev, &mut self.surface, now_ms, out)
         }
 
-        if self.surface.motion.step(now_ms) { self.dirty = true }
-        if self.surface.step_scroll_glide(dt_secs) { self.dirty = true }
+        had_glide := self.surface.has_active_scroll_glide()
+        anim_res := self.surface.step_all_animations(now_ms, dt_secs)
+        if anim_res.changed { self.dirty = true }
+        if had_glide && anim_res.changed {
+            if self.interaction.refresh_hover(out) { self.dirty = true }
+        }
+        if !anim_res.still_active && !self.continuous_redraw && !self.dirty {
+            self.sync_display_link(false)
+        }
         out.push(.Tick(now_ms))
         self.set_host_cursor(self.interaction.active_cursor())
         .Ok(true)
@@ -643,11 +707,13 @@ impl WindowedApp {
         paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) -> Result<(), string> {
         if w <= 1.0 || h <= 1.0 { return .Ok }
+        self.sync_host_window_metrics()
         eff_scale := if scale > 0.0 { scale } else { self.host_scale() }
         now_ms := self.elapsed_ms()
         self.last_frame_ms = now_ms
         self.dirty = false
         t0 := clock.monotonic_ns()
+        self.pipeline.set_live_resize(true)
         self.pipeline.run_frame(
             root,
             w,
@@ -660,9 +726,10 @@ impl WindowedApp {
             &mut self.scene,
             paint_hook,
         )
+        self.pipeline.set_live_resize(false)
         t1 := clock.monotonic_ns()
-        pw := i32((w * eff_scale).round())
-        ph := i32((h * eff_scale).round())
+        pw := backing_pixels_round(w, eff_scale)
+        ph := backing_pixels_round(h, eff_scale)
         self.present_scene(pw, ph)?
         t2 := clock.monotonic_ns()
         self.frame_count += 1
@@ -781,7 +848,7 @@ impl WindowedApp {
         root: &ui.Node,
         paint_hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) -> Result<(), string> {
-        if !self.dirty {
+        if !self.dirty && !self.continuous_redraw {
             return .Ok
         }
         self.dirty = false
@@ -802,6 +869,7 @@ impl WindowedApp {
         t1 := clock.monotonic_ns()
         self.present_scene(0, 0)?
         t2 := clock.monotonic_ns()
+        self.sync_display_link(self.continuous_redraw || self.dirty || self.surface.has_active_animations())
         self.frame_count += 1
         frame_us := f64(t1 - t0) / 1000.0
         gpu_us := f64(t2 - t1) / 1000.0
@@ -848,14 +916,14 @@ impl WindowedApp {
 
         self.raw_events_scratch.clear()
         self.ui_events_scratch.clear()
-        animating := self.continuous_redraw || self.dirty || self.surface.motion.is_active() || self.surface.has_active_scroll_glide()
+        animating := self.continuous_redraw || self.dirty || self.surface.has_active_animations()
         self.sync_display_link(animating)
         timeout := if animating { 0.008 } else { -1.0 }
         self.wait_host_events(timeout)
         if self.continuous_redraw { self.dirty = true }
 
         now_ms := self.elapsed_ms()
-        dt_secs := if now_ms > self.last_frame_ms { f32((now_ms - self.last_frame_ms) * 0.001) } else { f32(0.0) }
+        dt_secs := clamp_frame_dt_secs(now_ms, self.last_frame_ms)
         self.last_frame_ms = now_ms
 
         for i in 0..self.raw_events_scratch.len {
@@ -889,8 +957,12 @@ impl WindowedApp {
             self.interaction.process_input(ev, &mut self.surface, now_ms, &mut self.ui_events_scratch)
         }
 
-        if self.surface.motion.step(now_ms) { self.dirty = true }
-        if self.surface.step_scroll_glide(dt_secs) { self.dirty = true }
+        had_glide := self.surface.has_active_scroll_glide()
+        anim_res := self.surface.step_all_animations(now_ms, dt_secs)
+        if anim_res.changed { self.dirty = true }
+        if had_glide && anim_res.changed {
+            if self.interaction.refresh_hover(&mut self.ui_events_scratch) { self.dirty = true }
+        }
 
         // Dispatch translated UiEvents + cursor sync
         for i in 0..self.ui_events_scratch.len {
@@ -899,7 +971,7 @@ impl WindowedApp {
         on_event(&ui.UiEvent.Tick(now_ms))
         self.set_host_cursor(self.interaction.active_cursor())
 
-        if self.dirty {
+        if self.dirty || self.continuous_redraw {
             self.dirty = false
             root := build_tree(now_ms)
             t0 := clock.monotonic_ns()
@@ -939,6 +1011,7 @@ impl WindowedApp {
                 fps: fps,
             }
         }
+        self.sync_display_link(self.continuous_redraw || self.dirty || self.surface.has_active_animations())
         .Ok(true)
     }
 
@@ -1041,4 +1114,18 @@ fn compile_check_responsive_monomorphization(wapp: &mut WindowedApp, st: &mut Du
     // Reference monomorphized generic wrappers without creating a window (0 AppKit calls)
     keep_fn: fn(&mut WindowedApp, &mut DummyResizeState) = compile_check_responsive_monomorphization
     _ := keep_fn
+}
+
+@test fn windowed_dt_clamp_and_backing_round_parity() {
+    // Idle sleep delta (10 seconds) MUST clamp to 0.1s; normal 16ms and non-positive deltas preserved
+    assert((clamp_frame_dt_secs(10_500.0, 500.0) - 0.1).abs() < 1e-6)
+    assert((clamp_frame_dt_secs(116.0, 100.0) - 0.016).abs() < 1e-5)
+    assert(clamp_frame_dt_secs(100.0, 100.0) == 0.0)
+    assert(clamp_frame_dt_secs(90.0, 100.0) == 0.0)
+
+    // Backing pixel rounding MUST match window.ddr's round_ties_even()
+    assert(backing_pixels_round(2.5, 1.0) == 2)
+    assert(backing_pixels_round(3.5, 1.0) == 4)
+    assert(backing_pixels_round(800.0, 2.0) == 1600)
+    assert(backing_pixels_round(0.0, 2.0) == 0)
 }

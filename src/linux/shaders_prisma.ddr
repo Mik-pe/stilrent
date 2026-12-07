@@ -212,6 +212,13 @@ fn sd_squircle(p: vec2, half_size: vec2, radii: vec4, exp_n: f32) -> f32 {
     return max(q.x, q.y) - r;
 }
 
+fn eval_box_sdf(p: vec2, half_size: vec2, radii: vec4, exp_n: f32, use_sq: bool) -> f32 {
+    if use_sq {
+        return sd_squircle(p, half_size, radii, exp_n);
+    }
+    return sd_rounded_box(p, half_size, radii);
+}
+
 fn sd_segment(p: vec2, a: vec2, b: vec2) -> f32 {
     let pa = p - a;
     let ba = b - a;
@@ -547,6 +554,8 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
     var glass_tint: vec4 = fill_col;
     var glass_rim: vec4 = vec4(1.0, 1.0, 1.0, 0.35);
     var edge_fade_a: f32 = 1.0;
+    var glass_grain_delta: f32 = 0.0;
+    var has_fill_pattern: bool = false;
 
     var cur: u32 = inst.extra_offset;
     if (inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u {
@@ -641,11 +650,36 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
             let dot_d = length(cell) * pscale - (pscale * 0.12);
             let pat_mask = (1.0 - smoothstep(-aa, aa, dot_d)) * pint * pat_c.a;
             fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
-        } else if pkind >= 2.5 {
+            has_fill_pattern = true;
+        } else if pkind >= 2.5 && pkind < 3.5 {
             let g = abs(fract(pos / pscale + vec2(0.5, 0.5)) - vec2(0.5, 0.5)) * pscale;
             let gd = min(g.x, g.y) - 0.5;
             let pat_mask = (1.0 - smoothstep(-aa, aa, gd)) * pint * pat_c.a;
             fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+            has_fill_pattern = true;
+        } else if pkind >= 3.5 && pkind < 4.5 {
+            let px_g = floor(pos * max(u.scale_factor, 1.0));
+            let ign = fract(52.9829189 * fract(dot(px_g, vec2(0.06711056, 0.00583715))));
+            let grain = (ign - 0.5) * 0.14 * pint;
+            if has_glass {
+                glass_grain_delta = grain;
+            } else {
+                fill_col.rgb = clamp(fill_col.rgb + vec3(grain, grain, grain), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            }
+        } else if pkind >= 4.5 {
+            let px_a = floor(pos * max(u.scale_factor, 1.0));
+            let brush_coord = vec2(floor(px_a.x * 0.18), px_a.y);
+            let ign_a = fract(52.9829189 * fract(dot(brush_coord, vec2(0.06711056, 0.00583715))));
+            let luv = clamp(in.v_local_uv, vec2(0.0, 0.0), vec2(1.0, 1.0));
+            let diag = luv.x * 0.65 + luv.y * 0.35;
+            let d_band = (diag - 0.42) * 3.4;
+            let sheen = exp(-(d_band * d_band)) * 0.11 - 0.025;
+            let delta_a = ((ign_a - 0.5) * 0.075 + sheen) * pint;
+            if has_glass {
+                glass_grain_delta = delta_a;
+            } else {
+                fill_col.rgb = clamp(fill_col.rgb + vec3(delta_a, delta_a, delta_a), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            }
         }
     }
     if (inst.flags & SDF_FLAG_EDGE_FADE) != 0u {
@@ -672,30 +706,170 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
     if shape_a > 0.001 {
         if has_glass && u.backdrop_w > 0.0 && u.backdrop_h > 0.0 {
             let vp = vec2(max(u.viewport_w, 1.0), max(u.viewport_h, 1.0));
-            let base_uv = pos / vp;
-            let n_grad = normalize(p / max(half_sz, vec2(1.0, 1.0)) + vec2(1e-5, 1e-5));
-            let edge_band = smoothstep(-28.0, 0.0, d);
-            let refr_px = glass_p0.z * 14.0 * edge_band;
-            let uv_off = (n_grad * refr_px) / vp;
+            let inv_vp = vec2(1.0 / vp.x, 1.0 / vp.y);
+            let base_uv = pos * inv_vp;
+            let half_tex = vec2(0.5 / max(u.backdrop_w, 1.0), 0.5 / max(u.backdrop_h, 1.0));
+            let clip_uv_lo = max(inst.clip_rect.xy * inv_vp, half_tex);
+            let clip_uv_hi_raw = min((inst.clip_rect.xy + inst.clip_rect.zw) * inv_vp, vec2(1.0, 1.0) - half_tex);
+            let clip_uv_hi = max(clip_uv_hi_raw, clip_uv_lo);
 
-            let disp = glass_p0.w * 4.0 * edge_band / max(u.viewport_w, 1.0);
-            let uv_lo = vec2(0.002, 0.002);
-            let uv_hi = vec2(0.998, 0.998);
-            var bg: vec3 = vec3(0.0, 0.0, 0.0);
-            if disp > 0.0001 {
-                bg.r = sample(u_backdrop_tex, u_sampler, clamp(base_uv - uv_off + n_grad * disp, uv_lo, uv_hi)).r;
-                bg.g = sample(u_backdrop_tex, u_sampler, clamp(base_uv - uv_off, uv_lo, uv_hi)).g;
-                bg.b = sample(u_backdrop_tex, u_sampler, clamp(base_uv - uv_off - n_grad * disp, uv_lo, uv_hi)).b;
-            } else {
-                bg = sample(u_backdrop_tex, u_sampler, clamp(base_uv - uv_off, uv_lo, uv_hi)).rgb;
+            let eps: f32 = 0.75;
+            let dx_sdf = eval_box_sdf(p + vec2(eps, 0.0), half_sz, inst.radii, inst.params.z, use_squircle)
+                       - eval_box_sdf(p - vec2(eps, 0.0), half_sz, inst.radii, inst.params.z, use_squircle);
+            let dy_sdf = eval_box_sdf(p + vec2(0.0, eps), half_sz, inst.radii, inst.params.z, use_squircle)
+                       - eval_box_sdf(p - vec2(0.0, eps), half_sz, inst.radii, inst.params.z, use_squircle);
+            let grad = vec2(dx_sdf, dy_sdf);
+            let glen = length(grad);
+            var n_sdf: vec2 = normalize(p / max(half_sz, vec2(1.0, 1.0)) + vec2(1e-5, 1e-5));
+            if glen > 1e-4 {
+                n_sdf = grad / glen;
             }
+
+            let min_half = max(min(half_sz.x, half_sz.y), 1.0);
+            let bezel_w = clamp(min_half * 0.42, 10.0, 34.0);
+            let t_in = clamp(-d / bezel_w, 0.0, 1.0);
+            let t_smooth = smoothstep(0.0, 1.0, t_in);
+            let u_bezel = 1.0 - t_smooth;
+            let h_bezel = sqrt(max(1.0 - u_bezel * u_bezel, 0.0));
+            let bezel_curve = u_bezel;
+            let slope_bezel = (u_bezel / sqrt(max(1.0 - u_bezel * u_bezel + 0.09, 0.09))) * 0.92;
+
+            let dome_norm = p / max(half_sz, vec2(1.0, 1.0));
+            let refr_amt = max(glass_p0.z, 0.0);
+            let is_lens = refr_amt > 0.01;
+            var n_xy: vec2 = vec2(0.0, 0.0);
+            if is_lens {
+                n_xy = n_sdf * slope_bezel + dome_norm * (0.12 * t_smooth);
+            }
+            let N = normalize(vec3(n_xy.x, n_xy.y, 1.0));
+
+            var max_mip: f32 = 4.0;
+            if u.u_pad > 0u {
+                max_mip = f32(u.u_pad);
+            }
+            let blur_sigma = max(glass_p0.x, 0.0);
+            let blur_px = max(blur_sigma - 0.5, 0.0) * max(u.scale_factor, 1.0);
+            var base_lod: f32 = 0.0;
+            if blur_sigma > 0.5 {
+                base_lod = clamp(log2(max(blur_px * 0.42 + 1.0, 1.0)), 0.0, max_mip);
+            }
+            var sample_lod_v: f32 = base_lod;
+            if is_lens {
+                sample_lod_v = max(base_lod - bezel_curve * min(base_lod, 1.25), 0.0);
+            }
+
+            var bg: vec3 = vec3(0.0, 0.0, 0.0);
+            if is_lens {
+                let optical_depth = bezel_w * (0.58 + 0.68 * h_bezel);
+                let ior_g = 1.0 + refr_amt * 1.45;
+                let disp_delta = max(glass_p0.w, 0.0) * 0.14;
+                let nz = N.z;
+                let sin2_i = max(1.0 - nz * nz, 0.0);
+
+                let eta_g = 1.0 / ior_g;
+                let coef_g = eta_g * nz - sqrt(max(1.0 - eta_g * eta_g * sin2_i, 0.0));
+                let off_g = (vec2(N.x, N.y) * (coef_g / max(eta_g - coef_g * nz, 0.25)) * optical_depth) * inv_vp;
+
+                if disp_delta > 0.002 {
+                    let eta_r = 1.0 / max(1.01, ior_g - disp_delta);
+                    let coef_r = eta_r * nz - sqrt(max(1.0 - eta_r * eta_r * sin2_i, 0.0));
+                    let off_r = (vec2(N.x, N.y) * (coef_r / max(eta_r - coef_r * nz, 0.25)) * optical_depth) * inv_vp;
+
+                    let eta_b = 1.0 / (ior_g + disp_delta);
+                    let coef_b = eta_b * nz - sqrt(max(1.0 - eta_b * eta_b * sin2_i, 0.0));
+                    let off_b = (vec2(N.x, N.y) * (coef_b / max(eta_b - coef_b * nz, 0.25)) * optical_depth) * inv_vp;
+
+                    let uv_r = clamp(base_uv + off_r, clip_uv_lo, clip_uv_hi);
+                    let uv_g = clamp(base_uv + off_g, clip_uv_lo, clip_uv_hi);
+                    let uv_b = clamp(base_uv + off_b, clip_uv_lo, clip_uv_hi);
+                    bg.r = sample_lod(u_backdrop_tex, u_sampler, uv_r, sample_lod_v).r;
+                    bg.g = sample_lod(u_backdrop_tex, u_sampler, uv_g, sample_lod_v).g;
+                    bg.b = sample_lod(u_backdrop_tex, u_sampler, uv_b, sample_lod_v).b;
+                } else {
+                    let uv_g = clamp(base_uv + off_g, clip_uv_lo, clip_uv_hi);
+                    bg = sample_lod(u_backdrop_tex, u_sampler, uv_g, sample_lod_v).rgb;
+                }
+            } else {
+                let uv_g = clamp(base_uv, clip_uv_lo, clip_uv_hi);
+                bg = sample_lod(u_backdrop_tex, u_sampler, uv_g, sample_lod_v).rgb;
+            }
+
             let luma = dot(bg, vec3(0.2126, 0.7152, 0.0722));
             bg = clamp(mix(vec3(luma, luma, luma), bg, glass_p0.y), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
 
-            let tinted = mix(bg, glass_tint.rgb, clamp(glass_tint.a, 0.0, 1.0));
-            let rim_band = smoothstep(-2.5, -0.3, d) * (1.0 - smoothstep(-0.3, 0.5, d));
-            let top_bias = clamp(0.65 - 0.35 * (p.y / max(half_sz.y, 1.0)), 0.3, 1.0);
-            let glass_rgb = clamp(tinted + glass_rim.rgb * (glass_rim.a * rim_band * top_bias), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            let tint_luma = dot(glass_tint.rgb, vec3(0.2126, 0.7152, 0.0722));
+            let is_light_glass = tint_luma > 0.55;
+            var tinted: vec3 = mix(bg, glass_tint.rgb, clamp(glass_tint.a, 0.0, 1.0));
+            if ((inst.flags & (SDF_FLAG_LINEAR_GRADIENT | SDF_FLAG_RADIAL_GRADIENT)) != 0u) || has_fill_pattern {
+                tinted = mix(tinted, fill_col.rgb, clamp(fill_col.a * 0.65, 0.0, 0.85));
+            } else if fill_col.a > 0.001 {
+                let diff = abs(fill_col - glass_tint);
+                if (diff.r + diff.g + diff.b + diff.a) > 0.015 {
+                    tinted = mix(tinted, fill_col.rgb, clamp(fill_col.a * 0.55, 0.0, 0.85));
+                }
+            }
+
+            var glass_rgb: vec3 = clamp(tinted + vec3(glass_grain_delta, glass_grain_delta, glass_grain_delta), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            let bw_in = max(inst.params.x, 0.0);
+            let rim_outer = -bw_in;
+
+            if is_lens {
+                let R_view = vec3(2.0 * N.z * N.x, 2.0 * N.z * N.y, 2.0 * N.z * N.z - 1.0);
+                let L_key = normalize(vec3(-0.52, -0.76, 0.42));
+                let L_bounce = normalize(vec3(0.52, 0.76, 0.40));
+                let schlick = 0.04 + 0.96 * pow(1.0 - clamp(N.z, 0.0, 1.0), 3.6);
+                let key_dot = max(dot(R_view, L_key), 0.0);
+                let spec_broad = pow(key_dot, 8.0) * bezel_curve;
+                let spec_sharp = pow(key_dot, 36.0) * bezel_curve;
+                let spec_bounce = pow(max(dot(R_view, L_bounce), 0.0), 10.0) * bezel_curve;
+
+                let dome_light = clamp(dot(N, normalize(vec3(-0.32, -0.64, 0.70))), 0.0, 1.0);
+                var dome_gain: f32 = 0.090;
+                var fres_gain: f32 = 0.32;
+                var caust_gain: f32 = 0.46;
+                var rim_gain: f32 = 0.72;
+                if is_light_glass {
+                    dome_gain = 0.065;
+                    fres_gain = 0.24;
+                    caust_gain = 0.34;
+                    rim_gain = 0.65;
+                }
+                let dg = (dome_light - 0.58) * dome_gain;
+                glass_rgb = clamp(glass_rgb + vec3(dg, dg, dg), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+
+                let edge_dark = smoothstep(-2.6 - aa, 0.0, d) * (1.0 - clamp(spec_broad, 0.0, 1.0) * 0.55);
+                if is_light_glass {
+                    let shade_side = pow(max(dot(N, normalize(vec3(0.42, 0.72, 0.25))), 0.0), 1.6) * bezel_curve;
+                    glass_rgb = mix(glass_rgb, glass_rgb * vec3(0.88, 0.91, 0.96), shade_side * 0.42);
+                    glass_rgb = mix(glass_rgb, glass_rgb * vec3(0.76, 0.80, 0.86), edge_dark * 0.72);
+                } else {
+                    glass_rgb = mix(glass_rgb, glass_rgb * 0.66, edge_dark * 0.60);
+                }
+
+                let rim_strength = max(glass_rim.a, 0.35);
+                let spec_col = mix(vec3(1.0, 1.0, 1.0), glass_rim.rgb, 0.45);
+                let fresnel_add = schlick * fres_gain * rim_strength;
+                let catchlight_add = (spec_broad * 0.36 + spec_sharp * 0.86) * rim_strength;
+                let caustic_add = spec_bounce * caust_gain * rim_strength;
+
+                let rim_inner = rim_outer - 2.0;
+                let rim_band = smoothstep(rim_inner - aa, rim_outer - 0.35, d) * (1.0 - smoothstep(rim_outer - 0.25, rim_outer + 0.5, d));
+                let rim_dir = 0.22 + pow(max(dot(n_sdf, normalize(vec2(-0.55, -0.83))), 0.0), 1.6) * 0.95
+                            + pow(max(dot(n_sdf, normalize(vec2(0.55, 0.83))), 0.0), 2.2) * 0.50;
+                let rim_line = rim_band * rim_dir * rim_strength * rim_gain;
+                glass_rgb = clamp(glass_rgb + spec_col * (fresnel_add + catchlight_add + caustic_add + rim_line), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            } else {
+                let rim_inner = rim_outer - 1.6;
+                let rim_band = smoothstep(rim_inner - aa, rim_outer - 0.35, d) * (1.0 - smoothstep(rim_outer - 0.25, rim_outer + 0.5, d));
+                let spec_key = pow(max(dot(n_sdf, normalize(vec2(-0.55, -0.83))), 0.0), 1.8);
+                let spec_bounce = pow(max(dot(n_sdf, normalize(vec2(0.55, 0.83))), 0.0), 2.4) * 0.38;
+                let fresnel = clamp(0.18 + spec_key * 0.88 + spec_bounce, 0.0, 1.15);
+                if is_light_glass && glass_rim.a > 0.01 {
+                    let contact = smoothstep(-1.6 - aa, 0.0, d) * (1.0 - clamp(spec_key, 0.0, 1.0) * 0.7);
+                    glass_rgb = mix(glass_rgb, glass_rgb * 0.88, contact * 0.42);
+                }
+                glass_rgb = clamp(glass_rgb + glass_rim.rgb * (glass_rim.a * rim_band * fresnel), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            }
             body_pm = vec4(glass_rgb, 1.0);
         } else {
             body_pm = vec4(fill_col.rgb * fill_col.a, fill_col.a);
@@ -894,12 +1068,8 @@ fn main(@builtin(global_invocation_id) gid: uvec3) {
     }
     let src_sz = tex_size(u_src);
     let ssz = max(src_sz, uvec2(1u, 1u)) - uvec2(1u, 1u);
-    let s = uvec2(gid.x * 2u, gid.y * 2u);
-    let c0 = tex_load(u_src, min(s, ssz));
-    let c1 = tex_load(u_src, min(s + uvec2(1u, 0u), ssz));
-    let c2 = tex_load(u_src, min(s + uvec2(0u, 1u), ssz));
-    let c3 = tex_load(u_src, min(s + uvec2(1u, 1u), ssz));
-    tex_store(u_dst, gid.xy, (c0 + c1 + c2 + c3) * 0.25);
+    let c = tex_load(u_src, min(gid.xy, ssz));
+    tex_store(u_dst, gid.xy, c);
 }
 """#
 
@@ -914,27 +1084,27 @@ fn main(@builtin(global_invocation_id) gid: uvec3) {
     if gid.x >= dsz.x || gid.y >= dsz.y {
         return;
     }
-    let inv = vec2(1.0 / f32(dsz.x), 1.0 / f32(dsz.y));
-    let uv = (vec2(f32(gid.x), f32(gid.y)) + vec2(0.5, 0.5)) * inv;
+    let ssz = tex_size(u_src);
+    let uv = (vec2(f32(gid.x), f32(gid.y)) + vec2(0.5, 0.5)) / vec2(f32(dsz.x), f32(dsz.y));
+    let st = vec2(1.0 / max(f32(ssz.x), 1.0), 1.0 / max(f32(ssz.y), 1.0));
 
-    var sum: vec4 = sample_lod(u_src, u_sampler, uv, 0.0) * 0.204164;
+    let e = sample_lod(u_src, u_sampler, uv, 0.0);
+    let f = sample_lod(u_src, u_sampler, uv + vec2(-0.5 * st.x, -0.5 * st.y), 0.0);
+    let g = sample_lod(u_src, u_sampler, uv + vec2( 0.5 * st.x, -0.5 * st.y), 0.0);
+    let h = sample_lod(u_src, u_sampler, uv + vec2(-0.5 * st.x,  0.5 * st.y), 0.0);
+    let i = sample_lod(u_src, u_sampler, uv + vec2( 0.5 * st.x,  0.5 * st.y), 0.0);
 
-    let off1 = 1.5 * inv.x;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(off1, 0.0), 0.0) * 0.180174;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(off1, 0.0), 0.0) * 0.180174;
+    let b = sample_lod(u_src, u_sampler, uv + vec2(0.0, -st.y), 0.0);
+    let d = sample_lod(u_src, u_sampler, uv + vec2(-st.x, 0.0), 0.0);
+    let j = sample_lod(u_src, u_sampler, uv + vec2( st.x, 0.0), 0.0);
+    let l = sample_lod(u_src, u_sampler, uv + vec2(0.0,  st.y), 0.0);
 
-    let off2 = 3.0 * inv.x;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(off2, 0.0), 0.0) * 0.123832;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(off2, 0.0), 0.0) * 0.123832;
+    let a = sample_lod(u_src, u_sampler, uv + vec2(-st.x, -st.y), 0.0);
+    let c = sample_lod(u_src, u_sampler, uv + vec2( st.x, -st.y), 0.0);
+    let k = sample_lod(u_src, u_sampler, uv + vec2(-st.x,  st.y), 0.0);
+    let m = sample_lod(u_src, u_sampler, uv + vec2( st.x,  st.y), 0.0);
 
-    let off3 = 4.5 * inv.x;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(off3, 0.0), 0.0) * 0.066282;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(off3, 0.0), 0.0) * 0.066282;
-
-    let off4 = 6.0 * inv.x;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(off4, 0.0), 0.0) * 0.027631;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(off4, 0.0), 0.0) * 0.027631;
-
+    let sum = (f + g + h + i) * 0.125 + e * 0.125 + (b + d + j + l) * 0.0625 + (a + c + k + m) * 0.03125;
     tex_store(u_dst, gid.xy, sum);
 }
 """#
@@ -952,26 +1122,18 @@ fn main(@builtin(global_invocation_id) gid: uvec3) {
     }
     let inv = vec2(1.0 / f32(dsz.x), 1.0 / f32(dsz.y));
     let uv = (vec2(f32(gid.x), f32(gid.y)) + vec2(0.5, 0.5)) * inv;
+    let r = inv * 1.15;
 
-    var sum: vec4 = sample_lod(u_src, u_sampler, uv, 0.0) * 0.204164;
-
-    let off1 = 1.5 * inv.y;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(0.0, off1), 0.0) * 0.180174;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(0.0, off1), 0.0) * 0.180174;
-
-    let off2 = 3.0 * inv.y;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(0.0, off2), 0.0) * 0.123832;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(0.0, off2), 0.0) * 0.123832;
-
-    let off3 = 4.5 * inv.y;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(0.0, off3), 0.0) * 0.066282;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(0.0, off3), 0.0) * 0.066282;
-
-    let off4 = 6.0 * inv.y;
-    sum += sample_lod(u_src, u_sampler, uv + vec2(0.0, off4), 0.0) * 0.027631;
-    sum += sample_lod(u_src, u_sampler, uv - vec2(0.0, off4), 0.0) * 0.027631;
-
-    tex_store(u_dst, gid.xy, sum);
+    let c0 = sample_lod(u_src, u_sampler, uv, 0.0) * 0.25;
+    let card = (sample_lod(u_src, u_sampler, uv + vec2(-r.x, 0.0), 0.0)
+              + sample_lod(u_src, u_sampler, uv + vec2( r.x, 0.0), 0.0)
+              + sample_lod(u_src, u_sampler, uv + vec2(0.0, -r.y), 0.0)
+              + sample_lod(u_src, u_sampler, uv + vec2(0.0,  r.y), 0.0)) * 0.125;
+    let diag = (sample_lod(u_src, u_sampler, uv + vec2(-r.x, -r.y), 0.0)
+              + sample_lod(u_src, u_sampler, uv + vec2( r.x, -r.y), 0.0)
+              + sample_lod(u_src, u_sampler, uv + vec2(-r.x,  r.y), 0.0)
+              + sample_lod(u_src, u_sampler, uv + vec2( r.x,  r.y), 0.0)) * 0.0625;
+    tex_store(u_dst, gid.xy, c0 + card + diag);
 }
 """#
 

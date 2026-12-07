@@ -65,21 +65,175 @@ pub struct VkSceneRenderer {
     canvas_slot: u32,
     canvas_w: i32,
     canvas_h: i32,
-    blur_a_slot: u32,
-    blur_b_slot: u32,
-    blur_w: i32,
-    blur_h: i32,
+    backdrop_slot: u32,
+    backdrop_mip_views: [u64; 5],
+    backdrop_mip_w: [i32; 5],
+    backdrop_mip_h: [i32; 5],
+    backdrop_mip_count: i32,
+    blur_scratch_slot: u32,
+    backdrop_w: i32,
+    backdrop_h: i32,
 
     grid_order_scratch: []i32,
     readback_scratch: []u8,
     last_encode_us: f64,
     last_gpu_submit_us: f64,
     last_readback_us: f64,
+    last_glass_blur_passes: i32,
     last_direct_swapchain: bool,
 }
 
 fn is_glass_inst(inst: &stypes.SdfInstance) -> bool {
     inst.kind == stypes.SDF_KIND_GLASS_RECT || inst.flags.bit_and(stypes.SDF_FLAG_GLASS) != 0
+}
+
+fn compute_vk_mip_count(w: i32, h: i32) -> i32 {
+    mut m := if w > h { w } else { h }
+    mut levels: i32 = 1
+    while m > 1 && levels < stypes.BACKDROP_MIP_LEVELS {
+        m = m / 2
+        levels += 1
+    }
+    levels
+}
+
+fn vk_rects_overlap_strict(ax0: f32, ay0: f32, ax1: f32, ay1: f32, bx0: f32, by0: f32, bx1: f32, by1: f32) -> bool {
+    !(ax1 <= bx0 + 0.5 || ax0 >= bx1 - 0.5 || ay1 <= by0 + 0.5 || ay0 >= by1 - 0.5)
+}
+
+fn vk_inst_overlap_strict(a: &stypes.SdfInstance, b: &stypes.SdfInstance) -> bool {
+    vk_rects_overlap_strict(
+        a.bounds[0], a.bounds[1], a.bounds[0] + a.bounds[2], a.bounds[1] + a.bounds[3],
+        b.bounds[0], b.bounds[1], b.bounds[0] + b.bounds[2], b.bounds[1] + b.bounds[3],
+    )
+}
+
+fn vk_rect_inside_inst(rx0: f32, ry0: f32, rx1: f32, ry1: f32, inst: &stypes.SdfInstance) -> bool {
+    ix0 := inst.bounds[0]
+    iy0 := inst.bounds[1]
+    ix1 := ix0 + inst.bounds[2]
+    iy1 := iy0 + inst.bounds[3]
+    rx0 >= ix0 - 1.0 && ry0 >= iy0 - 1.0 && rx1 <= ix1 + 1.0 && ry1 <= iy1 + 1.0
+}
+
+struct VkGlassSlot {
+    inst_idx: i32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dirty: bool,
+}
+
+struct VkGlassDirtyTracker {
+    cursor: i32,
+    undirty_count: i32,
+    union_x0: f32,
+    union_y0: f32,
+    union_x1: f32,
+    union_y1: f32,
+}
+
+impl VkGlassDirtyTracker {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            undirty_count: 0,
+            union_x0: 0.0,
+            union_y0: 0.0,
+            union_x1: 0.0,
+            union_y1: 0.0,
+        }
+    }
+
+    fn prepare(&mut self, slots: &mut []VkGlassSlot, instances: &[]stypes.SdfInstance) {
+        slots.clear()
+        self.cursor = 0
+        self.undirty_count = 0
+        for i in 0..instances.len {
+            if is_glass_inst(&instances[i]) {
+                b := instances[i].bounds
+                slots.push(VkGlassSlot {
+                    inst_idx: i,
+                    x0: b[0],
+                    y0: b[1],
+                    x1: b[0] + b[2],
+                    y1: b[1] + b[3],
+                    dirty: true,
+                })
+            }
+        }
+    }
+
+    fn advance_to(&mut self, slots: &[]VkGlassSlot, inst_idx: i32) {
+        while self.cursor < slots.len && slots[self.cursor].inst_idx < inst_idx {
+            if !slots[self.cursor].dirty { self.undirty_count -= 1 }
+            self.cursor += 1
+        }
+    }
+
+    fn is_inst_dirty(&self, slots: &[]VkGlassSlot, inst_idx: i32) -> bool {
+        mut k := self.cursor
+        while k < slots.len {
+            if slots[k].inst_idx == inst_idx { return slots[k].dirty }
+            if slots[k].inst_idx > inst_idx { break }
+            k += 1
+        }
+        true
+    }
+
+    fn mark_all_clean(&mut self, slots: &mut []VkGlassSlot) {
+        n := slots.len
+        if self.cursor >= n {
+            self.undirty_count = 0
+            return
+        }
+        self.undirty_count = n - self.cursor
+        mut ux0 := slots[self.cursor].x0
+        mut uy0 := slots[self.cursor].y0
+        mut ux1 := slots[self.cursor].x1
+        mut uy1 := slots[self.cursor].y1
+        for k in self.cursor..n {
+            slots[k].dirty = false
+            if slots[k].x0 < ux0 { ux0 = slots[k].x0 }
+            if slots[k].y0 < uy0 { uy0 = slots[k].y0 }
+            if slots[k].x1 > ux1 { ux1 = slots[k].x1 }
+            if slots[k].y1 > uy1 { uy1 = slots[k].y1 }
+        }
+        self.union_x0 = ux0
+        self.union_y0 = uy0
+        self.union_x1 = ux1
+        self.union_y1 = uy1
+    }
+
+    fn mark_rect(&mut self, slots: &mut []VkGlassSlot, x0: f32, y0: f32, x1: f32, y1: f32) {
+        if self.undirty_count <= 0 || x1 <= x0 || y1 <= y0 { return }
+        if !vk_rects_overlap_strict(x0, y0, x1, y1, self.union_x0, self.union_y0, self.union_x1, self.union_y1) {
+            return
+        }
+        for k in self.cursor..slots.len {
+            if !slots[k].dirty && vk_rects_overlap_strict(x0, y0, x1, y1, slots[k].x0, slots[k].y0, slots[k].x1, slots[k].y1) {
+                slots[k].dirty = true
+                self.undirty_count -= 1
+                if self.undirty_count <= 0 { return }
+            }
+        }
+    }
+
+    fn mark_inst(&mut self, slots: &mut []VkGlassSlot, inst: &stypes.SdfInstance) {
+        if self.undirty_count <= 0 { return }
+        b := inst.bounds
+        c := inst.clip_rect
+        bx0 := if b[0] > c[0] { b[0] } else { c[0] }
+        by0 := if b[1] > c[1] { b[1] } else { c[1] }
+        bx1_raw := b[0] + b[2]
+        cx1 := c[0] + c[2]
+        bx1 := if bx1_raw < cx1 { bx1_raw } else { cx1 }
+        by1_raw := b[1] + b[3]
+        cy1 := c[1] + c[3]
+        by1 := if by1_raw < cy1 { by1_raw } else { cy1 }
+        self.mark_rect(slots, bx0, by0, bx1, by1)
+    }
 }
 
 fn inst_tex_id(inst: &stypes.SdfInstance) -> u32 {
@@ -111,15 +265,20 @@ impl VkSceneRenderer {
             canvas_slot: 0,
             canvas_w: 0,
             canvas_h: 0,
-            blur_a_slot: 0,
-            blur_b_slot: 0,
-            blur_w: 0,
-            blur_h: 0,
+            backdrop_slot: 0,
+            backdrop_mip_views: [0, 0, 0, 0, 0],
+            backdrop_mip_w: [0, 0, 0, 0, 0],
+            backdrop_mip_h: [0, 0, 0, 0, 0],
+            backdrop_mip_count: 0,
+            blur_scratch_slot: 0,
+            backdrop_w: 0,
+            backdrop_h: 0,
             grid_order_scratch: [],
             readback_scratch: [],
             last_encode_us: 0.0,
             last_gpu_submit_us: 0.0,
             last_readback_us: 0.0,
+            last_glass_blur_passes: 0,
             last_direct_swapchain: false,
         }
     }
@@ -270,15 +429,20 @@ impl VkSceneRenderer {
                 canvas_slot: 0,
                 canvas_w: 0,
                 canvas_h: 0,
-                blur_a_slot: 0,
-                blur_b_slot: 0,
-                blur_w: 0,
-                blur_h: 0,
+                backdrop_slot: 0,
+                backdrop_mip_views: [0, 0, 0, 0, 0],
+                backdrop_mip_w: [0, 0, 0, 0, 0],
+                backdrop_mip_h: [0, 0, 0, 0, 0],
+                backdrop_mip_count: 0,
+                blur_scratch_slot: 0,
+                backdrop_w: 0,
+                backdrop_h: 0,
                 grid_order_scratch: [],
                 readback_scratch: [],
                 last_encode_us: 0.0,
                 last_gpu_submit_us: 0.0,
                 last_readback_us: 0.0,
+                last_glass_blur_passes: 0,
                 last_direct_swapchain: false,
             })
         }
@@ -287,11 +451,15 @@ impl VkSceneRenderer {
     pub fn dispose(&mut self) {
         unsafe {
             _ := vk.save_pipeline_cache()
-            vk.destroy_texture_slot(self.blur_b_slot)
-            vk.destroy_texture_slot(self.blur_a_slot)
+            for i in 0..5 {
+                vk.destroy_image_view(self.backdrop_mip_views[i])
+                self.backdrop_mip_views[i] = 0
+            }
+            vk.destroy_texture_slot(self.blur_scratch_slot)
+            vk.destroy_texture_slot(self.backdrop_slot)
             vk.destroy_texture_slot(self.canvas_slot)
-            self.blur_b_slot = 0
-            self.blur_a_slot = 0
+            self.blur_scratch_slot = 0
+            self.backdrop_slot = 0
             self.canvas_slot = 0
             for i in 0..2 {
                 vk.destroy_buffer(&mut self.inst_ring[i])
@@ -342,41 +510,83 @@ impl VkSceneRenderer {
     }
 
     fn ensure_blur_targets(&mut self, w_px: i32, h_px: i32) -> Result<(), string> {
-        bw := if w_px / 2 < 1 { 1 } else { w_px / 2 }
-        bh := if h_px / 2 < 1 { 1 } else { h_px / 2 }
-        if self.blur_a_slot != 0 && self.blur_b_slot != 0 && self.blur_w == bw && self.blur_h == bh {
+        w := if w_px < 1 { 1 } else { w_px }
+        h := if h_px < 1 { 1 } else { h_px }
+        if self.backdrop_slot != 0 && self.backdrop_w == w && self.backdrop_h == h {
             return .Ok(())
         }
         unsafe {
+            mips := compute_vk_mip_count(w, h)
             usage := vk.VK_IMAGE_USAGE_SAMPLED_BIT.bit_or(vk.VK_IMAGE_USAGE_STORAGE_BIT)
-            sa := vk.create_texture_2d(vk.VK_FORMAT_R8G8B8A8_UNORM, bw, bh, usage, false)?
-            sb := match vk.create_texture_2d(vk.VK_FORMAT_R8G8B8A8_UNORM, bw, bh, usage, false) {
-                .Ok(s) => s,
-                .Err(e) => { vk.destroy_texture_slot(sa); return .Err(e) },
+            bs := vk.create_texture_2d_mips(vk.VK_FORMAT_R8G8B8A8_UNORM, w, h, u32(mips), usage, false)?
+            mut views: [u64; 5] = [0, 0, 0, 0, 0]
+            mut mw: [i32; 5] = [0, 0, 0, 0, 0]
+            mut mh: [i32; 5] = [0, 0, 0, 0, 0]
+            mut cw := w
+            mut ch := h
+            for i in 0..mips {
+                v := match vk.create_mip_image_view(bs, u32(i)) {
+                    .Ok(vv) => vv,
+                    .Err(e) => {
+                        for j in 0..i { vk.destroy_image_view(views[j]) }
+                        vk.destroy_texture_slot(bs)
+                        return .Err(e)
+                    },
+                }
+                views[i] = v
+                mw[i] = cw
+                mh[i] = ch
+                cw = if cw / 2 > 1 { cw / 2 } else { 1 }
+                ch = if ch / 2 > 1 { ch / 2 } else { 1 }
             }
-            vk.destroy_texture_slot(self.blur_a_slot)
-            vk.destroy_texture_slot(self.blur_b_slot)
-            self.blur_a_slot = sa
-            self.blur_b_slot = sb
-            self.blur_w = bw
-            self.blur_h = bh
+            mut scratch: u32 = 0
+            if mips >= 3 {
+                scratch = match vk.create_texture_2d(vk.VK_FORMAT_R8G8B8A8_UNORM, mw[2], mh[2], usage, false) {
+                    .Ok(ss) => ss,
+                    .Err(e) => {
+                        for j in 0..mips { vk.destroy_image_view(views[j]) }
+                        vk.destroy_texture_slot(bs)
+                        return .Err(e)
+                    },
+                }
+            }
+            for i in 0..5 {
+                vk.destroy_image_view(self.backdrop_mip_views[i])
+                self.backdrop_mip_views[i] = views[i]
+                self.backdrop_mip_w[i] = mw[i]
+                self.backdrop_mip_h[i] = mh[i]
+            }
+            vk.destroy_texture_slot(self.blur_scratch_slot)
+            vk.destroy_texture_slot(self.backdrop_slot)
+            self.backdrop_slot = bs
+            self.blur_scratch_slot = scratch
+            self.backdrop_mip_count = mips
+            self.backdrop_w = w
+            self.backdrop_h = h
             .Ok(())
         }
     }
 
-    unsafe fn dispatch_blur_step(&self, cmd: *mut ffi.c_void, desc_pool: u64, pipe: u64, src_slot: u32, dst_slot: u32) -> Result<(), string> {
-        vk.cmd_transition_slot(cmd, src_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        vk.cmd_transition_slot(cmd, dst_slot, vk.VK_IMAGE_LAYOUT_GENERAL)
+    unsafe fn dispatch_blur_views(
+        &self,
+        cmd: *mut ffi.c_void,
+        desc_pool: u64,
+        pipe: u64,
+        src_view: u64,
+        dst_view: u64,
+        dw: i32,
+        dh: i32,
+    ) -> Result<(), string> {
         dset := vk.alloc_desc_set_from(desc_pool, self.blur_dsl)?
         src_info := vk.VkDescriptorImageInfo {
             sampler: 0,
-            image_view: vk.slot_view(src_slot),
+            image_view: src_view,
             image_layout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             pad: 0,
         }
         dst_info := vk.VkDescriptorImageInfo {
             sampler: 0,
-            image_view: vk.slot_view(dst_slot),
+            image_view: dst_view,
             image_layout: vk.VK_IMAGE_LAYOUT_GENERAL,
             pad: 0,
         }
@@ -426,19 +636,53 @@ impl VkSceneRenderer {
         vk.update_desc_sets(&writes)
         vk.cmd_bind_pipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipe)
         vk.cmd_bind_desc_set(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, self.blur_layout, dset)
-        gx := u32((self.blur_w + 15) / 16)
-        gy := u32((self.blur_h + 15) / 16)
+        gx := u32((dw + 15) / 16)
+        gy := u32((dh + 15) / 16)
         vk.cmd_dispatch(cmd, gx, gy, 1)
         .Ok(())
     }
 
     unsafe fn encode_backdrop_blur(&self, cmd: *mut ffi.c_void, desc_pool: u64, src_canvas_slot: u32) -> Result<(), string> {
-        self.dispatch_blur_step(cmd, desc_pool, self.reduce_pipe, src_canvas_slot, self.blur_a_slot)?
-        for _ in 0..2 {
-            self.dispatch_blur_step(cmd, desc_pool, self.blur_h_pipe, self.blur_a_slot, self.blur_b_slot)?
-            self.dispatch_blur_step(cmd, desc_pool, self.blur_v_pipe, self.blur_b_slot, self.blur_a_slot)?
+        if self.backdrop_slot == 0 || self.backdrop_mip_count <= 0 { return .Ok(()) }
+        bd_img := vk.slot_image(self.backdrop_slot)
+        vk.cmd_transition_slot(cmd, src_canvas_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        vk.cmd_transition_slot(cmd, self.backdrop_slot, vk.VK_IMAGE_LAYOUT_GENERAL)
+
+        // 1. Copy full-res canvas -> backdrop mip 0
+        self.dispatch_blur_views(
+            cmd, desc_pool, self.reduce_pipe,
+            vk.slot_view(src_canvas_slot), self.backdrop_mip_views[0],
+            self.backdrop_mip_w[0], self.backdrop_mip_h[0],
+        )?
+        vk.cmd_transition_mip_raw(cmd, bd_img, vk.VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+
+        // 2. Build 5-level Dual-Kawase pyramid (mip 1..4) with creamy 9-tap tent polish on mip 2
+        for m in 1..self.backdrop_mip_count {
+            self.dispatch_blur_views(
+                cmd, desc_pool, self.blur_h_pipe,
+                self.backdrop_mip_views[m - 1], self.backdrop_mip_views[m],
+                self.backdrop_mip_w[m], self.backdrop_mip_h[m],
+            )?
+            vk.cmd_transition_mip_raw(cmd, bd_img, vk.VK_IMAGE_ASPECT_COLOR_BIT, u32(m), 1, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+
+            if m == 2 && self.blur_scratch_slot != 0 {
+                vk.cmd_transition_slot(cmd, self.blur_scratch_slot, vk.VK_IMAGE_LAYOUT_GENERAL)
+                self.dispatch_blur_views(
+                    cmd, desc_pool, self.blur_v_pipe,
+                    self.backdrop_mip_views[2], vk.slot_view(self.blur_scratch_slot),
+                    self.backdrop_mip_w[2], self.backdrop_mip_h[2],
+                )?
+                vk.cmd_transition_slot(cmd, self.blur_scratch_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                vk.cmd_transition_mip_raw(cmd, bd_img, vk.VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.VK_IMAGE_LAYOUT_GENERAL)
+                self.dispatch_blur_views(
+                    cmd, desc_pool, self.blur_v_pipe,
+                    vk.slot_view(self.blur_scratch_slot), self.backdrop_mip_views[2],
+                    self.backdrop_mip_w[2], self.backdrop_mip_h[2],
+                )?
+                vk.cmd_transition_mip_raw(cmd, bd_img, vk.VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, vk.VK_IMAGE_LAYOUT_GENERAL, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            }
         }
-        vk.cmd_transition_slot(cmd, self.blur_a_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        vk.set_slot_layout(self.backdrop_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         .Ok(())
     }
 
@@ -540,6 +784,8 @@ impl VkSceneRenderer {
         grid_cursor: &mut i32,
         max_z: i32,
         check_max: bool,
+        dirty: &mut VkGlassDirtyTracker,
+        glass_slots: &mut []VkGlassSlot,
     ) -> Result<bool, string> {
         if grid_cursor >= self.grid_order_scratch.len { return .Ok(false) }
         if check_max && sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer > max_z {
@@ -588,6 +834,13 @@ impl VkSceneRenderer {
             if check_max && gd.z_layer > max_z { break }
             grid_cursor += 1
             if gd.cell_count <= 0 { continue }
+            dirty.mark_rect(
+                glass_slots,
+                gd.origin_x,
+                gd.origin_y,
+                gd.origin_x + f32(gd.cols) * gd.cell_w,
+                gd.origin_y + f32(gd.rows) * gd.cell_h,
+            )
             cu := CellGridPush {
                 origin_x: gd.origin_x,
                 origin_y: gd.origin_y,
@@ -672,9 +925,12 @@ impl VkSceneRenderer {
         if has_glass {
             self.ensure_blur_targets(w_px, h_px)?
         }
-        bd_w := if has_glass { f32(self.blur_w) } else { 0.0 }
-        bd_h := if has_glass { f32(self.blur_h) } else { 0.0 }
-        uniforms := sc.uniforms(bd_w, bd_h)
+        bd_w := if has_glass { f32(self.backdrop_w) } else { 0.0 }
+        bd_h := if has_glass { f32(self.backdrop_h) } else { 0.0 }
+        mut uniforms := sc.uniforms(bd_w, bd_h)
+        if has_glass && self.backdrop_mip_count > 0 {
+            uniforms.pad = u32(self.backdrop_mip_count - 1)
+        }
 
         vk.cmd_transition_slot(cmd, glyph_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         vk.cmd_transition_slot(cmd, fallback_slot, vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -697,39 +953,74 @@ impl VkSceneRenderer {
         mut bound_tex_id: u32 = 0
         mut cur_image_slot := fallback_slot
         mut cur_backdrop_slot := fallback_slot
+        mut blur_passes: i32 = 0
+        mut dirty := VkGlassDirtyTracker::new()
+        mut glass_slots: []VkGlassSlot = []
+        if has_glass {
+            glass_slots.reserve(16)
+            dirty.prepare(&mut glass_slots, &sc.instances)
+        }
         self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
 
         mut idx: i32 = 0
         while idx < inst_count {
             inst_z := sc.instances[idx].z_layer
             if grid_cursor < grid_count {
-                emitted := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, inst_z - 1, true)?
+                emitted := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, inst_z - 1, true, &mut dirty, &mut glass_slots)?
                 if emitted {
                     self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
                 }
             }
 
             if has_glass && is_glass_inst(&sc.instances[idx]) {
+                dirty.advance_to(&glass_slots, idx)
                 if grid_cursor < grid_count {
-                    _ := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, inst_z, true)?
+                    gd_next := sc.cell_grids[self.grid_order_scratch[grid_cursor]]
+                    if gd_next.z_layer == inst_z {
+                        gx1 := gd_next.origin_x + f32(gd_next.cols) * gd_next.cell_w
+                        gy1 := gd_next.origin_y + f32(gd_next.rows) * gd_next.cell_h
+                        if !vk_rect_inside_inst(gd_next.origin_x, gd_next.origin_y, gx1, gy1, &sc.instances[idx]) {
+                            emitted := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, inst_z, true, &mut dirty, &mut glass_slots)?
+                            if emitted {
+                                self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+                            }
+                        }
+                    }
                 }
-                vk.cmd_end_rendering(cmd)
-                self.encode_backdrop_blur(cmd, desc_pool, self.canvas_slot)?
-                cur_backdrop_slot = self.blur_a_slot
-                vk.cmd_transition_slot(cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                vk.cmd_begin_rendering_color(
-                    cmd, target_view, w_px, h_px,
-                    false, clear.r, clear.g, clear.b, clear.a,
-                )
-                cur_image_slot = fallback_slot
-                bound_tex_id = 0
-                self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+                if dirty.is_inst_dirty(&glass_slots, idx) {
+                    vk.cmd_end_rendering(cmd)
+                    self.encode_backdrop_blur(cmd, desc_pool, self.canvas_slot)?
+                    blur_passes += 1
+                    cur_backdrop_slot = self.backdrop_slot
+                    dirty.mark_all_clean(&mut glass_slots)
+                    vk.cmd_transition_slot(cmd, self.canvas_slot, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                    vk.cmd_begin_rendering_color(
+                        cmd, target_view, w_px, h_px,
+                        false, clear.r, clear.g, clear.b, clear.a,
+                    )
+                    cur_image_slot = fallback_slot
+                    bound_tex_id = 0
+                    self.bind_sdf_descriptors(cmd, desc_pool, frame_slot, use_bgra_pipe, glyph_slot, cur_image_slot, cur_backdrop_slot, uniforms)?
+                }
 
                 mut g_end := idx + 1
                 while g_end < inst_count && is_glass_inst(&sc.instances[g_end]) && sc.instances[g_end].z_layer == inst_z {
+                    if dirty.is_inst_dirty(&glass_slots, g_end) { break }
+                    mut overlaps_prev := false
+                    for prev in idx..g_end {
+                        if vk_inst_overlap_strict(&sc.instances[prev], &sc.instances[g_end]) {
+                            overlaps_prev = true
+                            break
+                        }
+                    }
+                    if overlaps_prev { break }
                     g_end += 1
                 }
                 vk.cmd_draw(cmd, 4, u32(g_end - idx), 0, u32(idx))
+                dirty.advance_to(&glass_slots, g_end)
+                for k in idx..g_end {
+                    dirty.mark_inst(&mut glass_slots, &sc.instances[k])
+                }
                 idx = g_end
                 continue
             }
@@ -751,12 +1042,20 @@ impl VkSceneRenderer {
                 batch_end += 1
             }
             vk.cmd_draw(cmd, 4, u32(batch_end - idx), 0, u32(idx))
+            if has_glass && dirty.undirty_count > 0 {
+                for k in idx..batch_end {
+                    dirty.mark_inst(&mut glass_slots, &sc.instances[k])
+                    if dirty.undirty_count <= 0 { break }
+                }
+            }
             idx = batch_end
         }
 
         if grid_cursor < grid_count {
-            _ := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, 0, false)?
+            _ := self.emit_cell_grid_range(cmd, desc_pool, frame_slot, use_bgra_pipe, sc, glyph_slot, &mut grid_cursor, 0, false, &mut dirty, &mut glass_slots)?
         }
+
+        self.last_glass_blur_passes = blur_passes
 
         vk.cmd_end_rendering(cmd)
         .Ok(())

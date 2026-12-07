@@ -1,0 +1,142 @@
+// Headless Verification Suite for Flagship #23: Värld (Vector GIS, Projections, Geodesic Math,
+// Crisp SVG Icons, Semantic Accessibility, and Live DevTools X-Ray Inspector).
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.app as vapp
+import ..src.geo as geo
+
+@test fn varld_geodesic_math_and_projections() {
+    // Stockholm (ARN) to Tokyo (NRT) great-circle distance is ~8,180 km
+    arn := geo.LatLon::new(59.33, 18.07)
+    nrt := geo.LatLon::new(35.68, 139.69)
+    d := geo.haversine_km(arn, nrt)
+    assert(d > 8000.0 && d < 8400.0, f"expected ARN->NRT ~8180 km, got {d}")
+
+    // Equator round-trip projection accuracy
+    p_eq := geo.LatLon::new(59.33, 18.07)
+    uv_m := geo.project_norm(p_eq, .WebMercator)
+    back_m := geo.unproject_norm(uv_m.x, uv_m.y, .WebMercator)
+    assert((back_m.lat - p_eq.lat).abs() < 0.05 && (back_m.lon - p_eq.lon).abs() < 0.05)
+
+    uv_e := geo.project_norm(p_eq, .Equirectangular)
+    back_e := geo.unproject_norm(uv_e.x, uv_e.y, .Equirectangular)
+    assert((back_e.lat - p_eq.lat).abs() < 0.05 && (back_e.lon - p_eq.lon).abs() < 0.05)
+
+    // Great-circle slerp generates exact endpoint count
+    arc := geo.great_circle_points(arn, nrt, 24)
+    assert(arc.len == 25)
+    assert((arc[0].lat - arn.lat).abs() < 0.05)
+    assert((arc[24].lat - nrt.lat).abs() < 0.05)
+}
+
+@test fn varld_headless_render_vector_map_icons_and_devtools() {
+    mut h := hd.HeadlessApp::new(1440.0, 900.0, 1.0).unwrap()
+    defer h.dispose()
+
+    mut state := vapp.VarldApp::new()
+    state.set_viewport(1440.0, 900.0)
+    state.ensure_gpu_assets(h.renderer_mut())
+    assert(state.map_tex.is_valid())
+    assert(state.icons.cached_count() >= 10)
+
+    // Render Arctic Dark mode & check invariants
+    tree := state.view()
+    h.render_frame(&tree).unwrap()
+    h.assert_layout_invariants().unwrap()
+
+    // Semantic A11y tree finds buttons & interactive world map canvas
+    a11y_tree := h.capture_a11y(&tree)
+    assert(a11y_tree.find_by_role(.Canvas).len >= 1)
+    assert(a11y_tree.find_by_label("Nordics").is_some())
+
+    // Switch projection to Equirectangular and re-rasterize vector map
+    ev_eq := ui.UiEvent.Click(vapp.ID_BTN_PROJ_EQUI, .Left, 1)
+    state.handle_event(&ev_eq)
+    assert(state.proj == .Equirectangular)
+    assert(state.map_dirty)
+    state.ensure_gpu_assets(h.renderer_mut())
+    assert(!state.map_dirty)
+
+    // Toggle Light Nordic Parchment mode & Nordic camera preset
+    ev_light := ui.UiEvent.Click(vapp.ID_BTN_THEME, .Left, 1)
+    state.handle_event(&ev_light)
+    ev_nordic := ui.UiEvent.Click(vapp.ID_BTN_PRESET_NRD, .Left, 1)
+    state.handle_event(&ev_nordic)
+    state.ensure_gpu_assets(h.renderer_mut())
+
+    // Open DevTools via F12, capture live inspect tree & render with X-Ray overlay
+    ev_f12 := ui.UiEvent.Key(.F(12), u16(0), input.Modifiers::none())
+    state.handle_event(&ev_f12)
+    assert(state.devtools.is_open())
+
+    app_only := state.view_app_only()
+    h.render_frame(&app_only).unwrap()
+    state.devtools.capture_from_headless(&h, &app_only)
+    assert(state.devtools.nodes.len > 20)
+
+    with_dt := state.view()
+    h.render_frame(&with_dt).unwrap()
+    h.assert_layout_invariants().unwrap()
+}
+
+@test fn varld_responsive_breakpoints_render_cleanly() {
+    mut h := hd.HeadlessApp::new(860.0, 780.0, 1.0).unwrap()
+    defer h.dispose()
+    mut state := vapp.VarldApp::new()
+    state.ensure_gpu_assets(h.renderer_mut())
+
+    // Medium Split-View
+    state.set_viewport(860.0, 780.0)
+    t_md := state.view()
+    h.render_frame(&t_md).unwrap()
+    h.assert_layout_invariants().unwrap()
+
+    // Compact Phone Width
+    h.resize(460.0, 820.0)
+    state.set_viewport(460.0, 820.0)
+    t_xs := state.view()
+    h.render_frame(&t_xs).unwrap()
+    h.assert_layout_invariants().unwrap()
+}
+
+@test fn varld_calibrated_cursor_anchored_zoom_and_bounded_pan() {
+    mut state := vapp.VarldApp::new()
+    state.set_viewport(1440.0, 900.0)
+    vp := state.camera.viewport
+    anchor := geom.Vec2::new(vp.x + vp.w * 0.62, vp.y + vp.h * 0.35)
+
+    // 1. Small precision trackpad scroll tick (2px) must zoom gently (< 2%), NOT jump 12%!
+    z0 := state.display_zoom()
+    state.handle_event(&ui.UiEvent.Wheel(vapp.ID_MAP_STAGE, geom.Vec2::new(0.0, -2.0), anchor, input.Modifiers::none()))
+    z1 := state.display_zoom()
+    assert(z1 > z0 && z1 < z0 * 1.02, f"expected gentle trackpad zoom, got {z0} -> {z1}")
+
+    // 2. Cursor-anchored zoom keeps world point under pointer pinned when zoomed into the map!
+    state.focus_nordics()
+    world_before := state.camera.screen_to_world(anchor)
+    state.handle_event(&ui.UiEvent.Wheel(vapp.ID_MAP_STAGE, geom.Vec2::new(0.0, -48.0), anchor, input.Modifiers::none()))
+    world_after := state.camera.screen_to_world(anchor)
+    assert((world_before.x - world_after.x).abs() < 1.0 && (world_before.y - world_after.y).abs() < 1.0)
+
+    // 3. Pure horizontal scroll must NOT change zoom!
+    z2 := state.display_zoom()
+    state.handle_event(&ui.UiEvent.Wheel(vapp.ID_MAP_STAGE, geom.Vec2::new(25.0, 0.0), anchor, input.Modifiers::none()))
+    assert((state.display_zoom() - z2).abs() < 1e-4, "horizontal scroll must not alter map zoom")
+
+    // 4. Trackpad Magnify pinch zooms cleanly and safely clamps extreme negative deltas!
+    state.handle_event(&ui.UiEvent.Magnify(0.20, anchor))
+    assert(state.display_zoom() > z2 * 1.15)
+    state.handle_event(&ui.UiEvent.Magnify(-5.0, anchor))
+    assert(state.display_zoom() >= 1.0 && state.display_zoom() <= 10.0)
+
+    // 5. Smooth preset fly-to animation settles cleanly onto Nordics
+    state.focus_global()
+    state.handle_event(&ui.UiEvent.Click(vapp.ID_BTN_PRESET_NRD, .Left, 1))
+    assert(state.camera.is_animating())
+    for _ in 0..100 { state.advance(0.016) }
+    assert(!state.camera.is_animating())
+    assert((state.display_zoom() - 4.6).abs() < 0.05)
+}

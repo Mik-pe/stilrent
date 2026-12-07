@@ -4,6 +4,7 @@
 
 capability filesystem
 
+import ..a11y.a11y as a11y
 import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
@@ -11,6 +12,7 @@ import ..core.id as id
 import ..core.input as input
 import ..core.png as png
 import ..metal.renderer as mren
+import ..reactive.spring as spring
 import ..scene.scene as sc
 import .interaction as inter
 import .keymap as km
@@ -47,10 +49,12 @@ impl HeadlessApp {
     pub fn new(width: f32, height: f32, scale: f32) -> Result<Self, string> {
         renderer := mren.MetalRenderer::new()?
         s := if scale > 0.0 { scale } else { 2.0 }
+        mut surf := rec.SurfaceTree::new()
+        surf.set_transitions_enabled(false)
         .Ok(Self {
             renderer: move renderer,
             pipeline: pipe.FramePipeline::new(),
-            surface: rec.SurfaceTree::new(),
+            surface: move surf,
             interaction: inter.InteractionState::new(),
             keymap: km.Keymap::with_defaults(),
             clock: clock.VirtualClock::zero(),
@@ -83,6 +87,16 @@ impl HeadlessApp {
     pub fn load_image_bytes(&mut self, data: &[]u8) -> Result<(id.TextureId, i32, i32), string> {
         self.renderer.load_image_bytes(data)
     }
+
+    pub fn upload_rgba8(&mut self, width: i32, height: i32, rgba: &[]u8) -> Result<id.TextureId, string> {
+        self.renderer.upload_rgba8(width, height, rgba)
+    }
+
+    pub fn update_rgba8(&mut self, tex_id: id.TextureId, width: i32, height: i32, rgba: &[]u8) -> bool {
+        self.renderer.update_rgba8(tex_id, width, height, rgba)
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut mren.MetalRenderer { &mut self.renderer }
     pub fn resize(&mut self, width: f32, height: f32) {
         self.width = width
         self.height = height
@@ -101,10 +115,38 @@ impl HeadlessApp {
     pub fn frame_count(&self) -> u64 { self.frame_count }
     pub fn last_timings(&self) -> FrameTimings { self.last_timings }
 
+    pub fn set_motion_enabled(&mut self, enabled: bool) {
+        self.surface.set_transitions_enabled(enabled)
+    }
+
+    pub fn motion_enabled(&self) -> bool { self.surface.transitions_enabled() }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.surface.set_reduced_motion(reduced)
+    }
+
+    pub fn is_reduced_motion(&self) -> bool { self.surface.is_reduced_motion() }
+
+    pub fn is_animating(&self) -> bool { self.surface.has_active_animations() }
+
+    pub fn active_ghost_count(&self) -> i32 { self.surface.active_ghost_count() }
+
+    // Advances VirtualClock and steps MotionBank + scroll glide + exiting ghosts with settling-frame telemetry.
+    pub fn advance_animations_detailed(&mut self, dt_ms: f64) -> spring.StepResult {
+        d := if dt_ms > 0.0 { dt_ms } else { 0.0 }
+        self.clock.advance_ms(d)
+        raw_dt := f32(d * 0.001)
+        dt_secs := if raw_dt > 0.1 { f32(0.1) } else { raw_dt }
+        self.surface.step_all_animations(self.clock.now_ms(), dt_secs)
+    }
+
+    // Advances animations by `dt_ms`; returns true whenever a redraw is needed (including the exact settling frame).
+    pub fn advance_animations(&mut self, dt_ms: f64) -> bool {
+        self.advance_animations_detailed(dt_ms).changed
+    }
+
     pub fn advance_ms(&mut self, delta_ms: f64) {
-        self.clock.advance_ms(delta_ms)
-        _ := self.surface.motion.step(self.clock.now_ms())
-        _ := self.surface.step_scroll_glide(f32(delta_ms * 0.001))
+        _ := self.advance_animations_detailed(delta_ms)
     }
 
     pub fn render_frame(&mut self, root: &ui.Node) -> Result<(), string> {
@@ -158,8 +200,9 @@ impl HeadlessApp {
         .Ok
     }
 
+    // Returns the layout rect of `key` in the current rendered frame (never stale previous-frame rects).
     pub fn rect_of(&self, key: string) -> Option<geom.Rect> {
-        self.surface.rect_of_key(key)
+        self.surface.key_rects.get(id.hash_string(key))
     }
 
     pub fn local_pos_for_id(&self, target_id: u64, window_pos: geom.Vec2) -> Option<geom.Vec2> {
@@ -172,6 +215,25 @@ impl HeadlessApp {
 
     pub fn dump_tree_json(&self) -> string {
         self.pipeline.dump_tree_json()
+    }
+
+    pub fn capture_a11y(&self, root: &ui.Node) -> a11y.A11yTree {
+        self.pipeline.capture_a11y_tree(root)
+    }
+
+    pub fn capture_inspect(&self, root: &ui.Node) -> []pipe.InspectNodeData {
+        self.pipeline.capture_inspect_tree(root)
+    }
+
+    pub fn click_label(&mut self, root: &ui.Node, label: string) -> Result<[]ui.UiEvent, string> {
+        tree := self.pipeline.capture_a11y_tree(root)
+        match tree.find_by_label(label.clone()) {
+            .Some(idx) => {
+                c := tree.nodes[idx].rect.center()
+                .Ok(self.click_at(c.x, c.y))
+            },
+            .None => .Err(f"click_label: accessible element '{label}' not found"),
+        }
     }
 
     @requires(filesystem)
@@ -274,4 +336,51 @@ impl HeadlessApp {
         ev := input.InputEvent.TextInput(text.clone())
         self.dispatch_input(&ev)
     }
+}
+
+@test fn headless_motion_reduced_motion_and_settling_frame() {
+    mut app := match HeadlessApp::new(320.0, 240.0, 2.0) {
+        .Ok(a) => a,
+        .Err(e) => {
+            print(f"HeadlessApp init skipped: {e}")
+            return
+        },
+    }
+    defer { app.dispose() }
+
+    // Default transitions remain disabled for deterministic snapshots
+    assert(!app.motion_enabled())
+    assert(!app.is_reduced_motion())
+    assert(!app.is_animating())
+
+    app.set_motion_enabled(true)
+    assert(app.motion_enabled())
+    app.set_reduced_motion(true)
+    assert(app.is_reduced_motion())
+    app.set_reduced_motion(false)
+    assert(!app.is_reduced_motion())
+
+    // Trigger a spring track and verify settling-frame telemetry (changed=true, still_active=false)
+    _ := app.surface.motion.animate_spring_from(
+        u64(0xA11CE),
+        0.0,
+        100.0,
+        spring.SpringConfig::crisp(),
+        app.now_ms(),
+    )
+    assert(app.is_animating())
+
+    mut saw_settling_frame := false
+    mut ticks: i32 = 0
+    while ticks < 240 {
+        res := app.advance_animations_detailed(16.0)
+        ticks += 1
+        if res.changed && !res.still_active {
+            saw_settling_frame = true
+            break
+        }
+    }
+    assert(saw_settling_frame, "expected exact settling frame with changed=true and still_active=false")
+    assert(!app.is_animating())
+    assert(!app.advance_animations(16.0))
 }

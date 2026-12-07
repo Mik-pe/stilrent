@@ -1,4 +1,4 @@
-// Color primitives (sRGB f32 RGBA, hex, OKLCH conversion, premultiplication, BGRA8 packing).
+// Color primitives (sRGB f32 RGBA, hex, OKLab/OKLCH perceptual conversion, premultiplication, BGRA8 packing).
 
 import std.math as math
 
@@ -8,12 +8,72 @@ fn clamp01(v: f32) -> f32 {
     v
 }
 
+fn srgb_to_linear(c: f32) -> f64 {
+    v := f64(clamp01(c))
+    if v <= 0.04045 {
+        return v / 12.92
+    }
+    math.pow((v + 0.055) / 1.055, 2.4)
+}
+
 fn linear_to_srgb(c: f64) -> f32 {
     v := if c <= 0.0 { 0.0 } else if c >= 1.0 { 1.0 } else { c }
     if v <= 0.0031308 {
         return f32(12.92 * v)
     }
     f32(1.055 * math.pow(v, 1.0 / 2.4) - 0.055)
+}
+
+fn cbrt_f64(x: f64) -> f64 {
+    if x > 0.0 {
+        math.pow(x, 1.0 / 3.0)
+    } else if x < 0.0 {
+        -math.pow(-x, 1.0 / 3.0)
+    } else {
+        0.0
+    }
+}
+
+// Perceptually uniform OKLab color space with alpha (ideal for spring & timed transitions without muddy sRGB midpoints or hue-wrap jumps).
+@derive(Display)
+pub struct Oklab {
+    l: f32,
+    a: f32,
+    b: f32,
+    alpha: f32,
+}
+
+impl Oklab {
+    pub fn new(l: f32, a: f32, b: f32, alpha: f32) -> Self {
+        Self { l: l, a: a, b: b, alpha: clamp01(alpha) }
+    }
+
+    pub fn to_array(&self) -> [f32; 4] { [self.l, self.a, self.b, self.alpha] }
+
+    pub fn from_array(v: [f32; 4]) -> Self {
+        Self { l: v[0], a: v[1], b: v[2], alpha: clamp01(v[3]) }
+    }
+
+    pub fn lerp(&self, other: Oklab, t: f32) -> Oklab {
+        k := clamp01(t)
+        // Avoid dark/muddy fringes when fading from or to fully transparent colors
+        if self.alpha <= 1e-5 && other.alpha > 1e-5 {
+            return Oklab { l: other.l, a: other.a, b: other.b, alpha: other.alpha * k }
+        }
+        if other.alpha <= 1e-5 && self.alpha > 1e-5 {
+            return Oklab { l: self.l, a: self.a, b: self.b, alpha: self.alpha * (1.0 - k) }
+        }
+        Oklab {
+            l: self.l + (other.l - self.l) * k,
+            a: self.a + (other.a - self.a) * k,
+            b: self.b + (other.b - self.b) * k,
+            alpha: clamp01(self.alpha + (other.alpha - self.alpha) * k),
+        }
+    }
+
+    pub fn to_color(&self) -> Color {
+        Color::from_oklab(Oklab { l: self.l, a: self.a, b: self.b, alpha: self.alpha })
+    }
 }
 
 @derive(Display)
@@ -63,12 +123,11 @@ impl Color {
         }
     }
 
-    // OKLCH (lightness 0..1, chroma 0..0.4, hue in degrees 0..360, alpha 0..1) -> sRGB Color
-    pub fn oklch(l: f32, c: f32, hue_deg: f32, alpha: f32) -> Self {
-        rad := f64(hue_deg) * (math.PI / 180.0)
-        a_ok := f64(c) * math.cos(rad)
-        b_ok := f64(c) * math.sin(rad)
-        lf := f64(l)
+    // OKLab (lightness 0..1, a, b, alpha 0..1) -> sRGB Color
+    pub fn from_oklab(lab: Oklab) -> Self {
+        lf := f64(lab.l)
+        a_ok := f64(lab.a)
+        b_ok := f64(lab.b)
 
         l_ := lf + 0.3963377774 * a_ok + 0.2158037573 * b_ok
         m_ := lf - 0.1055613458 * a_ok - 0.0638541728 * b_ok
@@ -86,8 +145,38 @@ impl Color {
             r: linear_to_srgb(rl),
             g: linear_to_srgb(gl),
             b: linear_to_srgb(bl),
-            a: clamp01(alpha),
+            a: clamp01(lab.alpha),
         }
+    }
+
+    // sRGB Color -> perceptually uniform OKLab
+    pub fn to_oklab(&self) -> Oklab {
+        rl := srgb_to_linear(self.r)
+        gl := srgb_to_linear(self.g)
+        bl := srgb_to_linear(self.b)
+
+        l := 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl
+        m := 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl
+        s := 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl
+
+        l_ := cbrt_f64(l)
+        m_ := cbrt_f64(m)
+        s_ := cbrt_f64(s)
+
+        Oklab {
+            l: f32(0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_),
+            a: f32(1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_),
+            b: f32(0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_),
+            alpha: clamp01(self.a),
+        }
+    }
+
+    // OKLCH (lightness 0..1, chroma 0..0.4, hue in degrees 0..360, alpha 0..1) -> sRGB Color
+    pub fn oklch(l: f32, c: f32, hue_deg: f32, alpha: f32) -> Self {
+        rad := f64(hue_deg) * (math.PI / 180.0)
+        a_ok := f32(f64(c) * math.cos(rad))
+        b_ok := f32(f64(c) * math.sin(rad))
+        Self::from_oklab(Oklab::new(l, a_ok, b_ok, alpha))
     }
 
     pub fn with_alpha(&self, a: f32) -> Color {
@@ -111,6 +200,11 @@ impl Color {
             b: self.b + (other.b - self.b) * k,
             a: self.a + (other.a - self.a) * k,
         }
+    }
+
+    // Perceptually uniform OKLab interpolation (avoids muddy sRGB midpoints and dark transparent fringes).
+    pub fn lerp_oklab(&self, other: Color, t: f32) -> Color {
+        self.to_oklab().lerp(other.to_oklab(), t).to_color()
     }
 
     pub fn lighten(&self, amount: f32) -> Color {
@@ -146,4 +240,43 @@ impl Color {
         ab := u32((clamp01(self.a) * 255.0).round())
         rb.bit_or(gb.shl(8)).bit_or(bb.shl(16)).bit_or(ab.shl(24))
     }
+}
+
+@test fn color_oklab_roundtrip_and_perceptual_lerp() {
+    samples: [Color; 7] = [
+        Color::black(),
+        Color::white(),
+        Color::hex(0x3b82f6),
+        Color::hex(0xff6b4a),
+        Color::hex(0x22c55e),
+        Color::hex(0x181b21),
+        Color::rgba(0.62, 0.28, 0.91, 0.75),
+    ]
+    for i in 0..7 {
+        c := samples[i]
+        rt := Color::from_oklab(c.to_oklab())
+        assert((rt.r - c.r).abs() < 1e-3, f"r mismatch on sample {i}: {rt.r} vs {c.r}")
+        assert((rt.g - c.g).abs() < 1e-3, f"g mismatch on sample {i}: {rt.g} vs {c.g}")
+        assert((rt.b - c.b).abs() < 1e-3, f"b mismatch on sample {i}: {rt.b} vs {c.b}")
+        assert((rt.a - c.a).abs() < 1e-5, f"a mismatch on sample {i}: {rt.a} vs {c.a}")
+    }
+
+    // Perceptual midpoint between vivid blue and vivid yellow/orange stays bright (higher OKLab L than muddy sRGB lerp)
+    blue := Color::hex(0x2563eb)
+    amber := Color::hex(0xf59e0b)
+    mid_ok := blue.lerp_oklab(amber, 0.5)
+    mid_ok_lab := mid_ok.to_oklab()
+    expected_l := (blue.to_oklab().l + amber.to_oklab().l) * 0.5
+    assert((mid_ok_lab.l - expected_l).abs() < 0.02, f"OKLab midpoint lightness drifted: {mid_ok_lab.l} vs {expected_l}")
+
+    // Transparent -> Accent fade must preserve accent RGB without black/dark fringe
+    accent := Color::hex(0x3b82f6)
+    fade_in := Color::transparent().lerp_oklab(accent, 0.5)
+    assert((fade_in.a - 0.5).abs() < 1e-4)
+    assert((fade_in.r - accent.r).abs() < 1e-2 && (fade_in.g - accent.g).abs() < 1e-2 && (fade_in.b - accent.b).abs() < 1e-2)
+
+    // Accent -> Transparent fade must also preserve accent RGB
+    fade_out := accent.lerp_oklab(Color::transparent(), 0.5)
+    assert((fade_out.a - 0.5).abs() < 1e-4)
+    assert((fade_out.r - accent.r).abs() < 1e-2 && (fade_out.g - accent.g).abs() < 1e-2 && (fade_out.b - accent.b).abs() < 1e-2)
 }

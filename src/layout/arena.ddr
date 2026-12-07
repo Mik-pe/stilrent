@@ -9,6 +9,14 @@ import .grid as grid
 pub const UNCONSTRAINED: f32 = 1.0e30
 pub const UNCONSTRAINED_THRESHOLD: f32 = 1.0e29
 
+// Optional leaf re-measurement hook: `(ctx, measure_tag, inner_avail_w, inner_avail_h) -> (content_size, baseline)`.
+// Allows wrapped text / rich text leaves to re-measure height once Flex/Grid resolves final width.
+pub type LeafMeasureFn = fn(usize, u64, f32, f32) -> (geom.Size, f32)
+
+fn noop_leaf_measure(_ctx: usize, _tag: u64, _aw: f32, _ah: f32) -> (geom.Size, f32) {
+    (geom.Size::zero(), -1.0)
+}
+
 pub fn is_constrained(v: f32) -> bool {
     v >= 0.0 && v < UNCONSTRAINED_THRESHOLD
 }
@@ -169,14 +177,17 @@ pub struct LayoutNode {
     children: []id.NodeId,
 
     // Computed layout outputs
-    local_rect: geom.Rect,  // relative to parent border-box origin
-    layout_rect: geom.Rect, // absolute root-space border-box (pixel-snapped)
+    local_rect: geom.Rect,   // relative to parent border-box origin
+    raw_abs_rect: geom.Rect, // unsnapped absolute root-space border-box (prevents shift rounding drift)
+    layout_rect: geom.Rect,  // absolute root-space border-box (pixel-snapped)
     content_size: geom.Size,
     scroll_offset: geom.Vec2,
 
-    // Optional leaf intrinsic size (e.g. text paragraph, image, icon)
+    // Optional leaf intrinsic size (e.g. text paragraph, image, icon) & width-dependent re-measurement hook
     intrinsic_size: geom.Size,
     has_intrinsic: bool,
+    has_measure_hook: bool,
+    measure_tag: u64,
     baseline: f32, // baseline distance from top of border-box (-1.0 = auto/bottom)
 
     // Caching & dirty tracking
@@ -208,11 +219,14 @@ impl LayoutNode {
             parent: id.NodeId::invalid(),
             children: [],
             local_rect: geom.Rect::zero(),
+            raw_abs_rect: geom.Rect::zero(),
             layout_rect: geom.Rect::zero(),
             content_size: geom.Size::zero(),
             scroll_offset: geom.Vec2::zero(),
             intrinsic_size: geom.Size::zero(),
             has_intrinsic: false,
+            has_measure_hook: false,
+            measure_tag: 0,
             baseline: -1.0,
             dirty: true,
             has_cached_layout: false,
@@ -240,6 +254,9 @@ pub struct LayoutTree {
     any_cached: bool,
     layout_passes: u64,
     cache_hits: u64,
+    has_leaf_measure: bool,
+    leaf_measure_ctx: usize,
+    leaf_measure_fn: LeafMeasureFn,
 }
 
 impl LayoutTree {
@@ -251,7 +268,22 @@ impl LayoutTree {
             any_cached: false,
             layout_passes: 0,
             cache_hits: 0,
+            has_leaf_measure: false,
+            leaf_measure_ctx: 0,
+            leaf_measure_fn: noop_leaf_measure,
         }
+    }
+
+    pub fn set_leaf_measurer(&mut self, ctx: usize, measure_fn: LeafMeasureFn) {
+        self.has_leaf_measure = true
+        self.leaf_measure_ctx = ctx
+        self.leaf_measure_fn = measure_fn
+    }
+
+    pub fn clear_leaf_measurer(&mut self) {
+        self.has_leaf_measure = false
+        self.leaf_measure_ctx = 0
+        self.leaf_measure_fn = noop_leaf_measure
     }
 
     pub fn reserve(&mut self, additional: i32) {
@@ -266,6 +298,7 @@ impl LayoutTree {
         self.any_cached = false
         self.layout_passes = 0
         self.cache_hits = 0
+        self.clear_leaf_measurer()
     }
 
     // Zero-churn frame reset: recycles child-list buffers and keeps `nodes` backing capacity
@@ -283,6 +316,7 @@ impl LayoutTree {
         self.any_cached = false
         self.layout_passes = 0
         self.cache_hits = 0
+        self.clear_leaf_measurer()
     }
 
     pub fn node_count(&self) -> i32 {
@@ -323,6 +357,33 @@ impl LayoutTree {
         idx := nid.index()
         self.nodes[idx].baseline = baseline
         nid
+    }
+
+    pub fn add_measurable_leaf(
+        &mut self,
+        style: st.Style,
+        measure_tag: u64,
+        fallback_intrinsic: geom.Size,
+        fallback_baseline: f32,
+    ) -> id.NodeId {
+        nid := self.add_leaf_with_baseline(style, fallback_intrinsic, fallback_baseline)
+        idx := nid.index()
+        self.nodes[idx].has_measure_hook = true
+        self.nodes[idx].measure_tag = measure_tag
+        nid
+    }
+
+    pub fn set_measure_tag(&mut self, node: id.NodeId, measure_tag: u64) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        self.nodes[idx].has_measure_hook = true
+        self.nodes[idx].measure_tag = measure_tag
+        self.mark_dirty(node)
+    }
+
+    pub fn has_measure_hook(&self, node: id.NodeId) -> bool {
+        if !self.is_alive(node) { return false }
+        self.has_leaf_measure && self.nodes[node.index()].has_measure_hook
     }
 
     pub fn remove_node(&mut self, node: id.NodeId) {
@@ -429,6 +490,7 @@ impl LayoutTree {
     pub fn set_style(&mut self, node: id.NodeId, style: st.Style) {
         if !self.is_alive(node) { return }
         idx := node.index()
+        old_display := self.nodes[idx].style.display
         layout_same := same_layout_style(&self.nodes[idx].style, &style)
         self.nodes[idx].style = style
         if style.position == .Absolute {
@@ -438,7 +500,11 @@ impl LayoutTree {
             }
         }
         if !layout_same {
-            self.mark_dirty(node)
+            if old_display == .None && style.display != .None {
+                self.mark_subtree_dirty(node)
+            } else {
+                self.mark_dirty(node)
+            }
         }
     }
 
@@ -470,10 +536,21 @@ impl LayoutTree {
 
     pub fn set_scroll_offset(&mut self, node: id.NodeId, offset: geom.Vec2) {
         if !self.is_alive(node) { return }
-        ms := self.max_scroll(node)
-        cx := clamp_f32(offset.x, 0.0, ms.x)
-        cy := clamp_f32(offset.y, 0.0, ms.y)
-        self.nodes[node.index()].scroll_offset = geom.Vec2::new(cx, cy)
+        idx := node.index()
+        n := &self.nodes[idx]
+        can_x := n.style.overflow_x == .Scroll
+        can_y := n.style.overflow_y == .Scroll
+        if n.has_cached_layout {
+            ms := self.max_scroll(node)
+            cx := if can_x { clamp_f32(offset.x, 0.0, ms.x) } else { 0.0 }
+            cy := if can_y { clamp_f32(offset.y, 0.0, ms.y) } else { 0.0 }
+            self.nodes[idx].scroll_offset = geom.Vec2::new(cx, cy)
+        } else {
+            // Preserve pre-layout scroll offset until `compute_layout` computes `content_size` and clamps it.
+            cx := if can_x { max_f32(0.0, offset.x) } else { 0.0 }
+            cy := if can_y { max_f32(0.0, offset.y) } else { 0.0 }
+            self.nodes[idx].scroll_offset = geom.Vec2::new(cx, cy)
+        }
     }
 
     pub fn scroll_offset(&self, node: id.NodeId) -> geom.Vec2 {
@@ -486,9 +563,33 @@ impl LayoutTree {
         n := &self.nodes[node.index()]
         inner_w := max_f32(0.0, n.layout_rect.w - n.style.border_width.horizontal())
         inner_h := max_f32(0.0, n.layout_rect.h - n.style.border_width.vertical())
-        mx := max_f32(0.0, n.content_size.w - inner_w)
-        my := max_f32(0.0, n.content_size.h - inner_h)
+        mx := if n.style.overflow_x == .Scroll { max_f32(0.0, n.content_size.w - inner_w) } else { 0.0 }
+        my := if n.style.overflow_y == .Scroll { max_f32(0.0, n.content_size.h - inner_h) } else { 0.0 }
         geom.Vec2::new(mx, my)
+    }
+
+    fn mark_descendants_dirty(&mut self, node: id.NodeId) {
+        if !self.is_alive(node) { return }
+        idx := node.index()
+        self.nodes[idx].dirty = true
+        self.nodes[idx].min_content_dirty = true
+        self.nodes[idx].max_content_dirty = true
+        self.nodes[idx].has_cached_layout = false
+        self.nodes[idx].has_cached_meas = false
+        count := self.nodes[idx].children.len
+        for i in 0..count {
+            cid := self.nodes[idx].children[i]
+            self.mark_descendants_dirty(cid)
+        }
+    }
+
+    pub fn mark_subtree_dirty(&mut self, node: id.NodeId) {
+        if !self.is_alive(node) { return }
+        self.mark_descendants_dirty(node)
+        p := self.nodes[node.index()].parent
+        if self.is_alive(p) {
+            self.mark_dirty(p)
+        }
     }
 
     pub fn mark_dirty(&mut self, node: id.NodeId) {
@@ -582,6 +683,75 @@ impl LayoutTree {
 
         pad_h := style.padding.horizontal() + style.border_width.horizontal()
         pad_v := style.padding.vertical() + style.border_width.vertical()
+
+        // Leaf with width-dependent measurement hook (e.g. wrapped text/rich-text)
+        if self.nodes[idx].has_measure_hook && self.has_leaf_measure && self.nodes[idx].children.len == 0 {
+            if !is_constrained(avail_w) && !is_constrained(avail_h) && !self.nodes[idx].max_content_dirty {
+                return self.nodes[idx].cached_max_content
+            }
+            if self.nodes[idx].has_cached_meas &&
+                self.nodes[idx].cached_meas_aw == avail_w &&
+                self.nodes[idx].cached_meas_ah == avail_h {
+                return self.nodes[idx].cached_meas_size
+            }
+            inner_aw := match ew {
+                .Some(v) => max_f32(0.0, clamp_axis(v, style.min_width, style.max_width, avail_w) - pad_h),
+                .None => {
+                    max_w := resolve_max(style.max_width, avail_w)
+                    eff_aw := if is_constrained(avail_w) {
+                        min_f32(avail_w, max_w)
+                    } else if is_constrained(max_w) {
+                        max_w
+                    } else {
+                        UNCONSTRAINED
+                    }
+                    if is_constrained(eff_aw) { max_f32(0.0, eff_aw - pad_h) } else { UNCONSTRAINED }
+                }
+            }
+            inner_ah := match eh {
+                .Some(v) => max_f32(0.0, clamp_axis(v, style.min_height, style.max_height, avail_h) - pad_v),
+                .None => {
+                    max_h := resolve_max(style.max_height, avail_h)
+                    eff_ah := if is_constrained(avail_h) {
+                        min_f32(avail_h, max_h)
+                    } else if is_constrained(max_h) {
+                        max_h
+                    } else {
+                        UNCONSTRAINED
+                    }
+                    if is_constrained(eff_ah) { max_f32(0.0, eff_ah - pad_v) } else { UNCONSTRAINED }
+                }
+            }
+            mfn := self.leaf_measure_fn
+            (measured, bl) := mfn(self.leaf_measure_ctx, self.nodes[idx].measure_tag, inner_aw, inner_ah)
+            self.nodes[idx].intrinsic_size = measured
+            self.nodes[idx].has_intrinsic = true
+            self.nodes[idx].baseline = bl
+
+            mut w := match ew { .Some(v) => v, .None => measured.w + pad_h }
+            mut h := match eh { .Some(v) => v, .None => measured.h + pad_v }
+            if style.aspect_ratio > 0.0 {
+                if ew.is_some() && eh.is_none() {
+                    h = w / style.aspect_ratio
+                } else if eh.is_some() && ew.is_none() {
+                    w = h * style.aspect_ratio
+                }
+            }
+            result := geom.Size::new(
+                clamp_axis(w, style.min_width, style.max_width, avail_w),
+                clamp_axis(h, style.min_height, style.max_height, avail_h),
+            )
+            self.nodes[idx].has_cached_meas = true
+            self.nodes[idx].cached_meas_aw = avail_w
+            self.nodes[idx].cached_meas_ah = avail_h
+            self.nodes[idx].cached_meas_size = result
+            self.any_cached = true
+            if !is_constrained(avail_w) && !is_constrained(avail_h) {
+                self.nodes[idx].cached_max_content = result
+                self.nodes[idx].max_content_dirty = false
+            }
+            return result
+        }
 
         // Leaf with explicit intrinsic size
         if self.nodes[idx].has_intrinsic && self.nodes[idx].children.len == 0 {
@@ -716,11 +886,17 @@ impl LayoutTree {
         if !self.is_alive(node) { return }
         idx := node.index()
         self.nodes[idx].local_rect = geom.Rect::zero()
+        self.nodes[idx].raw_abs_rect = geom.Rect::zero()
         self.nodes[idx].layout_rect = geom.Rect::zero()
         self.nodes[idx].content_size = geom.Size::zero()
-        self.nodes[idx].dirty = false
-        self.nodes[idx].has_cached_layout = true
+        // Keep dirty=true and has_cached_layout=false so toggling Display::None -> Flex
+        // never hits a stale 0x0 cache on any descendant.
+        self.nodes[idx].dirty = true
+        self.nodes[idx].has_cached_layout = false
         self.nodes[idx].cached_rect = geom.Rect::zero()
+        self.nodes[idx].has_cached_meas = false
+        self.nodes[idx].min_content_dirty = true
+        self.nodes[idx].max_content_dirty = true
         child_count := self.nodes[idx].children.len
         for i in 0..child_count {
             cid := self.nodes[idx].children[i]
@@ -734,33 +910,35 @@ impl LayoutTree {
         style := self.nodes[idx].style
 
         if style.display == .None {
-            self.zero_subtree(node)
+            if self.nodes[idx].has_cached_layout || !self.nodes[idx].layout_rect.is_empty() || !self.nodes[idx].content_size.is_empty() {
+                self.zero_subtree(node)
+            }
             return
         }
 
         abs_raw := geom.Rect::new(parent_abs_x + local.x, parent_abs_y + local.y, local.w, local.h)
         snapped := abs_raw.snap_pixel(scale)
 
-        // O(1) subtree cache hit when clean, same size, same scale, and same absolute position
+        // O(1) subtree cache hit when clean, same size, same scale, and same raw absolute position
         if !self.nodes[idx].dirty &&
             self.nodes[idx].has_cached_layout &&
             self.nodes[idx].cached_scale == scale &&
             (self.nodes[idx].cached_rect.w - local.w).abs() < 0.001 &&
             (self.nodes[idx].cached_rect.h - local.h).abs() < 0.001 &&
-            (self.nodes[idx].layout_rect.x - snapped.x).abs() < 0.001 &&
-            (self.nodes[idx].layout_rect.y - snapped.y).abs() < 0.001 {
+            (self.nodes[idx].raw_abs_rect.x - abs_raw.x).abs() < 0.001 &&
+            (self.nodes[idx].raw_abs_rect.y - abs_raw.y).abs() < 0.001 {
             self.cache_hits = self.cache_hits.wrapping_add(1)
             return
         }
 
-        // If clean and only translated (same size & scale), shift subtree in O(subtree) without re-solving flex/grid
+        // If clean and only translated (same size & scale), shift unsnapped raw rects & re-snap cleanly (zero drift)
         if !self.nodes[idx].dirty &&
             self.nodes[idx].has_cached_layout &&
             self.nodes[idx].cached_scale == scale &&
             (self.nodes[idx].cached_rect.w - local.w).abs() < 0.001 &&
             (self.nodes[idx].cached_rect.h - local.h).abs() < 0.001 {
-            dx := snapped.x - self.nodes[idx].layout_rect.x
-            dy := snapped.y - self.nodes[idx].layout_rect.y
+            dx := abs_raw.x - self.nodes[idx].raw_abs_rect.x
+            dy := abs_raw.y - self.nodes[idx].raw_abs_rect.y
             self.nodes[idx].local_rect = local
             self.shift_subtree(node, dx, dy, scale)
             self.cache_hits = self.cache_hits.wrapping_add(1)
@@ -769,21 +947,38 @@ impl LayoutTree {
 
         self.layout_passes = self.layout_passes.wrapping_add(1)
         self.nodes[idx].local_rect = local
+        self.nodes[idx].raw_abs_rect = abs_raw
         self.nodes[idx].layout_rect = snapped
         self.nodes[idx].cached_rect = local
         self.nodes[idx].cached_scale = scale
 
         if self.nodes[idx].children.len == 0 {
-            pad_h := style.padding.horizontal() + style.border_width.horizontal()
-            pad_v := style.padding.vertical() + style.border_width.vertical()
+            if self.nodes[idx].has_measure_hook && self.has_leaf_measure {
+                inner_w := max_f32(0.0, local.w - style.padding.horizontal() - style.border_width.horizontal())
+                inner_h := max_f32(0.0, local.h - style.padding.vertical() - style.border_width.vertical())
+                mfn := self.leaf_measure_fn
+                (measured, bl) := mfn(self.leaf_measure_ctx, self.nodes[idx].measure_tag, inner_w, inner_h)
+                self.nodes[idx].intrinsic_size = measured
+                self.nodes[idx].has_intrinsic = true
+                self.nodes[idx].baseline = bl
+            }
             if self.nodes[idx].has_intrinsic {
                 self.nodes[idx].content_size = geom.Size::new(
-                    self.nodes[idx].intrinsic_size.w + pad_h,
-                    self.nodes[idx].intrinsic_size.h + pad_v,
+                    self.nodes[idx].intrinsic_size.w + style.padding.horizontal(),
+                    self.nodes[idx].intrinsic_size.h + style.padding.vertical(),
                 )
             } else {
-                self.nodes[idx].content_size = geom.Size::new(local.w, local.h)
+                self.nodes[idx].content_size = geom.Size::new(
+                    max_f32(0.0, local.w - style.border_width.horizontal()),
+                    max_f32(0.0, local.h - style.border_width.vertical()),
+                )
             }
+            ms := self.max_scroll(node)
+            cur_scroll := self.nodes[idx].scroll_offset
+            self.nodes[idx].scroll_offset = geom.Vec2::new(
+                clamp_f32(cur_scroll.x, 0.0, ms.x),
+                clamp_f32(cur_scroll.y, 0.0, ms.y),
+            )
             self.nodes[idx].dirty = false
             self.nodes[idx].has_cached_layout = true
             return
@@ -814,7 +1009,8 @@ impl LayoutTree {
     fn shift_subtree(&mut self, node: id.NodeId, dx: f32, dy: f32, scale: f32) {
         if !self.is_alive(node) { return }
         idx := node.index()
-        self.nodes[idx].layout_rect = self.nodes[idx].layout_rect.translate(dx, dy).snap_pixel(scale)
+        self.nodes[idx].raw_abs_rect = self.nodes[idx].raw_abs_rect.translate(dx, dy)
+        self.nodes[idx].layout_rect = self.nodes[idx].raw_abs_rect.snap_pixel(scale)
         count := self.nodes[idx].children.len
         for i in 0..count {
             cid := self.nodes[idx].children[i]

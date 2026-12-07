@@ -1,0 +1,725 @@
+// Stilrent 2D Vector Path Engine (`Path2D`):
+// Cubic/Quadratic Beziers, Elliptical Arcs, Transform2D, adaptive de Casteljau flattening,
+// stroke-to-polygon expansion (Butt/Round/Square caps, Miter/Round/Bevel joins, dashes), and bounds.
+
+import ..core.geom as geom
+import std.math as math
+
+@derive(Eq, Hash, Display)
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+@derive(Eq, Hash, Display)
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+@derive(Eq, Hash, Display)
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+pub struct StrokeStyle {
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash: []f32,
+    dash_offset: f32,
+}
+
+impl StrokeStyle {
+    pub fn default(width: f32) -> Self {
+        Self {
+            width: if width > 0.0 { width } else { 1.0 },
+            cap: .Round,
+            join: .Round,
+            miter_limit: 4.0,
+            dash: [],
+            dash_offset: 0.0,
+        }
+    }
+
+    pub fn with_cap(move mut self, cap: LineCap) -> Self { self.cap = cap; move self }
+    pub fn with_join(move mut self, join: LineJoin) -> Self { self.join = join; move self }
+    pub fn with_miter_limit(move mut self, limit: f32) -> Self { self.miter_limit = limit; move self }
+    pub fn with_dash(move mut self, move dash: []f32, offset: f32) -> Self {
+        self.dash = move dash
+        self.dash_offset = offset
+        move self
+    }
+}
+
+pub enum PathCmd {
+    MoveTo(geom.Vec2),
+    LineTo(geom.Vec2),
+    QuadTo(geom.Vec2, geom.Vec2),
+    CubicTo(geom.Vec2, geom.Vec2, geom.Vec2),
+    Close,
+}
+
+pub struct Subpath {
+    points: []geom.Vec2,
+    closed: bool,
+}
+
+impl Subpath {
+    pub fn new(closed: bool) -> Self {
+        Self { points: [], closed: closed }
+    }
+}
+
+pub struct Path2D {
+    cmds: []PathCmd,
+    cur: geom.Vec2,
+    start: geom.Vec2,
+    has_cur: bool,
+}
+
+fn vec_len(v: geom.Vec2) -> f32 {
+    (v.x * v.x + v.y * v.y).sqrt()
+}
+
+fn vec_norm(v: geom.Vec2) -> geom.Vec2 {
+    l := vec_len(v)
+    if l <= 1e-6 { geom.Vec2::new(1.0, 0.0) } else { geom.Vec2::new(v.x / l, v.y / l) }
+}
+
+fn vec_perp(v: geom.Vec2) -> geom.Vec2 {
+    geom.Vec2::new(-v.y, v.x)
+}
+
+fn vec_dot(a: geom.Vec2, b: geom.Vec2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+fn vec_cross(a: geom.Vec2, b: geom.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+fn vec_add(a: geom.Vec2, b: geom.Vec2) -> geom.Vec2 {
+    geom.Vec2::new(a.x + b.x, a.y + b.y)
+}
+
+fn vec_sub(a: geom.Vec2, b: geom.Vec2) -> geom.Vec2 {
+    geom.Vec2::new(a.x - b.x, a.y - b.y)
+}
+
+fn vec_scale(a: geom.Vec2, s: f32) -> geom.Vec2 {
+    geom.Vec2::new(a.x * s, a.y * s)
+}
+
+fn vec_lerp(a: geom.Vec2, b: geom.Vec2, t: f32) -> geom.Vec2 {
+    geom.Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+fn point_line_dist_sq(p: geom.Vec2, a: geom.Vec2, b: geom.Vec2) -> f32 {
+    dx := b.x - a.x
+    dy := b.y - a.y
+    len_sq := dx * dx + dy * dy
+    if len_sq <= 1e-10 {
+        ex := p.x - a.x
+        ey := p.y - a.y
+        return ex * ex + ey * ey
+    }
+    cross := (p.x - a.x) * dy - (p.y - a.y) * dx
+    (cross * cross) / len_sq
+}
+
+fn flatten_quad_rec(
+    p0: geom.Vec2,
+    p1: geom.Vec2,
+    p2: geom.Vec2,
+    tol_sq: f32,
+    depth: i32,
+    out: &mut []geom.Vec2,
+) {
+    if depth >= 10 || point_line_dist_sq(p1, p0, p2) <= tol_sq {
+        out.push(p2)
+        return
+    }
+    q0 := vec_lerp(p0, p1, 0.5)
+    q1 := vec_lerp(p1, p2, 0.5)
+    m := vec_lerp(q0, q1, 0.5)
+    flatten_quad_rec(p0, q0, m, tol_sq, depth + 1, out)
+    flatten_quad_rec(m, q1, p2, tol_sq, depth + 1, out)
+}
+
+fn flatten_cubic_rec(
+    p0: geom.Vec2,
+    p1: geom.Vec2,
+    p2: geom.Vec2,
+    p3: geom.Vec2,
+    tol_sq: f32,
+    depth: i32,
+    out: &mut []geom.Vec2,
+) {
+    d1 := point_line_dist_sq(p1, p0, p3)
+    d2 := point_line_dist_sq(p2, p0, p3)
+    if depth >= 10 || (d1 <= tol_sq && d2 <= tol_sq) {
+        out.push(p3)
+        return
+    }
+    p01 := vec_lerp(p0, p1, 0.5)
+    p12 := vec_lerp(p1, p2, 0.5)
+    p23 := vec_lerp(p2, p3, 0.5)
+    p012 := vec_lerp(p01, p12, 0.5)
+    p123 := vec_lerp(p12, p23, 0.5)
+    mid := vec_lerp(p012, p123, 0.5)
+    flatten_cubic_rec(p0, p01, p012, mid, tol_sq, depth + 1, out)
+    flatten_cubic_rec(mid, p123, p23, p3, tol_sq, depth + 1, out)
+}
+
+impl Path2D {
+    pub fn new() -> Self {
+        Self {
+            cmds: [],
+            cur: geom.Vec2::zero(),
+            start: geom.Vec2::zero(),
+            has_cur: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.cmds.len == 0 }
+    pub fn cmd_count(&self) -> i32 { self.cmds.len }
+
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        p := geom.Vec2::new(x, y)
+        self.cmds.push(.MoveTo(p))
+        self.cur = p
+        self.start = p
+        self.has_cur = true
+    }
+
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        p := geom.Vec2::new(x, y)
+        if !self.has_cur {
+            self.move_to(x, y)
+            return
+        }
+        self.cmds.push(.LineTo(p))
+        self.cur = p
+    }
+
+    pub fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        if !self.has_cur { self.move_to(cx, cy) }
+        c := geom.Vec2::new(cx, cy)
+        p := geom.Vec2::new(x, y)
+        self.cmds.push(.QuadTo(c, p))
+        self.cur = p
+    }
+
+    pub fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        if !self.has_cur { self.move_to(c1x, c1y) }
+        c1 := geom.Vec2::new(c1x, c1y)
+        c2 := geom.Vec2::new(c2x, c2y)
+        p := geom.Vec2::new(x, y)
+        self.cmds.push(.CubicTo(c1, c2, p))
+        self.cur = p
+    }
+
+    pub fn close(&mut self) {
+        if !self.has_cur { return }
+        self.cmds.push(.Close)
+        self.cur = self.start
+    }
+
+    // SVG-spec endpoint-to-center elliptical arc conversion -> cubic Bezier segments.
+    pub fn arc_to(&mut self, rx_in: f32, ry_in: f32, x_rot_deg: f32, large_arc: bool, sweep: bool, x2: f32, y2: f32) {
+        if !self.has_cur {
+            self.move_to(x2, y2)
+            return
+        }
+        x1 := f64(self.cur.x)
+        y1 := f64(self.cur.y)
+        ex := f64(x2)
+        ey := f64(y2)
+        if (x1 - ex).abs() < 1e-6 && (y1 - ey).abs() < 1e-6 { return }
+        mut rx := f64(rx_in).abs()
+        mut ry := f64(ry_in).abs()
+        if rx < 1e-6 || ry < 1e-6 {
+            self.line_to(x2, y2)
+            return
+        }
+
+        phi := f64(x_rot_deg) * (math.PI / 180.0)
+        cos_p := math.cos(phi)
+        sin_p := math.sin(phi)
+        dx2 := (x1 - ex) * 0.5
+        dy2 := (y1 - ey) * 0.5
+        x1p := cos_p * dx2 + sin_p * dy2
+        y1p := -sin_p * dx2 + cos_p * dy2
+
+        // Ensure radii are large enough
+        lambda := (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+        if lambda > 1.0 {
+            s := lambda.sqrt()
+            rx = rx * s
+            ry = ry * s
+        }
+
+        rx2 := rx * rx
+        ry2 := ry * ry
+        x1p2 := x1p * x1p
+        y1p2 := y1p * y1p
+        num := rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2
+        den := rx2 * y1p2 + ry2 * x1p2
+        mut coef := if den > 1e-12 && num > 0.0 { (num / den).sqrt() } else { 0.0 }
+        if large_arc == sweep { coef = -coef }
+        cxp := coef * (rx * y1p / ry)
+        cyp := coef * (-ry * x1p / rx)
+
+        cx := cos_p * cxp - sin_p * cyp + (x1 + ex) * 0.5
+        cy := sin_p * cxp + cos_p * cyp + (y1 + ey) * 0.5
+
+        ux := (x1p - cxp) / rx
+        uy := (y1p - cyp) / ry
+        vx := (-x1p - cxp) / rx
+        vy := (-y1p - cyp) / ry
+
+        theta1 := math.atan2(uy, ux)
+        mut dtheta := math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+        if !sweep && dtheta > 0.0 { dtheta -= 2.0 * math.PI }
+        if sweep && dtheta < 0.0 { dtheta += 2.0 * math.PI }
+
+        // Split into segments of at most 90 deg
+        segs_f := (dtheta.abs() / (math.PI * 0.5)).ceil()
+        segs := if segs_f < 1.0 { 1 } else if segs_f > 16.0 { 16 } else { i32(segs_f) }
+        delta := dtheta / f64(segs)
+        alpha := (4.0 / 3.0) * math.tan(delta * 0.25)
+
+        mut t := theta1
+        for _ in 0..segs {
+            t_next := t + delta
+            cos_t := math.cos(t)
+            sin_t := math.sin(t)
+            cos_n := math.cos(t_next)
+            sin_n := math.sin(t_next)
+
+            p1x := cos_t - alpha * sin_t
+            p1y := sin_t + alpha * cos_t
+            p2x := cos_n + alpha * sin_n
+            p2y := sin_n - alpha * cos_n
+
+            c1x := cx + cos_p * (rx * p1x) - sin_p * (ry * p1y)
+            c1y := cy + sin_p * (rx * p1x) + cos_p * (ry * p1y)
+            c2x := cx + cos_p * (rx * p2x) - sin_p * (ry * p2y)
+            c2y := cy + sin_p * (rx * p2x) + cos_p * (ry * p2y)
+            px := cx + cos_p * (rx * cos_n) - sin_p * (ry * sin_n)
+            py := cy + sin_p * (rx * cos_n) + cos_p * (ry * sin_n)
+
+            self.cubic_to(f32(c1x), f32(c1y), f32(c2x), f32(c2y), f32(px), f32(py))
+            t = t_next
+        }
+    }
+
+    pub fn add_rect(&mut self, r: geom.Rect) {
+        self.move_to(r.x, r.y)
+        self.line_to(r.x + r.w, r.y)
+        self.line_to(r.x + r.w, r.y + r.h)
+        self.line_to(r.x, r.y + r.h)
+        self.close()
+    }
+
+    pub fn add_rounded_rect(&mut self, r: geom.Rect, rx_in: f32, ry_in: f32) {
+        rx := if rx_in > r.w * 0.5 { r.w * 0.5 } else if rx_in < 0.0 { 0.0 } else { rx_in }
+        ry := if ry_in > r.h * 0.5 { r.h * 0.5 } else if ry_in < 0.0 { 0.0 } else { ry_in }
+        if rx <= 1e-4 || ry <= 1e-4 {
+            self.add_rect(r)
+            return
+        }
+        k: f32 = 0.55228475
+        kx := rx * k
+        ky := ry * k
+        x0 := r.x
+        y0 := r.y
+        x1 := r.x + r.w
+        y1 := r.y + r.h
+        self.move_to(x0 + rx, y0)
+        self.line_to(x1 - rx, y0)
+        self.cubic_to(x1 - rx + kx, y0, x1, y0 + ry - ky, x1, y0 + ry)
+        self.line_to(x1, y1 - ry)
+        self.cubic_to(x1, y1 - ry + ky, x1 - rx + kx, y1, x1 - rx, y1)
+        self.line_to(x0 + rx, y1)
+        self.cubic_to(x0 + rx - kx, y1, x0, y1 - ry + ky, x0, y1 - ry)
+        self.line_to(x0, y0 + ry)
+        self.cubic_to(x0, y0 + ry - ky, x0 + rx - kx, y0, x0 + rx, y0)
+        self.close()
+    }
+
+    pub fn add_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32) {
+        k: f32 = 0.55228475
+        kx := rx * k
+        ky := ry * k
+        self.move_to(cx + rx, cy)
+        self.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+        self.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+        self.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+        self.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+        self.close()
+    }
+
+    pub fn add_circle(&mut self, cx: f32, cy: f32, r: f32) {
+        self.add_ellipse(cx, cy, r, r)
+    }
+
+    pub fn add_polygon(&mut self, pts: &[]geom.Vec2, close_it: bool) {
+        if pts.len == 0 { return }
+        self.move_to(pts[0].x, pts[0].y)
+        for i in 1..pts.len {
+            self.line_to(pts[i].x, pts[i].y)
+        }
+        if close_it { self.close() }
+    }
+
+    pub fn transformed(&self, xf: geom.Transform2D) -> Path2D {
+        mut out := Path2D::new()
+        for i in 0..self.cmds.len {
+            match self.cmds[i] {
+                .MoveTo(p) => {
+                    tp := xf.apply_point(p)
+                    out.move_to(tp.x, tp.y)
+                },
+                .LineTo(p) => {
+                    tp := xf.apply_point(p)
+                    out.line_to(tp.x, tp.y)
+                },
+                .QuadTo(c, p) => {
+                    tc := xf.apply_point(c)
+                    tp := xf.apply_point(p)
+                    out.quad_to(tc.x, tc.y, tp.x, tp.y)
+                },
+                .CubicTo(c1, c2, p) => {
+                    t1 := xf.apply_point(c1)
+                    t2 := xf.apply_point(c2)
+                    tp := xf.apply_point(p)
+                    out.cubic_to(t1.x, t1.y, t2.x, t2.y, tp.x, tp.y)
+                },
+                .Close => out.close(),
+            }
+        }
+        move out
+    }
+
+    pub fn flatten(&self, tolerance: f32) -> []Subpath {
+        tol := if tolerance > 0.02 { tolerance } else { 0.25 }
+        tol_sq := tol * tol
+        mut result: []Subpath = []
+        mut cur_sub := Subpath::new(false)
+        mut cur_pt := geom.Vec2::zero()
+        mut start_pt := geom.Vec2::zero()
+        mut active := false
+
+        for i in 0..self.cmds.len {
+            match self.cmds[i] {
+                .MoveTo(p) => {
+                    if active && cur_sub.points.len > 0 {
+                        result.push(move cur_sub)
+                        cur_sub = Subpath::new(false)
+                    }
+                    cur_sub.points.push(p)
+                    cur_pt = p
+                    start_pt = p
+                    active = true
+                },
+                .LineTo(p) => {
+                    if !active {
+                        cur_sub.points.push(p)
+                        start_pt = p
+                        active = true
+                    } else if (p.x - cur_pt.x).abs() > 1e-5 || (p.y - cur_pt.y).abs() > 1e-5 {
+                        cur_sub.points.push(p)
+                    }
+                    cur_pt = p
+                },
+                .QuadTo(c, p) => {
+                    if active {
+                        flatten_quad_rec(cur_pt, c, p, tol_sq, 0, &mut cur_sub.points)
+                        cur_pt = p
+                    }
+                },
+                .CubicTo(c1, c2, p) => {
+                    if active {
+                        flatten_cubic_rec(cur_pt, c1, c2, p, tol_sq, 0, &mut cur_sub.points)
+                        cur_pt = p
+                    }
+                },
+                .Close => {
+                    if active {
+                        cur_sub.closed = true
+                        cur_pt = start_pt
+                        if cur_sub.points.len > 0 {
+                            result.push(move cur_sub)
+                            cur_sub = Subpath::new(false)
+                        }
+                        active = false
+                    }
+                },
+            }
+        }
+        if active && cur_sub.points.len > 0 {
+            result.push(move cur_sub)
+        }
+        move result
+    }
+
+    pub fn bounds(&self) -> geom.Rect {
+        subs := self.flatten(0.5)
+        mut min_x: f32 = 1e30
+        mut min_y: f32 = 1e30
+        mut max_x: f32 = -1e30
+        mut max_y: f32 = -1e30
+        mut any := false
+        for s in 0..subs.len {
+            pts := &subs[s].points
+            for i in 0..pts.len {
+                p := pts[i]
+                if p.x < min_x { min_x = p.x }
+                if p.y < min_y { min_y = p.y }
+                if p.x > max_x { max_x = p.x }
+                if p.y > max_y { max_y = p.y }
+                any = true
+            }
+        }
+        if !any { return geom.Rect::zero() }
+        geom.Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+    }
+}
+
+// --- Stroke Expansion (Polylines -> Closed Fill Polygons) ---
+
+fn push_arc_fan(out: &mut []geom.Vec2, center: geom.Vec2, radius: f32, a0: f32, a1: f32, steps: i32) {
+    n := if steps < 2 { 2 } else { steps }
+    for i in 0..=n {
+        t := f32(i) / f32(n)
+        ang := a0 + (a1 - a0) * t
+        out.push(geom.Vec2::new(
+            center.x + radius * f32(math.cos(f64(ang))),
+            center.y + radius * f32(math.sin(f64(ang))),
+        ))
+    }
+}
+
+fn dash_subpath(sub: &Subpath, dash: &[]f32, offset: f32) -> []Subpath {
+    if dash.len == 0 || sub.points.len < 2 {
+        mut single: []Subpath = []
+        mut copy := Subpath::new(sub.closed)
+        for i in 0..sub.points.len { copy.points.push(sub.points[i]) }
+        single.push(move copy)
+        return move single
+    }
+    mut period: f32 = 0.0
+    for i in 0..dash.len {
+        if dash[i] > 0.0 { period += dash[i] }
+    }
+    if period <= 1e-4 {
+        mut single: []Subpath = []
+        mut copy := Subpath::new(sub.closed)
+        for i in 0..sub.points.len { copy.points.push(sub.points[i]) }
+        single.push(move copy)
+        return move single
+    }
+
+    // Build point sequence (explicitly close if closed)
+    mut pts: []geom.Vec2 = []
+    for i in 0..sub.points.len { pts.push(sub.points[i]) }
+    if sub.closed && sub.points.len >= 2 { pts.push(sub.points[0]) }
+
+    mut out: []Subpath = []
+    mut dash_idx: i32 = 0
+    mut dash_rem: f32 = dash[0]
+    mut drawing := true
+    mut off := offset
+    while off < 0.0 { off += period }
+    while off >= period { off -= period }
+    while off > 0.0 {
+        if off < dash_rem {
+            dash_rem -= off
+            off = 0.0
+        } else {
+            off -= dash_rem
+            dash_idx = (dash_idx + 1) % dash.len
+            dash_rem = dash[dash_idx]
+            drawing = !drawing
+        }
+    }
+
+    mut cur := Subpath::new(false)
+    for i in 0..(pts.len - 1) {
+        mut a := pts[i]
+        b := pts[i + 1]
+        seg := vec_sub(b, a)
+        mut seg_len := vec_len(seg)
+        if seg_len <= 1e-5 { continue }
+        dir := vec_scale(seg, 1.0 / seg_len)
+        while seg_len > 1e-5 {
+            step := if seg_len < dash_rem { seg_len } else { dash_rem }
+            next_p := vec_add(a, vec_scale(dir, step))
+            if drawing {
+                if cur.points.len == 0 { cur.points.push(a) }
+                cur.points.push(next_p)
+            }
+            a = next_p
+            seg_len -= step
+            dash_rem -= step
+            if dash_rem <= 1e-5 {
+                if drawing && cur.points.len >= 2 {
+                    out.push(move cur)
+                    cur = Subpath::new(false)
+                }
+                dash_idx = (dash_idx + 1) % dash.len
+                dash_rem = dash[dash_idx]
+                drawing = !drawing
+            }
+        }
+    }
+    if drawing && cur.points.len >= 2 {
+        out.push(move cur)
+    }
+    move out
+}
+
+fn expand_segment_poly(a: geom.Vec2, b: geom.Vec2, hw: f32, cap_start: LineCap, cap_end: LineCap) -> Subpath {
+    mut poly := Subpath::new(true)
+    d := vec_norm(vec_sub(b, a))
+    n := vec_perp(d)
+    p0 := if cap_start == .Square { vec_sub(a, vec_scale(d, hw)) } else { a }
+    p1 := if cap_end == .Square { vec_add(b, vec_scale(d, hw)) } else { b }
+
+    a_l := vec_add(p0, vec_scale(n, hw))
+    b_l := vec_add(p1, vec_scale(n, hw))
+    b_r := vec_sub(p1, vec_scale(n, hw))
+    a_r := vec_sub(p0, vec_scale(n, hw))
+
+    poly.points.push(a_l)
+    poly.points.push(b_l)
+    if cap_end == .Round {
+        ang := f32(math.atan2(f64(n.y), f64(n.x)))
+        push_arc_fan(&mut poly.points, b, hw, ang, ang - f32(math.PI), 6)
+    }
+    poly.points.push(b_r)
+    poly.points.push(a_r)
+    if cap_start == .Round {
+        ang := f32(math.atan2(f64(-n.y), f64(-n.x)))
+        push_arc_fan(&mut poly.points, a, hw, ang, ang - f32(math.PI), 6)
+    }
+    move poly
+}
+
+fn expand_join_poly(prev: geom.Vec2, cur: geom.Vec2, next: geom.Vec2, hw: f32, join: LineJoin, miter_limit: f32) -> Subpath {
+    mut poly := Subpath::new(true)
+    d0 := vec_norm(vec_sub(cur, prev))
+    d1 := vec_norm(vec_sub(next, cur))
+    cross := vec_cross(d0, d1)
+    if cross.abs() < 1e-4 { return move poly }
+
+    // Outer normals depending on turn direction
+    sign: f32 = if cross > 0.0 { -1.0 } else { 1.0 }
+    n0 := vec_scale(vec_perp(d0), sign)
+    n1 := vec_scale(vec_perp(d1), sign)
+    p0 := vec_add(cur, vec_scale(n0, hw))
+    p1 := vec_add(cur, vec_scale(n1, hw))
+
+    poly.points.push(cur)
+    poly.points.push(p0)
+    if join == .Round {
+        a0 := f32(math.atan2(f64(n0.y), f64(n0.x)))
+        mut a1 := f32(math.atan2(f64(n1.y), f64(n1.x)))
+        mut da := a1 - a0
+        while da > f32(math.PI) { da -= f32(2.0 * math.PI) }
+        while da < -f32(math.PI) { da += f32(2.0 * math.PI) }
+        push_arc_fan(&mut poly.points, cur, hw, a0, a0 + da, 6)
+    } else if join == .Miter {
+        bis := vec_add(n0, n1)
+        blen := vec_len(bis)
+        if blen > 1e-4 {
+            bn := vec_scale(bis, 1.0 / blen)
+            dot := vec_dot(bn, n0)
+            if dot > 1e-4 {
+                miter_len := 1.0 / dot
+                if miter_len <= miter_limit {
+                    poly.points.push(vec_add(cur, vec_scale(bn, hw * miter_len)))
+                }
+            }
+        }
+    }
+    poly.points.push(p1)
+    move poly
+}
+
+// Expands a flattened path into closed stroke polygons ready for NonZero rasterization.
+pub fn expand_stroke(path: &Path2D, style: &StrokeStyle, tolerance: f32) -> []Subpath {
+    hw := style.width * 0.5
+    if hw <= 1e-4 { return [] }
+    raw_subs := path.flatten(tolerance)
+    mut subs: []Subpath = []
+    for i in 0..raw_subs.len {
+        if style.dash.len > 0 {
+            dashed := dash_subpath(&raw_subs[i], &style.dash, style.dash_offset)
+            for j in 0..dashed.len {
+                mut copy := Subpath::new(dashed[j].closed)
+                for k in 0..dashed[j].points.len { copy.points.push(dashed[j].points[k]) }
+                subs.push(move copy)
+            }
+        } else {
+            mut copy := Subpath::new(raw_subs[i].closed)
+            for k in 0..raw_subs[i].points.len { copy.points.push(raw_subs[i].points[k]) }
+            subs.push(move copy)
+        }
+    }
+
+    mut out: []Subpath = []
+    for s in 0..subs.len {
+        sub := &subs[s]
+        n := sub.points.len
+        if n == 0 { continue }
+        if n == 1 {
+            if style.cap == .Round || style.cap == .Square {
+                mut dot := Path2D::new()
+                if style.cap == .Round {
+                    dot.add_circle(sub.points[0].x, sub.points[0].y, hw)
+                } else {
+                    dot.add_rect(geom.Rect::new(sub.points[0].x - hw, sub.points[0].y - hw, style.width, style.width))
+                }
+                df := dot.flatten(tolerance)
+                for k in 0..df.len {
+                    mut copy := Subpath::new(true)
+                    for m in 0..df[k].points.len { copy.points.push(df[k].points[m]) }
+                    out.push(move copy)
+                }
+            }
+            continue
+        }
+
+        seg_count := if sub.closed { n } else { n - 1 }
+        for i in 0..seg_count {
+            a := sub.points[i]
+            b := sub.points[(i + 1) % n]
+            if vec_len(vec_sub(b, a)) <= 1e-5 { continue }
+            cs := if !sub.closed && i == 0 { style.cap } else { .Butt }
+            ce := if !sub.closed && i == seg_count - 1 { style.cap } else { .Butt }
+            out.push(expand_segment_poly(a, b, hw, cs, ce))
+        }
+
+        // Emit joins between adjacent segments
+        if seg_count >= 2 {
+            join_count := if sub.closed { n } else { n - 2 }
+            for i in 0..join_count {
+                idx_prev := if sub.closed { (i + n - 1) % n } else { i }
+                idx_cur := if sub.closed { i } else { i + 1 }
+                idx_next := if sub.closed { (i + 1) % n } else { i + 2 }
+                jp := expand_join_poly(sub.points[idx_prev], sub.points[idx_cur], sub.points[idx_next], hw, style.join, style.miter_limit)
+                if jp.points.len >= 3 {
+                    out.push(move jp)
+                }
+            }
+        }
+    }
+    move out
+}

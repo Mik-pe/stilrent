@@ -251,17 +251,96 @@ fn resolve_col_tracks(
         }
     }
 
-    // Distribute remaining available width across Fr tracks
+    // Collect track totals and allow Auto columns to shrink smoothly toward min-content
+    // under tight constrained widths (when not horizontally scrolling) so Fr siblings aren't crushed to 0px.
+    gaps := if num_cols > 1 { f32(num_cols - 1) * pstyle.col_gap } else { 0.0 }
     mut total_fr: f32 = 0.0
-    mut fixed_sum: f32 = 0.0
+    mut px_pct_sum: f32 = 0.0
+    mut auto_max_sum: f32 = 0.0
+    mut has_auto := false
     for c in 0..num_cols {
         match col_track_at(pstyle, c) {
             .Fr(f) => { total_fr += arena.max_f32(0.0, f) }
+            .Auto => {
+                has_auto = true
+                auto_max_sum += cols[c]
+            }
+            _ => { px_pct_sum += cols[c] }
+        }
+    }
+
+    if arena.is_constrained(avail_w) && has_auto && pstyle.overflow_x != .Scroll {
+        mut fr_min_sum: f32 = 0.0
+        if total_fr > 0.0 {
+            mut fr_mins: []f32 = []
+            for _c in 0..num_cols { fr_mins.push(0.0) }
+            for i in 0..plan.items.len {
+                it := plan.items[i]
+                if it.col_span == 1 {
+                    if match col_track_at(pstyle, it.col) { .Fr(_) => true, _ => false } {
+                        cs := tree.style(it.node_id)
+                        mc := tree.measure_min_content(it.node_id)
+                        need := mc.w + cs.margin.horizontal()
+                        if need > fr_mins[it.col] { fr_mins[it.col] = need }
+                    }
+                }
+            }
+            for c in 0..num_cols { fr_min_sum += fr_mins[c] }
+        }
+
+        if px_pct_sum + auto_max_sum + gaps + fr_min_sum > avail_w + 0.05 {
+            mut auto_mins: []f32 = []
+            for _c in 0..num_cols { auto_mins.push(0.0) }
+            for i in 0..plan.items.len {
+                it := plan.items[i]
+                if it.col_span == 1 {
+                    if match col_track_at(pstyle, it.col) { .Auto => true, _ => false } {
+                        cs := tree.style(it.node_id)
+                        mc := tree.measure_min_content(it.node_id)
+                        need := mc.w + cs.margin.horizontal()
+                        if need > auto_mins[it.col] { auto_mins[it.col] = need }
+                    }
+                }
+            }
+            mut auto_min_sum: f32 = 0.0
+            for c in 0..num_cols {
+                if match col_track_at(pstyle, c) { .Auto => true, _ => false } {
+                    if auto_mins[c] > cols[c] { auto_mins[c] = cols[c] }
+                    auto_min_sum += auto_mins[c]
+                }
+            }
+
+            rem_after_px := arena.max_f32(0.0, avail_w - gaps - px_pct_sum)
+            fr_reserve := arena.min_f32(fr_min_sum, arena.max_f32(0.0, rem_after_px - auto_min_sum))
+            auto_budget := arena.max_f32(0.0, rem_after_px - fr_reserve)
+            if auto_max_sum > auto_budget {
+                if auto_budget >= auto_min_sum && auto_max_sum > auto_min_sum + 0.001 {
+                    ratio := (auto_budget - auto_min_sum) / (auto_max_sum - auto_min_sum)
+                    for c in 0..num_cols {
+                        if match col_track_at(pstyle, c) { .Auto => true, _ => false } {
+                            cols[c] = auto_mins[c] + (cols[c] - auto_mins[c]) * ratio
+                        }
+                    }
+                } else {
+                    for c in 0..num_cols {
+                        if match col_track_at(pstyle, c) { .Auto => true, _ => false } {
+                            cols[c] = auto_mins[c]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Distribute remaining available width across Fr tracks
+    mut fixed_sum: f32 = 0.0
+    for c in 0..num_cols {
+        match col_track_at(pstyle, c) {
+            .Fr(_) => {}
             _ => { fixed_sum += cols[c] }
         }
     }
 
-    gaps := if num_cols > 1 { f32(num_cols - 1) * pstyle.col_gap } else { 0.0 }
     if total_fr > 0.0 {
         if arena.is_constrained(avail_w) {
             rem := arena.max_f32(0.0, avail_w - gaps - fixed_sum)
@@ -273,7 +352,7 @@ fn resolve_col_tracks(
                 }
             }
         } else {
-            // Unconstrained: size Fr columns to hold their intrinsic items
+            // Unconstrained: size Fr columns to hold single-column and multi-column spanning intrinsic items
             for i in 0..plan.items.len {
                 it := plan.items[i]
                 if it.col_span == 1 {
@@ -282,6 +361,33 @@ fn resolve_col_tracks(
                         intrinsic := tree.measure_intrinsic(it.node_id, arena.UNCONSTRAINED, arena.UNCONSTRAINED)
                         need := intrinsic.w + cs.margin.horizontal()
                         if need > cols[it.col] { cols[it.col] = need }
+                    }
+                }
+            }
+            for i in 0..plan.items.len {
+                it := plan.items[i]
+                if it.col_span > 1 {
+                    mut span_fr: f32 = 0.0
+                    for c in it.col..(it.col + it.col_span) {
+                        match col_track_at(pstyle, c) {
+                            .Fr(f) => { span_fr += arena.max_f32(0.0, f) }
+                            _ => {}
+                        }
+                    }
+                    if span_fr > 0.0 {
+                        cs := tree.style(it.node_id)
+                        intrinsic := tree.measure_intrinsic(it.node_id, arena.UNCONSTRAINED, arena.UNCONSTRAINED)
+                        need := intrinsic.w + cs.margin.horizontal()
+                        have := span_size(&cols, it.col, it.col_span, pstyle.col_gap)
+                        if need > have {
+                            extra := need - have
+                            for c in it.col..(it.col + it.col_span) {
+                                match col_track_at(pstyle, c) {
+                                    .Fr(f) => { cols[c] += extra * (arena.max_f32(0.0, f) / span_fr) }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -330,27 +436,40 @@ fn resolve_row_tracks(
         }
     }
 
-    // Expand spanned Auto rows if needed
+    // Expand spanned Auto rows (and unconstrained Fr rows) if needed
     for i in 0..plan.items.len {
         it := plan.items[i]
         if it.row_span > 1 {
             mut auto_count: i32 = 0
+            mut span_fr: f32 = 0.0
             for r in it.row..(it.row + it.row_span) {
-                if match row_track_at(pstyle, r) { .Auto => true, _ => false } {
-                    auto_count += 1
+                match row_track_at(pstyle, r) {
+                    .Auto => { auto_count += 1 }
+                    .Fr(f) => { if !arena.is_constrained(avail_h) { span_fr += arena.max_f32(0.0, f) } }
+                    _ => {}
                 }
             }
-            if auto_count > 0 {
+            if auto_count > 0 || span_fr > 0.0 {
                 cell_w := span_size(cols, it.col, it.col_span, pstyle.col_gap)
                 cs := tree.style(it.node_id)
                 intrinsic := tree.measure_intrinsic(it.node_id, arena.max_f32(0.0, cell_w - cs.margin.horizontal()), arena.UNCONSTRAINED)
                 need := intrinsic.h + cs.margin.vertical()
                 have := span_size(&rows, it.row, it.row_span, pstyle.row_gap)
                 if need > have {
-                    add := (need - have) / f32(auto_count)
-                    for r in it.row..(it.row + it.row_span) {
-                        if match row_track_at(pstyle, r) { .Auto => true, _ => false } {
-                            rows[r] += add
+                    extra := need - have
+                    if auto_count > 0 {
+                        add := extra / f32(auto_count)
+                        for r in it.row..(it.row + it.row_span) {
+                            if match row_track_at(pstyle, r) { .Auto => true, _ => false } {
+                                rows[r] += add
+                            }
+                        }
+                    } else if span_fr > 0.0 {
+                        for r in it.row..(it.row + it.row_span) {
+                            match row_track_at(pstyle, r) {
+                                .Fr(f) => { rows[r] += extra * (arena.max_f32(0.0, f) / span_fr) }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -464,9 +583,9 @@ pub fn layout_grid_children(
             .Baseline => .Start,
         }
 
-        // Default grid stretch behavior when explicit size is Auto
-        intrinsic := if (ew.is_none() && pstyle.justify_content != .Start && pstyle.justify_content != .SpaceBetween) ||
-            (eh.is_none() && align_v != .Stretch) {
+        // Per-cell horizontal alignment (.Center / .End shrink-wrap to intrinsic width; others stretch to cell)
+        align_h_shrinks := pstyle.justify_content == .Center || pstyle.justify_content == .End
+        intrinsic := if (ew.is_none() && align_h_shrinks) || (eh.is_none() && align_v != .Stretch) {
             tree.measure_intrinsic(it.node_id, avail_cw, avail_ch)
         } else {
             geom.Size::zero()
@@ -474,10 +593,7 @@ pub fn layout_grid_children(
 
         mut w := match ew {
             .Some(v) => v,
-            .None => match pstyle.justify_content {
-                .Center | .End => arena.min_f32(intrinsic.w, avail_cw),
-                _ => avail_cw,
-            },
+            .None => if align_h_shrinks { arena.min_f32(intrinsic.w, avail_cw) } else { avail_cw },
         }
         mut h := match eh {
             .Some(v) => v,
@@ -494,14 +610,16 @@ pub fn layout_grid_children(
         w = arena.clamp_axis(w, cs.min_width, cs.max_width, avail_cw)
         h = arena.clamp_axis(h, cs.min_height, cs.max_height, avail_ch)
 
+        slack_x := arena.max_f32(0.0, avail_cw - w)
+        slack_y := arena.max_f32(0.0, avail_ch - h)
         ox := match pstyle.justify_content {
-            .Center => cs.margin.left + (avail_cw - w) * 0.5,
-            .End => cs.margin.left + (avail_cw - w),
+            .Center => cs.margin.left + slack_x * 0.5,
+            .End => cs.margin.left + slack_x,
             _ => cs.margin.left,
         }
         oy := match align_v {
-            .Center => cs.margin.top + (avail_ch - h) * 0.5,
-            .End => cs.margin.top + (avail_ch - h),
+            .Center => cs.margin.top + slack_y * 0.5,
+            .End => cs.margin.top + slack_y,
             _ => cs.margin.top,
         }
 

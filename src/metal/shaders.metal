@@ -132,6 +132,10 @@ static inline float sd_squircle(float2 p, float2 half_size, float4 radii, float 
     return max(q.x, q.y) - r;
 }
 
+static inline float eval_box_sdf(float2 p, float2 half_size, float4 radii, float exp_n, bool use_squircle) {
+    return use_squircle ? sd_squircle(p, half_size, radii, exp_n) : sd_rounded_box(p, half_size, radii);
+}
+
 static inline float sd_segment(float2 p, float2 a, float2 b) {
     float2 pa = p - a;
     float2 ba = b - a;
@@ -538,6 +542,8 @@ fragment float4 sdf_fragment(
     float4 glass_tint = fill_col;
     float4 glass_rim = float4(1.0, 1.0, 1.0, 0.35);
     float edge_fade_a = 1.0;
+    float glass_grain_delta = 0.0;
+    bool has_fill_pattern = false;
 
     // Decode extras in exact ascending flag-bit order (src/scene/types.ddr)
     uint cur = inst.extra_offset;
@@ -613,12 +619,39 @@ fragment float4 sdf_fragment(
             float dot_d = length(cell) * pscale - (pscale * 0.12);
             pat_mask = (1.0 - smoothstep(-aa, aa, dot_d)) * pint * pat_c.a;
             fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
-        } else if (pkind >= 2.5) {
+            has_fill_pattern = true;
+        } else if (pkind >= 2.5 && pkind < 3.5) {
             // Grid
             float2 g = abs(fract(pos / pscale + 0.5) - 0.5) * pscale;
             float gd = min(g.x, g.y) - 0.5;
             pat_mask = (1.0 - smoothstep(-aa, aa, gd)) * pint * pat_c.a;
             fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+            has_fill_pattern = true;
+        } else if (pkind >= 3.5 && pkind < 4.5) {
+            // FilmGrain: Jorge Jimenez Interleaved Gradient Noise (organic Warm Paper / Matte Stone / Etched Glass)
+            float2 px_g = floor(pos * max(u.scale_factor, 1.0));
+            float ign = fract(52.9829189 * fract(dot(px_g, float2(0.06711056, 0.00583715))));
+            float grain = (ign - 0.5) * 0.14 * pint;
+            if (has_glass) {
+                glass_grain_delta = grain;
+            } else {
+                fill_col.rgb = clamp(fill_col.rgb + float3(grain), 0.0, 1.0);
+            }
+        } else if (pkind >= 4.5) {
+            // Anodized: fine brushed metallic micro-grain + subtle diagonal hardware specular sheen
+            float2 px_a = floor(pos * max(u.scale_factor, 1.0));
+            float2 brush_coord = float2(floor(px_a.x * 0.18), px_a.y);
+            float ign_a = fract(52.9829189 * fract(dot(brush_coord, float2(0.06711056, 0.00583715))));
+            float2 luv = clamp(in.local_uv, 0.0, 1.0);
+            float diag = luv.x * 0.65 + luv.y * 0.35;
+            float d_band = (diag - 0.42) * 3.4;
+            float sheen = exp(-(d_band * d_band)) * 0.11 - 0.025;
+            float delta_a = ((ign_a - 0.5) * 0.075 + sheen) * pint;
+            if (has_glass) {
+                glass_grain_delta = delta_a;
+            } else {
+                fill_col.rgb = clamp(fill_col.rgb + float3(delta_a), 0.0, 1.0);
+            }
         }
     }
     if ((inst.flags & SDF_FLAG_EDGE_FADE) != 0u) {
@@ -635,31 +668,161 @@ fragment float4 sdf_fragment(
 
     if (shape_a > 0.001) {
         if (has_glass && u.backdrop_w > 0.0 && u.backdrop_h > 0.0) {
-            float2 base_uv = pos / float2(max(u.viewport_w, 1.0), max(u.viewport_h, 1.0));
-            // Estimate inward edge normal from SDF gradient for Fresnel refraction
-            float2 n_grad = normalize(p / max(half_sz, float2(1.0)) + float2(1e-5));
-            float edge_band = smoothstep(-28.0, 0.0, d);
-            float refr_px = glass_p0.z * 14.0 * edge_band;
-            float2 uv_off = (n_grad * refr_px) / float2(max(u.viewport_w, 1.0), max(u.viewport_h, 1.0));
+            float2 vp = float2(max(u.viewport_w, 1.0), max(u.viewport_h, 1.0));
+            float2 inv_vp = 1.0 / vp;
+            float2 base_uv = pos * inv_vp;
+            float2 half_tex = 0.5 / float2(max(u.backdrop_w, 1.0), max(u.backdrop_h, 1.0));
+            // Clamp refraction sampling inside both texture half-texel bounds and clip_rect so scrolled glass never leaks outside pixels
+            float2 clip_uv_lo = max(inst.clip_rect.xy * inv_vp, half_tex);
+            float2 clip_uv_hi = min((inst.clip_rect.xy + inst.clip_rect.zw) * inv_vp, float2(1.0) - half_tex);
+            clip_uv_hi = max(clip_uv_hi, clip_uv_lo);
 
-            float disp = glass_p0.w * 4.0 * edge_band / max(u.viewport_w, 1.0);
+            // True SDF outward normal (grad d) perpendicular to rounded-box / Apple squircle edges & corners
+            float eps = 0.75;
+            float dx_sdf = eval_box_sdf(p + float2(eps, 0.0), half_sz, inst.radii, inst.params.z, use_squircle)
+                         - eval_box_sdf(p - float2(eps, 0.0), half_sz, inst.radii, inst.params.z, use_squircle);
+            float dy_sdf = eval_box_sdf(p + float2(0.0, eps), half_sz, inst.radii, inst.params.z, use_squircle)
+                         - eval_box_sdf(p - float2(0.0, eps), half_sz, inst.radii, inst.params.z, use_squircle);
+            float2 grad = float2(dx_sdf, dy_sdf);
+            float glen = length(grad);
+            float2 n_sdf = (glen > 1e-4) ? (grad / glen) : normalize(p / max(half_sz, float2(1.0)) + float2(1e-5));
+
+            // 3D Domed/Beveled Glass Heightfield h(d): C2-smooth circular curved bezel flowing seamlessly into a gently convex optical plateau
+            float min_half = max(min(half_sz.x, half_sz.y), 1.0);
+            float bezel_w = clamp(min_half * 0.42, 10.0, 34.0);
+            float t_in = clamp(-d / bezel_w, 0.0, 1.0); // 0 at outer rim, 1 at inner plateau
+            float u_bezel = 1.0 - smoothstep(0.0, 1.0, t_in);
+            float h_bezel = sqrt(max(1.0 - u_bezel * u_bezel, 0.0));
+            float bezel_curve = u_bezel;
+            float slope_bezel = (u_bezel / sqrt(max(1.0 - u_bezel * u_bezel + 0.09, 0.09))) * 0.92;
+
+            // Gentle convex dome curvature across interior plateau so the whole lens feels subtly 3D-raised
+            float2 dome_norm = p / max(half_sz, float2(1.0));
+            float refr_amt = max(glass_p0.z, 0.0);
+            bool is_lens = refr_amt > 0.01;
+            float2 n_xy = is_lens ? (n_sdf * slope_bezel + dome_norm * (0.12 * smoothstep(0.0, 1.0, t_in))) : float2(0.0);
+            float3 N = normalize(float3(n_xy, 1.0));
+
+            // Decoupled Blur/Frost: blur_sigma <= 0.5 samples crystal-clear mip 0 (pure optical lens)
+            float max_mip = (u.pad > 0u) ? float(u.pad) : 4.0;
+            float blur_sigma = max(glass_p0.x, 0.0);
+            float blur_px = max(blur_sigma - 0.5, 0.0) * max(u.scale_factor, 1.0);
+            float base_lod = (blur_sigma <= 0.5) ? 0.0 : clamp(log2(max(blur_px * 0.42 + 1.0, 1.0)), 0.0, max_mip);
+            // Keep curved Liquid Glass bezel optically crisper than flat interior when optional frost is enabled
+            float sample_lod = is_lens ? max(base_lod - bezel_curve * min(base_lod, 1.25), 0.0) : base_lod;
+
+            // Real Snell's Law ray refraction through 3D curved glass (I = (0, 0, -1), air 1.0 -> ior)
             float3 bg;
-            if (disp > 0.0001) {
-                bg.r = backdrop_tex.sample(linear_samp, clamp(base_uv - uv_off + n_grad * disp, 0.002, 0.998)).r;
-                bg.g = backdrop_tex.sample(linear_samp, clamp(base_uv - uv_off, 0.002, 0.998)).g;
-                bg.b = backdrop_tex.sample(linear_samp, clamp(base_uv - uv_off - n_grad * disp, 0.002, 0.998)).b;
+            if (is_lens) {
+                float optical_depth = bezel_w * (0.58 + 0.68 * h_bezel);
+                float ior_g = 1.0 + refr_amt * 1.45;
+                float disp_delta = max(glass_p0.w, 0.0) * 0.14;
+                float nz = N.z;
+                float sin2_i = max(1.0 - nz * nz, 0.0);
+
+                float eta_g = 1.0 / ior_g;
+                float coef_g = eta_g * nz - sqrt(max(1.0 - eta_g * eta_g * sin2_i, 0.0));
+                float2 off_g = (coef_g * N.xy / max(eta_g - coef_g * nz, 0.25)) * optical_depth * inv_vp;
+
+                if (disp_delta > 0.002) {
+                    float eta_r = 1.0 / max(1.01, ior_g - disp_delta);
+                    float coef_r = eta_r * nz - sqrt(max(1.0 - eta_r * eta_r * sin2_i, 0.0));
+                    float2 off_r = (coef_r * N.xy / max(eta_r - coef_r * nz, 0.25)) * optical_depth * inv_vp;
+
+                    float eta_b = 1.0 / (ior_g + disp_delta);
+                    float coef_b = eta_b * nz - sqrt(max(1.0 - eta_b * eta_b * sin2_i, 0.0));
+                    float2 off_b = (coef_b * N.xy / max(eta_b - coef_b * nz, 0.25)) * optical_depth * inv_vp;
+
+                    float2 uv_r = clamp(base_uv + off_r, clip_uv_lo, clip_uv_hi);
+                    float2 uv_g = clamp(base_uv + off_g, clip_uv_lo, clip_uv_hi);
+                    float2 uv_b = clamp(base_uv + off_b, clip_uv_lo, clip_uv_hi);
+                    bg.r = backdrop_tex.sample(linear_samp, uv_r, level(sample_lod)).r;
+                    bg.g = backdrop_tex.sample(linear_samp, uv_g, level(sample_lod)).g;
+                    bg.b = backdrop_tex.sample(linear_samp, uv_b, level(sample_lod)).b;
+                } else {
+                    float2 uv_g = clamp(base_uv + off_g, clip_uv_lo, clip_uv_hi);
+                    bg = backdrop_tex.sample(linear_samp, uv_g, level(sample_lod)).rgb;
+                }
             } else {
-                bg = backdrop_tex.sample(linear_samp, clamp(base_uv - uv_off, 0.002, 0.998)).rgb;
+                float2 uv_g = clamp(base_uv, clip_uv_lo, clip_uv_hi);
+                bg = backdrop_tex.sample(linear_samp, uv_g, level(sample_lod)).rgb;
             }
-            // Saturation boost
+
+            // Perceptual vibrancy saturation boost
             float luma = dot(bg, float3(0.2126, 0.7152, 0.0722));
             bg = clamp(mix(float3(luma), bg, glass_p0.y), 0.0, 1.0);
 
-            // Tint & specular Fresnel rim highlight (stronger along top edge)
+            // Base tint blend + honor animated hover/active fill_col, gradients, or surface patterns
+            float tint_luma = dot(glass_tint.rgb, float3(0.2126, 0.7152, 0.0722));
+            bool is_light_glass = tint_luma > 0.55;
             float3 tinted = mix(bg, glass_tint.rgb, clamp(glass_tint.a, 0.0, 1.0));
-            float rim_band = smoothstep(-2.5, -0.3, d) * (1.0 - smoothstep(-0.3, 0.5, d));
-            float top_bias = clamp(0.65 - 0.35 * (p.y / max(half_sz.y, 1.0)), 0.3, 1.0);
-            float3 glass_rgb = clamp(tinted + glass_rim.rgb * (glass_rim.a * rim_band * top_bias), 0.0, 1.0);
+            if (((inst.flags & (SDF_FLAG_LINEAR_GRADIENT | SDF_FLAG_RADIAL_GRADIENT)) != 0u) || has_fill_pattern) {
+                tinted = mix(tinted, fill_col.rgb, clamp(fill_col.a * 0.65, 0.0, 0.85));
+            } else if (fill_col.a > 0.001) {
+                float4 diff = abs(fill_col - glass_tint);
+                if ((diff.r + diff.g + diff.b + diff.a) > 0.015) {
+                    tinted = mix(tinted, fill_col.rgb, clamp(fill_col.a * 0.55, 0.0, 0.85));
+                }
+            }
+
+            float3 glass_rgb = clamp(tinted + float3(glass_grain_delta), 0.0, 1.0);
+            float bw_in = max(inst.params.x, 0.0);
+            float rim_outer = -bw_in;
+
+            if (is_lens) {
+                // Physical 3D Glass Lighting: Schlick Fresnel + top-left studio specular + opposite-edge internal caustic bounce
+                float3 R_view = float3(2.0 * N.z * N.x, 2.0 * N.z * N.y, 2.0 * N.z * N.z - 1.0);
+                float3 L_key = normalize(float3(-0.52, -0.76, 0.42));
+                float3 L_bounce = normalize(float3(0.52, 0.76, 0.40));
+                float schlick = 0.04 + 0.96 * pow(1.0 - clamp(N.z, 0.0, 1.0), 3.6);
+                float key_dot = max(dot(R_view, L_key), 0.0);
+                float spec_broad = pow(key_dot, 8.0) * bezel_curve;
+                float spec_sharp = pow(key_dot, 36.0) * bezel_curve;
+                float spec_bounce = pow(max(dot(R_view, L_bounce), 0.0), 10.0) * bezel_curve;
+
+                // Subtle 3D curved-dome top-sheen gradient + optical rim thickness absorption
+                float dome_light = clamp(dot(N, normalize(float3(-0.32, -0.64, 0.70))), 0.0, 1.0);
+                glass_rgb = clamp(glass_rgb + float3((dome_light - 0.58) * (is_light_glass ? 0.065 : 0.090)), 0.0, 1.0);
+
+                // Cool optical thickness depth along shaded curved bezel + thin outer glass wall silhouette (pops cleanly even on pure white!)
+                float edge_dark = smoothstep(-2.6 - aa, 0.0, d) * (1.0 - clamp(spec_broad, 0.0, 1.0) * 0.55);
+                if (is_light_glass) {
+                    float shade_side = pow(max(dot(N, normalize(float3(0.42, 0.72, 0.25))), 0.0), 1.6) * bezel_curve;
+                    glass_rgb = mix(glass_rgb, glass_rgb * float3(0.88, 0.91, 0.96), shade_side * 0.42);
+                    glass_rgb = mix(glass_rgb, glass_rgb * float3(0.76, 0.80, 0.86), edge_dark * 0.72);
+                } else {
+                    glass_rgb = mix(glass_rgb, glass_rgb * 0.66, edge_dark * 0.60);
+                }
+
+                // Bezel 3D glossy catchlight + Schlick Fresnel rim glow + opposite-edge internal caustic bounce
+                float rim_strength = max(glass_rim.a, 0.35);
+                float3 spec_col = mix(float3(1.0), glass_rim.rgb, 0.45);
+                float fresnel_add = schlick * (is_light_glass ? 0.24 : 0.32) * rim_strength;
+                float catchlight_add = (spec_broad * 0.36 + spec_sharp * 0.86) * rim_strength;
+                float caustic_add = spec_bounce * (is_light_glass ? 0.34 : 0.46) * rim_strength;
+
+                // Razor-crisp 1.6px inner grazing rim highlight right along the curved bevel lip
+                float rim_inner = rim_outer - 2.0;
+                float rim_band = smoothstep(rim_inner - aa, rim_outer - 0.35, d) * (1.0 - smoothstep(rim_outer - 0.25, rim_outer + 0.5, d));
+                float rim_dir = 0.22 + pow(max(dot(n_sdf, normalize(float2(-0.55, -0.83))), 0.0), 1.6) * 0.95
+                              + pow(max(dot(n_sdf, normalize(float2(0.55, 0.83))), 0.0), 2.2) * 0.50;
+                float rim_line = rim_band * rim_dir * rim_strength * (is_light_glass ? 0.65 : 0.72);
+
+                glass_rgb = clamp(glass_rgb + spec_col * (fresnel_add + catchlight_add + caustic_add + rim_line), 0.0, 1.0);
+            } else {
+                // Matte Frosted Vibrancy: clean subtle top-edge sheen without lens distortion
+                float rim_inner = rim_outer - 1.6;
+                float rim_band = smoothstep(rim_inner - aa, rim_outer - 0.35, d) * (1.0 - smoothstep(rim_outer - 0.25, rim_outer + 0.5, d));
+                float spec_key = pow(max(dot(n_sdf, normalize(float2(-0.55, -0.83))), 0.0), 1.8);
+                float spec_bounce = pow(max(dot(n_sdf, normalize(float2(0.55, 0.83))), 0.0), 2.4) * 0.38;
+                float fresnel = clamp(0.18 + spec_key * 0.88 + spec_bounce, 0.0, 1.15);
+                if (is_light_glass && glass_rim.a > 0.01) {
+                    float contact = smoothstep(-1.6 - aa, 0.0, d) * (1.0 - clamp(spec_key, 0.0, 1.0) * 0.7);
+                    glass_rgb = mix(glass_rgb, glass_rgb * 0.88, contact * 0.42);
+                }
+                glass_rgb = clamp(glass_rgb + glass_rim.rgb * (glass_rim.a * rim_band * fresnel), 0.0, 1.0);
+            }
+
             body_pm = float4(glass_rgb, 1.0);
         } else {
             body_pm = float4(fill_col.rgb * fill_col.a, fill_col.a);
@@ -776,64 +939,75 @@ fragment float4 cell_fragment(
     return out_pm;
 }
 
-// --- Compute Backdrop Reduce & Separable Gaussian Blur (for Frosted / Liquid Glass) ---
+// --- Compute 5-Mip Dual-Kawase Backdrop Pyramid (DPI-independent Frosted & Liquid Glass) ---
 
+// 1:1 full-res sharp capture (canvas_tex -> backdrop mip 0)
 kernel void backdrop_reduce(
     texture2d<float, access::read> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
-    uint2 s = gid * 2u;
-    uint sw = src.get_width() - 1u;
-    uint sh = src.get_height() - 1u;
-    float4 c0 = src.read(uint2(min(s.x, sw),      min(s.y, sh)));
-    float4 c1 = src.read(uint2(min(s.x + 1u, sw), min(s.y, sh)));
-    float4 c2 = src.read(uint2(min(s.x, sw),      min(s.y + 1u, sh)));
-    float4 c3 = src.read(uint2(min(s.x + 1u, sw), min(s.y + 1u, sh)));
-    dst.write((c0 + c1 + c2 + c3) * 0.25, gid);
+    uint sx = min(gid.x, src.get_width() - 1u);
+    uint sy = min(gid.y, src.get_height() - 1u);
+    dst.write(src.read(uint2(sx, sy)), gid);
 }
 
-// 9-tap separable Gaussian weights (sigma ~ 3.0 on half-res; 2 passes gives rich macOS blur)
-constant float GAUSS_W[5] = { 0.204164, 0.180174, 0.123832, 0.066282, 0.027631 };
-
+// 13-tap energy-preserving CoD / Dual-Kawase bilinear downsample (mip k -> mip k+1, odd-dimension safe)
 kernel void backdrop_blur_h(
     texture2d<float, access::sample> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint w = dst.get_width();
-    uint h = dst.get_height();
-    if (gid.x >= w || gid.y >= h) return;
+    uint dw = dst.get_width();
+    uint dh = dst.get_height();
+    if (gid.x >= dw || gid.y >= dh) return;
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 inv = float2(1.0 / float(w), 1.0 / float(h));
-    float2 uv = (float2(gid) + 0.5) * inv;
-    float4 sum = src.sample(s, uv) * GAUSS_W[0];
-    for (int i = 1; i < 5; i++) {
-        float off = float(i) * 1.5 * inv.x;
-        sum += src.sample(s, uv + float2(off, 0.0)) * GAUSS_W[i];
-        sum += src.sample(s, uv - float2(off, 0.0)) * GAUSS_W[i];
-    }
+    float2 uv = (float2(gid) + 0.5) / float2(float(dw), float(dh));
+    float2 st = 1.0 / float2(float(max(src.get_width(), 1u)), float(max(src.get_height(), 1u)));
+
+    float4 e = src.sample(s, uv);
+    float4 f = src.sample(s, uv + float2(-0.5, -0.5) * st);
+    float4 g = src.sample(s, uv + float2( 0.5, -0.5) * st);
+    float4 h = src.sample(s, uv + float2(-0.5,  0.5) * st);
+    float4 i = src.sample(s, uv + float2( 0.5,  0.5) * st);
+
+    float4 b = src.sample(s, uv + float2( 0.0, -1.0) * st);
+    float4 d = src.sample(s, uv + float2(-1.0,  0.0) * st);
+    float4 j = src.sample(s, uv + float2( 1.0,  0.0) * st);
+    float4 l = src.sample(s, uv + float2( 0.0,  1.0) * st);
+
+    float4 a = src.sample(s, uv + float2(-1.0, -1.0) * st);
+    float4 c = src.sample(s, uv + float2( 1.0, -1.0) * st);
+    float4 k = src.sample(s, uv + float2(-1.0,  1.0) * st);
+    float4 m = src.sample(s, uv + float2( 1.0,  1.0) * st);
+
+    float4 sum = (f + g + h + i) * 0.125
+               + e * 0.125
+               + (b + d + j + l) * 0.0625
+               + (a + c + k + m) * 0.03125;
     dst.write(sum, gid);
 }
 
+// 9-tap isotropic Dual-Kawase tent smooth filter (creamy ring-free polish on mip 2 before deep mips)
 kernel void backdrop_blur_v(
     texture2d<float, access::sample> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint w = dst.get_width();
-    uint h = dst.get_height();
-    if (gid.x >= w || gid.y >= h) return;
+    uint dw = dst.get_width();
+    uint dh = dst.get_height();
+    if (gid.x >= dw || gid.y >= dh) return;
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 inv = float2(1.0 / float(w), 1.0 / float(h));
+    float2 inv = 1.0 / float2(float(dw), float(dh));
     float2 uv = (float2(gid) + 0.5) * inv;
-    float4 sum = src.sample(s, uv) * GAUSS_W[0];
-    for (int i = 1; i < 5; i++) {
-        float off = float(i) * 1.5 * inv.y;
-        sum += src.sample(s, uv + float2(0.0, off)) * GAUSS_W[i];
-        sum += src.sample(s, uv - float2(0.0, off)) * GAUSS_W[i];
-    }
+    float2 r = inv * 1.15;
+
+    float4 sum = src.sample(s, uv) * 0.25
+               + (src.sample(s, uv + float2(-r.x, 0.0)) + src.sample(s, uv + float2(r.x, 0.0))
+                + src.sample(s, uv + float2(0.0, -r.y)) + src.sample(s, uv + float2(0.0, r.y))) * 0.125
+               + (src.sample(s, uv + float2(-r.x, -r.y)) + src.sample(s, uv + float2(r.x, -r.y))
+                + src.sample(s, uv + float2(-r.x,  r.y)) + src.sample(s, uv + float2(r.x,  r.y))) * 0.0625;
     dst.write(sum, gid);
 }
 

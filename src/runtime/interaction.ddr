@@ -16,6 +16,7 @@ pub struct Hitbox {
     drag_id: u64,
     scroll_id: u64,
     hover_id: u64,
+    context_menu_id: u64,
     focus_id: u64,
     focusable: bool,
     tab_index: i32,
@@ -33,7 +34,9 @@ impl Hitbox {
 
 pub struct InteractionState {
     hitboxes: []Hitbox,
+    hb_auto_scroll: []bool,
     scroll_hitboxes: []i32,
+    scroll_candidates_scratch: []i32,
     focusables_scratch: []i32,
     max_z_seen: i32,
     min_z_seen: i32,
@@ -44,8 +47,11 @@ pub struct InteractionState {
 
     hovered_key: u64,
     hovered_hover_id: u64,
+    hovered_z: i32,
+    pending_hover_exit_id: u64,
     active_key: u64,
     active_click_id: u64,
+    active_z: i32,
     active_cursor: input.CursorKind,
 
     // Drag pointer capture
@@ -54,6 +60,7 @@ pub struct InteractionState {
     drag_is_ibeam: bool,
     drag_key: u64,
     drag_id: u64,
+    drag_z: i32,
     drag_last_pos: geom.Vec2,
 
     // Interactive vertical scrollbar thumb drag
@@ -74,14 +81,29 @@ pub struct InteractionState {
     // Focus tree + modal focus trap
     focused_key: u64,
     focused_id: u64,
+    focused_z: i32,
+    pending_focus_clear: bool,
     modal_trap_z: i32,
+}
+
+fn can_consume_scroll_axis(offset: f32, max_scroll: f32, delta: f32, enabled: bool) -> bool {
+    if !enabled || max_scroll <= 0.5 || delta.abs() <= 1e-4 {
+        return false
+    }
+    if delta > 0.0 {
+        offset < max_scroll - 0.5
+    } else {
+        offset > 0.5
+    }
 }
 
 impl InteractionState {
     pub fn new() -> Self {
         Self {
             hitboxes: [],
+            hb_auto_scroll: [],
             scroll_hitboxes: [],
+            scroll_candidates_scratch: [],
             focusables_scratch: [],
             max_z_seen: -2_000_000_000,
             min_z_seen: 2_000_000_000,
@@ -91,14 +113,18 @@ impl InteractionState {
             mouse_down_btn: .Left,
             hovered_key: 0,
             hovered_hover_id: 0,
+            hovered_z: 0,
+            pending_hover_exit_id: 0,
             active_key: 0,
             active_click_id: 0,
+            active_z: 0,
             active_cursor: .Arrow,
             drag_armed: false,
             drag_started: false,
             drag_is_ibeam: false,
             drag_key: 0,
             drag_id: 0,
+            drag_z: 0,
             drag_last_pos: geom.Vec2::zero(),
             sb_dragging: false,
             sb_key: 0,
@@ -113,12 +139,15 @@ impl InteractionState {
             last_click_count: 0,
             focused_key: 0,
             focused_id: 0,
+            focused_z: 0,
+            pending_focus_clear: false,
             modal_trap_z: -1_000_000,
         }
     }
 
     pub fn begin_prepaint(&mut self) {
         self.hitboxes.clear()
+        self.hb_auto_scroll.clear()
         self.scroll_hitboxes.clear()
         self.max_z_seen = -2_000_000_000
         self.min_z_seen = 2_000_000_000
@@ -131,9 +160,28 @@ impl InteractionState {
         if z < self.min_z_seen { self.min_z_seen = z }
         idx := self.hitboxes.len
         is_scroll := hb.scroll_id != 0
+        // Keep tracked z_layers synchronized with current frame's layout
+        if hb.stable_key != 0 {
+            if hb.stable_key == self.focused_key { self.focused_z = z }
+            if hb.stable_key == self.hovered_key { self.hovered_z = z }
+            if hb.stable_key == self.active_key { self.active_z = z }
+            if hb.stable_key == self.drag_key { self.drag_z = z }
+        }
+        // Protect non-scrollbar draggable canvases (e.g. WorldCanvas/Gantt divs with custom on_scroll)
+        // from accidental RetainedState auto-scroll shifting their children.
+        auto_scroll := is_scroll && !(!hb.show_scrollbar && hb.drag_id != 0)
         self.hitboxes.push(move hb)
+        self.hb_auto_scroll.push(auto_scroll)
         if is_scroll {
             self.scroll_hitboxes.push(idx)
+        }
+    }
+
+    // Explicit opt-out hook for Phase 2B pipeline to mark custom `on_scroll` containers as non-auto-scrolling.
+    pub fn mark_last_hitbox_custom_scroll(&mut self) {
+        n := self.hb_auto_scroll.len
+        if n > 0 {
+            self.hb_auto_scroll[n - 1] = false
         }
     }
 
@@ -142,22 +190,115 @@ impl InteractionState {
     pub fn set_modal_trap(&mut self, z_layer: i32) {
         if z_layer > self.modal_trap_z {
             self.modal_trap_z = z_layer
+            // Immediately trap/clear interaction state belonging to elements behind the modal!
+            if self.focused_key != 0 && self.focused_z < self.modal_trap_z {
+                self.focused_key = 0
+                self.focused_id = 0
+                self.focused_z = 0
+                self.pending_focus_clear = true
+            }
+            if self.hovered_key != 0 && self.hovered_z < self.modal_trap_z {
+                if self.hovered_hover_id != 0 {
+                    self.pending_hover_exit_id = self.hovered_hover_id
+                }
+                self.hovered_key = 0
+                self.hovered_hover_id = 0
+                self.hovered_z = 0
+                self.active_cursor = .Arrow
+            }
+            if self.active_key != 0 && self.active_z < self.modal_trap_z {
+                self.active_key = 0
+                self.active_click_id = 0
+                self.active_z = 0
+            }
+            if self.drag_armed && self.drag_z < self.modal_trap_z {
+                self.drag_armed = false
+                self.drag_started = false
+                self.drag_is_ibeam = false
+                self.drag_key = 0
+                self.drag_id = 0
+                self.drag_z = 0
+            }
         }
     }
 
+    fn flush_pending_trap_events(&mut self, out: &mut []ui.UiEvent) {
+        if self.pending_hover_exit_id != 0 {
+            hid := self.pending_hover_exit_id
+            self.pending_hover_exit_id = 0
+            out.push(.Hover(hid, false))
+        }
+        if self.pending_focus_clear {
+            self.pending_focus_clear = false
+            out.push(.FocusChanged(0))
+        }
+    }
+
+    // Validates focus/hover/active against active modal_trap_z and emits any resulting FocusChanged/Hover exit events.
+    pub fn validate_modal_trap(&mut self, out: &mut []ui.UiEvent) -> bool {
+        mut changed := false
+        if self.modal_trap_z > -1_000_000 {
+            if self.focused_key != 0 && self.focused_z < self.modal_trap_z {
+                self.focused_key = 0
+                self.focused_id = 0
+                self.focused_z = 0
+                self.pending_focus_clear = true
+                changed = true
+            }
+            if self.hovered_key != 0 && self.hovered_z < self.modal_trap_z {
+                if self.hovered_hover_id != 0 {
+                    self.pending_hover_exit_id = self.hovered_hover_id
+                }
+                self.hovered_key = 0
+                self.hovered_hover_id = 0
+                self.hovered_z = 0
+                self.active_cursor = .Arrow
+                changed = true
+            }
+            if self.active_key != 0 && self.active_z < self.modal_trap_z {
+                self.active_key = 0
+                self.active_click_id = 0
+                self.active_z = 0
+                changed = true
+            }
+            if self.drag_armed && self.drag_z < self.modal_trap_z {
+                self.drag_armed = false
+                self.drag_started = false
+                self.drag_is_ibeam = false
+                self.drag_key = 0
+                self.drag_id = 0
+                self.drag_z = 0
+                changed = true
+            }
+        }
+        if self.pending_hover_exit_id != 0 || self.pending_focus_clear {
+            changed = true
+        }
+        self.flush_pending_trap_events(out)
+        changed
+    }
+
     pub fn is_hovered(&self, stable_key: u64) -> bool {
-        stable_key != 0 && self.hovered_key == stable_key
+        stable_key != 0 && self.hovered_key == stable_key &&
+            (self.modal_trap_z <= -1_000_000 || self.hovered_z >= self.modal_trap_z)
     }
 
     pub fn is_active(&self, stable_key: u64) -> bool {
-        stable_key != 0 && self.active_key == stable_key
+        stable_key != 0 && self.active_key == stable_key &&
+            (self.modal_trap_z <= -1_000_000 || self.active_z >= self.modal_trap_z)
     }
 
     pub fn is_focused(&self, stable_key: u64) -> bool {
-        stable_key != 0 && self.focused_key == stable_key
+        stable_key != 0 && self.focused_key == stable_key &&
+            (self.modal_trap_z <= -1_000_000 || self.focused_z >= self.modal_trap_z)
     }
 
-    pub fn focused_id(&self) -> u64 { self.focused_id }
+    pub fn focused_id(&self) -> u64 {
+        if self.modal_trap_z > -1_000_000 && self.focused_z < self.modal_trap_z {
+            return 0
+        }
+        self.focused_id
+    }
     pub fn active_cursor(&self) -> input.CursorKind { self.active_cursor }
 
     // Look up local coordinates relative to a target hitbox (by click_id, drag_id, scroll_id, or focus_id)
@@ -166,7 +307,7 @@ impl InteractionState {
         mut i := self.hitboxes.len - 1
         while i >= 0 {
             hb := &self.hitboxes[i]
-            if hb.click_id == target_id || hb.drag_id == target_id || hb.scroll_id == target_id || hb.focus_id == target_id {
+            if hb.click_id == target_id || hb.drag_id == target_id || hb.scroll_id == target_id || hb.focus_id == target_id || hb.context_menu_id == target_id {
                 return .Some(geom.Vec2::new(window_pos.x - hb.rect.x, window_pos.y - hb.rect.y))
             }
             i -= 1
@@ -174,10 +315,24 @@ impl InteractionState {
         .None
     }
 
+    fn lookup_z_for_key(&self, stable_key: u64) -> i32 {
+        if stable_key == 0 { return 0 }
+        mut i := self.hitboxes.len - 1
+        while i >= 0 {
+            if self.hitboxes[i].stable_key == stable_key {
+                return self.hitboxes[i].z_layer
+            }
+            i -= 1
+        }
+        if self.modal_trap_z > 0 { self.modal_trap_z } else { 0 }
+    }
+
     pub fn set_focus(&mut self, stable_key: u64, focus_id: u64, out: &mut []ui.UiEvent) {
         if self.focused_key == stable_key && self.focused_id == focus_id { return }
         self.focused_key = stable_key
         self.focused_id = focus_id
+        self.focused_z = self.lookup_z_for_key(stable_key)
+        self.pending_focus_clear = false
         out.push(.FocusChanged(focus_id))
     }
 
@@ -215,7 +370,42 @@ impl InteractionState {
         best_idx
     }
 
+    // Minimum unoccluded z_layer at point `p`: respects both `modal_trap_z` and any higher-z
+    // interactive overlay (drawers, popovers, dropdowns, custom modals) covering `p`.
+    fn min_unoccluded_z_at(&self, p: geom.Vec2) -> i32 {
+        mut min_z := self.modal_trap_z
+        top_idx := self.hit_test_index(p)
+        if top_idx >= 0 {
+            tz := self.hitboxes[top_idx].z_layer
+            if tz > min_z { min_z = tz }
+        }
+        min_z
+    }
+
+    // Topmost unoccluded hitbox with `context_menu_id != 0` at `p`, respecting `modal_trap_z`
+    // and higher-z overlay occlusion (returns highest `(z_layer, order)` match, or -1).
+    pub fn hit_test_context_menu_index(&self, p: geom.Vec2) -> i32 {
+        min_z := self.min_unoccluded_z_at(p)
+        mut best_idx := -1
+        mut best_z := -2_000_000_000
+        mut best_order := -1
+        mut i := self.hitboxes.len - 1
+        while i >= 0 {
+            hb := &self.hitboxes[i]
+            if hb.context_menu_id != 0 && hb.z_layer >= min_z && hb.z_layer >= best_z && hb.contains(p) {
+                if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
+                    best_idx = i
+                    best_z = hb.z_layer
+                    best_order = hb.order
+                }
+            }
+            i -= 1
+        }
+        best_idx
+    }
+
     pub fn hit_test_scroll_index(&self, p: geom.Vec2) -> i32 {
+        min_z := self.min_unoccluded_z_at(p)
         mut best_scrollable := -1
         mut best_scrollable_z := -2_000_000_000
         mut best_scrollable_order := -1
@@ -226,7 +416,7 @@ impl InteractionState {
         while si >= 0 {
             idx := self.scroll_hitboxes[si]
             hb := &self.hitboxes[idx]
-            if hb.z_layer >= self.modal_trap_z && hb.contains(p) {
+            if hb.z_layer >= min_z && hb.contains(p) {
                 if hb.z_layer > best_any_z || (hb.z_layer == best_any_z && hb.order > best_any_order) {
                     best_any = idx
                     best_any_z = hb.z_layer
@@ -243,6 +433,136 @@ impl InteractionState {
             si -= 1
         }
         if best_scrollable >= 0 { best_scrollable } else { best_any }
+    }
+
+    // Axis-aware nested scroll chaining target resolver:
+    // Walks unoccluded auto-scroll containers under `p` from innermost (highest z_layer, order)
+    // to outermost, returning the first container enabled on the wheel axis with remaining headroom.
+    fn pick_scroll_chain_target(
+        &mut self,
+        p: geom.Vec2,
+        dx: f32,
+        dy: f32,
+        min_z: i32,
+        surface: &rec.SurfaceTree,
+    ) -> i32 {
+        self.scroll_candidates_scratch.clear()
+        for si in 0..self.scroll_hitboxes.len {
+            idx := self.scroll_hitboxes[si]
+            if idx < 0 || idx >= self.hitboxes.len { continue }
+            if idx < self.hb_auto_scroll.len && !self.hb_auto_scroll[idx] { continue }
+            hb := &self.hitboxes[idx]
+            if hb.z_layer >= min_z && hb.contains(p) {
+                self.scroll_candidates_scratch.push(idx)
+            }
+        }
+        n := self.scroll_candidates_scratch.len
+        if n == 0 { return -1 }
+
+        // Insertion sort descending by (z_layer, order) -> innermost / topmost first
+        for i in 1..n {
+            idx := self.scroll_candidates_scratch[i]
+            cur_z := self.hitboxes[idx].z_layer
+            cur_ord := self.hitboxes[idx].order
+            mut j := i - 1
+            while j >= 0 {
+                pidx := self.scroll_candidates_scratch[j]
+                pz := self.hitboxes[pidx].z_layer
+                pord := self.hitboxes[pidx].order
+                if pz < cur_z || (pz == cur_z && pord < cur_ord) {
+                    self.scroll_candidates_scratch[j + 1] = pidx
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            self.scroll_candidates_scratch[j + 1] = idx
+        }
+
+        primary_y := dy.abs() >= dx.abs()
+        mut fallback_idx := -1
+        for i in 0..n {
+            idx := self.scroll_candidates_scratch[i]
+            hb := &self.hitboxes[idx]
+            (can_x, can_y) := surface.scroll_axes_of(hb.stable_key)
+            if !can_x && !can_y { continue }
+            cur_off := surface.scroll_offset(hb.stable_key)
+            ms := surface.max_scroll_of(hb.stable_key)
+            y_ok := can_consume_scroll_axis(cur_off.y, ms.y, dy, can_y)
+            x_ok := can_consume_scroll_axis(cur_off.x, ms.x, dx, can_x)
+            if primary_y {
+                if y_ok { return idx }
+                if fallback_idx < 0 && x_ok { fallback_idx = idx }
+            } else {
+                if x_ok { return idx }
+                if fallback_idx < 0 && y_ok { fallback_idx = idx }
+            }
+        }
+        fallback_idx
+    }
+
+    // Re-runs hover & cursor hit-testing at `p` (used by MouseMove, Scroll, and glide/prepaint refreshes).
+    pub fn sync_hover_at(&mut self, p: geom.Vec2, out: &mut []ui.UiEvent) -> bool {
+        self.flush_pending_trap_events(out)
+        idx := self.hit_test_index(p)
+        next_key := if idx >= 0 { self.hitboxes[idx].stable_key } else { u64(0) }
+        next_hover := if idx >= 0 { self.hitboxes[idx].hover_id } else { u64(0) }
+        next_z := if idx >= 0 { self.hitboxes[idx].z_layer } else { 0 }
+        next_cursor := if idx >= 0 { self.hitboxes[idx].cursor } else { .Arrow }
+        cursor_changed := next_cursor != self.active_cursor
+        self.active_cursor = next_cursor
+        if next_key != self.hovered_key {
+            if self.hovered_hover_id != 0 {
+                out.push(.Hover(self.hovered_hover_id, false))
+            }
+            self.hovered_key = next_key
+            self.hovered_hover_id = next_hover
+            self.hovered_z = next_z
+            if next_hover != 0 {
+                out.push(.Hover(next_hover, true))
+            }
+            return true
+        }
+        self.hovered_z = next_z
+        cursor_changed
+    }
+
+    // Refreshes hover & cursor at the last known mouse position (e.g. after scroll glide ticks or layout shifts).
+    pub fn refresh_hover(&mut self, out: &mut []ui.UiEvent) -> bool {
+        if self.sb_dragging || self.drag_started {
+            return self.validate_modal_trap(out)
+        }
+        trapped := self.validate_modal_trap(out)
+        hovered := self.sync_hover_at(self.mouse_pos, out)
+        trapped || hovered
+    }
+
+    // Refreshes scrollbar thumb/track geometry from the latest prepaint hitboxes so resizing mid-drag never drifts.
+    fn refresh_active_scrollbar(&mut self, surface: &rec.SurfaceTree) {
+        if !self.sb_dragging || self.sb_key == 0 { return }
+        for si in 0..self.scroll_hitboxes.len {
+            sidx := self.scroll_hitboxes[si]
+            shb := &self.hitboxes[sidx]
+            if shb.stable_key == self.sb_key && shb.rect.h > 20.0 {
+                surf_ms := surface.max_scroll_of(shb.stable_key).y
+                max_y := if surface.has_entry(shb.stable_key) { surf_ms } else { shb.max_scroll.y }
+                if max_y > 0.5 {
+                    track_y := shb.rect.y + 3.0
+                    track_h := shb.rect.h - 6.0
+                    csz_h := shb.rect.h + max_y
+                    raw_thumb := shb.rect.h * (shb.rect.h / csz_h)
+                    mut thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
+                    if thumb_h > track_h { thumb_h = track_h }
+                    self.sb_track_y = track_y
+                    self.sb_track_h = track_h
+                    self.sb_thumb_h = thumb_h
+                    self.sb_max_y = max_y
+                    if self.sb_grab_off > thumb_h { self.sb_grab_off = thumb_h }
+                    if self.sb_grab_off < 0.0 { self.sb_grab_off = 0.0 }
+                }
+                return
+            }
+        }
     }
 
     pub fn cycle_focus(&mut self, reverse: bool, out: &mut []ui.UiEvent) {
@@ -298,11 +618,13 @@ impl InteractionState {
         now_ms: f64,
         out: &mut []ui.UiEvent,
     ) {
+        _ := self.validate_modal_trap(out)
         match ev {
             .MouseMove(x, y, _) => {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
                 if self.sb_dragging {
+                    self.refresh_active_scrollbar(surface)
                     travel := self.sb_track_h - self.sb_thumb_h
                     eff_travel: f32 = if travel > 1.0 { travel } else { 1.0 }
                     raw_frac := (p.y - self.sb_grab_off - self.sb_track_y) / eff_travel
@@ -328,27 +650,30 @@ impl InteractionState {
                         return
                     }
                 }
-                idx := self.hit_test_index(p)
-                next_key := if idx >= 0 { self.hitboxes[idx].stable_key } else { u64(0) }
-                next_hover := if idx >= 0 { self.hitboxes[idx].hover_id } else { u64(0) }
-                self.active_cursor = if idx >= 0 { self.hitboxes[idx].cursor } else { .Arrow }
-                if next_key != self.hovered_key {
-                    if self.hovered_hover_id != 0 {
-                        out.push(.Hover(self.hovered_hover_id, false))
-                    }
-                    self.hovered_key = next_key
-                    self.hovered_hover_id = next_hover
-                    if next_hover != 0 {
-                        out.push(.Hover(next_hover, true))
-                    }
-                }
+                _ := self.sync_hover_at(p, out)
             },
-            .MouseDown(x, y, btn, clicks_in, _) => {
+            .MouseDown(x, y, btn, clicks_in, mods) => {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
                 self.mouse_down_pos = p
                 self.mouse_down_active = true
                 self.mouse_down_btn = btn
+
+                // Native macOS context-menu trigger: Right MouseDown or Ctrl+Left MouseDown fires
+                // immediately on MouseDown and suppresses normal Click/Drag/Scrollbar actions when handled.
+                is_ctx_trigger := btn == .Right || (btn == .Left && mods.ctrl() && !mods.cmd() && !mods.alt())
+                if is_ctx_trigger {
+                    ctx_idx := self.hit_test_context_menu_index(p)
+                    if ctx_idx >= 0 {
+                        ctx_id := self.hitboxes[ctx_idx].context_menu_id
+                        self.mouse_down_active = false
+                        self.active_key = 0
+                        self.active_click_id = 0
+                        self.active_z = 0
+                        out.push(.ContextMenu(ctx_id, p.x, p.y))
+                        return
+                    }
+                }
 
                 // Multi-click computation if caller passed <= 0
                 mut clicks := clicks_in
@@ -363,47 +688,63 @@ impl InteractionState {
                 self.last_click_pos = p
                 self.last_click_count = clicks
 
-                // Check interactive vertical scrollbar thumb/track grab first on Left mouse-down
+                // Check interactive vertical scrollbar thumb/track grab first on Left mouse-down,
+                // honoring z-layer occlusion so higher-z drawers/popovers are never pierced!
                 if btn == .Left {
+                    min_z := self.min_unoccluded_z_at(p)
+                    mut best_sb := -1
+                    mut best_sb_z := -2_000_000_000
+                    mut best_sb_ord := -1
                     mut si := self.scroll_hitboxes.len - 1
                     while si >= 0 {
                         sidx := self.scroll_hitboxes[si]
                         shb := &self.hitboxes[sidx]
-                        if shb.z_layer >= self.modal_trap_z &&
+                        if shb.z_layer >= min_z &&
                             shb.show_scrollbar &&
                             shb.max_scroll.y > 1.0 &&
                             shb.rect.h > 20.0 &&
                             shb.contains(p) &&
                             p.x >= shb.rect.right() - 14.0 {
-                            track_y := shb.rect.y + 3.0
-                            track_h := shb.rect.h - 6.0
-                            csz_h := shb.rect.h + shb.max_scroll.y
-                            raw_thumb := shb.rect.h * (shb.rect.h / csz_h)
-                            thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
-                            travel := track_h - thumb_h
-                            eff_travel: f32 = if travel > 1.0 { travel } else { 1.0 }
-                            cur_off := surface.scroll_offset(shb.stable_key)
-                            cur_frac := cur_off.y / shb.max_scroll.y
-                            thumb_y := track_y + eff_travel * cur_frac
-                            self.sb_dragging = true
-                            self.sb_key = shb.stable_key
-                            self.sb_scroll_id = shb.scroll_id
-                            self.sb_track_y = track_y
-                            self.sb_track_h = track_h
-                            self.sb_thumb_h = thumb_h
-                            self.sb_max_y = shb.max_scroll.y
-                            if p.y >= thumb_y && p.y <= thumb_y + thumb_h {
-                                self.sb_grab_off = p.y - thumb_y
-                            } else {
-                                self.sb_grab_off = thumb_h * 0.5
-                                raw_f := (p.y - self.sb_grab_off - track_y) / eff_travel
-                                nf: f32 = if raw_f < 0.0 { 0.0 } else if raw_f > 1.0 { 1.0 } else { raw_f }
-                                new_off := surface.set_scroll_offset(shb.stable_key, geom.Vec2::new(cur_off.x, nf * shb.max_scroll.y))
-                                out.push(.Scroll(shb.scroll_id, new_off))
+                            if shb.z_layer > best_sb_z || (shb.z_layer == best_sb_z && shb.order > best_sb_ord) {
+                                best_sb = sidx
+                                best_sb_z = shb.z_layer
+                                best_sb_ord = shb.order
                             }
-                            return
                         }
                         si -= 1
+                    }
+                    if best_sb >= 0 {
+                        shb := &self.hitboxes[best_sb]
+                        surf_ms := surface.max_scroll_of(shb.stable_key).y
+                        max_y := if surface.has_entry(shb.stable_key) && surf_ms > 0.5 { surf_ms } else { shb.max_scroll.y }
+                        track_y := shb.rect.y + 3.0
+                        track_h := shb.rect.h - 6.0
+                        csz_h := shb.rect.h + max_y
+                        raw_thumb := shb.rect.h * (shb.rect.h / csz_h)
+                        mut thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
+                        if thumb_h > track_h { thumb_h = track_h }
+                        travel := track_h - thumb_h
+                        eff_travel: f32 = if travel > 1.0 { travel } else { 1.0 }
+                        cur_off := surface.scroll_offset(shb.stable_key)
+                        cur_frac := if max_y > 0.0 { cur_off.y / max_y } else { 0.0 }
+                        thumb_y := track_y + eff_travel * cur_frac
+                        self.sb_dragging = true
+                        self.sb_key = shb.stable_key
+                        self.sb_scroll_id = shb.scroll_id
+                        self.sb_track_y = track_y
+                        self.sb_track_h = track_h
+                        self.sb_thumb_h = thumb_h
+                        self.sb_max_y = max_y
+                        if p.y >= thumb_y && p.y <= thumb_y + thumb_h {
+                            self.sb_grab_off = p.y - thumb_y
+                        } else {
+                            self.sb_grab_off = thumb_h * 0.5
+                            raw_f := (p.y - self.sb_grab_off - track_y) / eff_travel
+                            nf: f32 = if raw_f < 0.0 { 0.0 } else if raw_f > 1.0 { 1.0 } else { raw_f }
+                            new_off := surface.set_scroll_offset(shb.stable_key, geom.Vec2::new(cur_off.x, nf * max_y))
+                            out.push(.Scroll(shb.scroll_id, new_off))
+                        }
+                        return
                     }
                 }
 
@@ -415,9 +756,11 @@ impl InteractionState {
                     hb_fid := self.hitboxes[idx].focus_id
                     hb_drag := self.hitboxes[idx].drag_id
                     hb_rect := self.hitboxes[idx].rect
+                    hb_z := self.hitboxes[idx].z_layer
                     hb_ibeam := self.hitboxes[idx].cursor == .IBeam
                     self.active_key = hb_key
                     self.active_click_id = hb_click
+                    self.active_z = hb_z
                     hit_id := if hb_click != 0 {
                         hb_click
                     } else if hb_drag != 0 {
@@ -440,11 +783,13 @@ impl InteractionState {
                         self.drag_is_ibeam = hb_ibeam
                         self.drag_key = hb_key
                         self.drag_id = hb_drag
+                        self.drag_z = hb_z
                         self.drag_last_pos = p
                     }
                 } else {
                     self.active_key = 0
                     self.active_click_id = 0
+                    self.active_z = 0
                     if self.focused_key != 0 {
                         self.set_focus(0, 0, &mut out)
                     }
@@ -453,12 +798,17 @@ impl InteractionState {
             .MouseUp(x, y, btn, _) => {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
-                self.mouse_down_active = false
                 if self.sb_dragging {
-                    self.sb_dragging = false
+                    if btn == .Left {
+                        self.sb_dragging = false
+                        self.mouse_down_active = false
+                    }
                     return
                 }
                 if self.drag_armed {
+                    if btn != .Left {
+                        return
+                    }
                     was_started := self.drag_started
                     did := self.drag_id
                     self.drag_armed = false
@@ -466,22 +816,30 @@ impl InteractionState {
                     self.drag_is_ibeam = false
                     self.drag_key = 0
                     self.drag_id = 0
+                    self.drag_z = 0
+                    self.mouse_down_active = false
                     if was_started {
                         out.push(.DragEnd(did, p))
                         self.active_key = 0
                         self.active_click_id = 0
+                        self.active_z = 0
                         return
                     }
                 }
-                idx := self.hit_test_index(p)
-                if idx >= 0 {
-                    hb := &self.hitboxes[idx]
-                    if hb.click_id != 0 && (hb.stable_key == self.active_key || hb.click_id == self.active_click_id) {
-                        out.push(.Click(hb.click_id, btn, self.last_click_count))
+                // Only fire Click and clear active state when the released button matches MouseDown
+                if btn == self.mouse_down_btn {
+                    self.mouse_down_active = false
+                    idx := self.hit_test_index(p)
+                    if idx >= 0 && (self.active_key != 0 || self.active_click_id != 0) {
+                        hb := &self.hitboxes[idx]
+                        if hb.click_id != 0 && (hb.stable_key == self.active_key || hb.click_id == self.active_click_id) {
+                            out.push(.Click(hb.click_id, btn, self.last_click_count))
+                        }
                     }
+                    self.active_key = 0
+                    self.active_click_id = 0
+                    self.active_z = 0
                 }
-                self.active_key = 0
-                self.active_click_id = 0
             },
             .Scroll(x, y, dx, dy, precise, phase, mods) => {
                 p := geom.Vec2::new(x, y)
@@ -489,6 +847,11 @@ impl InteractionState {
                 // Standardized convention: dx/dy already in logical points; +dy = scroll DOWN.
                 delta := geom.Vec2::new(dx, dy)
                 hit_idx := self.hit_test_index(p)
+                min_z := if hit_idx >= 0 && self.hitboxes[hit_idx].z_layer > self.modal_trap_z {
+                    self.hitboxes[hit_idx].z_layer
+                } else {
+                    self.modal_trap_z
+                }
                 scroll_idx := self.hit_test_scroll_index(p)
                 wheel_id := if hit_idx >= 0 {
                     hb := &self.hitboxes[hit_idx]
@@ -510,15 +873,28 @@ impl InteractionState {
                 } else {
                     u64(0)
                 }
+                // Ignore macOS trackpad momentum scroll events when Cmd/Ctrl-zooming so lifting fingers stops zoom cleanly
+                if (mods.cmd() || mods.ctrl()) && phase == .Momentum {
+                    return
+                }
                 // Always emit raw Wheel event for canvases, editors, virtual grids, charts, and Cmd+Wheel zoom
                 out.push(.Wheel(wheel_id, delta, p, mods))
 
-                // Apply retained ScrollView offset automatically when not Cmd/Ctrl-zooming
-                if !mods.cmd() && !mods.ctrl() && scroll_idx >= 0 {
-                    shb := &self.hitboxes[scroll_idx]
-                    glide := !precise && phase == .Ended
-                    new_off := surface.apply_scroll_delta(shb.stable_key, dx, dy, glide)
-                    out.push(.Scroll(shb.scroll_id, new_off))
+                // Apply retained ScrollView offset automatically with axis-aware nested scroll chaining,
+                // z-layer occlusion, custom on_scroll canvas protection, and macOS discrete wheel glide!
+                if !mods.cmd() && !mods.ctrl() {
+                    target_idx := self.pick_scroll_chain_target(p, dx, dy, min_z, surface)
+                    if target_idx >= 0 {
+                        shb := &self.hitboxes[target_idx]
+                        glide := !precise && (phase == .Ended || phase == .None)
+                        new_off := surface.apply_scroll_delta(shb.stable_key, dx, dy, glide)
+                        out.push(.Scroll(shb.scroll_id, new_off))
+                    }
+                }
+
+                // Re-hit-test hover & cursor at the wheel coordinates so hover/cursor stay synced
+                if !self.sb_dragging && !self.drag_started {
+                    _ := self.sync_hover_at(p, out)
                 }
             },
             .Magnify(x, y, delta, _) => {
@@ -529,6 +905,33 @@ impl InteractionState {
             .KeyDown(code, vk, _, mods, _) => {
                 if code == .Tab && !mods.cmd() && !mods.ctrl() && !mods.alt() {
                     self.cycle_focus(mods.shift(), &mut out)
+                }
+                // Keyboard Shift+F10 opens context menu for focused node (or its nearest enclosing context-menu ancestor)
+                if (code == .F(u8(10)) || vk == input.KEY_F10) && mods.shift() && !mods.cmd() && !mods.ctrl() && !mods.alt() {
+                    if self.focused_key != 0 {
+                        mut fidx := -1
+                        mut i := self.hitboxes.len - 1
+                        while i >= 0 {
+                            if self.hitboxes[i].stable_key == self.focused_key && self.hitboxes[i].z_layer >= self.modal_trap_z {
+                                fidx = i
+                                break
+                            }
+                            i -= 1
+                        }
+                        if fidx >= 0 {
+                            frect := self.hitboxes[fidx].rect
+                            mut ctx_id := self.hitboxes[fidx].context_menu_id
+                            if ctx_id == 0 {
+                                anc_idx := self.hit_test_context_menu_index(frect.center())
+                                if anc_idx >= 0 {
+                                    ctx_id = self.hitboxes[anc_idx].context_menu_id
+                                }
+                            }
+                            if ctx_id != 0 {
+                                out.push(.ContextMenu(ctx_id, frect.x, frect.y + frect.h))
+                            }
+                        }
+                    }
                 }
                 out.push(.Key(code, vk, mods))
             },
@@ -544,4 +947,219 @@ impl InteractionState {
             _ => {},
         }
     }
+}
+
+// --- Unit Tests ---
+
+fn make_test_hitbox(key: u64, rect: geom.Rect, z: i32, order: i32) -> Hitbox {
+    Hitbox {
+        stable_key: key,
+        key_name: "",
+        rect: rect,
+        clip_rect: geom.Rect::new(0.0, 0.0, 1000.0, 1000.0),
+        z_layer: z,
+        order: order,
+        click_id: 0,
+        drag_id: 0,
+        scroll_id: 0,
+        hover_id: 0,
+        context_menu_id: 0,
+        focus_id: 0,
+        focusable: false,
+        tab_index: 0,
+        cursor: .Arrow,
+        blocks_pointer: false,
+        max_scroll: geom.Vec2::zero(),
+        show_scrollbar: false,
+    }
+}
+
+@test fn test_interaction_nested_scroll_chaining_and_axis_routing() {
+    mut inter := InteractionState::new()
+    mut surf := rec.SurfaceTree::new()
+    surf.begin_frame()
+
+    outer_k := u64(100)
+    inner_v_k := u64(200)
+    inner_h_k := u64(300)
+    surf.touch(outer_k, "outer")
+    surf.touch(inner_v_k, "inner_v")
+    surf.touch(inner_h_k, "inner_h")
+    surf.record_scroll_layout(outer_k, 0, geom.Rect::new(0.0, 0.0, 400.0, 400.0), geom.Size::new(400.0, 400.0), geom.Size::new(400.0, 800.0), false, true)
+    surf.record_scroll_layout(inner_v_k, 0, geom.Rect::new(20.0, 20.0, 160.0, 160.0), geom.Size::new(160.0, 160.0), geom.Size::new(160.0, 210.0), false, true)
+    surf.record_scroll_layout(inner_h_k, 0, geom.Rect::new(200.0, 20.0, 160.0, 160.0), geom.Size::new(160.0, 160.0), geom.Size::new(360.0, 160.0), true, false)
+
+    inter.begin_prepaint()
+    mut hb_outer := make_test_hitbox(outer_k, geom.Rect::new(0.0, 0.0, 400.0, 400.0), 0, 1)
+    hb_outer.scroll_id = outer_k
+    hb_outer.max_scroll = geom.Vec2::new(0.0, 400.0)
+    hb_outer.show_scrollbar = true
+    inter.push_hitbox(move hb_outer)
+
+    mut hb_iv := make_test_hitbox(inner_v_k, geom.Rect::new(20.0, 20.0, 160.0, 160.0), 0, 2)
+    hb_iv.scroll_id = inner_v_k
+    hb_iv.max_scroll = geom.Vec2::new(0.0, 50.0)
+    hb_iv.show_scrollbar = true
+    inter.push_hitbox(move hb_iv)
+
+    mut hb_ih := make_test_hitbox(inner_h_k, geom.Rect::new(200.0, 20.0, 160.0, 160.0), 0, 3)
+    hb_ih.scroll_id = inner_h_k
+    hb_ih.max_scroll = geom.Vec2::new(200.0, 0.0)
+    inter.push_hitbox(move hb_ih)
+
+    mut evs: []ui.UiEvent = []
+    // 1. Scroll down inside inner_v: consumes into inner_v up to max=50
+    w1 := input.InputEvent.Scroll(80.0, 80.0, 0.0, 60.0, true, .Changed, input.Modifiers::none())
+    inter.process_input(&w1, &mut surf, 10.0, &mut evs)
+    assert((surf.scroll_offset(inner_v_k).y - 50.0).abs() < 0.01)
+    assert(surf.scroll_offset(outer_k).y == 0.0)
+
+    // 2. Inner_v is now at bottom (50/50): next scroll down MUST chain to outer!
+    evs.clear()
+    w2 := input.InputEvent.Scroll(80.0, 80.0, 0.0, 40.0, true, .Changed, input.Modifiers::none())
+    inter.process_input(&w2, &mut surf, 20.0, &mut evs)
+    assert((surf.scroll_offset(outer_k).y - 40.0).abs() < 0.01)
+
+    // 3. Scroll down over horizontal-only inner_h MUST chain directly to outer vertical scroller!
+    evs.clear()
+    w3 := input.InputEvent.Scroll(260.0, 80.0, 0.0, 30.0, true, .Changed, input.Modifiers::none())
+    inter.process_input(&w3, &mut surf, 30.0, &mut evs)
+    assert((surf.scroll_offset(outer_k).y - 70.0).abs() < 0.01)
+    assert(surf.scroll_offset(inner_h_k).x == 0.0)
+
+    // 4. Horizontal swipe over inner_h scrolls inner_h horizontally!
+    evs.clear()
+    w4 := input.InputEvent.Scroll(260.0, 80.0, 45.0, 0.0, true, .Changed, input.Modifiers::none())
+    inter.process_input(&w4, &mut surf, 40.0, &mut evs)
+    assert((surf.scroll_offset(inner_h_k).x - 45.0).abs() < 0.01)
+}
+
+@test fn test_interaction_z_layer_occlusion_and_custom_canvas_protection() {
+    mut inter := InteractionState::new()
+    mut surf := rec.SurfaceTree::new()
+    surf.begin_frame()
+
+    bg_k := u64(10)
+    canvas_k := u64(20)
+    drawer_k := u64(30)
+    surf.touch(bg_k, "bg_scroll")
+    surf.touch(canvas_k, "custom_canvas")
+    surf.record_scroll_layout(bg_k, 0, geom.Rect::new(0.0, 0.0, 300.0, 300.0), geom.Size::new(300.0, 300.0), geom.Size::new(300.0, 900.0), false, true)
+    surf.record_scroll_layout(canvas_k, 0, geom.Rect::new(320.0, 0.0, 300.0, 300.0), geom.Size::new(300.0, 300.0), geom.Size::new(600.0, 600.0), true, true)
+
+    inter.begin_prepaint()
+    mut hb_bg := make_test_hitbox(bg_k, geom.Rect::new(0.0, 0.0, 300.0, 300.0), 0, 1)
+    hb_bg.scroll_id = bg_k
+    hb_bg.max_scroll = geom.Vec2::new(0.0, 600.0)
+    hb_bg.show_scrollbar = true
+    inter.push_hitbox(move hb_bg)
+
+    // Higher-z drawer panel (z=60) covering bg_scroll including its right scrollbar edge!
+    mut hb_drawer := make_test_hitbox(drawer_k, geom.Rect::new(0.0, 0.0, 300.0, 300.0), 60, 2)
+    hb_drawer.hover_id = drawer_k
+    inter.push_hitbox(move hb_drawer)
+
+    // Custom draggable canvas div with on_scroll (show_scrollbar=false, drag_id!=0)
+    mut hb_canvas := make_test_hitbox(canvas_k, geom.Rect::new(320.0, 0.0, 300.0, 300.0), 0, 3)
+    hb_canvas.drag_id = u64(501)
+    hb_canvas.scroll_id = u64(502)
+    hb_canvas.max_scroll = geom.Vec2::new(300.0, 300.0)
+    inter.push_hitbox(move hb_canvas)
+
+    mut evs: []ui.UiEvent = []
+    // Wheel over z=60 drawer must NOT scroll z=0 bg_scroll!
+    w1 := input.InputEvent.Scroll(150.0, 150.0, 0.0, 50.0, true, .Changed, input.Modifiers::none())
+    inter.process_input(&w1, &mut surf, 10.0, &mut evs)
+    assert(surf.scroll_offset(bg_k).y == 0.0)
+
+    // Left click on right edge of drawer must NOT grab z=0 bg_scroll's scrollbar!
+    evs.clear()
+    md := input.InputEvent.MouseDown(295.0, 150.0, .Left, 1, input.Modifiers::none())
+    inter.process_input(&md, &mut surf, 20.0, &mut evs)
+    assert(!inter.sb_dragging)
+
+    // Wheel over custom draggable canvas emits Wheel(502) WITHOUT mutating RetainedState scroll_offset!
+    evs.clear()
+    w2 := input.InputEvent.Scroll(400.0, 100.0, 10.0, 25.0, true, .Changed, input.Modifiers::none())
+    inter.process_input(&w2, &mut surf, 30.0, &mut evs)
+    assert(surf.scroll_offset(canvas_k).y == 0.0 && surf.scroll_offset(canvas_k).x == 0.0)
+    mut saw_wheel := false
+    for i in 0..evs.len {
+        match evs[i] {
+            .Wheel(wid, _, _, _) if wid == u64(502) => { saw_wheel = true },
+            _ => {},
+        }
+    }
+    assert(saw_wheel)
+}
+
+@test fn test_interaction_discrete_glide_modal_trap_mouseup_btn_and_hover_refresh() {
+    mut inter := InteractionState::new()
+    mut surf := rec.SurfaceTree::new()
+    surf.begin_frame()
+
+    sk := u64(11)
+    btn_k := u64(22)
+    surf.touch(sk, "sc")
+    surf.record_scroll_layout(sk, 0, geom.Rect::new(0.0, 0.0, 300.0, 200.0), geom.Size::new(300.0, 200.0), geom.Size::new(300.0, 800.0), false, true)
+
+    inter.begin_prepaint()
+    mut hb_sc := make_test_hitbox(sk, geom.Rect::new(0.0, 0.0, 300.0, 200.0), 0, 1)
+    hb_sc.scroll_id = sk
+    hb_sc.max_scroll = geom.Vec2::new(0.0, 600.0)
+    hb_sc.show_scrollbar = true
+    inter.push_hitbox(move hb_sc)
+
+    mut hb_btn := make_test_hitbox(btn_k, geom.Rect::new(20.0, 20.0, 100.0, 30.0), 0, 2)
+    hb_btn.click_id = u64(77)
+    hb_btn.hover_id = u64(88)
+    hb_btn.focusable = true
+    hb_btn.focus_id = u64(99)
+    hb_btn.cursor = .Pointer
+    inter.push_hitbox(move hb_btn)
+
+    mut evs: []ui.UiEvent = []
+    // 1. Discrete mouse wheel with .None phase activates glide on macOS!
+    w := input.InputEvent.Scroll(50.0, 30.0, 0.0, 32.0, false, .None, input.Modifiers::none())
+    inter.process_input(&w, &mut surf, 10.0, &mut evs)
+    assert(surf.has_active_scroll_glide())
+    // Hover also synced at (50, 30) -> btn_k hovered & cursor = Pointer!
+    assert(inter.is_hovered(btn_k) && inter.active_cursor() == .Pointer)
+
+    // 2. Left MouseDown + Right MouseUp must NOT fire Click; Left MouseUp fires Click!
+    evs.clear()
+    md_l := input.InputEvent.MouseDown(50.0, 30.0, .Left, 1, input.Modifiers::none())
+    inter.process_input(&md_l, &mut surf, 20.0, &mut evs)
+    assert(inter.focused_id() == u64(99))
+    evs.clear()
+    mu_r := input.InputEvent.MouseUp(50.0, 30.0, .Right, input.Modifiers::none())
+    inter.process_input(&mu_r, &mut surf, 25.0, &mut evs)
+    assert(evs.len == 0)
+    mu_l := input.InputEvent.MouseUp(50.0, 30.0, .Left, input.Modifiers::none())
+    inter.process_input(&mu_l, &mut surf, 30.0, &mut evs)
+    mut clicked_left := false
+    for i in 0..evs.len {
+        match evs[i] {
+            .Click(cid, btn, _) if cid == u64(77) && btn == .Left => { clicked_left = true },
+            _ => {},
+        }
+    }
+    assert(clicked_left)
+
+    // 3. Modal trap at z=500 immediately clears background focus & hover at z=0!
+    inter.set_modal_trap(500)
+    assert(!inter.is_focused(btn_k) && inter.focused_id() == 0)
+    assert(!inter.is_hovered(btn_k))
+    evs.clear()
+    _ := inter.validate_modal_trap(&mut evs)
+    mut saw_hover_exit := false
+    mut saw_focus_clear := false
+    for i in 0..evs.len {
+        match evs[i] {
+            .Hover(hid, entered) if hid == u64(88) && !entered => { saw_hover_exit = true },
+            .FocusChanged(fid) if fid == 0 => { saw_focus_clear = true },
+            _ => {},
+        }
+    }
+    assert(saw_hover_exit && saw_focus_clear)
 }

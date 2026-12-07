@@ -1,5 +1,9 @@
-// Analytic velocity-preserving Spring physics, CubicBezier easing, and MotionTrack / MotionBank.
+// Analytic velocity-preserving Spring physics (1D & packed 4D), CubicBezier easing,
+// OKLab color transitions, and O(1) indexed/pooled MotionBank with stale-track GC.
 
+import ..core.color as color
+import ..core.geom as geom
+import std.map as map
 import std.math as math
 
 pub struct SpringConfig {
@@ -21,11 +25,46 @@ impl SpringConfig {
         }
     }
 
+    // SwiftUI-style perceptual spring parameterization:
+    // `duration_secs` is the approximate settling duration; `bounce` in [-0.8, 0.75]
+    // (0.0 = critically damped, >0 = underdamped bounce, <0 = overdamped).
+    pub fn from_duration_bounce(duration_secs: f64, bounce: f64) -> Self {
+        dur := if duration_secs >= 0.02 { duration_secs } else { 0.02 }
+        mut b := bounce
+        if b > 0.75 { b = 0.75 } else if b < -0.8 { b = -0.8 }
+        zeta := 1.0 - b
+        omega0 := (2.0 * math.PI) / dur
+        k := omega0 * omega0
+        c := 2.0 * zeta * omega0
+        Self::new(k, c, 1.0)
+    }
+
+    pub fn with_precision(self, rest_delta: f64, rest_speed: f64) -> Self {
+        mut cfg := self
+        cfg.rest_delta = if rest_delta > 1e-7 { rest_delta } else { 1e-7 }
+        cfg.rest_speed = if rest_speed > 1e-7 { rest_speed } else { 1e-7 }
+        cfg
+    }
+
+    // Domain-tuned rest thresholds to avoid wasting 120Hz frames on imperceptible sub-pixel tails.
+    pub fn for_layout(self) -> Self { self.with_precision(0.25, 0.5) }
+    pub fn for_unit(self) -> Self { self.with_precision(0.002, 0.005) }
+    pub fn for_scale(self) -> Self { self.with_precision(0.0005, 0.001) }
+
     pub fn snappy() -> Self { Self::new(380.0, 32.0, 1.0) }
     pub fn smooth() -> Self { Self::new(220.0, 28.0, 1.0) }
     pub fn bouncy() -> Self { Self::new(300.0, 16.0, 1.0) }
     pub fn gentle() -> Self { Self::new(140.0, 22.0, 1.0) }
     pub fn stiff() -> Self { Self::new(520.0, 42.0, 1.0) }
+    pub fn crisp() -> Self { Self::from_duration_bounce(0.18, 0.0) }
+    pub fn morph() -> Self { Self::from_duration_bounce(0.28, 0.10) }
+    pub fn overlay() -> Self { Self::from_duration_bounce(0.24, 0.08) }
+
+    // Framework sensible default motion presets
+    pub fn ui_default() -> Self { Self::new(360.0, 34.0, 1.0) }
+    pub fn control() -> Self { Self::new(420.0, 35.0, 1.0) }
+    pub fn drawer() -> Self { Self::new(280.0, 30.0, 1.0) }
+    pub fn camera() -> Self { Self::new(220.0, 28.0, 1.0) }
 }
 
 // Closed-form analytic damped harmonic oscillator (unconditionally stable for any dt).
@@ -48,6 +87,17 @@ impl Spring {
         }
     }
 
+    pub fn with_velocity(initial: f32, velocity: f32, config: SpringConfig) -> Self {
+        v := f64(velocity)
+        Self {
+            value: f64(initial),
+            velocity: v,
+            target: f64(initial),
+            config: config,
+            settled: v.abs() <= config.rest_speed,
+        }
+    }
+
     pub fn value(&self) -> f32 { f32(self.value) }
     pub fn velocity(&self) -> f32 { f32(self.velocity) }
     pub fn target(&self) -> f32 { f32(self.target) }
@@ -61,7 +111,39 @@ impl Spring {
         if (self.value - self.target).abs() > self.config.rest_delta ||
             self.velocity.abs() > self.config.rest_speed {
             self.settled = false
+        } else {
+            self.value = self.target
+            self.velocity = 0.0
+            self.settled = true
         }
+    }
+
+    pub fn retarget_with_config(&mut self, target: f32, config: SpringConfig) {
+        self.config = config
+        self.set_target(target)
+    }
+
+    pub fn set_velocity(&mut self, velocity: f32) {
+        self.velocity = f64(velocity)
+        if self.velocity.abs() > self.config.rest_speed ||
+            (self.value - self.target).abs() > self.config.rest_delta {
+            self.settled = false
+        }
+    }
+
+    pub fn inject_velocity(&mut self, dv: f32) {
+        self.velocity += f64(dv)
+        if self.velocity.abs() > self.config.rest_speed ||
+            (self.value - self.target).abs() > self.config.rest_delta {
+            self.settled = false
+        }
+    }
+
+    // Shifts coordinate origin by `delta` while preserving momentum/velocity intact.
+    pub fn rebase(&mut self, delta: f32) {
+        d := f64(delta)
+        self.value += d
+        self.target += d
     }
 
     pub fn snap(&mut self, value: f32) {
@@ -126,6 +208,162 @@ impl Spring {
             self.velocity = v
         }
         f32(self.value)
+    }
+}
+
+// Packed 4-channel analytic spring for Rect (x,y,w,h), CornerRadii (tl,tr,br,bl),
+// DropShadow (ox,oy,blur,spread), and OKLab Color (l,a,b,alpha) in a single MotionBank slot.
+pub struct Spring4 {
+    s0: Spring,
+    s1: Spring,
+    s2: Spring,
+    s3: Spring,
+}
+
+impl Spring4 {
+    pub fn new(initial: [f32; 4], cfg: SpringConfig) -> Self {
+        Self {
+            s0: Spring::new(initial[0], cfg),
+            s1: Spring::new(initial[1], cfg),
+            s2: Spring::new(initial[2], cfg),
+            s3: Spring::new(initial[3], cfg),
+        }
+    }
+
+    pub fn values(&self) -> [f32; 4] {
+        [self.s0.value(), self.s1.value(), self.s2.value(), self.s3.value()]
+    }
+
+    pub fn velocities(&self) -> [f32; 4] {
+        [self.s0.velocity(), self.s1.velocity(), self.s2.velocity(), self.s3.velocity()]
+    }
+
+    pub fn targets(&self) -> [f32; 4] {
+        [self.s0.target(), self.s1.target(), self.s2.target(), self.s3.target()]
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.s0.settled && self.s1.settled && self.s2.settled && self.s3.settled
+    }
+
+    pub fn set_targets(&mut self, targets: [f32; 4], cfg: SpringConfig) {
+        self.s0.retarget_with_config(targets[0], cfg)
+        self.s1.retarget_with_config(targets[1], cfg)
+        self.s2.retarget_with_config(targets[2], cfg)
+        self.s3.retarget_with_config(targets[3], cfg)
+    }
+
+    pub fn snap(&mut self, values: [f32; 4]) {
+        self.s0.snap(values[0])
+        self.s1.snap(values[1])
+        self.s2.snap(values[2])
+        self.s3.snap(values[3])
+    }
+
+    pub fn snap_rgb_keep_alpha(&mut self, l: f32, a: f32, b: f32) {
+        self.s0.snap(l)
+        self.s1.snap(a)
+        self.s2.snap(b)
+    }
+
+    pub fn rebase_xy(&mut self, dx: f32, dy: f32) {
+        self.s0.rebase(dx)
+        self.s1.rebase(dy)
+    }
+
+    pub fn advance(&mut self, dt_secs: f64) -> [f32; 4] {
+        v0 := self.s0.advance(dt_secs)
+        v1 := self.s1.advance(dt_secs)
+        v2 := self.s2.advance(dt_secs)
+        v3 := self.s3.advance(dt_secs)
+        [v0, v1, v2, v3]
+    }
+}
+
+// Packed 4-channel Bezier timed track (1 curve solve for all 4 channels).
+pub struct Timed4 {
+    f0: f32, f1: f32, f2: f32, f3: f32,
+    t0: f32, t1: f32, t2: f32, t3: f32,
+    c0: f32, c1: f32, c2: f32, c3: f32,
+    start_ms: f64,
+    duration_ms: f64,
+    curve: CubicBezier,
+    settled: bool,
+}
+
+impl Timed4 {
+    pub fn new(initial: [f32; 4], now_ms: f64) -> Self {
+        a := initial[0]; b := initial[1]; c := initial[2]; d := initial[3]
+        Self {
+            f0: a, f1: b, f2: c, f3: d,
+            t0: a, t1: b, t2: c, t3: d,
+            c0: a, c1: b, c2: c, c3: d,
+            start_ms: now_ms,
+            duration_ms: 0.0,
+            curve: CubicBezier::ease_out(),
+            settled: true,
+        }
+    }
+
+    pub fn values(&self) -> [f32; 4] {
+        [self.c0, self.c1, self.c2, self.c3]
+    }
+
+    pub fn targets(&self) -> [f32; 4] {
+        [self.t0, self.t1, self.t2, self.t3]
+    }
+
+    pub fn is_settled(&self) -> bool { self.settled }
+
+    pub fn snap_rgb_keep_alpha(&mut self, l: f32, a: f32, b: f32) {
+        self.f0 = l; self.f1 = a; self.f2 = b
+        self.t0 = l; self.t1 = a; self.t2 = b
+        self.c0 = l; self.c1 = a; self.c2 = b
+    }
+
+    pub fn retarget(&mut self, target: [f32; 4], duration_ms: f64, curve: CubicBezier, now_ms: f64) {
+        ta := target[0]; tb := target[1]; tc := target[2]; td := target[3]
+        if (ta - self.c0).abs() <= 1e-5 && (tb - self.c1).abs() <= 1e-5 &&
+            (tc - self.c2).abs() <= 1e-5 && (td - self.c3).abs() <= 1e-5 || duration_ms <= 0.0 {
+            self.f0 = ta; self.f1 = tb; self.f2 = tc; self.f3 = td
+            self.t0 = ta; self.t1 = tb; self.t2 = tc; self.t3 = td
+            self.c0 = ta; self.c1 = tb; self.c2 = tc; self.c3 = td
+            self.start_ms = now_ms
+            self.duration_ms = 0.0
+            self.curve = curve
+            self.settled = true
+            return
+        }
+        if (self.t0 - ta).abs() <= 1e-5 && (self.t1 - tb).abs() <= 1e-5 &&
+            (self.t2 - tc).abs() <= 1e-5 && (self.t3 - td).abs() <= 1e-5 {
+            return
+        }
+        self.f0 = self.c0; self.f1 = self.c1; self.f2 = self.c2; self.f3 = self.c3
+        self.t0 = ta; self.t1 = tb; self.t2 = tc; self.t3 = td
+        self.start_ms = now_ms
+        self.duration_ms = duration_ms
+        self.curve = curve
+        self.settled = false
+    }
+
+    pub fn advance(&mut self, now_ms: f64) -> f32 {
+        if self.settled { return self.c0 }
+        elapsed := now_ms - self.start_ms
+        if self.duration_ms <= 0.0 || elapsed >= self.duration_ms {
+            self.c0 = self.t0
+            self.c1 = self.t1
+            self.c2 = self.t2
+            self.c3 = self.t3
+            self.settled = true
+            return self.c0
+        }
+        t := if elapsed <= 0.0 { f32(0.0) } else { f32(elapsed / self.duration_ms) }
+        eased := self.curve.sample(t)
+        self.c0 = self.f0 + (self.t0 - self.f0) * eased
+        self.c1 = self.f1 + (self.t1 - self.f1) * eased
+        self.c2 = self.f2 + (self.t2 - self.f2) * eased
+        self.c3 = self.f3 + (self.t3 - self.f3) * eased
+        self.c0
     }
 }
 
@@ -200,15 +438,33 @@ impl CubicBezier {
     }
 }
 
+// Returned by `MotionBank::step_detailed` so callers ALWAYS render the final settling frame
+// (`changed == true`) while immediately stopping 120Hz vsync once `still_active == false`.
+pub struct StepResult {
+    changed: bool,
+    still_active: bool,
+}
+
+impl StepResult {
+    pub fn idle() -> Self { Self { changed: false, still_active: false } }
+    pub fn needs_redraw(&self) -> bool { self.changed || self.still_active }
+    pub fn is_active(&self) -> bool { self.still_active }
+}
+
 pub enum MotionMode {
     SpringTrack(Spring),
     TimedTrack(f32, f32, f64, f64, CubicBezier, f32, bool), // from, to, start_ms, duration_ms, curve, current, settled
+    Spring4Track(Spring4),
+    Timed4Track(Timed4),
 }
 
 pub struct MotionTrack {
     key: u64,
     mode: MotionMode,
     last_ms: f64,
+    last_gen: u64,
+    in_active_list: bool,
+    alive: bool,
 }
 
 impl MotionTrack {
@@ -217,6 +473,9 @@ impl MotionTrack {
             key: key,
             mode: .SpringTrack(Spring::new(initial, cfg)),
             last_ms: now_ms,
+            last_gen: 0,
+            in_active_list: false,
+            alive: true,
         }
     }
 
@@ -225,6 +484,31 @@ impl MotionTrack {
             key: key,
             mode: .TimedTrack(initial, initial, now_ms, 0.0, CubicBezier::ease_out(), initial, true),
             last_ms: now_ms,
+            last_gen: 0,
+            in_active_list: false,
+            alive: true,
+        }
+    }
+
+    pub fn spring4(key: u64, initial: [f32; 4], cfg: SpringConfig, now_ms: f64) -> Self {
+        Self {
+            key: key,
+            mode: .Spring4Track(Spring4::new(initial, cfg)),
+            last_ms: now_ms,
+            last_gen: 0,
+            in_active_list: false,
+            alive: true,
+        }
+    }
+
+    pub fn timed4(key: u64, initial: [f32; 4], now_ms: f64) -> Self {
+        Self {
+            key: key,
+            mode: .Timed4Track(Timed4::new(initial, now_ms)),
+            last_ms: now_ms,
+            last_gen: 0,
+            in_active_list: false,
+            alive: true,
         }
     }
 
@@ -232,6 +516,20 @@ impl MotionTrack {
         match self.mode {
             .SpringTrack(sp) => sp.value(),
             .TimedTrack(_, _, _, _, _, cur, _) => cur,
+            .Spring4Track(sp4) => sp4.s0.value(),
+            .Timed4Track(t4) => t4.c0,
+        }
+    }
+
+    pub fn values4(&self) -> [f32; 4] {
+        match self.mode {
+            .Spring4Track(sp4) => sp4.values(),
+            .Timed4Track(t4) => t4.values(),
+            .SpringTrack(sp) => {
+                v := sp.value()
+                [v, v, v, v]
+            },
+            .TimedTrack(_, _, _, _, _, cur, _) => [cur, cur, cur, cur],
         }
     }
 
@@ -239,20 +537,50 @@ impl MotionTrack {
         match self.mode {
             .SpringTrack(sp) => sp.is_settled(),
             .TimedTrack(_, _, _, _, _, _, done) => done,
+            .Spring4Track(sp4) => sp4.is_settled(),
+            .Timed4Track(t4) => t4.is_settled(),
         }
     }
 
-    pub fn retarget_spring(&mut self, target: f32, cfg: SpringConfig) {
+    // Resets `last_ms = now_ms` when waking from idle so settled springs never jump 100ms on frame 1.
+    pub fn retarget_spring_at(&mut self, target: f32, cfg: SpringConfig, now_ms: f64) {
+        was_settled := self.is_settled()
         match &mut self.mode {
             .SpringTrack(sp) => {
-                sp.config = cfg
-                sp.set_target(target)
+                sp.retarget_with_config(target, cfg)
             },
-            .TimedTrack(_, _, _, _, _, cur, _) => {
+            _ => {
+                cur := self.value()
                 mut sp := Spring::new(cur, cfg)
                 sp.set_target(target)
                 self.mode = .SpringTrack(sp)
             },
+        }
+        if was_settled && !self.is_settled() {
+            self.last_ms = now_ms
+        }
+    }
+
+    pub fn retarget_spring(&mut self, target: f32, cfg: SpringConfig) {
+        t_ms := self.last_ms
+        self.retarget_spring_at(target, cfg, t_ms)
+    }
+
+    pub fn retarget_spring4_at(&mut self, targets: [f32; 4], cfg: SpringConfig, now_ms: f64) {
+        was_settled := self.is_settled()
+        match &mut self.mode {
+            .Spring4Track(sp4) => {
+                sp4.set_targets(targets, cfg)
+            },
+            _ => {
+                cur := self.values4()
+                mut sp4 := Spring4::new(cur, cfg)
+                sp4.set_targets(targets, cfg)
+                self.mode = .Spring4Track(sp4)
+            },
+        }
+        if was_settled && !self.is_settled() {
+            self.last_ms = now_ms
         }
     }
 
@@ -269,6 +597,21 @@ impl MotionTrack {
         }
         self.mode = .TimedTrack(cur, target, now_ms, duration_ms, curve, cur, false)
         self.last_ms = now_ms
+    }
+
+    pub fn retarget_timed4(&mut self, target: [f32; 4], duration_ms: f64, curve: CubicBezier, now_ms: f64) {
+        match &mut self.mode {
+            .Timed4Track(t4) => {
+                t4.retarget(target, duration_ms, curve, now_ms)
+                self.last_ms = now_ms
+            },
+            _ => {
+                mut t4 := Timed4::new(self.values4(), now_ms)
+                t4.retarget(target, duration_ms, curve, now_ms)
+                self.mode = .Timed4Track(t4)
+                self.last_ms = now_ms
+            },
+        }
     }
 
     pub fn advance(&mut self, now_ms: f64) -> f32 {
@@ -296,63 +639,620 @@ impl MotionTrack {
                 cur = from_v + (to_v - from_v) * eased
                 cur
             },
+            .Spring4Track(sp4) => {
+                if dt_ms > 0.0 {
+                    step := if dt_ms > 100.0 { 0.1 } else { dt_ms * 0.001 }
+                    v := sp4.advance(step)
+                    return v[0]
+                }
+                sp4.s0.value()
+            },
+            .Timed4Track(t4) => {
+                t4.advance(now_ms)
+            },
         }
     }
 }
 
+fn prepare_oklab_pair(from: color.Color, target: color.Color) -> ([f32; 4], [f32; 4]) {
+    if from.a <= 1e-5 && target.a > 1e-5 {
+        t := target.to_oklab()
+        return ([t.l, t.a, t.b, 0.0], t.to_array())
+    }
+    if target.a <= 1e-5 && from.a > 1e-5 {
+        f := from.to_oklab()
+        return (f.to_array(), [f.l, f.a, f.b, 0.0])
+    }
+    (from.to_oklab().to_array(), target.to_oklab().to_array())
+}
+
+// High-efficiency O(1) indexed, slot-pooled MotionBank:
+// - O(1) track lookup via `key_to_idx`
+// - O(active) `step_detailed` via dense `active_indices` (0 work when idle!)
+// - Zero-alloc slot reuse via `free_indices` + `prune_stale` garbage collection
 pub struct MotionBank {
     tracks: []MotionTrack,
+    key_to_idx: map.Map<u64, i32>,
+    active_indices: []i32,
+    free_indices: []i32,
+    live_count: i32,
+    generation: u64,
 }
 
 impl MotionBank {
-    pub fn new() -> Self { Self { tracks: [] } }
-
-    fn find_idx(&self, key: u64) -> i32 {
-        for i in 0..self.tracks.len {
-            if self.tracks[i].key == key { return i }
+    pub fn new() -> Self {
+        Self {
+            tracks: [],
+            key_to_idx: map.Map<u64, i32>::new(),
+            active_indices: [],
+            free_indices: [],
+            live_count: 0,
+            generation: 0,
         }
-        -1
     }
 
-    pub fn animate_spring(&mut self, key: u64, target: f32, cfg: SpringConfig, now_ms: f64) -> f32 {
+    pub fn begin_frame(&mut self, generation: u64) {
+        self.generation = generation
+    }
+
+    fn find_idx(&self, key: u64) -> i32 {
+        match self.key_to_idx.get(key) {
+            .Some(idx) => {
+                if idx >= 0 && idx < self.tracks.len && self.tracks[idx].alive {
+                    idx
+                } else {
+                    -1
+                }
+            },
+            .None => -1,
+        }
+    }
+
+    fn mark_active(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.tracks.len { return }
+        if !self.tracks[idx].alive || self.tracks[idx].is_settled() { return }
+        if !self.tracks[idx].in_active_list {
+            self.tracks[idx].in_active_list = true
+            self.active_indices.push(idx)
+        }
+    }
+
+    fn alloc_slot(&mut self, move mut tr: MotionTrack) -> i32 {
+        tr.last_gen = self.generation
+        tr.alive = true
+        tr.in_active_list = false
+        key := tr.key
+        needs_active := !tr.is_settled()
+        mut idx := -1
+        if self.free_indices.len > 0 {
+            idx = self.free_indices.pop()
+            self.tracks[idx] = move tr
+        } else {
+            idx = self.tracks.len
+            self.tracks.push(move tr)
+        }
+        self.key_to_idx.put(key, idx)
+        self.live_count += 1
+        if needs_active {
+            self.mark_active(idx)
+        }
+        idx
+    }
+
+    pub fn has_track(&self, key: u64) -> bool {
+        self.find_idx(key) >= 0
+    }
+
+    pub fn remove(&mut self, key: u64) {
+        idx := self.find_idx(key)
+        if idx < 0 { return }
+        _ := self.key_to_idx.remove(key)
+        self.tracks[idx].alive = false
+        self.tracks[idx].in_active_list = false
+        self.free_indices.push(idx)
+        if self.live_count > 0 { self.live_count -= 1 }
+    }
+
+    // Reclaims settled tracks untouched for more than `grace_frames` frames.
+    // Actively animating tracks are never pruned.
+    pub fn prune_stale(&mut self, grace_frames: u64) -> i32 {
+        if self.live_count == 0 { return 0 }
+        mut pruned := 0
+        for i in 0..self.tracks.len {
+            if self.tracks[i].alive && !self.tracks[i].in_active_list && self.tracks[i].is_settled() {
+                if self.generation > self.tracks[i].last_gen + grace_frames {
+                    k := self.tracks[i].key
+                    _ := self.key_to_idx.remove(k)
+                    self.tracks[i].alive = false
+                    self.free_indices.push(i)
+                    if self.live_count > 0 { self.live_count -= 1 }
+                    pruned += 1
+                }
+            }
+        }
+        pruned
+    }
+
+    // --- Scalar Timed & Spring Animations ---
+
+    pub fn animate_timed_from(&mut self, key: u64, from: f32, target: f32, duration_ms: f64, curve: CubicBezier, now_ms: f64) -> f32 {
         idx := self.find_idx(key)
         if idx < 0 {
-            self.tracks.push(MotionTrack::spring(key, target, cfg, now_ms))
-            return target
+            mut tr := MotionTrack::timed(key, from, now_ms)
+            tr.retarget_timed(target, duration_ms, curve, now_ms)
+            v := tr.value()
+            _ := self.alloc_slot(move tr)
+            return v
         }
-        self.tracks[idx].retarget_spring(target, cfg)
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].retarget_timed(target, duration_ms, curve, now_ms)
+        self.mark_active(idx)
         self.tracks[idx].value()
     }
 
     pub fn animate_timed(&mut self, key: u64, target: f32, duration_ms: f64, curve: CubicBezier, now_ms: f64) -> f32 {
         idx := self.find_idx(key)
         if idx < 0 {
-            self.tracks.push(MotionTrack::timed(key, target, now_ms))
+            _ := self.alloc_slot(MotionTrack::timed(key, target, now_ms))
             return target
         }
+        self.tracks[idx].last_gen = self.generation
         self.tracks[idx].retarget_timed(target, duration_ms, curve, now_ms)
+        self.mark_active(idx)
         self.tracks[idx].value()
     }
 
-    // Advances all tracks to `now_ms`. Returns true if any track is still animating.
-    pub fn step(&mut self, now_ms: f64) -> bool {
-        mut active := false
-        for i in 0..self.tracks.len {
-            _ := self.tracks[i].advance(now_ms)
-            if !self.tracks[i].is_settled() {
-                active = true
+    pub fn animate_spring(&mut self, key: u64, target: f32, cfg: SpringConfig, now_ms: f64) -> f32 {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            _ := self.alloc_slot(MotionTrack::spring(key, target, cfg, now_ms))
+            return target
+        }
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].retarget_spring_at(target, cfg, now_ms)
+        self.mark_active(idx)
+        self.tracks[idx].value()
+    }
+
+    // Seeds a brand-new spring at `from` and immediately begins springing toward `target` (ideal for mount/enter transitions).
+    pub fn animate_spring_from(&mut self, key: u64, from: f32, target: f32, cfg: SpringConfig, now_ms: f64) -> f32 {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            mut tr := MotionTrack::spring(key, from, cfg, now_ms)
+            tr.retarget_spring_at(target, cfg, now_ms)
+            v := tr.value()
+            _ := self.alloc_slot(move tr)
+            return v
+        }
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].retarget_spring_at(target, cfg, now_ms)
+        self.mark_active(idx)
+        self.tracks[idx].value()
+    }
+
+    pub fn snap_spring(&mut self, key: u64, value: f32, cfg: SpringConfig, now_ms: f64) {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            _ := self.alloc_slot(MotionTrack::spring(key, value, cfg, now_ms))
+            return
+        }
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].last_ms = now_ms
+        match &mut self.tracks[idx].mode {
+            .SpringTrack(sp) => {
+                sp.config = cfg
+                sp.snap(value)
+            },
+            _ => {
+                self.tracks[idx].mode = .SpringTrack(Spring::new(value, cfg))
+            },
+        }
+    }
+
+    pub fn inject_velocity(&mut self, key: u64, dv: f32, now_ms: f64) {
+        idx := self.find_idx(key)
+        if idx < 0 { return }
+        was_settled := self.tracks[idx].is_settled()
+        match &mut self.tracks[idx].mode {
+            .SpringTrack(sp) => {
+                sp.inject_velocity(dv)
+            },
+            _ => {},
+        }
+        if was_settled && !self.tracks[idx].is_settled() {
+            self.tracks[idx].last_ms = now_ms
+        }
+        self.mark_active(idx)
+    }
+
+    // --- Packed 4-Channel Spring & Timed Animations (Rect, CornerRadii, Shadow, OKLab) ---
+
+    pub fn animate_spring4(&mut self, key: u64, target: [f32; 4], cfg: SpringConfig, now_ms: f64) -> [f32; 4] {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            _ := self.alloc_slot(MotionTrack::spring4(key, target, cfg, now_ms))
+            return target
+        }
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].retarget_spring4_at(target, cfg, now_ms)
+        self.mark_active(idx)
+        self.tracks[idx].values4()
+    }
+
+    pub fn animate_spring4_from(&mut self, key: u64, from: [f32; 4], target: [f32; 4], cfg: SpringConfig, now_ms: f64) -> [f32; 4] {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            mut tr := MotionTrack::spring4(key, from, cfg, now_ms)
+            tr.retarget_spring4_at(target, cfg, now_ms)
+            v := tr.values4()
+            _ := self.alloc_slot(move tr)
+            return v
+        }
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].retarget_spring4_at(target, cfg, now_ms)
+        self.mark_active(idx)
+        self.tracks[idx].values4()
+    }
+
+    pub fn snap_spring4(&mut self, key: u64, value: [f32; 4], cfg: SpringConfig, now_ms: f64) {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            _ := self.alloc_slot(MotionTrack::spring4(key, value, cfg, now_ms))
+            return
+        }
+        self.tracks[idx].last_gen = self.generation
+        self.tracks[idx].last_ms = now_ms
+        match &mut self.tracks[idx].mode {
+            .Spring4Track(sp4) => {
+                sp4.s0.config = cfg
+                sp4.s1.config = cfg
+                sp4.s2.config = cfg
+                sp4.s3.config = cfg
+                sp4.snap(value)
+            },
+            _ => {
+                self.tracks[idx].mode = .Spring4Track(Spring4::new(value, cfg))
+            },
+        }
+    }
+
+    pub fn rebase_spring4_xy(&mut self, key: u64, dx: f32, dy: f32) {
+        idx := self.find_idx(key)
+        if idx < 0 { return }
+        match &mut self.tracks[idx].mode {
+            .Spring4Track(sp4) => { sp4.rebase_xy(dx, dy) },
+            _ => {},
+        }
+    }
+
+    pub fn animate_rect_spring(&mut self, key: u64, target: geom.Rect, cfg: SpringConfig, now_ms: f64) -> geom.Rect {
+        v := self.animate_spring4(key, [target.x, target.y, target.w, target.h], cfg.for_layout(), now_ms)
+        geom.Rect::new(v[0], v[1], if v[2] > 0.0 { v[2] } else { 0.0 }, if v[3] > 0.0 { v[3] } else { 0.0 })
+    }
+
+    pub fn snap_rect_spring(&mut self, key: u64, rect: geom.Rect, cfg: SpringConfig, now_ms: f64) {
+        self.snap_spring4(key, [rect.x, rect.y, rect.w, rect.h], cfg.for_layout(), now_ms)
+    }
+
+    pub fn animate_radii_spring(&mut self, key: u64, target: geom.CornerRadii, cfg: SpringConfig, now_ms: f64) -> geom.CornerRadii {
+        v := self.animate_spring4(key, [target.tl, target.tr, target.br, target.bl], cfg.for_layout(), now_ms)
+        geom.CornerRadii::new(
+            if v[0] > 0.0 { v[0] } else { 0.0 },
+            if v[1] > 0.0 { v[1] } else { 0.0 },
+            if v[2] > 0.0 { v[2] } else { 0.0 },
+            if v[3] > 0.0 { v[3] } else { 0.0 },
+        )
+    }
+
+    // --- Perceptually Uniform OKLab Color Animations ---
+
+    pub fn animate_oklab_spring_from(
+        &mut self,
+        key: u64,
+        from: color.Color,
+        target: color.Color,
+        cfg: SpringConfig,
+        now_ms: f64,
+    ) -> color.Color {
+        unit_cfg := cfg.for_unit()
+        idx := self.find_idx(key)
+        if idx < 0 {
+            (f_arr, t_arr) := prepare_oklab_pair(from, target)
+            mut tr := MotionTrack::spring4(key, f_arr, unit_cfg, now_ms)
+            tr.retarget_spring4_at(t_arr, unit_cfg, now_ms)
+            v := tr.values4()
+            _ := self.alloc_slot(move tr)
+            return color.Color::from_oklab(color.Oklab::from_array(v))
+        }
+        self.tracks[idx].last_gen = self.generation
+        cur := self.tracks[idx].values4()
+        mut t_arr := target.to_oklab().to_array()
+        if target.a <= 1e-5 {
+            // Preserve current hue/lightness when fading to transparent
+            t_arr = [cur[0], cur[1], cur[2], 0.0]
+        } else if cur[3] <= 1e-5 {
+            // Currently transparent -> snap Lab chroma/lightness to target before fading alpha in
+            match &mut self.tracks[idx].mode {
+                .Spring4Track(sp4) => { sp4.snap_rgb_keep_alpha(t_arr[0], t_arr[1], t_arr[2]) },
+                _ => {},
             }
         }
-        active
+        self.tracks[idx].retarget_spring4_at(t_arr, unit_cfg, now_ms)
+        self.mark_active(idx)
+        color.Color::from_oklab(color.Oklab::from_array(self.tracks[idx].values4()))
     }
 
-    pub fn is_active(&self) -> bool {
-        for i in 0..self.tracks.len {
-            if !self.tracks[i].is_settled() { return true }
+    pub fn animate_oklab_spring(
+        &mut self,
+        key: u64,
+        target: color.Color,
+        cfg: SpringConfig,
+        now_ms: f64,
+    ) -> color.Color {
+        self.animate_oklab_spring_from(key, target, target, cfg, now_ms)
+    }
+
+    pub fn animate_oklab_timed_from(
+        &mut self,
+        key: u64,
+        from: color.Color,
+        target: color.Color,
+        duration_ms: f64,
+        curve: CubicBezier,
+        now_ms: f64,
+    ) -> color.Color {
+        idx := self.find_idx(key)
+        if idx < 0 {
+            (f_arr, t_arr) := prepare_oklab_pair(from, target)
+            mut tr := MotionTrack::timed4(key, f_arr, now_ms)
+            tr.retarget_timed4(t_arr, duration_ms, curve, now_ms)
+            v := tr.values4()
+            _ := self.alloc_slot(move tr)
+            return color.Color::from_oklab(color.Oklab::from_array(v))
         }
-        false
+        self.tracks[idx].last_gen = self.generation
+        cur := self.tracks[idx].values4()
+        mut t_arr := target.to_oklab().to_array()
+        if target.a <= 1e-5 {
+            t_arr = [cur[0], cur[1], cur[2], 0.0]
+        } else if cur[3] <= 1e-5 {
+            // Seed hidden Lab channels to target so fade-in from transparent stays crisp
+            match &mut self.tracks[idx].mode {
+                .Timed4Track(t4) => { t4.snap_rgb_keep_alpha(t_arr[0], t_arr[1], t_arr[2]) },
+                _ => {},
+            }
+        }
+        self.tracks[idx].retarget_timed4(t_arr, duration_ms, curve, now_ms)
+        self.mark_active(idx)
+        color.Color::from_oklab(color.Oklab::from_array(self.tracks[idx].values4()))
     }
 
-    pub fn len(&self) -> i32 { self.tracks.len }
-    pub fn clear(&mut self) { self.tracks.clear() }
+    // Backward-compatible color transition API (upgraded to single-slot perceptual OKLab Timed4;
+    // keeps `base_key ^ 0x101` slot key so legacy `has_track(bg_key ^ 0x101)` checks keep working!).
+    pub fn animate_color_from(
+        &mut self,
+        base_key: u64,
+        from: color.Color,
+        target: color.Color,
+        duration_ms: f64,
+        curve: CubicBezier,
+        now_ms: f64,
+    ) -> color.Color {
+        self.animate_oklab_timed_from(base_key.bit_xor(u64(0x101)), from, target, duration_ms, curve, now_ms)
+    }
+
+    pub fn animate_color(
+        &mut self,
+        base_key: u64,
+        target: color.Color,
+        duration_ms: f64,
+        curve: CubicBezier,
+        now_ms: f64,
+    ) -> color.Color {
+        self.animate_color_from(base_key, target, target, duration_ms, curve, now_ms)
+    }
+
+    // Advances ONLY active tracks to `now_ms` in O(active) time with zero allocations.
+    // `changed` is true if any track advanced (INCLUDING tracks that settled on this step!).
+    // `still_active` is true only if at least one track still needs future ticks.
+    pub fn step_detailed(&mut self, now_ms: f64) -> StepResult {
+        if self.active_indices.len == 0 {
+            return StepResult::idle()
+        }
+        mut write := 0
+        mut changed := false
+        for read in 0..self.active_indices.len {
+            idx := self.active_indices[read]
+            if idx < 0 || idx >= self.tracks.len || !self.tracks[idx].alive {
+                continue
+            }
+            if !self.tracks[idx].is_settled() {
+                _ := self.tracks[idx].advance(now_ms)
+                changed = true
+            }
+            if !self.tracks[idx].is_settled() {
+                self.active_indices[write] = idx
+                write += 1
+            } else {
+                self.tracks[idx].in_active_list = false
+            }
+        }
+        while self.active_indices.len > write {
+            _ := self.active_indices.pop()
+        }
+        StepResult {
+            changed: changed,
+            still_active: self.active_indices.len > 0,
+        }
+    }
+
+    // Backward-compatible wrapper returning whether any track is still active after advancing.
+    pub fn step(&mut self, now_ms: f64) -> bool {
+        self.step_detailed(now_ms).still_active
+    }
+
+    pub fn is_active(&self) -> bool { self.active_indices.len > 0 }
+    pub fn active_count(&self) -> i32 { self.active_indices.len }
+    pub fn len(&self) -> i32 { self.live_count }
+    pub fn pool_capacity(&self) -> i32 { self.tracks.len }
+
+    pub fn clear(&mut self) {
+        self.tracks.clear()
+        self.key_to_idx.clear()
+        self.active_indices.clear()
+        self.free_indices.clear()
+        self.live_count = 0
+    }
+}
+
+// --- Unit Tests ---
+
+@test fn spring_duration_bounce_and_precision() {
+    // bounce = 0.0 -> critically damped (no overshoot)
+    mut s_crit := Spring::new(0.0, SpringConfig::from_duration_bounce(0.25, 0.0))
+    s_crit.set_target(100.0)
+    mut max_crit: f32 = 0.0
+    for _ in 0..90 {
+        v := s_crit.advance(1.0 / 120.0)
+        if v > max_crit { max_crit = v }
+    }
+    assert(max_crit <= 100.05, f"critically damped spring overshot: {max_crit}")
+    assert(s_crit.is_settled() && (s_crit.value() - 100.0).abs() < 0.01)
+
+    // bounce = 0.35 -> underdamped (clean overshoot)
+    mut s_bouncy := Spring::new(0.0, SpringConfig::from_duration_bounce(0.30, 0.35))
+    s_bouncy.set_target(100.0)
+    mut max_bouncy: f32 = 0.0
+    for _ in 0..180 {
+        v := s_bouncy.advance(1.0 / 120.0)
+        if v > max_bouncy { max_bouncy = v }
+    }
+    assert(max_bouncy > 103.0, f"bouncy spring did not overshoot: {max_bouncy}")
+    assert(s_bouncy.is_settled())
+
+    // Layout precision (0.25px) settles dramatically earlier than default 0.001 precision
+    mut s_tight := Spring::new(0.0, SpringConfig::snappy())
+    mut s_layout := Spring::new(0.0, SpringConfig::snappy().for_layout())
+    s_tight.set_target(200.0)
+    s_layout.set_target(200.0)
+    mut frames_tight := 0
+    mut frames_layout := 0
+    for _ in 0..240 {
+        if !s_tight.is_settled() { _ := s_tight.advance(1.0 / 120.0); frames_tight += 1 }
+        if !s_layout.is_settled() { _ := s_layout.advance(1.0 / 120.0); frames_layout += 1 }
+    }
+    assert(frames_layout < frames_tight - 20, f"expected layout precision to save >=20 frames: {frames_layout} vs {frames_tight}")
+    assert((s_layout.value() - 200.0).abs() < 1e-4)
+}
+
+@test fn spring_idle_wakeup_no_100ms_jump() {
+    mut bank := MotionBank::new()
+    k := u64(0xCAFE_0001)
+    cfg := SpringConfig::snappy().for_layout()
+
+    // Initial mount at t = 0ms (snapped & settled)
+    v0 := bank.animate_spring(k, 0.0, cfg, 0.0)
+    assert(v0 == 0.0 && !bank.is_active())
+
+    // App sits idle for 10 full seconds (10_000ms), then retargets to 100.0
+    v1 := bank.animate_spring(k, 100.0, cfg, 10_000.0)
+    assert(v1 == 0.0 && bank.is_active())
+
+    // Advance by a single 120Hz frame (8.333ms) -> must advance ~1-2px, NOT jump ~45px from a 100ms stale dt!
+    res := bank.step_detailed(10_008.333)
+    assert(res.changed && res.still_active)
+    v2 := bank.animate_spring(k, 100.0, cfg, 10_008.333)
+    assert(v2 > 0.2 && v2 < 6.0, f"expected small 8.3ms step after idle wakeup, got {v2}")
+}
+
+@test fn motion_bank_settling_frame_step_result() {
+    mut bank := MotionBank::new()
+    k := u64(0xCAFE_0002)
+    _ := bank.animate_timed_from(k, 0.0, 1.0, 100.0, CubicBezier::linear(), 0.0)
+    assert(bank.is_active())
+
+    r_mid := bank.step_detailed(50.0)
+    assert(r_mid.changed && r_mid.still_active)
+    assert((bank.animate_timed(k, 1.0, 100.0, CubicBezier::linear(), 50.0) - 0.5).abs() < 0.02)
+
+    // Exact settling frame: changed MUST be true (so final snapped frame renders!), still_active MUST be false!
+    r_end := bank.step_detailed(100.0)
+    assert(r_end.changed, "final settling frame must report changed=true")
+    assert(!r_end.still_active, "settled bank must report still_active=false")
+    assert(!bank.is_active())
+    assert((bank.animate_timed(k, 1.0, 100.0, CubicBezier::linear(), 100.0) - 1.0).abs() < 1e-4)
+
+    // Subsequent idle tick does zero work
+    r_idle := bank.step_detailed(116.0)
+    assert(!r_idle.changed && !r_idle.still_active)
+}
+
+@test fn motion_bank_spring4_rect_and_rebase() {
+    mut bank := MotionBank::new()
+    k := u64(0xCAFE_0003)
+    cfg := SpringConfig::morph()
+
+    r0 := bank.animate_rect_spring(k, geom.Rect::new(10.0, 20.0, 80.0, 32.0), cfg, 0.0)
+    assert((r0.x - 10.0).abs() < 1e-4 && !bank.is_active())
+
+    // Retarget to new tab position
+    _ := bank.animate_rect_spring(k, geom.Rect::new(210.0, 20.0, 120.0, 32.0), cfg, 0.0)
+    assert(bank.is_active())
+    _ := bank.step_detailed(40.0)
+    r_mid := bank.animate_rect_spring(k, geom.Rect::new(210.0, 20.0, 120.0, 32.0), cfg, 40.0)
+    assert(r_mid.x > 30.0 && r_mid.x < 210.0 && r_mid.w > 84.0)
+
+    // Rebase coordinate frame (e.g. cross-scroll handoff by -50px Y) without losing active state or momentum
+    bank.rebase_spring4_xy(k, 0.0, -50.0)
+    r_rebased := bank.animate_rect_spring(k, geom.Rect::new(210.0, -30.0, 120.0, 32.0), cfg, 40.0)
+    assert((r_rebased.y - (r_mid.y - 50.0)).abs() < 0.01)
+    assert(bank.is_active())
+}
+
+@test fn motion_bank_oklab_color_spring_and_transparent_fade() {
+    mut bank := MotionBank::new()
+    k := u64(0xCAFE_0004)
+    accent := color.Color::hex(0x3b82f6)
+
+    // Fade in from transparent to accent via OKLab spring -> RGB stays crisp accent, alpha animates
+    c0 := bank.animate_oklab_spring_from(k, color.Color::transparent(), accent, SpringConfig::snappy(), 0.0)
+    assert(c0.a < 0.01 && bank.is_active())
+    _ := bank.step_detailed(45.0)
+    c_mid := bank.animate_oklab_spring_from(k, color.Color::transparent(), accent, SpringConfig::snappy(), 45.0)
+    assert(c_mid.a > 0.1 && c_mid.a < 0.99, f"expected mid alpha, got {c_mid.a}")
+    assert((c_mid.r - accent.r).abs() < 0.03 && (c_mid.b - accent.b).abs() < 0.03, "fade from transparent darkened RGB")
+
+    // Settle then fade back to transparent -> RGB must stay accent while alpha decays
+    for i in 1..40 {
+        _ := bank.step_detailed(45.0 + f64(i) * 16.0)
+    }
+    assert(!bank.is_active())
+    _ := bank.animate_oklab_spring(k, color.Color::transparent(), SpringConfig::snappy(), 800.0)
+    assert(bank.is_active())
+    _ := bank.step_detailed(840.0)
+    c_out := bank.animate_oklab_spring(k, color.Color::transparent(), SpringConfig::snappy(), 840.0)
+    assert(c_out.a > 0.05 && c_out.a < 0.95)
+    assert((c_out.b - accent.b).abs() < 0.04, "fade to transparent shifted hue/lightness")
+}
+
+@test fn motion_bank_pool_reuse_and_stale_gc() {
+    mut bank := MotionBank::new()
+    bank.begin_frame(1)
+    _ := bank.animate_spring(u64(101), 10.0, SpringConfig::snappy(), 0.0)
+    _ := bank.animate_spring(u64(102), 20.0, SpringConfig::snappy(), 0.0)
+    _ := bank.animate_spring_from(u64(103), 0.0, 100.0, SpringConfig::snappy(), 0.0) // actively animating!
+    assert(bank.len() == 3 && bank.active_count() == 1)
+
+    // Advance frame counter past grace period (60 frames), only touching key 101
+    bank.begin_frame(100)
+    _ := bank.animate_spring(u64(101), 10.0, SpringConfig::snappy(), 16.0)
+    pruned := bank.prune_stale(60)
+    // Key 102 is settled & stale -> pruned. Key 103 is actively animating -> MUST NOT be pruned!
+    assert(pruned == 1, f"expected 1 pruned track, got {pruned}")
+    assert(bank.len() == 2 && !bank.has_track(u64(102)) && bank.has_track(u64(103)))
+
+    // Allocating a new track must reuse the freed slot without growing pool_capacity!
+    cap_before := bank.pool_capacity()
+    _ := bank.animate_spring(u64(104), 42.0, SpringConfig::snappy(), 16.0)
+    assert(bank.len() == 3 && bank.pool_capacity() == cap_before)
 }

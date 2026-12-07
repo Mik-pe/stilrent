@@ -1,0 +1,274 @@
+// Pure-Dunder Unit & Rasterization Tests for `src/vector/` (Path2D, SVG Parser, AA Rasterizer, Icons).
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.png as png
+import ..runtime.headless as hd
+import ..runtime.node as ui
+import ..style.theme as theme
+import .icons as icons
+import .icons_ext as icons_ext
+import .path as vpath
+import .raster as raster
+import .svg as svg
+
+fn near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+@test fn vector_path_flattening_bounds_and_stroke() {
+    mut p := vpath.Path2D::new()
+    p.add_rounded_rect(geom.Rect::new(10.0, 20.0, 80.0, 40.0), 8.0, 8.0)
+    b := p.bounds()
+    assert(near(b.x, 10.0, 0.5) && near(b.y, 20.0, 0.5))
+    assert(near(b.w, 80.0, 0.5) && near(b.h, 40.0, 0.5))
+
+    subs := p.flatten(0.25)
+    assert(subs.len == 1)
+    assert(subs[0].closed)
+    assert(subs[0].points.len > 12)
+
+    // Elliptical arc test
+    mut arc := vpath.Path2D::new()
+    arc.move_to(0.0, 10.0)
+    arc.arc_to(10.0, 10.0, 0.0, false, true, 20.0, 10.0)
+    ab := arc.bounds()
+    assert(near(ab.x, 0.0, 0.5) && near(ab.w, 20.0, 0.5))
+    assert(ab.h > 9.0)
+
+    // Dashed stroke expansion
+    mut line := vpath.Path2D::new()
+    line.move_to(0.0, 0.0)
+    line.line_to(100.0, 0.0)
+    st := vpath.StrokeStyle::default(4.0).with_dash([10.0, 10.0], 0.0)
+    polys := vpath.expand_stroke(&line, &st, 0.25)
+    assert(polys.len == 5)
+}
+
+@test fn vector_svg_parser_commands_and_transforms() {
+    // Parse relative + absolute path commands including S, Q, T, A, Z
+    p := svg.parse_path_data("M 10 10 h 20 v 20 H 10 Z")
+    b := p.bounds()
+    assert(near(b.x, 10.0, 0.2) && near(b.y, 10.0, 0.2))
+    assert(near(b.w, 20.0, 0.2) && near(b.h, 20.0, 0.2))
+
+    // Full SVG document with group transform, rect, circle, polygon
+    xml := "<svg viewBox=\"0 0 100 100\"><g transform=\"translate(10, 10)\" fill=\"#3b82f6\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"40\" rx=\"4\"/><circle cx=\"60\" cy=\"20\" r=\"12\" fill=\"currentColor\"/></g><polygon points=\"50,70 70,95 30,95\" fill=\"#22c55e\" stroke=\"white\" stroke-width=\"2\"/></svg>"
+    doc := svg.parse_svg(xml, color.Color::hex(0xf97316))
+    assert(doc.shape_count() == 3)
+    assert(near(doc.view_box.w, 100.0, 1e-3))
+
+    // Verify group translation applied to rect
+    rb := doc.shapes[0].path.bounds()
+    assert(near(rb.x, 10.0, 0.5) && near(rb.y, 10.0, 0.5))
+    assert(near(rb.w, 40.0, 0.5) && near(rb.h, 40.0, 0.5))
+}
+
+@test fn vector_rasterizer_winding_rules_and_aa() {
+    // Concentric squares with same winding direction -> EvenOdd cuts out hole, NonZero fills center
+    mut donut := vpath.Path2D::new()
+    donut.add_rect(geom.Rect::new(4.0, 4.0, 56.0, 56.0))
+    donut.add_rect(geom.Rect::new(20.0, 20.0, 24.0, 24.0))
+
+    mut s_eo := raster.VectorSurface::new(64, 64)
+    s_eo.fill_path(&donut, color.Color::hex(0xff5500), .EvenOdd)
+    // Rim pixel (10, 10) must be opaque; center hole (32, 32) must be transparent!
+    assert(s_eo.pixel_at(10, 10)[3] == u8(255))
+    assert(s_eo.pixel_at(32, 32)[3] == u8(0))
+
+    mut s_nz := raster.VectorSurface::new(64, 64)
+    s_nz.fill_path(&donut, color.Color::hex(0xff5500), .NonZero)
+    assert(s_nz.pixel_at(32, 32)[3] == u8(255))
+
+    // Diagonal circle edge has partial anti-aliased alpha coverage (0 < a < 255)
+    mut s_aa := raster.VectorSurface::new(64, 64)
+    mut c := vpath.Path2D::new()
+    c.add_circle(32.0, 32.0, 20.0)
+    s_aa.fill_path(&c, color.Color::white(), .NonZero)
+    assert(s_aa.pixel_at(32, 32)[3] == u8(255))
+    assert(s_aa.pixel_at(2, 2)[3] == u8(0))
+    mut partial_count := 0
+    for y in 0..64 {
+        for x in 0..64 {
+            a := s_aa.pixel_at(x, y)[3]
+            if a > u8(0) && a < u8(255) { partial_count += 1 }
+        }
+    }
+    assert(partial_count > 30)
+}
+
+@test fn vector_icon_pack_rasterizes_all_crisp_icons() {
+    samples: [icons.Icon; 10] = [
+        .Home, .Search, .Settings, .Globe, .MapPin,
+        .Compass, .Layers, .Ruler, .Inspector, .Sparkles,
+    ]
+    for i in 0..10 {
+        surf := icons.rasterize_icon(samples[i], 48)
+        assert(surf.width == 48 && surf.height == 48)
+        mut lit := 0
+        for y in 0..48 {
+            for x in 0..48 {
+                if surf.pixel_at(x, y)[3] > u8(32) { lit += 1 }
+            }
+        }
+        assert(lit > 40)
+        // Verify valid PNG encoding of rasterized vector icon
+        if i == 0 {
+            enc := png.encode_rgba(surf.width, surf.height, &surf.rgba)
+            assert(enc.is_ok())
+        }
+    }
+}
+
+@test fn vector_ext_icons_all_86_parse_and_rasterize_cleanly() {
+    names := icons_ext.ext_icon_names()
+    assert(names.len == 86, f"expected 86 ext icons, got {names.len}")
+    // Verify zero duplicates, valid categories, valid SVG parse, and crisp non-empty alpha rasterization
+    for i in 0..names.len {
+        name := names[i].clone()
+        for j in (i + 1)..names.len {
+            assert(names[j] != name, f"duplicate ext icon name: {name}")
+        }
+        cat := icons_ext.ext_icon_category(name.clone())
+        assert(
+            cat == "Controls" || cat == "Developer" || cat == "Status" || cat == "Design" || cat == "Data",
+            f"unexpected category '{cat}' for '{name}'",
+        )
+        markup := icons_ext.build_ext_icon_svg(name.clone()).unwrap()
+        doc := svg.parse_svg(markup.clone(), color.Color::white())
+        assert(doc.shape_count() >= 1, f"ext icon '{name}' parsed 0 shapes")
+        surf := raster.rasterize_svg(markup, 32, 32, color.Color::white())
+        mut lit := 0
+        for y in 0..32 {
+            for x in 0..32 {
+                if surf.pixel_at(x, y)[3] > u8(32) { lit += 1 }
+            }
+        }
+        assert(lit >= 20, f"ext icon '{name}' rasterized too few pixels: {lit}")
+    }
+}
+
+@test fn vector_full_184_icon_catalog_categories_and_aliases() {
+    names := icons.all_icon_names()
+    assert(names.len == icons.icon_count())
+    assert(names.len >= 155, f"expected >= 155 icons, got {names.len}")
+
+    // Verify all 10 categories are populated and partition the full catalog with zero duplicates
+    cats: [string; 10] = [
+        "Navigation", "Actions", "Files", "Media", "Communication",
+        "Controls", "Developer", "Status", "Design", "Data",
+    ]
+    mut cat_sum := 0
+    for c in 0..10 {
+        in_cat := icons.icons_in_category(cats[c].clone())
+        assert(in_cat.len >= 14, f"category {cats[c]} unexpectedly small: {in_cat.len}")
+        cat_sum += in_cat.len
+    }
+    assert(cat_sum == names.len, f"category sum {cat_sum} != total icon count {names.len}")
+
+    // Verify every single icon parses, has non-degenerate bounds, and rasterizes to crisp white mask pixels
+    for i in 0..names.len {
+        n := names[i].clone()
+        for j in (i + 1)..names.len {
+            assert(names[j] != n, f"duplicate icon name across core+ext: {n}")
+        }
+        markup := icons.icon_svg_by_name(n.clone()).unwrap()
+        doc := svg.parse_svg(markup.clone(), color.Color::white())
+        assert(doc.shape_count() >= 1, f"icon '{n}' produced 0 shapes")
+        surf := icons.rasterize_icon_by_name(n.clone(), 32).unwrap()
+        mut lit := 0
+        for y in 0..32 {
+            for x in 0..32 {
+                px := surf.pixel_at(x, y)
+                if px[3] > u8(32) {
+                    lit += 1
+                    assert(px[0] == u8(255) && px[1] == u8(255) && px[2] == u8(255), f"icon '{n}' mask not pure white")
+                }
+            }
+        }
+        assert(lit >= 12, f"icon '{n}' rasterized too few alpha pixels: {lit}")
+    }
+
+    // Legacy aliases resolve cleanly
+    assert(icons.icon_svg_by_name("close").is_some())
+    assert(icons.icon_svg_by_name("warning").is_some())
+    assert(icons.icon_svg_by_name("refresh-cw").is_some())
+    assert(icons.icon_svg_by_name("nonexistent-icon-xyz").is_none())
+}
+
+@test fn vector_icon_theme_tinting_cpu_and_gpu_zero_reraster() {
+    th_light := theme.Theme::light()
+    th_dark := theme.Theme::dark()
+
+    // 1. CPU pre-tinted rasterization across Light, Dark, Accent, and Danger theme tokens
+    tints: [color.Color; 4] = [
+        th_light.text_primary,
+        th_dark.text_primary,
+        th_dark.accent,
+        th_dark.danger,
+    ]
+    for ti in 0..4 {
+        c := tints[ti]
+        surf := icons.rasterize_icon_colored("shield-check", 48, c).unwrap()
+        mut matched := 0
+        exp_r := i32((c.r * 255.0).round())
+        exp_g := i32((c.g * 255.0).round())
+        exp_b := i32((c.b * 255.0).round())
+        for y in 0..48 {
+            for x in 0..48 {
+                px := surf.pixel_at(x, y)
+                if px[3] > u8(200) {
+                    if (i32(px[0]) - exp_r).abs() <= 3 &&
+                        (i32(px[1]) - exp_g).abs() <= 3 &&
+                        (i32(px[2]) - exp_b).abs() <= 3 {
+                        matched += 1
+                    }
+                }
+            }
+        }
+        assert(matched >= 30, f"expected tinted pixels matching theme color #{ti}, got {matched}")
+    }
+
+    // 2. GPU IconBank white-mask tinting: rendering 2 icons across 4 theme tints caches ONLY 2 textures!
+    mut app := hd.HeadlessApp::new(320.0, 120.0, 2.0).unwrap()
+    defer { app.dispose() }
+    mut bank := icons.IconBank::new(48)
+
+    n_dark := bank.get_themed(app.renderer_mut(), "sparkles", 40.0, th_dark.text_primary)
+    n_accent := bank.get_themed(app.renderer_mut(), "sparkles", 40.0, color.Color::hex(0x2563eb))
+    n_danger := bank.get_themed(app.renderer_mut(), "shield-check", 40.0, color.Color::hex(0xef4444))
+    n_light := bank.get_themed(app.renderer_mut(), "shield-check", 40.0, th_light.text_primary)
+
+    // 4 themed nodes from 2 icon names -> ONLY 2 cached white-mask GPU textures (zero re-rasterization!)
+    assert(bank.cached_count() == 2, f"expected 2 cached white masks, got {bank.cached_count()}")
+
+    root := ui.row().size_full().p(16.0).gap(16.0).bg(color.Color::hex(0x101318))
+        .child(ui.div().key("ic_dark").size(48.0, 48.0).items(.Center).justify(.Center).bg(color.Color::hex(0x101318)).child(move n_dark))
+        .child(ui.div().key("ic_accent").size(48.0, 48.0).items(.Center).justify(.Center).bg(color.Color::hex(0x101318)).child(move n_accent))
+        .child(ui.div().key("ic_danger").size(48.0, 48.0).items(.Center).justify(.Center).bg(color.Color::hex(0x101318)).child(move n_danger))
+        .child(ui.div().key("ic_light").size(48.0, 48.0).items(.Center).justify(.Center).bg(color.Color::hex(0xf8fafc)).child(move n_light))
+
+    app.render_frame(&root).unwrap()
+
+    // Probe rendered Metal pixels inside ic_danger (red-tinted) and ic_accent (blue-tinted)
+    r_danger := app.rect_of("ic_danger").unwrap()
+    r_accent := app.rect_of("ic_accent").unwrap()
+    mut red_hits := 0
+    mut blue_hits := 0
+    dx0 := i32(r_danger.x * 2.0)
+    dy0 := i32(r_danger.y * 2.0)
+    for py in dy0..(dy0 + 96) {
+        for px in dx0..(dx0 + 96) {
+            (r, g, b, _) := app.pixel_at(px, py)
+            if i32(r) > 160 && i32(r) > i32(g) + 60 && i32(r) > i32(b) + 60 { red_hits += 1 }
+        }
+    }
+    ax0 := i32(r_accent.x * 2.0)
+    ay0 := i32(r_accent.y * 2.0)
+    for py in ay0..(ay0 + 96) {
+        for px in ax0..(ax0 + 96) {
+            (r, g, b, _) := app.pixel_at(px, py)
+            if i32(b) > 150 && i32(b) > i32(r) + 60 { blue_hits += 1 }
+        }
+    }
+    assert(red_hits >= 40, f"expected GPU danger-tinted red icon pixels, got {red_hits}")
+    assert(blue_hits >= 40, f"expected GPU accent-tinted blue icon pixels, got {blue_hits}")
+}

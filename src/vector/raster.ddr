@@ -1,0 +1,274 @@
+// Pure-Dunder Anti-Aliased Vector Surface & Scanline Rasterizer.
+// Uses 4x4 supersampled scanline coverage (Non-Zero and Even-Odd winding) for crisp
+// Retina vector graphics, SVG rendering, polygons, and GPU texture upload!
+
+import ..core.color as color
+import ..core.geom as geom
+import .path as vpath
+import .svg as svg
+
+struct Edge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dir: i32, // +1 downward, -1 upward
+}
+
+pub struct VectorSurface {
+    width: i32,
+    height: i32,
+    rgba: []u8,
+}
+
+fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0 { u8(0) } else if v >= 255.0 { u8(255) } else { u8(v + 0.5) }
+}
+
+impl VectorSurface {
+    pub fn new(width: i32, height: i32) -> Self {
+        w := if width > 0 { width } else { 1 }
+        h := if height > 0 { height } else { 1 }
+        total := w * h * 4
+        mut buf: []u8 = []
+        buf.reserve(total)
+        for _ in 0..total { buf.push(u8(0)) }
+        Self { width: w, height: h, rgba: move buf }
+    }
+
+    pub fn clear(&mut self, c: color.Color) {
+        r := clamp_u8(c.r * 255.0)
+        g := clamp_u8(c.g * 255.0)
+        b := clamp_u8(c.b * 255.0)
+        a := clamp_u8(c.a * 255.0)
+        mut i: i32 = 0
+        while i + 3 < self.rgba.len {
+            self.rgba[i] = r
+            self.rgba[i + 1] = g
+            self.rgba[i + 2] = b
+            self.rgba[i + 3] = a
+            i += 4
+        }
+    }
+
+    pub fn pixel_at(&self, x: i32, y: i32) -> [u8; 4] {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return [u8(0), u8(0), u8(0), u8(0)]
+        }
+        idx := (y * self.width + x) * 4
+        [self.rgba[idx], self.rgba[idx + 1], self.rgba[idx + 2], self.rgba[idx + 3]]
+    }
+
+    fn blend_pixel(&mut self, x: i32, y: i32, c: color.Color, cov: f32) {
+        if cov <= 0.001 { return }
+        src_a := c.a * cov
+        if src_a <= 0.001 { return }
+        idx := (y * self.width + x) * 4
+        dst_r := f32(self.rgba[idx]) / 255.0
+        dst_g := f32(self.rgba[idx + 1]) / 255.0
+        dst_b := f32(self.rgba[idx + 2]) / 255.0
+        dst_a := f32(self.rgba[idx + 3]) / 255.0
+
+        inv_sa := 1.0 - src_a
+        out_a := src_a + dst_a * inv_sa
+        if out_a <= 1e-5 { return }
+        out_r := (c.r * src_a + dst_r * dst_a * inv_sa) / out_a
+        out_g := (c.g * src_a + dst_g * dst_a * inv_sa) / out_a
+        out_b := (c.b * src_a + dst_b * dst_a * inv_sa) / out_a
+
+        self.rgba[idx] = clamp_u8(out_r * 255.0)
+        self.rgba[idx + 1] = clamp_u8(out_g * 255.0)
+        self.rgba[idx + 2] = clamp_u8(out_b * 255.0)
+        self.rgba[idx + 3] = clamp_u8(out_a * 255.0)
+    }
+
+    // Rasterize a set of closed subpaths using 4x4 supersampled scanline coverage.
+    pub fn fill_subpaths(&mut self, subs: &[]vpath.Subpath, c: color.Color, rule: vpath.FillRule) {
+        if c.a <= 0.001 || subs.len == 0 { return }
+
+        mut edges: []Edge = []
+        mut min_y_f: f32 = f32(self.height)
+        mut max_y_f: f32 = 0.0
+        mut min_x_f: f32 = f32(self.width)
+        mut max_x_f: f32 = 0.0
+
+        for s in 0..subs.len {
+            pts := &subs[s].points
+            n := pts.len
+            if n < 3 { continue }
+            for i in 0..n {
+                a := pts[i]
+                b := pts[(i + 1) % n]
+                if (a.y - b.y).abs() < 1e-5 { continue }
+                if a.x < min_x_f { min_x_f = a.x }
+                if b.x < min_x_f { min_x_f = b.x }
+                if a.x > max_x_f { max_x_f = a.x }
+                if b.x > max_x_f { max_x_f = b.x }
+                if a.y < b.y {
+                    if a.y < min_y_f { min_y_f = a.y }
+                    if b.y > max_y_f { max_y_f = b.y }
+                    edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1 })
+                } else {
+                    if b.y < min_y_f { min_y_f = b.y }
+                    if a.y > max_y_f { max_y_f = a.y }
+                    edges.push(Edge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1 })
+                }
+            }
+        }
+        if edges.len == 0 { return }
+
+        mut y_start := i32(min_y_f) - 1
+        mut y_end := i32(max_y_f) + 1
+        if y_start < 0 { y_start = 0 }
+        if y_end >= self.height { y_end = self.height - 1 }
+        if y_start > y_end { return }
+
+        mut x_start := i32(min_x_f) - 1
+        mut x_end := i32(max_x_f) + 1
+        if x_start < 0 { x_start = 0 }
+        if x_end >= self.width { x_end = self.width - 1 }
+        if x_start > x_end { return }
+
+        span_w := x_end - x_start + 1
+        mut cov_row: []u8 = []
+        cov_row.reserve(span_w)
+        for _ in 0..span_w { cov_row.push(u8(0)) }
+
+        // Per-subrow intersection buffers
+        mut xs: []f32 = []
+        mut dirs: []i32 = []
+        sub_offsets: [f32; 4] = [0.125, 0.375, 0.625, 0.875]
+
+        for py in y_start..=y_end {
+            for k in 0..span_w { cov_row[k] = u8(0) }
+
+            for sy in 0..4 {
+                sample_y := f32(py) + sub_offsets[sy]
+                xs.clear()
+                dirs.clear()
+                for e in 0..edges.len {
+                    ed := edges[e]
+                    if sample_y >= ed.y0 && sample_y < ed.y1 {
+                        t := (sample_y - ed.y0) / (ed.y1 - ed.y0)
+                        ix := ed.x0 + (ed.x1 - ed.x0) * t
+                        xs.push(ix)
+                        dirs.push(ed.dir)
+                    }
+                }
+                if xs.len < 2 { continue }
+
+                // Insertion sort intersections by x
+                for i in 1..xs.len {
+                    key_x := xs[i]
+                    key_d := dirs[i]
+                    mut j := i - 1
+                    while j >= 0 && xs[j] > key_x {
+                        xs[j + 1] = xs[j]
+                        dirs[j + 1] = dirs[j]
+                        j -= 1
+                    }
+                    xs[j + 1] = key_x
+                    dirs[j + 1] = key_d
+                }
+
+                // Walk sorted spans and accumulate 4 horizontal subsamples per pixel
+                mut winding: i32 = 0
+                for i in 0..(xs.len - 1) {
+                    winding += dirs[i]
+                    inside := match rule {
+                        .NonZero => winding != 0,
+                        .EvenOdd => (winding % 2) != 0,
+                    }
+                    if !inside { continue }
+                    x_l := xs[i]
+                    x_r := xs[i + 1]
+                    if x_r <= f32(x_start) || x_l >= f32(x_end + 1) { continue }
+                    mut px0 := i32(x_l)
+                    mut px1 := i32(x_r)
+                    if px0 < x_start { px0 = x_start }
+                    if px1 > x_end { px1 = x_end }
+                    for px in px0..=px1 {
+                        mut hits: u8 = u8(0)
+                        for sx in 0..4 {
+                            sample_x := f32(px) + sub_offsets[sx]
+                            if sample_x >= x_l && sample_x < x_r {
+                                hits += u8(1)
+                            }
+                        }
+                        if hits > u8(0) {
+                            cov_row[px - x_start] += hits
+                        }
+                    }
+                }
+            }
+
+            // Blend scanline
+            for k in 0..span_w {
+                hits := cov_row[k]
+                if hits > u8(0) {
+                    cov := f32(hits) / 16.0
+                    self.blend_pixel(x_start + k, py, c, cov)
+                }
+            }
+        }
+    }
+
+    pub fn fill_path(&mut self, path: &vpath.Path2D, c: color.Color, rule: vpath.FillRule) {
+        subs := path.flatten(0.25)
+        self.fill_subpaths(&subs, c, rule)
+    }
+
+    pub fn stroke_path(&mut self, path: &vpath.Path2D, c: color.Color, style: &vpath.StrokeStyle) {
+        polys := vpath.expand_stroke(path, style, 0.25)
+        self.fill_subpaths(&polys, c, .NonZero)
+    }
+
+    pub fn render_svg(&mut self, doc: &svg.SvgDoc) {
+        vb := doc.view_box
+        if vb.w <= 1e-4 || vb.h <= 1e-4 { return }
+        sx := f32(self.width) / vb.w
+        sy := f32(self.height) / vb.h
+        scale := if sx < sy { sx } else { sy }
+        off_x := (f32(self.width) - vb.w * scale) * 0.5 - vb.x * scale
+        off_y := (f32(self.height) - vb.h * scale) * 0.5 - vb.y * scale
+        xf := geom.Transform2D::translation(off_x, off_y).mul(geom.Transform2D::scale(scale, scale))
+
+        for i in 0..doc.shapes.len {
+            sh := &doc.shapes[i]
+            if sh.opacity <= 0.001 { continue }
+            p := sh.path.transformed(xf)
+            match sh.fill {
+                .Some(fc) => {
+                    self.fill_path(&p, fc.with_alpha(fc.a * sh.opacity), sh.fill_rule)
+                },
+                .None => {},
+            }
+            match sh.stroke {
+                .Some(sc) => {
+                    mut scaled_dash: []f32 = []
+                    for d in 0..sh.stroke_style.dash.len {
+                        scaled_dash.push(sh.stroke_style.dash[d] * scale)
+                    }
+                    ss := vpath.StrokeStyle {
+                        width: sh.stroke_style.width * scale,
+                        cap: sh.stroke_style.cap,
+                        join: sh.stroke_style.join,
+                        miter_limit: sh.stroke_style.miter_limit,
+                        dash: move scaled_dash,
+                        dash_offset: sh.stroke_style.dash_offset * scale,
+                    }
+                    self.stroke_path(&p, sc.with_alpha(sc.a * sh.opacity), &ss)
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+// Convenience: parse & rasterize an SVG string directly into an RGBA VectorSurface.
+pub fn rasterize_svg(xml: string, width: i32, height: i32, current_color: color.Color) -> VectorSurface {
+    doc := svg.parse_svg(xml, current_color)
+    mut surf := VectorSurface::new(width, height)
+    surf.render_svg(&doc)
+    move surf
+}

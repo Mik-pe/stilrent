@@ -12,6 +12,7 @@ import ..kit.responsive as kresp
 import ..layout.overlay as ov
 import ..layout.responsive as lresp
 import ..layout.text_setter as ts
+import ..scene.scene as sc
 import ..style.style as st
 import ..style.theme as theme
 import .headless as hd
@@ -474,6 +475,7 @@ fn build_inputs_showcase_column(th: &theme.Theme, heading: string, subtitle: str
             drag_id: 0,
             scroll_id: 0,
             hover_id: 0,
+            context_menu_id: 0,
             focus_id: 0,
             focusable: false,
             tab_index: 0,
@@ -862,4 +864,566 @@ fn build_responsive_test_tree(th: &theme.Theme, vw: f32, drawer_open: bool) -> u
     app.resize_with_scale(1024.0, 640.0, 1.0)
     sz_1x := app.viewport_size()
     assert((sz_1x.w - 1024.0).abs() < 0.01 && (sz_1x.h - 640.0).abs() < 0.01 && (app.scale() - 1.0).abs() < 0.01)
+}
+
+@test fn runtime_sensible_defaults_transitions_clip_and_zoom_atlas() {
+    mut app := hd.HeadlessApp::new(800.0, 600.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    // 1. Automatic smooth hover transitions with zero overhead on idle buttons
+    app.surface.set_transitions_enabled(true)
+    btn := ui.div()
+        .key("tr_btn")
+        .size(160.0, 44.0)
+        .surface_card(&th)
+        .interactive(&th, u64(9901))
+        .child(ui.text("Hover Me").font_size(13.0).text_color(th.text_primary).no_wrap())
+    root := ui.col().size_full().p(24.0).bg(th.bg_base).child(move btn)
+
+    app.render_frame(&root).unwrap()
+    // Idle unhovered button allocates ZERO motion tracks!
+    assert(app.surface.motion.len() == 0, f"expected 0 idle tracks, got {app.surface.motion.len()}")
+
+    // Move cursor over button -> smoothly transitions bg via MotionBank
+    r := app.rect_of("tr_btn").unwrap()
+    _ := app.move_mouse(r.center().x, r.center().y)
+    app.render_frame(&root).unwrap()
+    assert(app.surface.motion.len() > 0, "expected hover transition tracks to be created on hover")
+    app.advance_ms(60.0)
+    app.render_frame(&root).unwrap()
+    app.advance_ms(120.0)
+    app.render_frame(&root).unwrap()
+    assert(!app.surface.motion.is_active(), "expected hover transition to settle cleanly")
+
+    // 2. GpuScene::push_clip zoomed-in rounded rect does NOT apply huge corner radius to viewport edges!
+    mut sc_test := sc.GpuScene::new(800.0, 600.0, 2.0)
+    sc_test.push_clip(geom.Rect::new(100.0, 50.0, 600.0, 500.0), 0.0)
+    // Zoomed-in artboard extending outside canvas viewport with giant 240px scaled corner radius
+    sc_test.push_clip(geom.Rect::new(-400.0, -300.0, 2400.0, 1800.0), 240.0)
+    (clip_r, clip_rad) := sc_test.current_clip()
+    assert((clip_r.w - 600.0).abs() < 1.0 && (clip_r.h - 500.0).abs() < 1.0)
+    assert(clip_rad < 0.5, f"zoomed-in clipped artboard must not round viewport corners, got radius={clip_rad}")
+    sc_test.pop_clip()
+    sc_test.pop_clip()
+
+    // 3. Continuous dynamic text zoom across 50 frames (8pt -> 320pt) NEVER wipes glyph atlas mid-frame!
+    app.surface.set_transitions_enabled(false)
+    for step in 0..50 {
+        sz := 8.0 + f32(step) * 6.4
+        mut ops: []ui.CanvasOp = []
+        ops.push(.Text(geom.Vec2::new(20.0, 20.0), "Forma $48,920.40 Zoom Test", sz, u32(1), color.Color::white()))
+        zroot := ui.col().size_full().bg(color.Color::hex(0x0b0f17))
+            .child(ui.text("Toolbar Label").font_size(12.0).bold().text_color(color.Color::white()).no_wrap())
+            .child(ui.canvas(move ops).flex_1().size_full())
+        gen_before := app.renderer.atlas_generation()
+        app.render_frame(&zroot).unwrap()
+        gen_after := app.renderer.atlas_generation()
+        // Generation may only change at begin_frame (at most +1 before painting), NEVER mid-frame corruption
+        assert(gen_after <= gen_before + u32(1), "unexpected multiple atlas clears in one frame")
+    }
+    assert(app.renderer.atlas_fill_ratio() < 0.95, f"atlas fill ratio too high: {app.renderer.atlas_fill_ratio()}")
+}
+
+@test fn runtime_scroll_safe_flip_and_wrapped_text_reflow() {
+    mut app := hd.HeadlessApp::new(800.0, 600.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    // 1. Scroll-safe FLIP: `.animate_layout()` child inside `.Scroll` tracks scroll offset 1:1 with zero lag!
+    app.set_motion_enabled(true)
+    flip_root := ui.col().size_full().bg(th.bg_base).p(20.0)
+        .child(
+            ui.scroll_y(u64(8101)).key("flip_scroll").size(320.0, 200.0).bg(th.bg_surface).p(12.0).gap(8.0)
+                .child(ui.div().size(200.0, 40.0).bg(th.bg_elevated))
+                .child(ui.div().key("flip_item").animate_layout().size(200.0, 40.0).bg(th.accent).rounded(8.0))
+                .child(ui.div().size(200.0, 500.0).bg(th.bg_elevated))
+        )
+    app.render_frame(&flip_root).unwrap()
+    r0 := app.rect_of("flip_item").unwrap()
+    scroll_r := app.rect_of("flip_scroll").unwrap()
+    assert(!app.is_animating(), "initial FLIP layout should not spuriously animate")
+
+    // Scroll down 80px and render immediately (dt=0): flip_item MUST shift by exact -80px with zero rubber-banding!
+    _ := app.scroll_at(scroll_r.center().x, scroll_r.center().y, 0.0, 80.0)
+    app.render_frame(&flip_root).unwrap()
+    r1 := app.rect_of("flip_item").unwrap()
+    assert((r1.y - (r0.y - 80.0)).abs() < 1.0, f"expected 1:1 scroll tracking (r0.y={r0.y}, r1.y={r1.y})")
+    assert(!app.is_animating(), "scrolling must NOT trigger FLIP spring lag")
+
+    // 2. Wrapped `.Text` inside Flex Row and CSS Grid dynamically increases height when viewport narrows!
+    app.set_motion_enabled(false)
+    long_copy := "Stilrent is a pure Dunder Metal macOS GUI framework with width-dependent text reflow across Flexbox and CSS Grid layouts."
+    wrap_root := ui.col().size_full().p(16.0).gap(16.0).bg(th.bg_base)
+        .child(
+            ui.row().w_pct(100.0).gap(12.0).p(8.0).bg(th.bg_surface)
+                .child(ui.div().size(60.0, 24.0).shrink(0.0).bg(th.accent))
+                .child(ui.text(long_copy.clone()).key("wrap_flex_txt").font_size(14.0).flex_1().min_w(0.0).text_color(th.text_primary))
+        )
+        .child(
+            ui.grid().grid_col(.Fr(1.0)).grid_col(.Fr(1.0)).gap(12.0).w_pct(100.0).p(8.0).bg(th.bg_surface)
+                .child(ui.text(long_copy.clone()).key("wrap_grid_txt").font_size(14.0).text_color(th.text_primary))
+                .child(ui.div().h(32.0).bg(th.bg_elevated))
+        )
+
+    app.resize(840.0, 600.0)
+    app.render_frame(&wrap_root).unwrap()
+    flex_wide := app.rect_of("wrap_flex_txt").unwrap()
+    grid_wide := app.rect_of("wrap_grid_txt").unwrap()
+
+    app.resize(280.0, 600.0)
+    app.render_frame(&wrap_root).unwrap()
+    flex_narrow := app.rect_of("wrap_flex_txt").unwrap()
+    grid_narrow := app.rect_of("wrap_grid_txt").unwrap()
+
+    assert(flex_narrow.w < flex_wide.w, "expected flex text width to shrink")
+    assert(flex_narrow.h > flex_wide.h * 1.8, f"expected flex text height to reflow taller: wide={flex_wide.h}, narrow={flex_narrow.h}")
+    assert(grid_narrow.w < grid_wide.w, "expected grid text width to shrink")
+    assert(grid_narrow.h > grid_wide.h * 1.5, f"expected grid text height to reflow taller: wide={grid_wide.h}, narrow={grid_narrow.h}")
+}
+
+@test fn runtime_overlay_gpu_clip_escape_modal_centering_and_offscreen_hide() {
+    mut app := hd.HeadlessApp::new(600.0, 400.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    // Build a 240x160 scroll container at (20, 20) containing an anchor + nested `.Anchored` tooltip
+    // (bright green #00ff00) that extends BELOW the scroll container, plus an optional nested `.Modal` (bright magenta #ff00ff).
+    tip_green := color.Color::hex(0x00ff00)
+    modal_magenta := color.Color::hex(0xff00ff)
+
+    build_ov := fn[&th, tip_green, modal_magenta](show_modal: bool) -> ui.Node {
+        mut sc_node := ui.scroll_y(u64(8201)).key("ov_scroll").size(240.0, 160.0).bg(th.bg_surface).p(8.0).gap(8.0)
+            .child(ui.div().size(180.0, 110.0).bg(th.bg_elevated))
+            .child(ui.div().key("ov_anchor").size(140.0, 32.0).bg(th.accent))
+            .child(
+                ui.anchored_to_key("ov_anchor", .Bottom, 8.0)
+                    .key("ov_tooltip")
+                    .with_z(200)
+                    .size(160.0, 44.0)
+                    .bg(tip_green)
+            )
+            .child(ui.div().size(180.0, 400.0).bg(th.bg_elevated))
+        if show_modal {
+            sc_node.push_child(
+                ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.4), 0.0, u64(8202))
+                    .with_z(500)
+                    .child(ui.div().key("ov_modal_card").size(200.0, 100.0).bg(modal_magenta))
+            )
+        }
+        ui.col().size_full().p(20.0).bg(color.Color::hex(0x080a0e)).child(move sc_node)
+    }
+
+    // 1. Anchored tooltip nested inside scroll container MUST escape ancestor GPU clip!
+    tree_tip := build_ov(false)
+    app.render_frame(&tree_tip).unwrap()
+    scroll_r := app.rect_of("ov_scroll").unwrap()
+    tip_r := app.rect_of("ov_tooltip").unwrap()
+    assert(tip_r.bottom() > scroll_r.bottom() + 10.0, f"expected tooltip below scroll rect: tip={tip_r.bottom()}, scroll={scroll_r.bottom()}")
+
+    // Probe actual Metal GPU pixel at tooltip region strictly OUTSIDE the scroll container!
+    probe_x := i32((tip_r.center().x * 2.0).round())
+    probe_y := i32(((scroll_r.bottom() + 18.0) * 2.0).round())
+    (gr, gg, gb, _) := app.pixel_at(probe_x, probe_y)
+    assert(i32(gg) > 200 && i32(gr) < 40 && i32(gb) < 40, f"expected unclipped green tooltip pixel outside scroll rect, got ({gr},{gg},{gb})")
+
+    // 2. Scroll down 60px and mount `.Modal` nested INSIDE the scrolled container:
+    // modal card MUST stay viewport-centered (300, 200) and unclipped on GPU!
+    _ := app.scroll_at(scroll_r.center().x, scroll_r.center().y, 0.0, 60.0)
+    tree_modal := build_ov(true)
+    app.render_frame(&tree_modal).unwrap()
+    card_r := app.rect_of("ov_modal_card").unwrap()
+    assert((card_r.center().x - 300.0).abs() < 2.0, f"expected modal centered x=300, got {card_r.center().x}")
+    assert((card_r.center().y - 200.0).abs() < 2.0, f"expected modal centered y=200, got {card_r.center().y}")
+    (mr, mg, mb, _) := app.pixel_at(i32(card_r.center().x * 2.0), i32(card_r.center().y * 2.0))
+    assert(i32(mr) > 200 && i32(mb) > 200 && i32(mg) < 40, f"expected unclipped magenta modal card pixel, got ({mr},{mg},{mb})")
+
+    // 3. Offscreen scrolled anchor hides its `.Anchored` overlay!
+    // Close modal first so scroll wheel isn't blocked by modal trap, then scroll `ov_anchor` completely above `ov_scroll`.
+    tree_off := build_ov(false)
+    app.render_frame(&tree_off).unwrap()
+    _ := app.scroll_at(scroll_r.center().x, scroll_r.center().y, 0.0, 260.0)
+    app.render_frame(&tree_off).unwrap()
+    assert(app.rect_of("ov_tooltip").is_none(), "expected Anchored overlay to hide when its anchor scrolls offscreen")
+}
+
+@test fn runtime_nested_scroll_chaining_and_modal_focus_trap() {
+    mut app := hd.HeadlessApp::new(640.0, 480.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    // 1. Nested scroll chaining: inner vertical chains to outer at bottom; inner horizontal does NOT deadlock outer vertical!
+    mut inner_h := ui.row().key("inner_h").on_scroll(u64(8503)).size(320.0, 80.0).clip_content().bg(th.bg_elevated)
+        .child(ui.div().size(640.0, 60.0).shrink(0.0).bg(th.accent))
+    inner_h.style.overflow_x = .Scroll
+    inner_h.style.overflow_y = .Hidden
+
+    scroll_root := ui.col().size_full().p(20.0).bg(th.bg_base)
+        .child(
+            ui.scroll_y(u64(8501)).key("outer_v").size(360.0, 220.0).bg(th.bg_surface).p(8.0).gap(10.0)
+                .child(
+                    ui.scroll_y(u64(8502)).key("inner_v").size(320.0, 100.0).bg(th.bg_elevated)
+                        .child(ui.div().size(280.0, 200.0).shrink(0.0).bg(th.info))
+                )
+                .child(move inner_h)
+                .child(ui.div().size(320.0, 400.0).shrink(0.0).bg(th.bg_elevated))
+        )
+
+    app.render_frame(&scroll_root).unwrap()
+    iv_r := app.rect_of("inner_v").unwrap()
+    assert(app.rect_of("inner_h").is_some())
+
+    // Look up stable keys of scroll containers from hitboxes
+    mut outer_key: u64 = 0
+    mut inner_v_key: u64 = 0
+    mut inner_h_key: u64 = 0
+    for i in 0..app.interaction.hitboxes.len {
+        hb := &app.interaction.hitboxes[i]
+        if hb.scroll_id == u64(8501) { outer_key = hb.stable_key }
+        if hb.scroll_id == u64(8502) { inner_v_key = hb.stable_key }
+        if hb.scroll_id == u64(8503) { inner_h_key = hb.stable_key }
+    }
+    assert(outer_key != 0 && inner_v_key != 0 && inner_h_key != 0, "expected all 3 scroll hitboxes registered")
+
+    // Scroll inner_v partway -> inner_v moves, outer_v stays at 0
+    _ := app.scroll_at(iv_r.center().x, iv_r.center().y, 0.0, 60.0)
+    assert(app.surface.scroll_offset(inner_v_key).y > 50.0)
+    assert(app.surface.scroll_offset(outer_key).y == 0.0)
+
+    // Scroll inner_v to its bottom (max_y = 100) then scroll again -> MUST chain to outer_v!
+    _ := app.scroll_at(iv_r.center().x, iv_r.center().y, 0.0, 80.0)
+    assert(app.surface.scroll_offset(inner_v_key).y >= 99.0)
+    _ := app.scroll_at(iv_r.center().x, iv_r.center().y, 0.0, 45.0)
+    outer_after_chain := app.surface.scroll_offset(outer_key).y
+    assert(outer_after_chain > 30.0, f"expected vertical scroll to chain to outer_v, got {outer_after_chain}")
+
+    // Re-render to update inner_h rect after outer scrolled, then test vertical scroll over inner_h!
+    app.render_frame(&scroll_root).unwrap()
+    ih_r2 := app.rect_of("inner_h").unwrap()
+    outer_before_h := app.surface.scroll_offset(outer_key).y
+    _ := app.scroll_at(ih_r2.center().x, ih_r2.center().y, 0.0, 40.0)
+    assert(app.surface.scroll_offset(outer_key).y > outer_before_h + 20.0, "inner horizontal scroller must NOT deadlock outer vertical scroll")
+    assert(app.surface.scroll_offset(inner_h_key).x == 0.0)
+
+    // Horizontal wheel over inner_h scrolls inner_h horizontally!
+    _ := app.scroll_at(ih_r2.center().x, ih_r2.center().y, 50.0, 0.0)
+    assert(app.surface.scroll_offset(inner_h_key).x > 40.0, "expected inner_h to scroll horizontally")
+
+    // 2. Modal focus/hover trap prevents background text input from receiving keystrokes or focus!
+    mut bg_buf: string = ""
+    build_modal_focus := fn[&th](modal_open: bool, text_val: string) -> ui.Node {
+        mut root := ui.col().size_full().p(20.0).bg(th.bg_base)
+            .child(
+                ui.div().key("bg_input").size(220.0, 36.0).bg(th.bg_surface)
+                    .focusable(u64(8601), 1).on_click(u64(8601)).on_hover(u64(8603))
+                    .child(ui.text(text_val).font_size(13.0).text_color(th.text_primary).no_wrap())
+            )
+        if modal_open {
+            root.push_child(
+                ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.5), 0.0, u64(8602))
+                    .with_z(500)
+                    .child(ui.div().key("modal_box").size(240.0, 120.0).bg(th.bg_elevated))
+            )
+        }
+        root
+    }
+
+    closed_tree := build_modal_focus(false, bg_buf.clone())
+    app.render_frame(&closed_tree).unwrap()
+    bg_r := app.rect_of("bg_input").unwrap()
+    _ := app.click_id("bg_input").unwrap()
+    assert(app.interaction.focused_id() == u64(8601), "expected bg_input focused before modal opens")
+    assert(app.interaction.hovered_key != 0, "expected bg_input hovered before modal opens")
+    pre_evs := app.type_text("A")
+    for i in 0..pre_evs.len {
+        if app.interaction.focused_id() == u64(8601) {
+            match &pre_evs[i] {
+                .Text(s) => { bg_buf = f"{bg_buf}{s}" },
+                _ => {},
+            }
+        }
+    }
+    assert(bg_buf == "A", "expected bg_input to receive text before modal opens")
+
+    // Open modal -> background focus & hover MUST be cleared, and Tab/Click/Text MUST NOT reach bg_input!
+    open_tree := build_modal_focus(true, bg_buf.clone())
+    app.render_frame(&open_tree).unwrap()
+    assert(app.interaction.focused_id() != u64(8601), "expected modal trap to clear background focus")
+    assert(app.interaction.hovered_key == 0, "expected modal trap to clear background hover")
+
+    // Attempting to Tab, click background input, or type while modal is open must NEVER refocus or type into bg_input
+    _ := app.key(.Tab, input.KEY_TAB, input.Modifiers::none())
+    assert(app.interaction.focused_id() != u64(8601), "Tab must NOT focus bg_input behind modal")
+    _ := app.click_at(bg_r.center().x, bg_r.center().y)
+    assert(app.interaction.focused_id() != u64(8601), "Click behind modal must NOT focus bg_input")
+    post_text := app.type_text("B")
+    for i in 0..post_text.len {
+        if app.interaction.focused_id() == u64(8601) {
+            match &post_text[i] {
+                .Text(s) => { bg_buf = f"{bg_buf}{s}" },
+                _ => {},
+            }
+        }
+    }
+    assert(bg_buf == "A", f"bg_input must NOT receive keystrokes behind modal, got '{bg_buf}'")
+}
+
+@test fn runtime_cross_subtree_morph_ghost_exit_and_settling_frame() {
+    mut app := hd.HeadlessApp::new(600.0, 320.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+    app.set_motion_enabled(true)
+
+    build_scene := fn[&th](moved: bool) -> ui.Node {
+        mut left_slot := ui.col().w(240.0).h(120.0).p(12.0).bg(th.bg_surface)
+        mut right_slot := ui.col().w(240.0).h(120.0).p(12.0).bg(th.bg_surface)
+        if !moved {
+            left_slot.push_child(
+                ui.div().key("pill_a").morph_id(u64(8701)).size(80.0, 32.0).rounded(8.0).bg(th.accent)
+            )
+            left_slot.push_child(
+                ui.div().key("exit_badge").exit_fade_scale(0.8).size(90.0, 28.0).rounded(6.0).bg(th.warning)
+            )
+        } else {
+            right_slot.push_child(
+                ui.div().key("pill_b").morph_id(u64(8701)).size(140.0, 44.0).rounded(14.0).bg(th.success)
+            )
+        }
+        ui.row().size_full().p(20.0).gap(40.0).bg(th.bg_base)
+            .child(move left_slot)
+            .child(move right_slot)
+    }
+
+    // Frame 1: mount pill_a in left slot + exit_badge
+    t1 := build_scene(false)
+    app.render_frame(&t1).unwrap()
+    r_start := app.rect_of("pill_a").unwrap()
+    assert(r_start.x < 100.0)
+    assert(app.active_ghost_count() == 0)
+
+    // Frame 2: cross-subtree morph to pill_b in right slot + unmount exit_badge -> ghost promoted + morph active!
+    t2 := build_scene(true)
+    app.render_frame(&t2).unwrap()
+    assert(app.is_animating(), "expected active morph and ghost exit animations")
+    assert(app.active_ghost_count() >= 1, f"expected exiting ghost promoted, got {app.active_ghost_count()}")
+    r_mid := app.rect_of("pill_b").unwrap()
+    // Right slot target x is ~312; right on frame 2 morph starts near r_start.x (< 200)
+    assert(r_mid.x < 220.0, f"expected cross-subtree morph to start from left slot, got x={r_mid.x}")
+
+    // Advance frame-by-frame until exact settling frame (changed=true, still_active=false)
+    mut saw_settling := false
+    mut saw_mid_progress := false
+    mut frames: i32 = 0
+    while frames < 240 {
+        res := app.advance_animations_detailed(16.0)
+        frames += 1
+        app.render_frame(&t2).unwrap()
+        cur_r := app.rect_of("pill_b").unwrap()
+        if cur_r.x > r_start.x + 20.0 && cur_r.x < 300.0 {
+            saw_mid_progress = true
+        }
+        if res.changed && !res.still_active {
+            saw_settling = true
+            break
+        }
+    }
+
+    assert(saw_mid_progress, "expected smooth mid-flight morph interpolation between slots")
+    assert(saw_settling, "expected exact settling frame with changed=true and still_active=false")
+    assert(!app.is_animating(), "expected 0 active animations after settling")
+    assert(app.active_ghost_count() == 0, "expected ghost exit cleaned up after settling")
+    assert(!app.advance_animations(16.0), "expected idle advance_animations to return false")
+
+    r_final := app.rect_of("pill_b").unwrap()
+    assert(r_final.x > 300.0 && (r_final.w - 140.0).abs() < 1.0 && (r_final.h - 44.0).abs() < 1.0, f"expected settled pill_b at right slot, got ({r_final.x},{r_final.w},{r_final.h})")
+}
+
+@test fn runtime_context_menu_triggers_priority_modal_trap_and_shift_f10() {
+    mut app := hd.HeadlessApp::new(640.0, 480.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    ctx_outer := u64(9101)
+    ctx_inner := u64(9102)
+    ctx_overlay := u64(9103)
+    click_child := u64(9201)
+    focus_child := u64(9301)
+    focus_inner := u64(9302)
+
+    build_ctx_tree := fn[&th, ctx_outer, ctx_inner, ctx_overlay, click_child, focus_child, focus_inner](show_overlay: bool, show_modal: bool) -> ui.Node {
+        mut outer := ui.col().key("ctx_outer").size(420.0, 260.0).p(16.0).gap(12.0)
+            .bg(th.bg_surface).on_context_menu(ctx_outer)
+            .child(
+                ui.div().key("ctx_inner").size(180.0, 44.0).bg(th.accent)
+                    .on_click(click_child).on_context_menu(ctx_inner)
+                    .focusable(focus_inner, 1)
+            )
+            .child(
+                ui.div().key("ctx_plain_child").size(180.0, 44.0).bg(th.bg_elevated)
+                    .on_click(u64(9202)).focusable(focus_child, 2)
+            )
+
+        mut root := ui.col().size_full().p(20.0).bg(th.bg_base).child(move outer)
+        if show_overlay {
+            root.push_child(
+                ui.div().key("ctx_higher_overlay").absolute().inset_px(20.0, 0.0, 0.0, 20.0)
+                    .size(220.0, 120.0).with_z(200).bg(th.bg_overlay)
+                    .on_click(u64(9299)).on_context_menu(ctx_overlay)
+            )
+        }
+        if show_modal {
+            root.push_child(
+                ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.45), 0.0, u64(9400))
+                    .with_z(500)
+                    .child(ui.div().key("ctx_modal_card").size(220.0, 110.0).bg(th.bg_elevated))
+            )
+        }
+        root
+    }
+
+    t0 := build_ctx_tree(false, false)
+    app.render_frame(&t0).unwrap()
+    inner_r := app.rect_of("ctx_inner").unwrap()
+    plain_r := app.rect_of("ctx_plain_child").unwrap()
+    outer_r := app.rect_of("ctx_outer").unwrap()
+
+    // 1. Right MouseDown fires UiEvent.ContextMenu immediately (on inner child -> ctx_inner wins over ctx_outer)
+    //    and Right MouseUp MUST NOT fire Click!
+    rdown := input.InputEvent.MouseDown(inner_r.center().x, inner_r.center().y, .Right, 1, input.Modifiers::none())
+    rup := input.InputEvent.MouseUp(inner_r.center().x, inner_r.center().y, .Right, input.Modifiers::none())
+    rdown_evs := app.dispatch_input(&rdown)
+    rup_evs := app.dispatch_input(&rup)
+    mut saw_ctx: u64 = 0
+    mut ctx_x: f32 = 0.0
+    mut ctx_y: f32 = 0.0
+    for i in 0..rdown_evs.len {
+        match rdown_evs[i] {
+            .ContextMenu(cid, x, y) => { saw_ctx = cid; ctx_x = x; ctx_y = y },
+            _ => {},
+        }
+    }
+    assert(saw_ctx == ctx_inner, f"expected Right MouseDown to emit ctx_inner, got {saw_ctx}")
+    assert((ctx_x - inner_r.center().x).abs() < 0.5 && (ctx_y - inner_r.center().y).abs() < 0.5)
+    for i in 0..rup_evs.len {
+        match rup_evs[i] {
+            .Click(_, _, _) => assert(false, "Right MouseUp must NOT fire Click after ContextMenu"),
+            _ => {},
+        }
+    }
+
+    // 2. Ctrl + Left MouseDown fires ContextMenu AND suppresses normal Click on Left MouseUp!
+    ctrl := input.Modifiers::none().with_ctrl()
+    cl_down := input.InputEvent.MouseDown(inner_r.center().x, inner_r.center().y, .Left, 1, ctrl)
+    cl_up := input.InputEvent.MouseUp(inner_r.center().x, inner_r.center().y, .Left, ctrl)
+    cl_down_evs := app.dispatch_input(&cl_down)
+    cl_up_evs := app.dispatch_input(&cl_up)
+    mut saw_ctrl_ctx: u64 = 0
+    for i in 0..cl_down_evs.len {
+        match cl_down_evs[i] {
+            .ContextMenu(cid, _, _) => { saw_ctrl_ctx = cid },
+            _ => {},
+        }
+    }
+    assert(saw_ctrl_ctx == ctx_inner, f"expected Ctrl+Left MouseDown to emit ctx_inner, got {saw_ctrl_ctx}")
+    for i in 0..cl_up_evs.len {
+        match cl_up_evs[i] {
+            .Click(_, _, _) => assert(false, "Ctrl+Left MouseUp must NOT fire Click when ContextMenu handled"),
+            _ => {},
+        }
+    }
+
+    // Plain Left click on inner still fires Click and NOT ContextMenu
+    plain_click := app.click_at(inner_r.center().x, inner_r.center().y)
+    mut saw_left_click := false
+    for i in 0..plain_click.len {
+        match plain_click[i] {
+            .Click(cid, .Left, _) if cid == click_child => { saw_left_click = true },
+            .ContextMenu(_, _, _) => assert(false, "plain Left click must NOT fire ContextMenu"),
+            _ => {},
+        }
+    }
+    assert(saw_left_click, "expected plain Left click to still fire click_child")
+
+    // 3. Right-click on plain clickable child (no own context_menu_id) bubbles to enclosing ctx_outer!
+    p_rdown := input.InputEvent.MouseDown(plain_r.center().x, plain_r.center().y, .Right, 1, input.Modifiers::none())
+    p_evs := app.dispatch_input(&p_rdown)
+    mut saw_bubble: u64 = 0
+    for i in 0..p_evs.len {
+        match p_evs[i] {
+            .ContextMenu(cid, _, _) => { saw_bubble = cid },
+            _ => {},
+        }
+    }
+    assert(saw_bubble == ctx_outer, f"expected plain child right-click to bubble to ctx_outer, got {saw_bubble}")
+
+    // 4. Keyboard Shift+F10 on focused node with own context_menu_id -> opens at (rect.x, rect.y + rect.h)
+    shift := input.Modifiers::none().with_shift()
+    _ := app.click_at(inner_r.center().x, inner_r.center().y) // focuses focus_inner
+    assert(app.interaction.focused_id() == focus_inner)
+    sf10_inner := app.key(.F(u8(10)), input.KEY_F10, shift)
+    mut kb_id: u64 = 0
+    mut kb_x: f32 = 0.0
+    mut kb_y: f32 = 0.0
+    for i in 0..sf10_inner.len {
+        match sf10_inner[i] {
+            .ContextMenu(cid, x, y) => { kb_id = cid; kb_x = x; kb_y = y },
+            _ => {},
+        }
+    }
+    assert(kb_id == ctx_inner, f"expected Shift+F10 on inner to emit ctx_inner, got {kb_id}")
+    assert((kb_x - inner_r.x).abs() < 0.5 && (kb_y - (inner_r.y + inner_r.h)).abs() < 0.5)
+
+    // Keyboard Shift+F10 on focused plain child (no own context_menu_id) -> bubbles to enclosing ctx_outer!
+    _ := app.click_at(plain_r.center().x, plain_r.center().y) // focuses focus_child
+    assert(app.interaction.focused_id() == focus_child)
+    sf10_plain := app.key(.F(u8(10)), input.KEY_F10, shift)
+    mut kb_anc_id: u64 = 0
+    for i in 0..sf10_plain.len {
+        match sf10_plain[i] {
+            .ContextMenu(cid, _, _) => { kb_anc_id = cid },
+            _ => {},
+        }
+    }
+    assert(kb_anc_id == ctx_outer, f"expected Shift+F10 on plain child to bubble to ctx_outer, got {kb_anc_id}")
+
+    // 5. Higher-z overlay at z=200 takes priority over lower-z ctx_inner / ctx_outer
+    t_ov := build_ctx_tree(true, false)
+    app.render_frame(&t_ov).unwrap()
+    ov_rdown := input.InputEvent.MouseDown(inner_r.center().x, inner_r.center().y, .Right, 1, input.Modifiers::none())
+    ov_evs := app.dispatch_input(&ov_rdown)
+    mut saw_ov: u64 = 0
+    for i in 0..ov_evs.len {
+        match ov_evs[i] {
+            .ContextMenu(cid, _, _) => { saw_ov = cid },
+            _ => {},
+        }
+    }
+    assert(saw_ov == ctx_overlay, f"expected z=200 overlay to win context menu, got {saw_ov}")
+
+    // 6. Modal trap at z=500 blocks Right-click, Ctrl+Left, and Shift+F10 on background items!
+    t_mod := build_ctx_tree(false, true)
+    app.render_frame(&t_mod).unwrap()
+    m_rdown := input.InputEvent.MouseDown(outer_r.right() - 20.0, outer_r.bottom() - 20.0, .Right, 1, input.Modifiers::none())
+    m_cl := input.InputEvent.MouseDown(inner_r.center().x, inner_r.center().y, .Left, 1, ctrl)
+    m_evs1 := app.dispatch_input(&m_rdown)
+    m_evs2 := app.dispatch_input(&m_cl)
+    m_evs3 := app.key(.F(u8(10)), input.KEY_F10, shift)
+    for i in 0..m_evs1.len {
+        match m_evs1[i] {
+            .ContextMenu(_, _, _) => assert(false, "modal trap must block background Right-click ContextMenu"),
+            _ => {},
+        }
+    }
+    for i in 0..m_evs2.len {
+        match m_evs2[i] {
+            .ContextMenu(_, _, _) => assert(false, "modal trap must block background Ctrl+Left ContextMenu"),
+            _ => {},
+        }
+    }
+    for i in 0..m_evs3.len {
+        match m_evs3[i] {
+            .ContextMenu(_, _, _) => assert(false, "modal trap must block Shift+F10 ContextMenu"),
+            _ => {},
+        }
+    }
 }

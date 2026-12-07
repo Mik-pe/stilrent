@@ -46,10 +46,17 @@ pub const MTL_BLEND_ONE_MINUS_SRC_ALPHA: usize = 5
 pub const MTL_BLEND_OP_ADD: usize = 0
 pub const MTL_COLOR_WRITE_ALL: usize = 15
 
-// MTLSamplerMinMagFilter / AddressMode
+// MTLSamplerMinMagFilter / MipFilter / AddressMode
 pub const MTL_SAMPLER_FILTER_NEAREST: usize = 0
 pub const MTL_SAMPLER_FILTER_LINEAR: usize = 1
+pub const MTL_SAMPLER_MIP_FILTER_NOT_MIPMAPPED: usize = 0
+pub const MTL_SAMPLER_MIP_FILTER_NEAREST: usize = 1
+pub const MTL_SAMPLER_MIP_FILTER_LINEAR: usize = 2
 pub const MTL_SAMPLER_ADDR_CLAMP_TO_EDGE: usize = 0
+
+// MTLBarrierScope
+pub const MTL_BARRIER_SCOPE_BUFFERS: usize = 1
+pub const MTL_BARRIER_SCOPE_TEXTURES: usize = 2
 
 // CoreFoundation / CoreText / CoreGraphics constants
 pub const CF_STRING_ENCODING_UTF8: u32 = 0x08000100
@@ -285,6 +292,16 @@ extern "C" {
         region: MTLRegion,
         level: usize,
     )
+
+    @link_name("objc_msgSend")
+    pub fn msg_new_tex_view_mip(
+        obj: objc.Id,
+        sel: objc.Sel,
+        pixel_format: usize,
+        tex_type: usize,
+        levels: objc.NSRange,
+        slices: objc.NSRange,
+    ) -> objc.Id
 }
 
 pub unsafe fn create_device() -> objc.Id {
@@ -361,6 +378,19 @@ pub unsafe fn new_buffer_bytes(device: objc.Id, data: *const ffi.c_void, len: us
         usage: usize,
         storage_mode: usize,
     ) -> objc.Id {
+        new_texture_2d_mips(device, pixel_format, width, height, 1, usage, storage_mode)
+    }
+
+    pub unsafe fn new_texture_2d_mips(
+        device: objc.Id,
+        pixel_format: usize,
+        width: i32,
+        height: i32,
+        mip_levels: i32,
+        usage: usize,
+        storage_mode: usize,
+    ) -> objc.Id {
+        mips := if mip_levels > 1 { mip_levels } else { 1 }
         if target_is("linux") {
             vk_fmt := if pixel_format == MTL_PIXEL_FORMAT_R8_UNORM {
                 lvk.VK_FORMAT_R8_UNORM
@@ -381,7 +411,12 @@ pub unsafe fn new_buffer_bytes(device: objc.Id, data: *const ffi.c_void, len: us
                     .bit_or(lvk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
                     .bit_or(lvk.VK_IMAGE_USAGE_TRANSFER_DST_BIT)
             }
-            match lvk.create_texture_2d(vk_fmt, width, height, vk_usage, is_bgra) {
+            res := if mips > 1 {
+                lvk.create_texture_2d_mips(vk_fmt, width, height, u32(mips), vk_usage, is_bgra)
+            } else {
+                lvk.create_texture_2d(vk_fmt, width, height, vk_usage, is_bgra)
+            }
+            match res {
                 .Ok(slot_id) => return lvk.pack_tex_slot(slot_id),
                 .Err(_) => return ffi.null_mut<ffi.c_void>(),
             }
@@ -395,12 +430,36 @@ pub unsafe fn new_buffer_bytes(device: objc.Id, data: *const ffi.c_void, len: us
             objc.msg_set_usize(desc, objc.sel(c"setPixelFormat:"), pixel_format)
             objc.msg_set_usize(desc, objc.sel(c"setWidth:"), w)
             objc.msg_set_usize(desc, objc.sel(c"setHeight:"), h)
-            objc.msg_set_usize(desc, objc.sel(c"setMipmapLevelCount:"), 1)
+            objc.msg_set_usize(desc, objc.sel(c"setMipmapLevelCount:"), usize(mips))
             objc.msg_set_usize(desc, objc.sel(c"setStorageMode:"), storage_mode)
             objc.msg_set_usize(desc, objc.sel(c"setUsage:"), usage)
             return objc.msg_ptr_ptr(device, objc.sel(c"newTextureWithDescriptor:"), desc)
         }
         ffi.null_mut<ffi.c_void>()
+    }
+
+    pub unsafe fn new_texture_mip_view(tex: objc.Id, pixel_format: usize, mip_level: i32) -> objc.Id {
+        if !target_is("macos") || tex.is_null() || mip_level < 0 {
+            return ffi.null_mut<ffi.c_void>()
+        }
+        msg_new_tex_view_mip(
+            tex,
+            objc.sel(c"newTextureViewWithPixelFormat:textureType:levels:slices:"),
+            pixel_format,
+            MTL_TEXTURE_TYPE_2D,
+            objc.NSRange { location: usize(mip_level), length: 1 },
+            objc.NSRange { location: 0, length: 1 },
+        )
+    }
+
+    pub unsafe fn texture_width(tex: objc.Id) -> i32 {
+        if !target_is("macos") || tex.is_null() { return 0 }
+        i32(objc.msg_get_usize(tex, objc.sel(c"width")))
+    }
+
+    pub unsafe fn texture_height(tex: objc.Id) -> i32 {
+        if !target_is("macos") || tex.is_null() { return 0 }
+        i32(objc.msg_get_usize(tex, objc.sel(c"height")))
     }
 
     pub unsafe fn release_texture(tex: objc.Id) {
@@ -475,8 +534,10 @@ pub unsafe fn new_sampler(device: objc.Id, linear: bool) -> objc.Id {
     if desc.is_null() { return ffi.null_mut<ffi.c_void>() }
     defer { objc.release(desc) }
     filter := if linear { MTL_SAMPLER_FILTER_LINEAR } else { MTL_SAMPLER_FILTER_NEAREST }
+    mip_filter := if linear { MTL_SAMPLER_MIP_FILTER_LINEAR } else { MTL_SAMPLER_MIP_FILTER_NOT_MIPMAPPED }
     objc.msg_set_usize(desc, objc.sel(c"setMinFilter:"), filter)
     objc.msg_set_usize(desc, objc.sel(c"setMagFilter:"), filter)
+    objc.msg_set_usize(desc, objc.sel(c"setMipFilter:"), mip_filter)
     objc.msg_set_usize(desc, objc.sel(c"setSAddressMode:"), MTL_SAMPLER_ADDR_CLAMP_TO_EDGE)
     objc.msg_set_usize(desc, objc.sel(c"setTAddressMode:"), MTL_SAMPLER_ADDR_CLAMP_TO_EDGE)
     objc.msg_ptr_ptr(device, objc.sel(c"newSamplerStateWithDescriptor:"), desc)

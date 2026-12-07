@@ -3,6 +3,13 @@
 
 import ..core.geom as geom
 import ..core.input as input
+import std.math as math
+
+@derive(Eq, Hash, Display)
+pub enum WheelBehavior {
+    PanAndModZoom, // Default for design/node canvases: plain scroll pans, Cmd/Ctrl+Scroll & Pinch zoom
+    DirectZoom,    // Default for GIS maps/viewers: vertical scroll & Pinch zoom cursor-anchored, drag pans
+}
 
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
     if v < lo { return lo }
@@ -24,6 +31,18 @@ pub struct WorldCanvas {
     zoom: f64,
     min_zoom: f64,
     max_zoom: f64,
+    // Unified interaction & sensible zoom/pan defaults
+    wheel_behavior: WheelBehavior,
+    wheel_zoom_speed: f64,
+    magnify_zoom_speed: f64,
+    has_world_bounds: bool,
+    world_bounds: geom.Rect,
+    // Smooth 120Hz animated fly-to camera target (viewport-invariant world center)
+    animating: bool,
+    target_center_x: f64,
+    target_center_y: f64,
+    target_zoom: f64,
+    smooth_speed: f64,
     // Interactive pan state
     panning: bool,
     pan_last_screen: geom.Vec2,
@@ -38,6 +57,16 @@ impl WorldCanvas {
             zoom: 1.0,
             min_zoom: 0.02,
             max_zoom: 64.0,
+            wheel_behavior: .PanAndModZoom,
+            wheel_zoom_speed: 0.0032,
+            magnify_zoom_speed: 1.0,
+            has_world_bounds: false,
+            world_bounds: geom.Rect::zero(),
+            animating: false,
+            target_center_x: 0.0,
+            target_center_y: 0.0,
+            target_zoom: 1.0,
+            smooth_speed: 14.0,
             panning: false,
             pan_last_screen: geom.Vec2::zero(),
         }
@@ -45,6 +74,61 @@ impl WorldCanvas {
 
     pub fn set_viewport(&mut self, viewport: geom.Rect) {
         self.viewport = viewport
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
+    }
+
+    pub fn set_wheel_behavior(&mut self, mode: WheelBehavior) {
+        self.wheel_behavior = mode
+    }
+
+    pub fn set_zoom_sensitivity(&mut self, wheel_speed: f64, magnify_speed: f64) {
+        if wheel_speed > 1e-5 { self.wheel_zoom_speed = wheel_speed }
+        if magnify_speed > 1e-3 { self.magnify_zoom_speed = magnify_speed }
+    }
+
+    pub fn set_world_bounds(&mut self, bounds: geom.Rect) {
+        self.has_world_bounds = !bounds.is_empty()
+        self.world_bounds = bounds
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
+    }
+
+    pub fn clear_world_bounds(&mut self) {
+        self.has_world_bounds = false
+        self.world_bounds = geom.Rect::zero()
+    }
+
+    fn clamp_origin_for_zoom(&self, ox: f64, oy: f64, z: f64) -> (f64, f64) {
+        if !self.has_world_bounds || self.viewport.is_empty() || z <= 1e-6 {
+            return (ox, oy)
+        }
+        vis_w := f64(self.viewport.w) / z
+        vis_h := f64(self.viewport.h) / z
+        bx0 := f64(self.world_bounds.x)
+        by0 := f64(self.world_bounds.y)
+        bw := f64(self.world_bounds.w)
+        bh := f64(self.world_bounds.h)
+        nx := if vis_w >= bw {
+            bx0 + (bw - vis_w) * 0.5
+        } else {
+            clamp_f64(ox, bx0, bx0 + bw - vis_w)
+        }
+        ny := if vis_h >= bh {
+            by0 + (bh - vis_h) * 0.5
+        } else {
+            clamp_f64(oy, by0, by0 + bh - vis_h)
+        }
+        (nx, ny)
+    }
+
+    pub fn clamp_to_bounds(&mut self) {
+        self.zoom = clamp_f64(self.zoom, self.min_zoom, self.max_zoom)
+        (nx, ny) := self.clamp_origin_for_zoom(self.origin_x, self.origin_y, self.zoom)
+        self.origin_x = nx
+        self.origin_y = ny
     }
 
     pub fn set_zoom_limits(&mut self, min_zoom: f64, max_zoom: f64) {
@@ -53,12 +137,30 @@ impl WorldCanvas {
         self.min_zoom = lo
         self.max_zoom = hi
         self.zoom = clamp_f64(self.zoom, lo, hi)
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
     }
 
     pub fn reset(&mut self) {
+        self.animating = false
         self.origin_x = 0.0
         self.origin_y = 0.0
-        self.zoom = 1.0
+        self.zoom = clamp_f64(1.0, self.min_zoom, self.max_zoom)
+        self.clamp_to_bounds()
+    }
+
+    pub fn center_world(&self) -> geom.Vec2 {
+        cx := self.origin_x + (f64(self.viewport.w) * 0.5) / self.zoom
+        cy := self.origin_y + (f64(self.viewport.h) * 0.5) / self.zoom
+        geom.Vec2::new(f32(cx), f32(cy))
+    }
+
+    pub fn center_on_world(&mut self, world_pt: geom.Vec2) {
+        self.animating = false
+        self.origin_x = f64(world_pt.x) - (f64(self.viewport.w) * 0.5) / self.zoom
+        self.origin_y = f64(world_pt.y) - (f64(self.viewport.h) * 0.5) / self.zoom
+        self.clamp_to_bounds()
     }
 
     pub fn screen_to_world(&self, screen_pt: geom.Vec2) -> geom.Vec2 {
@@ -101,17 +203,26 @@ impl WorldCanvas {
 
     // Pan by screen-space delta (positive dx moves canvas content right -> origin_x decreases)
     pub fn pan(&mut self, dx_screen: f32, dy_screen: f32) {
+        self.animating = false
         self.origin_x -= f64(dx_screen) / self.zoom
         self.origin_y -= f64(dy_screen) / self.zoom
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
     }
 
     pub fn pan_world(&mut self, dx_world: f64, dy_world: f64) {
+        self.animating = false
         self.origin_x += dx_world
         self.origin_y += dy_world
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
     }
 
     // Cursor-anchored zoom: world point under `anchor_screen` stays fixed at `anchor_screen`
     pub fn set_zoom_at(&mut self, anchor_screen: geom.Vec2, new_zoom: f64) {
+        self.animating = false
         clamped := clamp_f64(new_zoom, self.min_zoom, self.max_zoom)
         lx := f64(anchor_screen.x - self.viewport.x)
         ly := f64(anchor_screen.y - self.viewport.y)
@@ -120,28 +231,194 @@ impl WorldCanvas {
         self.zoom = clamped
         self.origin_x = wx - lx / clamped
         self.origin_y = wy - ly / clamped
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
     }
 
     pub fn zoom_by(&mut self, anchor_screen: geom.Vec2, factor: f64) {
-        if factor <= 0.0 { return }
+        if factor <= 0.0 || !factor.is_finite() { return }
         self.set_zoom_at(anchor_screen, self.zoom * factor)
     }
 
-    // Wheel / trackpad pinch zoom helper (delta > 0 zooms in)
+    // Calibrated symmetric exponential wheel zoom (+wheel_dy zooms IN, -wheel_dy zooms OUT).
+    // Works identically for discrete mouse wheels (~32pt/notch -> ~11%/notch) and smooth
+    // 120Hz precision trackpads (~2-6pt/event -> ~0.6%-2%/event) with zero hypersensitivity!
     pub fn zoom_wheel(&mut self, anchor_screen: geom.Vec2, wheel_dy: f32) {
-        // Smooth exponential zoom factor (~1.12x per 100 units)
-        step := clamp_f64(f64(wheel_dy) * 0.0025, -0.5, 0.5)
-        factor := if step >= 0.0 { 1.0 + step } else { 1.0 / (1.0 - step) }
+        if wheel_dy.abs() < 1e-4 || !wheel_dy.is_finite() { return }
+        step := clamp_f64(f64(wheel_dy) * self.wheel_zoom_speed, -0.28, 0.28)
+        factor := math.exp(step)
         self.zoom_by(anchor_screen, factor)
     }
 
-    // macOS Magnify gesture helper (magnification_delta ~ 0.02 per pinch step)
+    // Calibrated symmetric exponential macOS Magnify pinch gesture helper.
     pub fn zoom_magnify(&mut self, anchor_screen: geom.Vec2, mag_delta: f32) {
-        factor := clamp_f64(1.0 + f64(mag_delta), 0.5, 2.0)
+        if mag_delta.abs() < 1e-5 || !mag_delta.is_finite() { return }
+        step := clamp_f64(f64(mag_delta) * self.magnify_zoom_speed, -0.30, 0.30)
+        factor := math.exp(step)
         self.zoom_by(anchor_screen, factor)
+    }
+
+    // Unified framework default Wheel handler for canvases and maps.
+    // Respects `wheel_behavior` (.PanAndModZoom vs .DirectZoom) and Stilrent's +dy = scroll down convention.
+    pub fn handle_wheel(&mut self, delta: geom.Vec2, screen_pos: geom.Vec2, mods: input.Modifiers) -> bool {
+        match self.wheel_behavior {
+            .PanAndModZoom => {
+                if mods.cmd() || mods.ctrl() {
+                    if delta.y.abs() > 1e-4 {
+                        self.zoom_wheel(screen_pos, -delta.y)
+                        return true
+                    }
+                    return false
+                }
+                if delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4 {
+                    self.pan(-delta.x, -delta.y)
+                    return true
+                }
+                false
+            },
+            .DirectZoom => {
+                mut handled := false
+                if delta.y.abs() > 1e-4 {
+                    self.zoom_wheel(screen_pos, -delta.y)
+                    handled = true
+                }
+                if delta.x.abs() > 1e-4 {
+                    self.pan(-delta.x, 0.0)
+                    handled = true
+                }
+                handled
+            },
+        }
+    }
+
+    pub fn handle_magnify(&mut self, mag_delta: f32, screen_pos: geom.Vec2) -> bool {
+        if mag_delta.abs() < 1e-5 { return false }
+        self.zoom_magnify(screen_pos, mag_delta)
+        true
+    }
+
+    pub fn handle_zoom_key(&mut self, raw_vk: u16, mods: input.Modifiers) -> bool {
+        if !mods.cmd() && !mods.ctrl() { return false }
+        c := self.viewport.center()
+        if raw_vk == input.KEY_EQUAL || raw_vk == input.KEY_KP_PLUS {
+            self.animate_zoom_by(c, 1.25)
+            return true
+        }
+        if raw_vk == input.KEY_MINUS || raw_vk == input.KEY_KP_MINUS {
+            self.animate_zoom_by(c, 0.8)
+            return true
+        }
+        if raw_vk == input.KEY_0 || raw_vk == input.KEY_KP_0 {
+            self.animate_to_zoom_at(c, 1.0)
+            return true
+        }
+        false
+    }
+
+    fn target_origin_clamped(&self) -> (f64, f64) {
+        raw_ox := self.target_center_x - (f64(self.viewport.w) * 0.5) / self.target_zoom
+        raw_oy := self.target_center_y - (f64(self.viewport.h) * 0.5) / self.target_zoom
+        self.clamp_origin_for_zoom(raw_ox, raw_oy, self.target_zoom)
+    }
+
+    // Smooth 120Hz animated fly-to transitions (for toolbar buttons, presets, city focus, fit-to-view)
+    pub fn animate_to(&mut self, center_world: geom.Vec2, new_zoom: f64) {
+        self.target_zoom = clamp_f64(new_zoom, self.min_zoom, self.max_zoom)
+        self.target_center_x = f64(center_world.x)
+        self.target_center_y = f64(center_world.y)
+        self.animating = true
+    }
+
+    pub fn animate_to_zoom_at(&mut self, anchor_screen: geom.Vec2, new_zoom: f64) {
+        base_z := if self.animating { self.target_zoom } else { self.zoom }
+        (base_ox, base_oy) := if self.animating {
+            self.target_origin_clamped()
+        } else {
+            (self.origin_x, self.origin_y)
+        }
+        tz := clamp_f64(new_zoom, self.min_zoom, self.max_zoom)
+        lx := f64(anchor_screen.x - self.viewport.x)
+        ly := f64(anchor_screen.y - self.viewport.y)
+        wx := base_ox + lx / base_z
+        wy := base_oy + ly / base_z
+        new_ox := wx - lx / tz
+        new_oy := wy - ly / tz
+        self.target_zoom = tz
+        self.target_center_x = new_ox + (f64(self.viewport.w) * 0.5) / tz
+        self.target_center_y = new_oy + (f64(self.viewport.h) * 0.5) / tz
+        self.animating = true
+    }
+
+    pub fn animate_zoom_by(&mut self, anchor_screen: geom.Vec2, factor: f64) {
+        if factor <= 0.0 || !factor.is_finite() { return }
+        base_z := if self.animating { self.target_zoom } else { self.zoom }
+        self.animate_to_zoom_at(anchor_screen, base_z * factor)
+    }
+
+    pub fn animate_to_fit(&mut self, world_bounds: geom.Rect, padding_px: f32) {
+        if world_bounds.is_empty() || self.viewport.is_empty() { return }
+        pad := if padding_px >= 0.0 { padding_px } else { 0.0 }
+        avail_w := f64(self.viewport.w - pad * 2.0)
+        avail_h := f64(self.viewport.h - pad * 2.0)
+        if avail_w <= 1.0 || avail_h <= 1.0 { return }
+        zx := avail_w / f64(world_bounds.w)
+        zy := avail_h / f64(world_bounds.h)
+        tz := clamp_f64(if zx < zy { zx } else { zy }, self.min_zoom, self.max_zoom)
+        cx := f32(f64(world_bounds.x) + f64(world_bounds.w) * 0.5)
+        cy := f32(f64(world_bounds.y) + f64(world_bounds.h) * 0.5)
+        self.animate_to(geom.Vec2::new(cx, cy), tz)
+    }
+
+    pub fn is_animating(&self) -> bool { self.animating }
+
+    pub fn snap_animation(&mut self) {
+        if !self.animating { return }
+        (tox, toy) := self.target_origin_clamped()
+        self.zoom = self.target_zoom
+        self.origin_x = tox
+        self.origin_y = toy
+        self.animating = false
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
+    }
+
+    // Frame-rate-independent smooth camera step (returns true while camera is still gliding).
+    pub fn step(&mut self, dt_secs: f32) -> bool {
+        if !self.animating { return false }
+        if dt_secs <= 0.0 { return true }
+        dt := if dt_secs > 0.1 { 0.1 } else { f64(dt_secs) }
+        t := 1.0 - math.exp(-self.smooth_speed * dt)
+        // Interpolate center & zoom cleanly so zoom feels perceptually smooth and viewport-resize invariant
+        (tox, toy) := self.target_origin_clamped()
+        cur_cx := self.origin_x + (f64(self.viewport.w) * 0.5) / self.zoom
+        cur_cy := self.origin_y + (f64(self.viewport.h) * 0.5) / self.zoom
+        tgt_cx := tox + (f64(self.viewport.w) * 0.5) / self.target_zoom
+        tgt_cy := toy + (f64(self.viewport.h) * 0.5) / self.target_zoom
+
+        next_z := self.zoom + (self.target_zoom - self.zoom) * t
+        next_cx := cur_cx + (tgt_cx - cur_cx) * t
+        next_cy := cur_cy + (tgt_cy - cur_cy) * t
+
+        dz := (self.target_zoom - next_z).abs()
+        dcx := (tgt_cx - next_cx).abs() * next_z
+        dcy := (tgt_cy - next_cy).abs() * next_z
+        if dz < 1e-4 && dcx < 0.25 && dcy < 0.25 {
+            self.snap_animation()
+            return false
+        }
+        self.zoom = clamp_f64(next_z, self.min_zoom, self.max_zoom)
+        self.origin_x = next_cx - (f64(self.viewport.w) * 0.5) / self.zoom
+        self.origin_y = next_cy - (f64(self.viewport.h) * 0.5) / self.zoom
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
+        true
     }
 
     pub fn zoom_to_fit(&mut self, world_bounds: geom.Rect, padding_px: f32) {
+        self.animating = false
         if world_bounds.is_empty() || self.viewport.is_empty() { return }
         pad := if padding_px >= 0.0 { padding_px } else { 0.0 }
         avail_w := f64(self.viewport.w - pad * 2.0)
@@ -157,6 +434,9 @@ impl WorldCanvas {
         cy := f64(world_bounds.y) + f64(world_bounds.h) * 0.5
         self.origin_x = cx - (f64(self.viewport.w) * 0.5) / target_z
         self.origin_y = cy - (f64(self.viewport.h) * 0.5) / target_z
+        if self.has_world_bounds {
+            self.clamp_to_bounds()
+        }
     }
 
     pub fn begin_pan(&mut self, screen_pt: geom.Vec2) {
@@ -220,6 +500,9 @@ pub struct SpatialIndex {
     bucket_mask: u64,
     bucket_used: i32,
     nodes: []CellNode,
+    // Overflow list for oversized shapes (> 64 grid cells in either axis or > 1024 total cells)
+    // so gigantic artboards/maps never blow up the grid or vanish during frustum culling/picking.
+    large_items: []i32,
     // Monotonic stamp for O(1) query deduplication (no allocations per query)
     query_stamp: u32,
     // Direct id -> item_idx map for fast update/remove
@@ -241,6 +524,7 @@ impl SpatialIndex {
             bucket_mask: 0,
             bucket_used: 0,
             nodes: [],
+            large_items: [],
             query_stamp: 1,
             id_keys: [],
             id_vals: [],
@@ -373,23 +657,44 @@ impl SpatialIndex {
         -1
     }
 
+    fn add_large_item(&mut self, item_idx: i32) {
+        for i in 0..self.large_items.len {
+            if self.large_items[i] == item_idx { return }
+        }
+        self.large_items.push(item_idx)
+    }
+
+    fn remove_large_item(&mut self, item_idx: i32) {
+        if self.large_items.len == 0 { return }
+        for i in 0..self.large_items.len {
+            if self.large_items[i] == item_idx {
+                last := self.large_items.len - 1
+                self.large_items[i] = self.large_items[last]
+                _ := self.large_items.pop()
+                return
+            }
+        }
+    }
+
     fn index_item_cells(&mut self, item_idx: i32, bounds: geom.Rect) {
         x0 := floor_i32(bounds.x * self.inv_cell_size)
         y0 := floor_i32(bounds.y * self.inv_cell_size)
         x1 := floor_i32(bounds.right() * self.inv_cell_size)
         y1 := floor_i32(bounds.bottom() * self.inv_cell_size)
 
-        // Cap degenerate gigantic shapes to avoid blowing up cell table
-        span_x := x1 - x0 + 1
-        span_y := y1 - y0 + 1
+        span_x := i64(x1) - i64(x0) + 1
+        span_y := i64(y1) - i64(y0) + 1
         if span_x <= 0 || span_y <= 0 { return }
-        cx1 := if span_x > 64 { x0 + 63 } else { x1 }
-        cy1 := if span_y > 64 { y0 + 63 } else { y1 }
+        // Route oversized shapes to `large_items` instead of truncating cells (prevents vanishing regions)
+        if span_x > 64 || span_y > 64 || span_x * span_y > 1024 {
+            self.add_large_item(item_idx)
+            return
+        }
 
         mut gy := y0
-        while gy <= cy1 {
+        while gy <= y1 {
             mut gx := x0
-            while gx <= cx1 {
+            while gx <= x1 {
                 self.bucket_insert_node(pack_cell_key(gx, gy), item_idx)
                 gx += 1
             }
@@ -401,6 +706,7 @@ impl SpatialIndex {
         self.items.clear()
         self.alive_count = 0
         self.nodes.clear()
+        self.large_items.clear()
         self.init_buckets(256)
         self.init_id_table(256)
         self.query_stamp = 1
@@ -444,7 +750,8 @@ impl SpatialIndex {
         if !was_alive {
             self.alive_count += 1
         }
-        // Re-insert into new cells; stale cell refs are filtered by exact bounds check & stamp
+        // Re-insert into new cells (or large_items); stale cell refs are filtered by exact bounds check & stamp
+        self.remove_large_item(idx)
         self.index_item_cells(idx, bounds)
         if self.nodes.len > (self.alive_count + 64) * 12 {
             self.rebuild()
@@ -456,6 +763,7 @@ impl SpatialIndex {
         if idx < 0 || !self.items[idx].alive { return false }
         self.items[idx].alive = false
         self.alive_count -= 1
+        self.remove_large_item(idx)
         if self.items.len > 1024 && self.alive_count * 2 < self.items.len {
             self.rebuild()
         }
@@ -475,6 +783,7 @@ impl SpatialIndex {
         self.items = move live
         self.alive_count = self.items.len
         self.nodes.clear()
+        self.large_items.clear()
         mut cap: i32 = 256
         while cap < self.alive_count * 2 {
             cap *= 2
@@ -515,6 +824,15 @@ impl SpatialIndex {
                 }
             }
         }
+        for i in 0..self.large_items.len {
+            idx := self.large_items[i]
+            if self.items[idx].alive && self.items[idx].last_stamp != stamp {
+                self.items[idx].last_stamp = stamp
+                if self.items[idx].bounds.contains(pt) {
+                    out.push(self.items[idx].id)
+                }
+            }
+        }
     }
 
     // O(1) topmost hit picking (highest z_order, breaking ties by latest insertion)
@@ -528,6 +846,19 @@ impl SpatialIndex {
         while node >= 0 {
             idx := self.nodes[node].item_idx
             node = self.nodes[node].next
+            if self.items[idx].alive && self.items[idx].last_stamp != stamp {
+                self.items[idx].last_stamp = stamp
+                if self.items[idx].bounds.contains(pt) {
+                    z := self.items[idx].z_order
+                    if best_idx < 0 || z > best_z || (z == best_z && idx > best_idx) {
+                        best_idx = idx
+                        best_z = z
+                    }
+                }
+            }
+        }
+        for i in 0..self.large_items.len {
+            idx := self.large_items[i]
             if self.items[idx].alive && self.items[idx].last_stamp != stamp {
                 self.items[idx].last_stamp = stamp
                 if self.items[idx].bounds.contains(pt) {
@@ -580,6 +911,15 @@ impl SpatialIndex {
                 gx += 1
             }
             gy += 1
+        }
+        for i in 0..self.large_items.len {
+            idx := self.large_items[i]
+            if self.items[idx].alive && self.items[idx].last_stamp != stamp {
+                self.items[idx].last_stamp = stamp
+                if self.items[idx].bounds.intersects(rect) {
+                    out.push(self.items[idx].id)
+                }
+            }
         }
     }
 }
@@ -963,18 +1303,30 @@ impl TransformGizmo {
             _   => {},
         }
 
-        // Enforce min_size while keeping opposite anchor fixed
+        // Enforce min_size while keeping center fixed (when from_center) or opposite anchor fixed
         ms := self.min_size
+        cx := ib.x + ib.w * 0.5
+        cy := ib.y + ib.h * 0.5
         if x1 - x0 < ms {
-            match self.handle {
-                .NW | .W | .SW => { x0 = x1 - ms },
-                _ => { x1 = x0 + ms },
+            if from_center {
+                x0 = cx - ms * 0.5
+                x1 = cx + ms * 0.5
+            } else {
+                match self.handle {
+                    .NW | .W | .SW => { x0 = x1 - ms },
+                    _ => { x1 = x0 + ms },
+                }
             }
         }
         if y1 - y0 < ms {
-            match self.handle {
-                .NW | .N | .NE => { y0 = y1 - ms },
-                _ => { y1 = y0 + ms },
+            if from_center {
+                y0 = cy - ms * 0.5
+                y1 = cy + ms * 0.5
+            } else {
+                match self.handle {
+                    .NW | .N | .NE => { y0 = y1 - ms },
+                    _ => { y1 = y0 + ms },
+                }
             }
         }
 
@@ -994,8 +1346,6 @@ impl TransformGizmo {
                     nw = nh * aspect
                 }
                 if from_center {
-                    cx := ib.x + ib.w * 0.5
-                    cy := ib.y + ib.h * 0.5
                     x0 = cx - nw * 0.5
                     x1 = cx + nw * 0.5
                     y0 = cy - nh * 0.5
@@ -1051,6 +1401,26 @@ fn test_world_canvas_camera_and_cursor_anchored_zoom() {
     vis := cam.visible_world_rect()
     assert(vis.x <= bounds.x && vis.right() >= bounds.right())
     assert(vis.y <= bounds.y && vis.bottom() >= bounds.bottom())
+
+    // Symmetric calibrated wheel zoom + DirectZoom ignores horizontal scroll for zoom
+    mut map_cam := WorldCanvas::new(geom.Rect::new(0.0, 0.0, 1000.0, 500.0))
+    map_cam.set_wheel_behavior(.DirectZoom)
+    map_cam.set_zoom_limits(1.0, 10.0)
+    map_cam.set_world_bounds(geom.Rect::new(0.0, 0.0, 1000.0, 500.0))
+    z_start := map_cam.zoom
+    // Tiny trackpad tick (2px) must zoom gently (< 2%), never jump 12%!
+    _ := map_cam.handle_wheel(geom.Vec2::new(0.0, -2.0), geom.Vec2::new(500.0, 250.0), input.Modifiers::none())
+    assert(map_cam.zoom > z_start && map_cam.zoom < z_start * 1.02)
+    // Pure horizontal scroll must NOT change zoom!
+    z_mid := map_cam.zoom
+    _ := map_cam.handle_wheel(geom.Vec2::new(15.0, 0.0), geom.Vec2::new(500.0, 250.0), input.Modifiers::none())
+    assert((map_cam.zoom - z_mid).abs() < 1e-6)
+    // Smooth fly-to animation settles to exact target
+    map_cam.animate_to(geom.Vec2::new(600.0, 200.0), 4.0)
+    assert(map_cam.is_animating())
+    for _ in 0..120 { _ := map_cam.step(0.016) }
+    assert(!map_cam.is_animating())
+    assert((map_cam.zoom - 4.0).abs() < 1e-3)
 }
 
 @test
@@ -1104,4 +1474,114 @@ fn test_snap_span_and_transform_gizmo() {
     // Aspect 2:1, width grew to 300 -> height should be 150
     assert((resized.w - 300.0).abs() < 1e-2)
     assert((resized.h - 150.0).abs() < 1e-2)
+}
+
+@test
+fn test_spatial_index_large_items_overflow() {
+    mut idx := SpatialIndex::new(128.0)
+    // Giant artboard spanning > 64 cells in both axes (157 x 118 cells)
+    big_id := u64(9001)
+    small_id := u64(9002)
+    idx.insert(big_id, geom.Rect::new(0.0, 0.0, 20000.0, 15000.0), 1)
+    idx.insert(small_id, geom.Rect::new(19500.0, 14500.0, 100.0, 100.0), 10)
+
+    // Bottom-right region beyond 64 * 128 = 8192 MUST still hit big_id on point, pick, and frustum query!
+    far_pt := geom.Vec2::new(19000.0, 14000.0)
+    mut hits: []u64 = []
+    idx.query_point(far_pt, &mut hits)
+    assert(hits.len == 1 && hits[0] == big_id)
+    assert(idx.pick_topmost(far_pt) == .Some(big_id))
+
+    // Where small_id overlaps big_id, higher z_order wins in pick_topmost and both appear in query_point
+    overlap_pt := geom.Vec2::new(19550.0, 14550.0)
+    assert(idx.pick_topmost(overlap_pt) == .Some(small_id))
+    hits.clear()
+    idx.query_point(overlap_pt, &mut hits)
+    assert(hits.len == 2)
+
+    // Small frustum in bottom-right region must NOT cull away big_id
+    mut vis: []u64 = []
+    idx.query_rect(geom.Rect::new(18500.0, 13500.0, 400.0, 400.0), &mut vis)
+    assert(vis.len == 1 && vis[0] == big_id)
+
+    // Rebuild preserves large items
+    idx.rebuild()
+    assert(idx.pick_topmost(far_pt) == .Some(big_id))
+
+    // Shrinking big_id to a small shape migrates it out of large_items cleanly
+    idx.update(big_id, geom.Rect::new(50.0, 50.0, 40.0, 40.0), 1)
+    assert(idx.pick_topmost(far_pt) == .None)
+    assert(idx.pick_topmost(geom.Vec2::new(60.0, 60.0)) == .Some(big_id))
+
+    // Remove giant item cleanly
+    idx.update(big_id, geom.Rect::new(0.0, 0.0, 20000.0, 15000.0), 1)
+    assert(idx.pick_topmost(far_pt) == .Some(big_id))
+    assert(idx.remove(big_id))
+    assert(idx.pick_topmost(far_pt) == .None)
+}
+
+@test
+fn test_world_canvas_mid_animation_viewport_resize_and_direct_zoom_diagonal() {
+    // Mid-animation viewport resize MUST NOT shift animate_to world target center!
+    mut cam := WorldCanvas::new(geom.Rect::new(0.0, 0.0, 1000.0, 600.0))
+    target_c := geom.Vec2::new(1200.0, 800.0)
+    cam.animate_to(target_c, 3.0)
+    assert(cam.is_animating())
+    for _ in 0..6 { _ := cam.step(0.016) }
+    assert(cam.is_animating())
+
+    // Resize viewport mid-flight
+    cam.set_viewport(geom.Rect::new(0.0, 0.0, 1600.0, 900.0))
+    for _ in 0..160 { _ := cam.step(0.016) }
+    assert(!cam.is_animating())
+    settled_c := cam.center_world()
+    assert((settled_c.x - target_c.x).abs() < 1e-2)
+    assert((settled_c.y - target_c.y).abs() < 1e-2)
+    assert((cam.zoom - 3.0).abs() < 1e-3)
+
+    // DirectZoom diagonal scroll (both delta.x != 0 and delta.y != 0) must BOTH zoom AND pan horizontally
+    mut map_cam := WorldCanvas::new(geom.Rect::new(0.0, 0.0, 1000.0, 500.0))
+    map_cam.set_wheel_behavior(.DirectZoom)
+    anchor := geom.Vec2::new(500.0, 250.0)
+    z0 := map_cam.zoom
+    ox0 := map_cam.origin_x
+    // Compare against pure vertical zoom to verify delta.x is NOT dropped
+    mut ref_cam := WorldCanvas::new(geom.Rect::new(0.0, 0.0, 1000.0, 500.0))
+    ref_cam.set_wheel_behavior(.DirectZoom)
+    assert(map_cam.handle_wheel(geom.Vec2::new(24.0, -6.0), anchor, input.Modifiers::none()))
+    assert(ref_cam.handle_wheel(geom.Vec2::new(0.0, -6.0), anchor, input.Modifiers::none()))
+    assert(map_cam.zoom > z0)
+    assert((map_cam.zoom - ref_cam.zoom).abs() < 1e-6)
+    assert((map_cam.origin_x - ref_cam.origin_x).abs() > 10.0)
+    assert(map_cam.origin_x != ox0)
+}
+
+@test
+fn test_transform_gizmo_from_center_min_size_clamp() {
+    box := geom.Rect::new(100.0, 200.0, 200.0, 100.0) // center = (200.0, 250.0)
+    cx := box.x + box.w * 0.5
+    cy := box.y + box.h * 0.5
+
+    // Drag E handle far left past center with from_center=true -> hits min_size, center stays fixed!
+    mut gz := TransformGizmo::idle()
+    gz.begin_drag(.E, geom.Vec2::new(300.0, 250.0), box)
+    r_e := gz.update_drag(geom.Vec2::new(50.0, 250.0), false, true)
+    assert((r_e.w - gz.min_size).abs() < 1e-3)
+    assert(((r_e.x + r_e.w * 0.5) - cx).abs() < 1e-3)
+    assert(((r_e.y + r_e.h * 0.5) - cy).abs() < 1e-3)
+
+    // Drag NW handle far past center with from_center=true, keep_aspect=false -> both axes clamp at center
+    gz.begin_drag(.NW, geom.Vec2::new(100.0, 200.0), box)
+    r_nw := gz.update_drag(geom.Vec2::new(350.0, 400.0), false, true)
+    assert((r_nw.w - gz.min_size).abs() < 1e-3)
+    assert((r_nw.h - gz.min_size).abs() < 1e-3)
+    assert(((r_nw.x + r_nw.w * 0.5) - cx).abs() < 1e-3)
+    assert(((r_nw.y + r_nw.h * 0.5) - cy).abs() < 1e-3)
+
+    // Drag SE handle far past center with from_center=true AND keep_aspect=true -> center stays fixed
+    gz.begin_drag(.SE, geom.Vec2::new(300.0, 300.0), box)
+    r_se := gz.update_drag(geom.Vec2::new(0.0, 0.0), true, true)
+    assert(r_se.w >= gz.min_size - 1e-3 && r_se.h >= gz.min_size - 1e-3)
+    assert(((r_se.x + r_se.w * 0.5) - cx).abs() < 1e-3)
+    assert(((r_se.y + r_se.h * 0.5) - cy).abs() < 1e-3)
 }

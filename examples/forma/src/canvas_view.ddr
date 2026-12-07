@@ -38,6 +38,7 @@ fn draw_arrowhead(gpu: &mut sc.GpuScene, p0: geom.Vec2, p1: geom.Vec2, sw: f32, 
 fn draw_grid_dots(eng: &engine.FormaEngine, th: &theme.Theme, viewport: geom.Rect, gpu: &mut sc.GpuScene) {
     if !eng.show_grid { return }
     z := eng.camera.zoom
+    if z <= 1e-4 { return }
     mut step_w: f64 = 24.0
     while step_w * z < 16.0 { step_w *= 2.0 }
     while step_w * z > 64.0 { step_w *= 0.5 }
@@ -388,18 +389,45 @@ pub fn build_canvas_text_ops(
     zoom := f32(eng.camera.zoom)
     ox := viewport.x
     oy := viewport.y
+    cull_vp := viewport.expand(120.0)
 
     for i in 0..eng.doc.nodes.len {
         n := &eng.doc.nodes[i]
         if n.kind != .Text || !eng.doc.is_effectively_visible(i) { continue }
         if n.over_glass != over_glass_only { continue }
-        sp := eng.camera.world_to_screen(geom.Vec2::new(n.bounds.x, n.bounds.y))
-        local_pt := geom.Vec2::new(sp.x - ox, sp.y - oy)
         sz := n.font_size * zoom
-        if sz < 6.5 { continue }
+        if sz < 5.0 { continue }
+
+        sr := eng.camera.world_rect_to_screen(n.bounds)
+        // Estimate visible text bbox generously (text can extend beyond nominal bounds width)
+        est_w := f32(n.text.len) * sz * 0.72
+        text_w := if est_w > sr.w { est_w } else { sr.w }
+        text_h := if sz * 1.6 > sr.h { sz * 1.6 } else { sr.h }
+        text_rect := geom.Rect::new(sr.x, sr.y, text_w, text_h)
+        if !text_rect.intersects(cull_vp) { continue }
+
+        // Clip canvas text to parent Artboard Frame when parent clips content
+        mut did_clip := false
+        match eng.doc.parent_clip_frame(i) {
+            .Some(frame_w) => {
+                fr := eng.camera.world_rect_to_screen(frame_w)
+                if !fr.intersects(viewport) { continue }
+                pidx := eng.doc.find_index(n.parent_id)
+                cr := if pidx >= 0 { eng.doc.nodes[pidx].corner_radius * zoom } else { 0.0 }
+                local_fr := geom.Rect::new(fr.x - ox, fr.y - oy, fr.w, fr.h)
+                ops.push(.PushClip(local_fr, cr))
+                did_clip = true
+            },
+            .None => {},
+        }
+
+        local_pt := geom.Vec2::new(sr.x - ox, sr.y - oy)
         fam: u32 = if n.font_mono { u32(4) } else if n.font_bold { u32(1) } else { u32(0) }
         c := n.fill_color.with_alpha(n.fill_color.a * n.opacity)
         ops.push(.Text(local_pt, n.text.clone(), sz, fam, c))
+        if did_clip {
+            ops.push(.PopClip)
+        }
     }
     ops
 }
@@ -413,12 +441,15 @@ pub fn build_canvas_overlay_label_ops(
     mut ops: []ui.CanvasOp = []
     ox := viewport.x
     oy := viewport.y
+    cull_vp := viewport.expand(120.0)
 
     // Artboard Frame Titles above each Frame
     for i in 0..eng.doc.nodes.len {
         n := &eng.doc.nodes[i]
         if n.kind != .Frame || !eng.doc.is_effectively_visible(i) { continue }
         sr := eng.camera.world_rect_to_screen(n.bounds)
+        lbl_rect := geom.Rect::new(sr.x, sr.y - 24.0, 260.0, 24.0)
+        if !lbl_rect.intersects(cull_vp) { continue }
         is_sel := eng.doc.is_selected(n.id)
         col := if is_sel { color.Color::hex(0x0d99ff) } else if eng.theme_dark { th.text_muted } else { color.Color::hex(0x374151) }
         title_str := f"{n.name}   {i32(n.bounds.w.round())} x {i32(n.bounds.h.round())}"
@@ -429,6 +460,7 @@ pub fn build_canvas_overlay_label_ops(
     for i in 0..eng.distance_pills.len {
         dp := &eng.distance_pills[i]
         mid := eng.camera.world_to_screen(dp.pos_world)
+        if !cull_vp.contains(mid) { continue }
         ops.push(.Text(
             geom.Vec2::new(mid.x - ox - 7.5, mid.y - oy - 6.5),
             dp.label.clone(),
@@ -442,14 +474,17 @@ pub fn build_canvas_overlay_label_ops(
     match eng.doc.selection_bounds() {
         .Some(sb) => {
             sr := eng.camera.world_rect_to_screen(sb)
-            dim_txt := f"{i32(sb.w.round())} x {i32(sb.h.round())}"
-            ops.push(.Text(
-                geom.Vec2::new(sr.x + sr.w * 0.5 - ox - 28.0, sr.bottom() - oy + 11.0),
-                dim_txt,
-                10.5,
-                u32(4),
-                color.Color::white(),
-            ))
+            pill_pt := geom.Vec2::new(sr.x + sr.w * 0.5, sr.bottom() + 18.0)
+            if cull_vp.contains(pill_pt) {
+                dim_txt := f"{i32(sb.w.round())} x {i32(sb.h.round())}"
+                ops.push(.Text(
+                    geom.Vec2::new(sr.x + sr.w * 0.5 - ox - 28.0, sr.bottom() - oy + 11.0),
+                    dim_txt,
+                    10.5,
+                    u32(4),
+                    color.Color::white(),
+                ))
+            }
         },
         .None => {},
     }

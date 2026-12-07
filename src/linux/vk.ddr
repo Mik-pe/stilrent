@@ -1024,6 +1024,7 @@ pub struct VkTextureSlot {
     height: i32,
     vk_format: u32,
     layout: u32,
+    mip_levels: u32,
     image: u64,
     memory: u64,
     view: u64,
@@ -1884,6 +1885,8 @@ unsafe fn create_sampler_raw(linear: bool) -> Result<u64, string> {
     sci.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
     sci.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
     sci.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    sci.min_lod = 0.0
+    sci.max_lod = if linear { 16.0 } else { 0.0 }
     mut samp: u64 = 0
     f: FnVkCreateSampler = ffi_fn(FNS.create_sampler)
     if f(vk_device(), addr_of(&sci), ffi.null<ffi.c_void>(), addr_of(&mut samp)) != VK_SUCCESS {
@@ -2086,10 +2089,22 @@ pub unsafe fn create_texture_2d(
     usage: u32,
     is_bgra_logical: bool,
 ) -> Result<u32, string> {
+    create_texture_2d_mips(vk_format, w, h, 1, usage, is_bgra_logical)
+}
+
+pub unsafe fn create_texture_2d_mips(
+    vk_format: u32,
+    w: i32,
+    h: i32,
+    mip_levels_in: u32,
+    usage: u32,
+    is_bgra_logical: bool,
+) -> Result<u32, string> {
     ensure_context()?
     if w <= 0 || h <= 0 {
         return .Err("vulkan: invalid texture dimensions")
     }
+    mips := if mip_levels_in > 1 { mip_levels_in } else { u32(1) }
     mut slot_id: i32 = 0
     for i in 1..MAX_TEX_SLOTS {
         if TEX_SLOTS[i].in_use == 0 {
@@ -2107,7 +2122,7 @@ pub unsafe fn create_texture_2d(
     ici.image_type = 1 // 2D
     ici.format = vk_format
     ici.extent = VkExtent3D { width: u32(w), height: u32(h), depth: 1 }
-    ici.mip_levels = 1
+    ici.mip_levels = mips
     ici.array_layers = 1
     ici.samples = 1
     ici.tiling = 0 // OPTIMAL
@@ -2149,7 +2164,7 @@ pub unsafe fn create_texture_2d(
     ivci.subresource_range = VkImageSubresourceRange {
         aspect_mask: if is_depth { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT },
         base_mip_level: 0,
-        level_count: 1,
+        level_count: mips,
         base_array_layer: 0,
         layer_count: 1,
     }
@@ -2172,11 +2187,46 @@ pub unsafe fn create_texture_2d(
         height: h,
         vk_format: vk_format,
         layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        mip_levels: mips,
         image: img,
         memory: mem,
         view: view,
     }
     .Ok(u32(slot_id))
+}
+
+pub unsafe fn create_mip_image_view(slot_id: u32, mip_level: u32) -> Result<u64, string> {
+    if slot_id == 0 || i32(slot_id) >= MAX_TEX_SLOTS {
+        return .Err("vulkan: invalid texture slot for mip view")
+    }
+    idx := i32(slot_id)
+    if TEX_SLOTS[idx].in_use == 0 {
+        return .Err("vulkan: unused texture slot for mip view")
+    }
+    mut ivci := ffi.zeroed<VkImageViewCreateInfo>()
+    ivci.s_type = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    ivci.image = TEX_SLOTS[idx].image
+    ivci.view_type = 1
+    ivci.format = TEX_SLOTS[idx].vk_format
+    ivci.subresource_range = VkImageSubresourceRange {
+        aspect_mask: if TEX_SLOTS[idx].is_depth != 0 { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT },
+        base_mip_level: mip_level,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+    mut view: u64 = 0
+    f_civ: FnVkCreateImageView = ffi_fn(FNS.create_image_view)
+    if f_civ(vk_device(), addr_of(&ivci), ffi.null<ffi.c_void>(), addr_of(&mut view)) != VK_SUCCESS {
+        return .Err("vulkan: vkCreateImageView(mip) failed")
+    }
+    .Ok(view)
+}
+
+pub unsafe fn destroy_image_view(view: u64) {
+    if view == 0 || !VK_READY { return }
+    f_div: FnVkDestroyImageView = ffi_fn(FNS.destroy_image_view)
+    f_div(vk_device(), view, ffi.null<ffi.c_void>())
 }
 
 pub unsafe fn destroy_texture_slot(slot_id: u32) {
@@ -2331,6 +2381,49 @@ pub unsafe fn cmd_transition_raw(
     )
 }
 
+pub unsafe fn cmd_transition_mip_raw(
+    cmd: *mut ffi.c_void,
+    image: u64,
+    aspect: u32,
+    base_mip: u32,
+    level_count: u32,
+    old_layout: u32,
+    new_layout: u32,
+) {
+    if image == 0 { return }
+    imb := VkImageMemoryBarrier {
+        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        p_next: ffi.null<ffi.c_void>(),
+        src_access_mask: VK_ACCESS_MEMORY_READ_BIT.bit_or(VK_ACCESS_MEMORY_WRITE_BIT),
+        dst_access_mask: VK_ACCESS_MEMORY_READ_BIT.bit_or(VK_ACCESS_MEMORY_WRITE_BIT),
+        old_layout: old_layout,
+        new_layout: new_layout,
+        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+        image: image,
+        subresource_range: VkImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: base_mip,
+            level_count: if level_count > 0 { level_count } else { u32(1) },
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+    }
+    f: FnVkCmdPipelineBarrier = ffi_fn(FNS.cmd_barrier)
+    f(
+        cmd,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        0,
+        0,
+        ffi.null<VkMemoryBarrier>(),
+        0,
+        ffi.null<ffi.c_void>(),
+        1,
+        addr_of(&imb),
+    )
+}
+
 pub unsafe fn cmd_transition_slot(cmd: *mut ffi.c_void, slot_id: u32, new_layout: u32) {
     if slot_id == 0 || i32(slot_id) >= MAX_TEX_SLOTS { return }
     idx := i32(slot_id)
@@ -2340,8 +2433,14 @@ pub unsafe fn cmd_transition_slot(cmd: *mut ffi.c_void, slot_id: u32, new_layout
         return
     }
     aspect := if TEX_SLOTS[idx].is_depth != 0 { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT }
-    cmd_transition_raw(cmd, TEX_SLOTS[idx].image, aspect, old_l, new_layout)
+    mips := if TEX_SLOTS[idx].mip_levels > 0 { TEX_SLOTS[idx].mip_levels } else { u32(1) }
+    cmd_transition_mip_raw(cmd, TEX_SLOTS[idx].image, aspect, 0, mips, old_l, new_layout)
     TEX_SLOTS[idx].layout = new_layout
+}
+
+pub unsafe fn set_slot_layout(slot_id: u32, new_layout: u32) {
+    if slot_id == 0 || i32(slot_id) >= MAX_TEX_SLOTS { return }
+    TEX_SLOTS[i32(slot_id)].layout = new_layout
 }
 
 pub unsafe fn upload_texture_region(

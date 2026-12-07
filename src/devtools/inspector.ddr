@@ -1,0 +1,274 @@
+// Stilrent Live DevTools State, 120Hz Frame Profiler History, and Layout/A11y Auditor.
+
+import ..a11y.a11y as a11y
+import ..core.geom as geom
+import ..core.input as input
+import ..rhi.rhi as rhi
+import ..runtime.headless as hl
+import ..runtime.node as ui
+import ..runtime.pipeline as pipe
+import ..runtime.windowed as win
+
+// Reserved click ID namespace for DevTools controls (high range to avoid app collisions)
+pub const DT_ID_BASE: u64         = 0xD700_0000
+pub const DT_ID_CLOSE: u64        = 0xD700_0001
+pub const DT_ID_TOGGLE_XRAY: u64  = 0xD700_0002
+pub const DT_ID_TAB_ELEMENTS: u64 = 0xD700_0003
+pub const DT_ID_TAB_PROFILER: u64 = 0xD700_0004
+pub const DT_ID_TAB_AUDIT: u64    = 0xD700_0005
+pub const DT_ID_NODE_BASE: u64    = 0xD701_0000
+pub const DT_ID_NODE_END: u64     = 0xD702_0000
+
+@derive(Eq, Hash, Display)
+pub enum DevToolsTab {
+    Elements,
+    Profiler,
+    Audit,
+}
+
+pub struct LayoutAuditIssue {
+    node_index: i32,
+    code: string,
+    message: string,
+    rect: geom.Rect,
+    is_error: bool,
+}
+
+pub struct FrameSample {
+    layout_ms: f32,
+    prepaint_ms: f32,
+    paint_ms: f32,
+    gpu_ms: f32,
+    total_ms: f32,
+    fps: f32,
+    instances: i32,
+    nodes: i32,
+}
+
+pub struct ProfilerHistory {
+    samples: []FrameSample,
+    capacity: i32,
+}
+
+impl ProfilerHistory {
+    pub fn new(capacity: i32) -> Self {
+        cap := if capacity > 8 { capacity } else { 120 }
+        Self { samples: [], capacity: cap }
+    }
+
+    pub fn len(&self) -> i32 { self.samples.len }
+
+    pub fn push(&mut self, t: pipe.FrameTimings) {
+        s := FrameSample {
+            layout_ms: f32(t.layout_us * 0.001),
+            prepaint_ms: f32(t.prepaint_us * 0.001),
+            paint_ms: f32(t.paint_us * 0.001),
+            gpu_ms: f32(t.gpu_us * 0.001),
+            total_ms: f32(t.total_us * 0.001),
+            fps: f32(t.fps),
+            instances: t.instance_count,
+            nodes: t.node_count,
+        }
+        if self.samples.len >= self.capacity {
+            // Shift left by 1 (capacity <= 120, negligible cost)
+            for i in 1..self.samples.len {
+                self.samples[i - 1] = self.samples[i]
+            }
+            self.samples[self.samples.len - 1] = s
+        } else {
+            self.samples.push(s)
+        }
+    }
+
+    pub fn latest(&self) -> FrameSample {
+        if self.samples.len == 0 {
+            return FrameSample {
+                layout_ms: 0.0, prepaint_ms: 0.0, paint_ms: 0.0, gpu_ms: 0.0,
+                total_ms: 0.0, fps: 120.0, instances: 0, nodes: 0,
+            }
+        }
+        self.samples[self.samples.len - 1]
+    }
+
+    pub fn avg_ms(&self) -> f32 {
+        if self.samples.len == 0 { return 0.0 }
+        mut sum: f32 = 0.0
+        for i in 0..self.samples.len { sum += self.samples[i].total_ms }
+        sum / f32(self.samples.len)
+    }
+
+    pub fn max_ms(&self) -> f32 {
+        mut mx: f32 = 0.0
+        for i in 0..self.samples.len {
+            if self.samples[i].total_ms > mx { mx = self.samples[i].total_ms }
+        }
+        mx
+    }
+
+    pub fn pct_within_120hz(&self) -> f32 {
+        if self.samples.len == 0 { return 100.0 }
+        mut ok := 0
+        for i in 0..self.samples.len {
+            if self.samples[i].total_ms <= 8.34 { ok += 1 }
+        }
+        f32(ok) * 100.0 / f32(self.samples.len)
+    }
+}
+
+pub struct DevToolsState {
+    open: bool,
+    xray_enabled: bool,
+    tab: DevToolsTab,
+    selected_idx: i32,
+    nodes: []pipe.InspectNodeData,
+    a11y_issues: []a11y.A11yIssue,
+    layout_issues: []LayoutAuditIssue,
+    profiler: ProfilerHistory,
+    viewport_w: f32,
+    viewport_h: f32,
+    backend_name: string,
+    adapter_name: string,
+}
+
+impl DevToolsState {
+    pub fn new() -> Self {
+        info := rhi.adapter_info()
+        Self {
+            open: false,
+            xray_enabled: true,
+            tab: .Elements,
+            selected_idx: 0,
+            nodes: [],
+            a11y_issues: [],
+            layout_issues: [],
+            profiler: ProfilerHistory::new(96),
+            viewport_w: 1280.0,
+            viewport_h: 800.0,
+            backend_name: info.backend_name,
+            adapter_name: info.adapter_name,
+        }
+    }
+
+    pub fn is_open(&self) -> bool { self.open }
+    pub fn set_open(&mut self, open: bool) { self.open = open }
+    pub fn toggle(&mut self) { self.open = !self.open }
+    pub fn set_tab(&mut self, tab: DevToolsTab) { self.tab = tab }
+    pub fn set_xray(&mut self, on: bool) { self.xray_enabled = on }
+    pub fn select_node(&mut self, idx: i32) {
+        if idx >= 0 && idx < self.nodes.len {
+            self.selected_idx = idx
+        }
+    }
+
+    pub fn total_audit_count(&self) -> i32 {
+        self.layout_issues.len + self.a11y_issues.len
+    }
+
+    pub fn record_timings(&mut self, t: pipe.FrameTimings) {
+        self.profiler.push(t)
+    }
+
+    pub fn capture_from_headless(&mut self, app: &hl.HeadlessApp, root: &ui.Node) {
+        sz := app.viewport_size()
+        self.viewport_w = sz.w
+        self.viewport_h = sz.h
+        self.profiler.push(app.last_timings())
+        self.nodes = app.capture_inspect(root)
+        a_tree := app.capture_a11y(root)
+        self.a11y_issues = a_tree.audit()
+        self.run_layout_audit()
+        if self.selected_idx >= self.nodes.len {
+            self.selected_idx = if self.nodes.len > 0 { 0 } else { -1 }
+        }
+    }
+
+    pub fn capture_from_windowed(&mut self, app: &win.WindowedApp, root: &ui.Node) {
+        sz := app.window_size()
+        self.viewport_w = sz.w
+        self.viewport_h = sz.h
+        self.profiler.push(app.last_timings())
+        self.nodes = app.capture_inspect(root)
+        a_tree := app.capture_a11y(root)
+        self.a11y_issues = a_tree.audit()
+        self.run_layout_audit()
+        if self.selected_idx >= self.nodes.len {
+            self.selected_idx = if self.nodes.len > 0 { 0 } else { -1 }
+        }
+    }
+
+    fn run_layout_audit(&mut self) {
+        self.layout_issues.clear()
+        for i in 0..self.nodes.len {
+            nd := &self.nodes[i]
+            // Skip DevTools' own nodes (if inspected post-wrap)
+            if nd.click_id >= DT_ID_BASE && nd.click_id < DT_ID_NODE_END { continue }
+
+            // 1. Zero-area clickable control
+            if nd.click_id != 0 && (nd.rect.w <= 0.5 || nd.rect.h <= 0.5) {
+                self.layout_issues.push(LayoutAuditIssue {
+                    node_index: i,
+                    code: "LAYOUT-ZERO",
+                    message: f"Interactive {nd.kind_name} collapsed to {i32(nd.rect.w)}x{i32(nd.rect.h)}px",
+                    rect: nd.rect,
+                    is_error: true,
+                })
+            }
+
+            // 2. Significant viewport overflow (unclipped)
+            if nd.rect.w > 1.0 && nd.rect.h > 1.0 && nd.z_layer < 500 {
+                if nd.rect.right() > self.viewport_w + 8.0 && nd.clip_rect.right() >= self.viewport_w {
+                    self.layout_issues.push(LayoutAuditIssue {
+                        node_index: i,
+                        code: "LAYOUT-OVF",
+                        message: f"{nd.kind_name} overflows right edge (+{i32(nd.rect.right() - self.viewport_w)}px)",
+                        rect: nd.rect,
+                        is_error: false,
+                    })
+                }
+            }
+        }
+    }
+
+    // Handle F12 / Cmd+Shift+I toggle & DevTools click events. Returns true if consumed.
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Key(code, raw_vk, mods) => {
+                if code == .F(12) || (raw_vk == input.KEY_I && mods.cmd() && mods.shift()) {
+                    self.open = !self.open
+                    return true
+                }
+            },
+            .Click(cid, _, _) => {
+                if cid == DT_ID_CLOSE {
+                    self.open = false
+                    return true
+                }
+                if cid == DT_ID_TOGGLE_XRAY {
+                    self.xray_enabled = !self.xray_enabled
+                    return true
+                }
+                if cid == DT_ID_TAB_ELEMENTS {
+                    self.tab = .Elements
+                    return true
+                }
+                if cid == DT_ID_TAB_PROFILER {
+                    self.tab = .Profiler
+                    return true
+                }
+                if cid == DT_ID_TAB_AUDIT {
+                    self.tab = .Audit
+                    return true
+                }
+                if cid >= DT_ID_NODE_BASE && cid < DT_ID_NODE_END {
+                    idx := i32(cid - DT_ID_NODE_BASE)
+                    if idx >= 0 && idx < self.nodes.len {
+                        self.selected_idx = idx
+                    }
+                    return true
+                }
+            },
+            _ => {},
+        }
+        false
+    }
+}

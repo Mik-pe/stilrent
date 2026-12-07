@@ -56,8 +56,12 @@ struct FlexItem {
     margin_cross_end: f32,
     aspect_ratio: f32,
     baseline: f32,
+    // Track width used during initial cross measurement (to re-measure Row items if resolved width changed)
+    measured_main: f32,
+    measured_constrained_main: bool,
     // Scratch for iterative constraint freezing
     active_weight: f32,
+    raw_factor: f32,
     constraint_delta: f32,
     frozen: bool,
 }
@@ -87,7 +91,8 @@ struct FlexLine {
     max_baseline: f32,
 }
 
-// Resolve flexible lengths on one line slice [start_idx, end_idx) with iterative min/max freezing.
+// Resolve flexible lengths on one line slice [start_idx, end_idx) per CSS Flexbox §9.7
+// with iterative min/max freezing and flex-factor sum < 1.0 scaling.
 fn resolve_line_main_sizes(items: &mut []FlexItem, start_idx: i32, end_idx: i32, avail_main: f32, main_gap: f32) {
     count := end_idx - start_idx
     if count <= 0 || !arena.is_constrained(avail_main) {
@@ -103,29 +108,52 @@ fn resolve_line_main_sizes(items: &mut []FlexItem, start_idx: i32, end_idx: i32,
     inner := avail_main - gaps - margin_sum
     growing := initial_sum < inner
 
-    mut remaining := inner
-    mut total_weight: f32 = 0.0
-
+    // Step 2: Determine inflexible items and initial freeze
+    mut initial_free_space: f32 = inner
     for i in start_idx..end_idx {
-        factor := if growing { items[i].flex_grow } else { items[i].flex_shrink * arena.max_f32(items[i].base_main, 1.0) }
-        inflexible := factor <= 0.0 ||
+        raw_f := if growing { items[i].flex_grow } else { items[i].flex_shrink }
+        scaled_f := if growing { items[i].flex_grow } else { items[i].flex_shrink * items[i].base_main }
+        inflexible := raw_f <= 0.0 ||
+            scaled_f <= 0.0 ||
             (growing && items[i].base_main > items[i].main_size) ||
             (!growing && items[i].base_main < items[i].main_size)
         if inflexible {
             items[i].frozen = true
             items[i].active_weight = 0.0
-            remaining -= items[i].main_size
+            items[i].raw_factor = 0.0
+            initial_free_space -= items[i].main_size
         } else {
             items[i].frozen = false
-            items[i].active_weight = factor
-            total_weight += factor
-            remaining -= items[i].base_main
+            items[i].active_weight = scaled_f
+            items[i].raw_factor = raw_f
+            initial_free_space -= items[i].base_main
         }
     }
 
-    // Up to `count` iterations; each freezing iteration locks at least one item.
+    // Step 4: Iterative distribution & constraint freezing (each freezing iteration locks >= 1 item)
     for _iter in 0..count {
+        mut sum_flex_factors: f32 = 0.0
+        mut total_weight: f32 = 0.0
+        mut remaining: f32 = inner
+        for i in start_idx..end_idx {
+            if items[i].frozen {
+                remaining -= items[i].main_size
+            } else {
+                remaining -= items[i].base_main
+                sum_flex_factors += items[i].raw_factor
+                total_weight += items[i].active_weight
+            }
+        }
         if total_weight <= 0.0 { break }
+
+        // CSS Flexbox §9.7: if sum of unfrozen flex factors < 1, cap distributed free space by initial_free_space * sum
+        if sum_flex_factors < 1.0 {
+            scaled_free := initial_free_space * sum_flex_factors
+            if (remaining >= 0.0 && scaled_free < remaining) || (remaining < 0.0 && scaled_free > remaining) {
+                remaining = scaled_free
+            }
+        }
+
         mut total_violation: f32 = 0.0
         for i in start_idx..end_idx {
             if items[i].frozen { continue }
@@ -146,13 +174,49 @@ fn resolve_line_main_sizes(items: &mut []FlexItem, start_idx: i32, end_idx: i32,
             delta := items[i].constraint_delta
             if (total_violation > 0.0 && delta > 0.0005) || (total_violation < 0.0 && delta < -0.0005) {
                 items[i].frozen = true
-                remaining -= items[i].main_size - items[i].base_main
-                total_weight -= items[i].active_weight
                 items[i].active_weight = 0.0
+                items[i].raw_factor = 0.0
                 froze_any = true
             }
         }
         if !froze_any { break }
+    }
+}
+
+// Re-measure cross sizes (heights) for Row flex items after their main widths are resolved.
+fn remeasure_line_cross_sizes(
+    tree: &mut arena.LayoutTree,
+    items: &mut []FlexItem,
+    start_idx: i32,
+    end_idx: i32,
+    is_row: bool,
+    avail_cross: f32,
+) {
+    for i in start_idx..end_idx {
+        if !items[i].cross_is_auto { continue }
+        if items[i].aspect_ratio > 0.0 {
+            derived := if is_row { items[i].main_size / items[i].aspect_ratio } else { items[i].main_size * items[i].aspect_ratio }
+            items[i].cross_size = items[i].clamp_cross(derived)
+            if is_row {
+                items[i].baseline = tree.node_baseline(items[i].node_id, items[i].cross_size)
+            }
+        } else if is_row {
+            cid := items[i].node_id
+            if tree.child_count(cid) > 0 || tree.has_measure_hook(cid) {
+                if !items[i].measured_constrained_main || (items[i].main_size - items[i].measured_main).abs() > 0.25 {
+                    child_av_h := if arena.is_constrained(avail_cross) {
+                        arena.max_f32(0.0, avail_cross - items[i].margin_cross_start - items[i].margin_cross_end)
+                    } else {
+                        arena.UNCONSTRAINED
+                    }
+                    intr := tree.measure_intrinsic(cid, items[i].main_size, child_av_h)
+                    items[i].cross_size = items[i].clamp_cross(intr.h)
+                    items[i].measured_main = items[i].main_size
+                    items[i].measured_constrained_main = true
+                    items[i].baseline = tree.node_baseline(cid, items[i].cross_size)
+                }
+            }
+        }
     }
 }
 
@@ -199,11 +263,22 @@ fn collect_flex_items(
         explicit_cross := arena.resolve_length(cross_len, avail_cross)
 
         // Determine intrinsic size if either axis needs it
-        needs_intrinsic := (explicit_basis.is_none() && explicit_main.is_none()) || explicit_cross.is_none()
+        explicit_main_val := match explicit_basis {
+            .Some(v) => .Some(v),
+            .None => explicit_main,
+        }
+        needs_intrinsic := explicit_main_val.is_none() || explicit_cross.is_none()
+        mut measured_main: f32 = 0.0
+        mut measured_constrained_main := false
         intrinsic := if needs_intrinsic {
-            // Pass constrained cross width if laying out a column child with known container width
+            // Pass constrained cross width for column children, or explicit clamped width for row children
             child_av_w := if !is_row && arena.is_constrained(avail_w) {
                 arena.max_f32(0.0, avail_w - cs.margin.horizontal())
+            } else if is_row && explicit_main_val.is_some() {
+                mw := arena.clamp_f32(explicit_main_val.unwrap(), min_main, max_main)
+                measured_main = mw
+                measured_constrained_main = true
+                mw
             } else {
                 arena.UNCONSTRAINED
             }
@@ -217,12 +292,9 @@ fn collect_flex_items(
             geom.Size::zero()
         }
 
-        mut base_main := match explicit_basis {
+        mut base_main := match explicit_main_val {
             .Some(v) => v,
-            .None => match explicit_main {
-                .Some(v) => v,
-                .None => if is_row { intrinsic.w } else { intrinsic.h },
-            },
+            .None => if is_row { intrinsic.w } else { intrinsic.h },
         }
         mut cross_size := match explicit_cross {
             .Some(v) => v,
@@ -265,7 +337,10 @@ fn collect_flex_items(
             margin_cross_end: m_cross_end,
             aspect_ratio: cs.aspect_ratio,
             baseline: bl,
+            measured_main: measured_main,
+            measured_constrained_main: measured_constrained_main,
             active_weight: 0.0,
+            raw_factor: 0.0,
             constraint_delta: 0.0,
             frozen: false,
         })
@@ -310,6 +385,7 @@ pub fn measure_flex_content(tree: &mut arena.LayoutTree, parent: id.NodeId, avai
     if items.len == 0 { return geom.Size::zero() }
 
     lines := break_into_lines(&items, pstyle.flex_wrap, avail_main, main_gap)
+    avail_cross := if is_row { avail_h } else { avail_w }
     mut max_main: f32 = 0.0
     mut total_cross: f32 = 0.0
 
@@ -318,13 +394,22 @@ pub fn measure_flex_content(tree: &mut arena.LayoutTree, parent: id.NodeId, avai
         mut line_main: f32 = 0.0
         mut line_cross: f32 = 0.0
         count := ln.end_idx - ln.start_idx
+        // Preserve intrinsic main width before flex resolution (so min_content / max_content stay exact)
         for i in ln.start_idx..ln.end_idx {
             line_main += items[i].outer_main()
-            oc := items[i].outer_cross()
-            if oc > line_cross { line_cross = oc }
         }
         if count > 1 {
             line_main += f32(count - 1) * main_gap
+        }
+        // When measuring an auto-height Row under a positive constrained width, resolve flex widths
+        // first so wrapping children report their true multi-line cross height!
+        if is_row && avail_main > 0.0 && arena.is_constrained(avail_main) {
+            resolve_line_main_sizes(&mut items, ln.start_idx, ln.end_idx, avail_main, main_gap)
+            remeasure_line_cross_sizes(tree, &mut items, ln.start_idx, ln.end_idx, true, avail_cross)
+        }
+        for i in ln.start_idx..ln.end_idx {
+            oc := items[i].outer_cross()
+            if oc > line_cross { line_cross = oc }
         }
         if line_main > max_main { max_main = line_main }
         total_cross += line_cross
@@ -379,22 +464,12 @@ pub fn layout_flex_children(
 
     mut lines := break_into_lines(&items, pstyle.flex_wrap, avail_main, main_gap)
 
-    // 1. Resolve flexible main sizes on every line & update cross sizes for wrapped/aspect items
+    // 1. Resolve flexible main sizes on every line & re-measure cross sizes for wrapped/aspect items
     for li in 0..lines.len {
         s := lines[li].start_idx
         e := lines[li].end_idx
         resolve_line_main_sizes(&mut items, s, e, avail_main, main_gap)
-
-        // Update cross size for aspect_ratio items whose main size changed
-        for i in s..e {
-            if items[i].aspect_ratio > 0.0 && items[i].cross_is_auto {
-                derived := if is_row { items[i].main_size / items[i].aspect_ratio } else { items[i].main_size * items[i].aspect_ratio }
-                items[i].cross_size = items[i].clamp_cross(derived)
-                if is_row {
-                    items[i].baseline = tree.node_baseline(items[i].node_id, items[i].cross_size)
-                }
-            }
-        }
+        remeasure_line_cross_sizes(tree, &mut items, s, e, is_row, avail_cross)
 
         // Compute line cross size & baseline metrics
         mut max_cross: f32 = 0.0

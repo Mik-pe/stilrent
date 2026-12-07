@@ -1,8 +1,13 @@
-// Retained SurfaceTree reconciler preserving scroll offsets, interaction states, rects, and MotionBank tracks.
+// Retained SurfaceTree reconciler preserving scroll offsets, interaction states,
+// key rects (with previous-frame fallback), MotionBank tracks, MorphRecord shared-element
+// registry, and pooled non-interactive GhostPool exit snapshots.
 
+import ..core.color as color
 import ..core.geom as geom
 import ..core.id as id
 import ..reactive.spring as spring
+import ..scene.scene as sc
+import ..style.style as st
 import std.map as map
 
 pub struct RetainedState {
@@ -12,15 +17,84 @@ pub struct RetainedState {
     scroll_velocity: geom.Vec2,
     content_size: geom.Size,
     last_rect: geom.Rect,
+    viewport_size: geom.Size, // inner border-box viewport size for exact max_scroll
+    scroll_x: bool,
+    scroll_y: bool,
     generation: u64,
+}
+
+// Shared-element morph record persisting across subtrees and z-layers for `morph_id`.
+pub struct MorphRecord {
+    morph_id: u64,
+    last_screen_rect: geom.Rect,
+    last_layout_rect: geom.Rect,   // scroll-compensated rect (screen_rect + ancestor_scroll)
+    last_scroll_origin: geom.Vec2, // ancestor scroll offset sum at capture time
+    last_radii: geom.CornerRadii,
+    last_squircle: f32,
+    last_bg: color.Color,
+    last_border_c: color.Color,
+    last_border_w: f32,
+    last_shadow: st.DropShadow,
+    last_owner_key: u64,
+    last_seen_gen: u64,
+}
+
+pub struct GhostExitParams {
+    to_opacity: f32,
+    to_scale: f32,
+    to_offset: geom.Vec2,
+    pivot: geom.Vec2,
+    duration_ms: f32,
+}
+
+impl GhostExitParams {
+    pub fn fade_scale(to_scale: f32, dy: f32, pivot: geom.Vec2, duration_ms: f32) -> Self {
+        Self {
+            to_opacity: 0.0,
+            to_scale: to_scale,
+            to_offset: geom.Vec2::new(0.0, dy),
+            pivot: pivot,
+            duration_ms: if duration_ms > 0.0 { duration_ms } else { 120.0 },
+        }
+    }
+}
+
+pub struct GhostEntry {
+    stable_key: u64,
+    snap: sc.SceneSnapshot,
+    params: GhostExitParams,
+    last_gen: u64,
+    exiting: bool,
+    exit_start_ms: f64,
+    progress: f32,
+    alive: bool,
+}
+
+fn compute_max_scroll(rs: &RetainedState) -> geom.Vec2 {
+    vw := if rs.viewport_size.w > 0.0 { rs.viewport_size.w } else { rs.last_rect.w }
+    vh := if rs.viewport_size.h > 0.0 { rs.viewport_size.h } else { rs.last_rect.h }
+    mx := if rs.scroll_x && rs.content_size.w > vw { rs.content_size.w - vw } else { 0.0 }
+    my := if rs.scroll_y && rs.content_size.h > vh { rs.content_size.h - vh } else { 0.0 }
+    geom.Vec2::new(mx, my)
 }
 
 pub struct SurfaceTree {
     entries: map.Map<u64, RetainedState>,
     key_rects: map.Map<u64, geom.Rect>,
+    prev_key_rects: map.Map<u64, geom.Rect>,
+    key_visible: map.Map<u64, bool>,
+    prev_key_visible: map.Map<u64, bool>,
+    morphs: map.Map<u64, MorphRecord>,
+    ghosts: []GhostEntry,
+    ghost_key_to_idx: map.Map<u64, i32>,
+    ghost_free: []i32,
+    active_exiting_ghosts: i32,
     motion: spring.MotionBank,
     generation: u64,
     has_active_glides: bool,
+    transitions_enabled: bool,
+    reduced_motion: bool,
+    default_transition_ms: f32,
 }
 
 impl SurfaceTree {
@@ -28,24 +102,89 @@ impl SurfaceTree {
         Self {
             entries: map.Map<u64, RetainedState>::new(),
             key_rects: map.Map<u64, geom.Rect>::new(),
+            prev_key_rects: map.Map<u64, geom.Rect>::new(),
+            key_visible: map.Map<u64, bool>::new(),
+            prev_key_visible: map.Map<u64, bool>::new(),
+            morphs: map.Map<u64, MorphRecord>::new(),
+            ghosts: [],
+            ghost_key_to_idx: map.Map<u64, i32>::new(),
+            ghost_free: [],
+            active_exiting_ghosts: 0,
             motion: spring.MotionBank::new(),
             generation: 0,
             has_active_glides: false,
+            transitions_enabled: true,
+            reduced_motion: false,
+            default_transition_ms: 110.0,
         }
     }
 
+    pub fn set_transitions_enabled(&mut self, enabled: bool) {
+        self.transitions_enabled = enabled
+    }
+    pub fn transitions_enabled(&self) -> bool { self.transitions_enabled }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced
+    }
+    pub fn is_reduced_motion(&self) -> bool { self.reduced_motion }
+
+    pub fn set_default_transition_ms(&mut self, ms: f32) {
+        self.default_transition_ms = if ms >= 0.0 { ms } else { 0.0 }
+    }
+
+    pub fn generation(&self) -> u64 { self.generation }
     pub fn has_active_scroll_glide(&self) -> bool { self.has_active_glides }
+    pub fn active_ghost_count(&self) -> i32 { self.active_exiting_ghosts }
+    pub fn has_active_animations(&self) -> bool {
+        self.motion.is_active() || self.has_active_glides || self.active_exiting_ghosts > 0
+    }
     pub fn has_entry(&self, stable_key: u64) -> bool { self.entries.len() > 0 && self.entries.contains(stable_key) }
 
     pub fn record_key_rect(&mut self, explicit_key_hash: u64, rect: geom.Rect) {
         if explicit_key_hash != 0 {
             self.key_rects.put(explicit_key_hash, rect)
+            self.key_visible.put(explicit_key_hash, true)
+        }
+    }
+
+    pub fn record_key_rect_vis(&mut self, explicit_key_hash: u64, rect: geom.Rect, visible: bool) {
+        if explicit_key_hash != 0 {
+            self.key_rects.put(explicit_key_hash, rect)
+            self.key_visible.put(explicit_key_hash, visible)
         }
     }
 
     pub fn begin_frame(&mut self) {
         self.generation += 1
-        self.key_rects.clear()
+        self.motion.begin_frame(self.generation)
+
+        // Preserve previous frame's key rects/visibility so pre-order Anchored overlays
+        // appearing before their anchor resolve cleanly instead of falling back to (0,0).
+        self.prev_key_rects.clear()
+        if self.key_rects.len() > 0 {
+            keys := self.key_rects.keys()
+            for i in 0..keys.len {
+                k := keys[i]
+                match self.key_rects.get(k) {
+                    .Some(r) => { self.prev_key_rects.put(k, r) },
+                    .None => {},
+                }
+            }
+            self.key_rects.clear()
+        }
+        self.prev_key_visible.clear()
+        if self.key_visible.len() > 0 {
+            vkeys := self.key_visible.keys()
+            for i in 0..vkeys.len {
+                k := vkeys[i]
+                match self.key_visible.get(k) {
+                    .Some(v) => { self.prev_key_visible.put(k, v) },
+                    .None => {},
+                }
+            }
+            self.key_visible.clear()
+        }
     }
 
     // Compute a stable key from explicit key_hash or (parent_key, sibling_idx)
@@ -58,10 +197,10 @@ impl SurfaceTree {
 
     pub fn touch(&mut self, stable_key: u64, key_name: string) {
         if self.entries.contains(stable_key) {
-            mut st := self.entries.get(stable_key).unwrap()
-            st.generation = self.generation
-            if key_name.len > 0 { st.key_name = key_name.clone() }
-            self.entries.put(stable_key, move st)
+            mut rs := self.entries.get(stable_key).unwrap()
+            rs.generation = self.generation
+            if key_name.len > 0 { rs.key_name = key_name.clone() }
+            self.entries.put(stable_key, move rs)
         } else {
             self.entries.put(stable_key, RetainedState {
                 stable_key: stable_key,
@@ -70,49 +209,87 @@ impl SurfaceTree {
                 scroll_velocity: geom.Vec2::zero(),
                 content_size: geom.Size::zero(),
                 last_rect: geom.Rect::zero(),
+                viewport_size: geom.Size::zero(),
+                scroll_x: true,
+                scroll_y: true,
                 generation: self.generation,
             })
         }
     }
 
-    pub fn record_layout(&mut self, stable_key: u64, explicit_key_hash: u64, rect: geom.Rect, content_size: geom.Size) {
+    // Full scroll-axis & border-box inner viewport recording (fixes #15 Bug #5).
+    pub fn record_scroll_layout(
+        &mut self,
+        stable_key: u64,
+        explicit_key_hash: u64,
+        rect: geom.Rect,
+        inner_viewport: geom.Size,
+        content_size: geom.Size,
+        scroll_x: bool,
+        scroll_y: bool,
+    ) {
         if explicit_key_hash != 0 {
             self.key_rects.put(explicit_key_hash, rect)
+            self.key_visible.put(explicit_key_hash, true)
         }
         if self.entries.contains(stable_key) {
-            mut st := self.entries.get(stable_key).unwrap()
-            st.last_rect = rect
-            st.content_size = content_size
-            // Clamp scroll offset to valid bounds
-            max_x := if content_size.w > rect.w { content_size.w - rect.w } else { 0.0 }
-            max_y := if content_size.h > rect.h { content_size.h - rect.h } else { 0.0 }
-            if st.scroll_offset.x < 0.0 { st.scroll_offset.x = 0.0 }
-            else if st.scroll_offset.x > max_x { st.scroll_offset.x = max_x }
-            if st.scroll_offset.y < 0.0 { st.scroll_offset.y = 0.0 }
-            else if st.scroll_offset.y > max_y { st.scroll_offset.y = max_y }
-            self.entries.put(stable_key, move st)
+            mut rs := self.entries.get(stable_key).unwrap()
+            rs.last_rect = rect
+            rs.viewport_size = inner_viewport
+            rs.content_size = content_size
+            rs.scroll_x = scroll_x
+            rs.scroll_y = scroll_y
+            max_s := compute_max_scroll(&rs)
+            if !scroll_x {
+                rs.scroll_offset.x = 0.0
+                rs.scroll_velocity.x = 0.0
+            } else if rs.scroll_offset.x < 0.0 {
+                rs.scroll_offset.x = 0.0
+            } else if rs.scroll_offset.x > max_s.x {
+                rs.scroll_offset.x = max_s.x
+            }
+            if !scroll_y {
+                rs.scroll_offset.y = 0.0
+                rs.scroll_velocity.y = 0.0
+            } else if rs.scroll_offset.y < 0.0 {
+                rs.scroll_offset.y = 0.0
+            } else if rs.scroll_offset.y > max_s.y {
+                rs.scroll_offset.y = max_s.y
+            }
+            self.entries.put(stable_key, move rs)
         }
+    }
+
+    // Backward-compatible layout recorder (defaults to outer rect viewport & both axes enabled).
+    pub fn record_layout(&mut self, stable_key: u64, explicit_key_hash: u64, rect: geom.Rect, content_size: geom.Size) {
+        self.record_scroll_layout(stable_key, explicit_key_hash, rect, rect.size(), content_size, true, true)
     }
 
     pub fn scroll_offset(&self, stable_key: u64) -> geom.Vec2 {
         match self.entries.get(stable_key) {
-            .Some(st) => st.scroll_offset,
+            .Some(rs) => rs.scroll_offset,
             .None => geom.Vec2::zero(),
+        }
+    }
+
+    pub fn scroll_axes_of(&self, stable_key: u64) -> (bool, bool) {
+        match self.entries.get(stable_key) {
+            .Some(rs) => (rs.scroll_x, rs.scroll_y),
+            .None => (false, false),
         }
     }
 
     pub fn set_scroll_offset(&mut self, stable_key: u64, offset: geom.Vec2) -> geom.Vec2 {
         match self.entries.get(stable_key) {
-            .Some(mut st) => {
-                max_x := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
-                max_y := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
-                mut nx := offset.x
-                mut ny := offset.y
-                if nx < 0.0 { nx = 0.0 } else if nx > max_x { nx = max_x }
-                if ny < 0.0 { ny = 0.0 } else if ny > max_y { ny = max_y }
-                st.scroll_offset = geom.Vec2::new(nx, ny)
-                res := st.scroll_offset
-                self.entries.put(stable_key, move st)
+            .Some(mut rs) => {
+                max_s := compute_max_scroll(&rs)
+                mut nx := if rs.scroll_x { offset.x } else { f32(0.0) }
+                mut ny := if rs.scroll_y { offset.y } else { f32(0.0) }
+                if nx < 0.0 { nx = 0.0 } else if nx > max_s.x { nx = max_s.x }
+                if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
+                rs.scroll_offset = geom.Vec2::new(nx, ny)
+                res := rs.scroll_offset
+                self.entries.put(stable_key, move rs)
                 res
             },
             .None => geom.Vec2::zero(),
@@ -121,11 +298,7 @@ impl SurfaceTree {
 
     pub fn max_scroll_of(&self, stable_key: u64) -> geom.Vec2 {
         match self.entries.get(stable_key) {
-            .Some(st) => {
-                mx := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
-                my := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
-                geom.Vec2::new(mx, my)
-            },
+            .Some(rs) => compute_max_scroll(&rs),
             .None => geom.Vec2::zero(),
         }
     }
@@ -134,91 +307,412 @@ impl SurfaceTree {
     // positive `dx` = scroll RIGHT (increase scroll_offset.x).
     pub fn apply_scroll_delta(&mut self, stable_key: u64, dx: f32, dy: f32, set_vel: bool) -> geom.Vec2 {
         match self.entries.get(stable_key) {
-            .Some(mut st) => {
-                max_x := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
-                max_y := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
-                mut nx := st.scroll_offset.x + dx
-                mut ny := st.scroll_offset.y + dy
-                if nx < 0.0 { nx = 0.0 } else if nx > max_x { nx = max_x }
-                if ny < 0.0 { ny = 0.0 } else if ny > max_y { ny = max_y }
-                st.scroll_offset = geom.Vec2::new(nx, ny)
+            .Some(mut rs) => {
+                max_s := compute_max_scroll(&rs)
+                eff_dx := if rs.scroll_x { dx } else { f32(0.0) }
+                eff_dy := if rs.scroll_y { dy } else { f32(0.0) }
+                mut nx := rs.scroll_offset.x + eff_dx
+                mut ny := rs.scroll_offset.y + eff_dy
+                if nx < 0.0 { nx = 0.0 } else if nx > max_s.x { nx = max_s.x }
+                if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
+                rs.scroll_offset = geom.Vec2::new(nx, ny)
                 if set_vel {
-                    st.scroll_velocity = geom.Vec2::new(dx * 12.0, dy * 12.0)
-                    if st.scroll_velocity.len_sq() > 4.0 {
+                    rs.scroll_velocity = geom.Vec2::new(eff_dx * 12.0, eff_dy * 12.0)
+                    if rs.scroll_velocity.len_sq() > 4.0 {
                         self.has_active_glides = true
                     }
                 }
-                res := st.scroll_offset
-                self.entries.put(stable_key, move st)
+                res := rs.scroll_offset
+                self.entries.put(stable_key, move rs)
                 res
             },
             .None => geom.Vec2::zero(),
         }
     }
 
-    // Advance scroll-glide momentum decay; returns true if any scroll view is still gliding.
-    pub fn step_scroll_glide(&mut self, dt_secs: f32) -> bool {
-        if !self.has_active_glides || dt_secs <= 0.0 || self.entries.len() == 0 { return false }
+    // Advances scroll-glide momentum decay; reports `changed=true` on the final settling frame
+    // so the final snapped scroll position is ALWAYS rendered (#15 Bug #15).
+    pub fn step_scroll_glide_detailed(&mut self, dt_secs: f32) -> spring.StepResult {
+        if !self.has_active_glides || dt_secs <= 0.0 || self.entries.len() == 0 {
+            return spring.StepResult::idle()
+        }
+        dt := if dt_secs > 0.1 { f32(0.1) } else { dt_secs }
         keys := self.entries.keys()
-        mut active := false
-        d_raw := dt_secs * 8.0
-        decay: f32 = 1.0 - (if d_raw > 0.9 { 0.9 } else { d_raw })
+        mut changed := false
+        mut still_active := false
+        d_raw := dt * 8.0
+        decay: f32 = 1.0 - (if d_raw > 0.9 { f32(0.9) } else { d_raw })
         for i in 0..keys.len {
             k := keys[i]
             match self.entries.get(k) {
-                .Some(mut st) => {
-                    if st.scroll_velocity.len_sq() > 4.0 {
-                        dx := st.scroll_velocity.x * dt_secs
-                        dy := st.scroll_velocity.y * dt_secs
-                        max_x := if st.content_size.w > st.last_rect.w { st.content_size.w - st.last_rect.w } else { 0.0 }
-                        max_y := if st.content_size.h > st.last_rect.h { st.content_size.h - st.last_rect.h } else { 0.0 }
-                        mut nx := st.scroll_offset.x + dx
-                        mut ny := st.scroll_offset.y + dy
-                        if nx <= 0.0 || nx >= max_x { st.scroll_velocity.x = 0.0 }
-                        if ny <= 0.0 || ny >= max_y { st.scroll_velocity.y = 0.0 }
-                        if nx < 0.0 { nx = 0.0 } else if nx > max_x { nx = max_x }
-                        if ny < 0.0 { ny = 0.0 } else if ny > max_y { ny = max_y }
-                        st.scroll_offset = geom.Vec2::new(nx, ny)
-                        st.scroll_velocity = st.scroll_velocity.scale(decay)
-                        if st.scroll_velocity.len_sq() <= 4.0 {
-                            st.scroll_velocity = geom.Vec2::zero()
+                .Some(mut rs) => {
+                    if rs.scroll_velocity.len_sq() > 4.0 {
+                        changed = true
+                        dx := if rs.scroll_x { rs.scroll_velocity.x * dt } else { f32(0.0) }
+                        dy := if rs.scroll_y { rs.scroll_velocity.y * dt } else { f32(0.0) }
+                        max_s := compute_max_scroll(&rs)
+                        mut nx := rs.scroll_offset.x + dx
+                        mut ny := rs.scroll_offset.y + dy
+                        if !rs.scroll_x || nx <= 0.0 || nx >= max_s.x { rs.scroll_velocity.x = 0.0 }
+                        if !rs.scroll_y || ny <= 0.0 || ny >= max_s.y { rs.scroll_velocity.y = 0.0 }
+                        if nx < 0.0 { nx = 0.0 } else if nx > max_s.x { nx = max_s.x }
+                        if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
+                        rs.scroll_offset = geom.Vec2::new(nx, ny)
+                        rs.scroll_velocity = rs.scroll_velocity.scale(decay)
+                        if rs.scroll_velocity.len_sq() <= 4.0 {
+                            rs.scroll_velocity = geom.Vec2::zero()
                         } else {
-                            active = true
+                            still_active = true
                         }
-                        self.entries.put(k, move st)
+                        self.entries.put(k, move rs)
                     }
                 },
                 .None => {},
             }
         }
-        self.has_active_glides = active
-        active
+        self.has_active_glides = still_active
+        spring.StepResult { changed: changed, still_active: still_active }
     }
 
+    // Backward-compatible wrapper returning true while any scroll view is still gliding.
+    pub fn step_scroll_glide(&mut self, dt_secs: f32) -> bool {
+        self.step_scroll_glide_detailed(dt_secs).still_active
+    }
+
+    // Resolves current-frame rect first, falling back to previous frame's rect for pre-order Anchored overlays.
     pub fn rect_of_key(&self, key: string) -> Option<geom.Rect> {
         h := id.hash_string(key)
-        self.key_rects.get(h)
+        self.rect_of_key_hash(h)
     }
 
     pub fn rect_of_key_hash(&self, key_hash: u64) -> Option<geom.Rect> {
-        self.key_rects.get(key_hash)
+        match self.key_rects.get(key_hash) {
+            .Some(r) => .Some(r),
+            .None => self.prev_key_rects.get(key_hash),
+        }
+    }
+
+    pub fn is_key_visible(&self, key: string) -> bool {
+        self.is_key_hash_visible(id.hash_string(key))
+    }
+
+    pub fn is_key_hash_visible(&self, key_hash: u64) -> bool {
+        match self.key_visible.get(key_hash) {
+            .Some(v) => v,
+            .None => match self.prev_key_visible.get(key_hash) {
+                .Some(v) => v,
+                .None => true,
+            },
+        }
+    }
+
+    // --- Shared-Element Morph Registry (`morph_id`) ---
+
+    pub fn record_morph(&mut self, mut rec: MorphRecord) {
+        if rec.morph_id == 0 { return }
+        rec.last_seen_gen = self.generation
+        self.morphs.put(rec.morph_id, rec)
+    }
+
+    // Returns the active MorphRecord if it was seen on this frame or the previous frame.
+    pub fn get_morph(&self, morph_id: u64) -> Option<MorphRecord> {
+        if morph_id == 0 { return .None }
+        match self.morphs.get(morph_id) {
+            .Some(rec) => {
+                if self.generation <= rec.last_seen_gen + u64(2) {
+                    .Some(rec)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    }
+
+    pub fn morph_count(&self) -> i32 { self.morphs.len() }
+
+    // --- Pooled Non-Interactive Ghost Exit Snapshots ---
+
+    pub fn snapshot_ghost(
+        &mut self,
+        stable_key: u64,
+        scene: &sc.GpuScene,
+        start_idx: i32,
+        end_idx: i32,
+        params: GhostExitParams,
+    ) {
+        if stable_key == 0 || start_idx >= end_idx { return }
+        match self.ghost_key_to_idx.get(stable_key) {
+            .Some(idx) if idx >= 0 && idx < self.ghosts.len && self.ghosts[idx].alive => {
+                if self.ghosts[idx].exiting {
+                    self.ghosts[idx].exiting = false
+                    if self.active_exiting_ghosts > 0 { self.active_exiting_ghosts -= 1 }
+                }
+                scene.snapshot_range_into(start_idx, end_idx, &mut self.ghosts[idx].snap)
+                self.ghosts[idx].params = params
+                self.ghosts[idx].last_gen = self.generation
+                self.ghosts[idx].progress = 0.0
+                return
+            },
+            _ => {},
+        }
+
+        mut idx := -1
+        if self.ghost_free.len > 0 {
+            idx = self.ghost_free.pop()
+            self.ghosts[idx].stable_key = stable_key
+            self.ghosts[idx].params = params
+            self.ghosts[idx].last_gen = self.generation
+            self.ghosts[idx].exiting = false
+            self.ghosts[idx].exit_start_ms = 0.0
+            self.ghosts[idx].progress = 0.0
+            self.ghosts[idx].alive = true
+            scene.snapshot_range_into(start_idx, end_idx, &mut self.ghosts[idx].snap)
+        } else {
+            mut snap := sc.SceneSnapshot::new()
+            scene.snapshot_range_into(start_idx, end_idx, &mut snap)
+            idx = self.ghosts.len
+            self.ghosts.push(GhostEntry {
+                stable_key: stable_key,
+                snap: move snap,
+                params: params,
+                last_gen: self.generation,
+                exiting: false,
+                exit_start_ms: 0.0,
+                progress: 0.0,
+                alive: true,
+            })
+        }
+        self.ghost_key_to_idx.put(stable_key, idx)
+    }
+
+    // If a node with `stable_key` remounts mid-exit, cancel its exiting ghost immediately
+    // and return its last eased progress (0..1) so the enter animation can interrupt seamlessly!
+    pub fn cancel_ghost_if_remounted(&mut self, stable_key: u64) -> Option<f32> {
+        if stable_key == 0 || self.active_exiting_ghosts == 0 { return .None }
+        match self.ghost_key_to_idx.get(stable_key) {
+            .Some(idx) if idx >= 0 && idx < self.ghosts.len && self.ghosts[idx].alive && self.ghosts[idx].exiting => {
+                p := self.ghosts[idx].progress
+                self.ghosts[idx].exiting = false
+                self.ghosts[idx].last_gen = self.generation
+                if self.active_exiting_ghosts > 0 { self.active_exiting_ghosts -= 1 }
+                .Some(p)
+            },
+            _ => .None,
+        }
+    }
+
+    // Promotes any ghost snapshot whose owner did not render this frame into an active exiting ghost.
+    pub fn promote_exiting_ghosts(&mut self, now_ms: f64) {
+        for i in 0..self.ghosts.len {
+            if self.ghosts[i].alive && !self.ghosts[i].exiting && self.ghosts[i].last_gen != self.generation {
+                if !self.transitions_enabled || self.reduced_motion || self.ghosts[i].params.duration_ms <= 0.0 {
+                    // Instant unmount when motion is disabled
+                    k := self.ghosts[i].stable_key
+                    _ := self.ghost_key_to_idx.remove(k)
+                    self.ghosts[i].alive = false
+                    self.ghosts[i].snap.clear()
+                    self.ghost_free.push(i)
+                } else {
+                    self.ghosts[i].exiting = true
+                    self.ghosts[i].exit_start_ms = now_ms
+                    self.ghosts[i].progress = 0.0
+                    self.active_exiting_ghosts += 1
+                }
+            }
+        }
+    }
+
+    // Advances all active exiting ghosts; recycles completed slots back into `ghost_free`.
+    pub fn step_ghosts(&mut self, now_ms: f64) -> spring.StepResult {
+        if self.active_exiting_ghosts <= 0 {
+            return spring.StepResult::idle()
+        }
+        mut changed := false
+        curve := spring.CubicBezier::ease_out()
+        for i in 0..self.ghosts.len {
+            if self.ghosts[i].alive && self.ghosts[i].exiting {
+                changed = true
+                dur := f64(self.ghosts[i].params.duration_ms)
+                elapsed := now_ms - self.ghosts[i].exit_start_ms
+                if dur <= 0.0 || elapsed >= dur {
+                    k := self.ghosts[i].stable_key
+                    _ := self.ghost_key_to_idx.remove(k)
+                    self.ghosts[i].alive = false
+                    self.ghosts[i].exiting = false
+                    self.ghosts[i].progress = 1.0
+                    self.ghosts[i].snap.clear()
+                    self.ghost_free.push(i)
+                    if self.active_exiting_ghosts > 0 { self.active_exiting_ghosts -= 1 }
+                } else {
+                    raw_t := if elapsed <= 0.0 { f32(0.0) } else { f32(elapsed / dur) }
+                    self.ghosts[i].progress = curve.sample(raw_t)
+                }
+            }
+        }
+        spring.StepResult {
+            changed: changed,
+            still_active: self.active_exiting_ghosts > 0,
+        }
+    }
+
+    // Replays all active exiting ghosts into `scene` (non-interactive: zero hitboxes!).
+    pub fn replay_exiting_ghosts(&self, scene: &mut sc.GpuScene) {
+        if self.active_exiting_ghosts <= 0 { return }
+        for i in 0..self.ghosts.len {
+            g := &self.ghosts[i]
+            if g.alive && g.exiting && g.snap.len() > 0 {
+                t := g.progress
+                op := 1.0 + (g.params.to_opacity - 1.0) * t
+                scale := 1.0 + (g.params.to_scale - 1.0) * t
+                dx := g.params.to_offset.x * t
+                dy := g.params.to_offset.y * t
+                scene.replay_scene_snapshot(&g.snap, g.params.pivot, scale, dx, dy, op)
+            }
+        }
+    }
+
+    // Advances MotionBank + scroll glide + exiting ghosts in one call with exact settling-frame telemetry.
+    pub fn step_all_animations(&mut self, now_ms: f64, dt_secs: f32) -> spring.StepResult {
+        r_m := self.motion.step_detailed(now_ms)
+        r_s := self.step_scroll_glide_detailed(dt_secs)
+        r_g := self.step_ghosts(now_ms)
+        spring.StepResult {
+            changed: r_m.changed || r_s.changed || r_g.changed,
+            still_active: r_m.still_active || r_s.still_active || r_g.still_active,
+        }
     }
 
     pub fn end_frame_prune(&mut self) {
-        if self.entries.len() == 0 { return }
-        keys := self.entries.keys()
-        for i in 0..keys.len {
-            k := keys[i]
-            match self.entries.get(k) {
-                .Some(st) => {
-                    if st.generation != self.generation {
-                        _ := self.entries.remove(k)
-                    }
-                },
-                .None => {},
+        if self.entries.len() > 0 {
+            keys := self.entries.keys()
+            for i in 0..keys.len {
+                k := keys[i]
+                match self.entries.get(k) {
+                    .Some(rs) => {
+                        if rs.generation != self.generation {
+                            _ := self.entries.remove(k)
+                        }
+                    },
+                    .None => {},
+                }
             }
+        }
+        // Periodically prune stale MorphRecords and settled MotionBank tracks
+        if self.generation % u64(30) == u64(0) {
+            if self.morphs.len() > 0 {
+                mkeys := self.morphs.keys()
+                for i in 0..mkeys.len {
+                    mk := mkeys[i]
+                    match self.morphs.get(mk) {
+                        .Some(mr) => {
+                            if self.generation > mr.last_seen_gen + u64(120) {
+                                _ := self.morphs.remove(mk)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            _ := self.motion.prune_stale(u64(120))
         }
     }
 
     pub fn entry_count(&self) -> i32 { self.entries.len() }
+}
+
+// --- Unit Tests ---
+
+@test fn reconciler_prev_key_rects_and_scroll_axes() {
+    mut tree := SurfaceTree::new()
+    tree.begin_frame()
+    anchor_h := id.hash_string("anchor_btn")
+    tree.record_key_rect(anchor_h, geom.Rect::new(40.0, 80.0, 100.0, 32.0))
+
+    // Next frame starts: pre-order Anchored overlay queries anchor BEFORE anchor is laid out
+    tree.begin_frame()
+    r := tree.rect_of_key("anchor_btn").unwrap()
+    assert((r.x - 40.0).abs() < 0.01 && (r.y - 80.0).abs() < 0.01)
+
+    // Scroll axis enforcement & border-box inner viewport max_scroll
+    sk := u64(0x5C01)
+    tree.touch(sk, "vert_scroll")
+    tree.record_scroll_layout(
+        sk,
+        0,
+        geom.Rect::new(0.0, 0.0, 200.0, 100.0),
+        geom.Size::new(196.0, 96.0), // 2px border on each side
+        geom.Size::new(220.0, 300.0),
+        false, // scroll_x disabled
+        true,  // scroll_y enabled
+    )
+    ms := tree.max_scroll_of(sk)
+    assert(ms.x == 0.0, f"expected max_scroll.x=0 when scroll_x=false, got {ms.x}")
+    assert((ms.y - 204.0).abs() < 0.01, f"expected inner-viewport max_scroll.y=204, got {ms.y}")
+
+    // Applying diagonal delta only scrolls Y, never X
+    off := tree.apply_scroll_delta(sk, 25.0, 50.0, true)
+    assert(off.x == 0.0 && (off.y - 50.0).abs() < 0.01)
+    assert(tree.has_active_scroll_glide())
+
+    // Step glide until exact settling frame -> must report changed=true, still_active=false
+    mut saw_settling_frame := false
+    for _ in 0..80 {
+        res := tree.step_scroll_glide_detailed(0.016)
+        if res.changed && !res.still_active {
+            saw_settling_frame = true
+            break
+        }
+    }
+    assert(saw_settling_frame, "expected step_scroll_glide_detailed to flag settling frame")
+    assert(!tree.has_active_scroll_glide())
+}
+
+@test fn reconciler_morph_registry_and_ghost_lifecycle() {
+    mut tree := SurfaceTree::new()
+    mut scene := sc.GpuScene::new(800.0, 600.0, 2.0)
+
+    tree.begin_frame()
+    mid := id.hash_string("tab_pill")
+    tree.record_morph(MorphRecord {
+        morph_id: mid,
+        last_screen_rect: geom.Rect::new(10.0, 10.0, 80.0, 28.0),
+        last_layout_rect: geom.Rect::new(10.0, 10.0, 80.0, 28.0),
+        last_scroll_origin: geom.Vec2::zero(),
+        last_radii: geom.CornerRadii::all(8.0),
+        last_squircle: 4.0,
+        last_bg: color.Color::hex(0x3b82f6),
+        last_border_c: color.Color::transparent(),
+        last_border_w: 0.0,
+        last_shadow: st.DropShadow::none(),
+        last_owner_key: u64(111),
+        last_seen_gen: 0,
+    })
+
+    // Ghost snapshot captured on frame 1
+    gk := u64(0x9057)
+    s0 := scene.instance_count()
+    scene.push_rect(geom.Rect::new(100.0, 100.0, 160.0, 80.0), geom.CornerRadii::all(10.0), color.Color::white(), 1.0, color.Color::black(), 1.0)
+    tree.snapshot_ghost(gk, &scene, s0, scene.instance_count(), GhostExitParams::fade_scale(0.94, -4.0, geom.Vec2::new(180.0, 140.0), 100.0))
+    assert(tree.active_ghost_count() == 0)
+
+    // Frame 2: morph record persists; ghost owner unmounts -> promotes to active exiting ghost
+    tree.begin_frame()
+    m_prev := tree.get_morph(mid).unwrap()
+    assert(m_prev.last_owner_key == u64(111))
+    tree.promote_exiting_ghosts(1000.0)
+    assert(tree.active_ghost_count() == 1 && tree.has_active_animations())
+
+    // Halfway through exit (1050ms): replay into fresh scene with faded opacity
+    r_mid := tree.step_ghosts(1050.0)
+    assert(r_mid.changed && r_mid.still_active)
+    scene.clear(800.0, 600.0, 2.0, 1.05)
+    tree.replay_exiting_ghosts(&mut scene)
+    assert(scene.instance_count() == 1)
+    assert(scene.instances[0].params[3] < 0.8 && scene.instances[0].params[3] > 0.05)
+
+    // Completion frame (1100ms): changed=true, still_active=false, recycled cleanly
+    r_end := tree.step_ghosts(1100.0)
+    assert(r_end.changed && !r_end.still_active)
+    assert(tree.active_ghost_count() == 0 && !tree.has_active_animations())
 }

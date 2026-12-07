@@ -47,23 +47,37 @@ impl SignalStore<T> where T: Clone + Storable {
         Signal<T> { id: id }
     }
 
+    pub fn is_valid(&self, sig: Signal<T>) -> bool {
+        self.values.len > 0 && u64(sig.id) < u64(self.values.len)
+    }
+
     pub fn get(&self, sig: Signal<T>) -> &T from self {
+        assert(self.is_valid(sig))
         &self.values[i32(sig.id)]
     }
 
     pub fn get_cloned(&self, sig: Signal<T>) -> T {
+        assert(self.is_valid(sig))
         self.values[i32(sig.id)].clone()
     }
 
+    pub fn try_get_cloned(&self, sig: Signal<T>) -> Option<T> {
+        if !self.is_valid(sig) { return .None }
+        .Some(self.values[i32(sig.id)].clone())
+    }
+
     pub fn version(&self, sig: Signal<T>) -> u64 {
+        if !self.is_valid(sig) { return 0 }
         self.versions[i32(sig.id)]
     }
 
     pub fn is_dirty(&self, sig: Signal<T>) -> bool {
+        if !self.is_valid(sig) { return false }
         self.dirty[i32(sig.id)]
     }
 
     pub fn clear_dirty(&mut self, sig: Signal<T>) {
+        if !self.is_valid(sig) { return }
         self.dirty[i32(sig.id)] = false
     }
 
@@ -73,7 +87,13 @@ impl SignalStore<T> where T: Clone + Storable {
         }
     }
 
+    pub fn subscriber_count(&self, sig: Signal<T>) -> i32 {
+        if !self.is_valid(sig) { return 0 }
+        self.subscribers[i32(sig.id)].len
+    }
+
     pub fn subscribe(&mut self, sig: Signal<T>, dependent_id: u32) {
+        if !self.is_valid(sig) { return }
         idx := i32(sig.id)
         for i in 0..self.subscribers[idx].len {
             if self.subscribers[idx][i] == dependent_id { return }
@@ -81,7 +101,27 @@ impl SignalStore<T> where T: Clone + Storable {
         self.subscribers[idx].push(dependent_id)
     }
 
+    pub fn unsubscribe(&mut self, sig: Signal<T>, dependent_id: u32) -> bool {
+        if !self.is_valid(sig) { return false }
+        idx := i32(sig.id)
+        mut found: i32 = -1
+        for i in 0..self.subscribers[idx].len {
+            if self.subscribers[idx][i] == dependent_id {
+                found = i
+                break
+            }
+        }
+        if found < 0 { return false }
+        last := self.subscribers[idx].len - 1
+        for i in found..last {
+            self.subscribers[idx][i] = self.subscribers[idx][i + 1]
+        }
+        _ := self.subscribers[idx].pop()
+        true
+    }
+
     fn queue_subscribers(&mut self, idx: i32) {
+        if idx < 0 || idx >= self.subscribers.len { return }
         subs := &self.subscribers[idx]
         for i in 0..subs.len {
             dep := subs[i]
@@ -99,6 +139,7 @@ impl SignalStore<T> where T: Clone + Storable {
     }
 
     pub fn set(&mut self, sig: Signal<T>, move value: T) {
+        if !self.is_valid(sig) { return }
         idx := i32(sig.id)
         self.values[idx] = move value
         self.versions[idx] += 1
@@ -108,6 +149,7 @@ impl SignalStore<T> where T: Clone + Storable {
     }
 
     pub fn update(&mut self, sig: Signal<T>, f: &mut FnMut(&mut T)) {
+        if !self.is_valid(sig) { return }
         idx := i32(sig.id)
         f(&mut self.values[idx])
         self.versions[idx] += 1
@@ -172,40 +214,80 @@ impl ReactiveGraph {
         id
     }
 
+    fn is_valid_node(&self, node: u32) -> bool {
+        self.deps.len > 0 && u64(node) < u64(self.deps.len)
+    }
+
     pub fn add_edge(&mut self, source: u32, dependent: u32) {
+        if !self.is_valid_node(source) || !self.is_valid_node(dependent) { return }
         s := i32(source)
-        if s < 0 || s >= self.deps.len { return }
         for i in 0..self.deps[s].len {
             if self.deps[s][i] == dependent { return }
         }
         self.deps[s].push(dependent)
     }
 
-    pub fn mark_dirty(&mut self, source: u32) {
+    pub fn remove_edge(&mut self, source: u32, dependent: u32) -> bool {
+        if !self.is_valid_node(source) { return false }
         s := i32(source)
-        if s < 0 || s >= self.deps.len { return }
+        mut found: i32 = -1
+        for i in 0..self.deps[s].len {
+            if self.deps[s][i] == dependent {
+                found = i
+                break
+            }
+        }
+        if found < 0 { return false }
+        last := self.deps[s].len - 1
+        for i in found..last {
+            self.deps[s][i] = self.deps[s][i + 1]
+        }
+        _ := self.deps[s].pop()
+        true
+    }
+
+    pub fn mark_dirty(&mut self, source: u32) {
+        if !self.is_valid_node(source) { return }
+        s := i32(source)
         self.epoch += 1
-        // BFS propagation across dependents (safe against cycles via dirty flags)
-        mut stack: []u32 = []
-        stack.push(source)
-        while stack.len > 0 {
-            cur := stack.pop()
+        // FIFO BFS traversal with a per-call visited set:
+        // - Safe against dependency cycles (each node visited at most once per call)
+        // - Propagates across newly added outgoing edges even when source or an intermediate node is already dirty
+        n_nodes := self.dirty.len
+        mut visited: []bool = []
+        visited.reserve(n_nodes)
+        for _ in 0..n_nodes {
+            visited.push(false)
+        }
+        mut queue: []u32 = []
+        queue.push(source)
+        visited[s] = true
+        mut head: i32 = 0
+        while head < queue.len {
+            cur := queue[head]
+            head += 1
+            if !self.is_valid_node(cur) { continue }
             ci := i32(cur)
-            if ci < 0 || ci >= self.dirty.len { continue }
             if !self.dirty[ci] {
                 self.dirty[ci] = true
                 self.dirty_queue.push(cur)
-                for i in 0..self.deps[ci].len {
-                    stack.push(self.deps[ci][i])
+            }
+            for i in 0..self.deps[ci].len {
+                dep := self.deps[ci][i]
+                if self.is_valid_node(dep) {
+                    di := i32(dep)
+                    if !visited[di] {
+                        visited[di] = true
+                        queue.push(dep)
+                    }
                 }
             }
         }
     }
 
     pub fn is_dirty(&self, node: u32) -> bool {
-        i := i32(node)
-        if i < 0 || i >= self.dirty.len { return false }
-        self.dirty[i]
+        if !self.is_valid_node(node) { return false }
+        self.dirty[i32(node)]
     }
 
     pub fn begin_batch(&mut self) {
@@ -222,14 +304,252 @@ impl ReactiveGraph {
     }
 
     pub fn drain_dirty(&mut self) -> []u32 {
+        n_dirty := self.dirty_queue.len
         mut out: []u32 = []
-        out.reserve(self.dirty_queue.len)
-        for i in 0..self.dirty_queue.len {
+        if n_dirty == 0 { return out }
+        out.reserve(n_dirty)
+
+        n_nodes := self.dirty.len
+        mut in_deg: []i32 = []
+        mut emitted: []bool = []
+        in_deg.reserve(n_nodes)
+        emitted.reserve(n_nodes)
+        for _ in 0..n_nodes {
+            in_deg.push(0)
+            emitted.push(false)
+        }
+
+        // Compute in-degrees restricted to the currently dirty subgraph
+        for i in 0..n_dirty {
+            uid := self.dirty_queue[i]
+            if !self.is_valid_node(uid) { continue }
+            u := i32(uid)
+            for j in 0..self.deps[u].len {
+                vid := self.deps[u][j]
+                if self.is_valid_node(vid) {
+                    v := i32(vid)
+                    if self.dirty[v] {
+                        in_deg[v] += 1
+                    }
+                }
+            }
+        }
+
+        // Kahn's topological BFS seeded in discovery order: guarantees every upstream parent
+        // precedes every downstream sink in symmetric/asymmetric diamonds and multi-source batches.
+        mut ready: []u32 = []
+        ready.reserve(n_dirty)
+        for i in 0..n_dirty {
             id := self.dirty_queue[i]
-            self.dirty[i32(id)] = false
-            out.push(id)
+            if self.is_valid_node(id) && in_deg[i32(id)] == 0 {
+                ready.push(id)
+            }
+        }
+
+        mut head: i32 = 0
+        while head < ready.len {
+            cur := ready[head]
+            head += 1
+            if !self.is_valid_node(cur) { continue }
+            ci := i32(cur)
+            if emitted[ci] { continue }
+            emitted[ci] = true
+            out.push(cur)
+            for j in 0..self.deps[ci].len {
+                dep := self.deps[ci][j]
+                if self.is_valid_node(dep) {
+                    di := i32(dep)
+                    if self.dirty[di] {
+                        in_deg[di] -= 1
+                        if in_deg[di] == 0 {
+                            ready.push(dep)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback for any nodes trapped in dependency cycles: preserve BFS discovery order
+        if out.len < n_dirty {
+            for i in 0..n_dirty {
+                id := self.dirty_queue[i]
+                if self.is_valid_node(id) {
+                    idx := i32(id)
+                    if !emitted[idx] {
+                        emitted[idx] = true
+                        out.push(id)
+                    }
+                }
+            }
+        }
+
+        for i in 0..n_dirty {
+            id := self.dirty_queue[i]
+            if self.is_valid_node(id) {
+                self.dirty[i32(id)] = false
+            }
         }
         self.dirty_queue.clear()
         out
     }
+}
+
+fn find_order_pos(order: &[]u32, target: u32) -> i32 {
+    for i in 0..order.len {
+        if order[i] == target { return i }
+    }
+    -1
+}
+
+@test
+fn test_reactive_graph_diamond_and_asymmetric_topological_order() {
+    // 1. Symmetric diamond: A -> B, A -> C, B -> D, C -> D
+    mut g := ReactiveGraph::new()
+    a := g.alloc_node()
+    b := g.alloc_node()
+    c := g.alloc_node()
+    d := g.alloc_node()
+    g.add_edge(a, b)
+    g.add_edge(a, c)
+    g.add_edge(b, d)
+    g.add_edge(c, d)
+    g.mark_dirty(a)
+    order := g.drain_dirty()
+    assert(order.len == 4)
+    pa := find_order_pos(&order, a)
+    pb := find_order_pos(&order, b)
+    pc := find_order_pos(&order, c)
+    pd := find_order_pos(&order, d)
+    assert(pa == 0)
+    assert(pa < pb && pa < pc)
+    assert(pb < pd && pc < pd)
+
+    // 2. Asymmetric diamond: A -> D (added first!), A -> B -> C -> D
+    // Naive BFS would emit [A, D, B, C]; topological sort MUST emit [A, B, C, D].
+    mut g2 := ReactiveGraph::new()
+    a2 := g2.alloc_node()
+    b2 := g2.alloc_node()
+    c2 := g2.alloc_node()
+    d2 := g2.alloc_node()
+    g2.add_edge(a2, d2)
+    g2.add_edge(a2, b2)
+    g2.add_edge(b2, c2)
+    g2.add_edge(c2, d2)
+    g2.mark_dirty(a2)
+    o2 := g2.drain_dirty()
+    assert(o2.len == 4)
+    assert(o2[0] == a2 && o2[1] == b2 && o2[2] == c2 && o2[3] == d2)
+
+    // 3. Batched multi-source convergence: A -> B -> D and X -> C -> D
+    mut g3 := ReactiveGraph::new()
+    sa := g3.alloc_node()
+    sx := g3.alloc_node()
+    mb := g3.alloc_node()
+    mc := g3.alloc_node()
+    sink := g3.alloc_node()
+    g3.add_edge(sa, mb)
+    g3.add_edge(mb, sink)
+    g3.add_edge(sx, mc)
+    g3.add_edge(mc, sink)
+    g3.begin_batch()
+    g3.mark_dirty(sa)
+    g3.mark_dirty(sx)
+    o3 := g3.end_batch()
+    assert(o3.len == 5)
+    assert(find_order_pos(&o3, sa) < find_order_pos(&o3, mb))
+    assert(find_order_pos(&o3, sx) < find_order_pos(&o3, mc))
+    assert(find_order_pos(&o3, mb) < find_order_pos(&o3, sink))
+    assert(find_order_pos(&o3, mc) < find_order_pos(&o3, sink))
+
+    // 4. Cycle safety: C0 -> C1 -> C0 and C1 -> C2 terminates cleanly and drains all nodes
+    mut gc := ReactiveGraph::new()
+    cy0 := gc.alloc_node()
+    cy1 := gc.alloc_node()
+    cy2 := gc.alloc_node()
+    gc.add_edge(cy0, cy1)
+    gc.add_edge(cy1, cy0)
+    gc.add_edge(cy1, cy2)
+    gc.mark_dirty(cy0)
+    oc := gc.drain_dirty()
+    assert(oc.len == 3)
+    assert(!gc.is_dirty(cy0) && !gc.is_dirty(cy1) && !gc.is_dirty(cy2))
+}
+
+@test
+fn test_reactive_graph_dynamic_edge_while_dirty_and_remove_edge() {
+    mut g := ReactiveGraph::new()
+    a := g.alloc_node()
+    b := g.alloc_node()
+    c := g.alloc_node()
+    d := g.alloc_node()
+    g.add_edge(a, b)
+
+    // Mark A dirty first (A and B become dirty)
+    g.mark_dirty(a)
+    assert(g.is_dirty(a) && g.is_dirty(b))
+    assert(!g.is_dirty(c) && !g.is_dirty(d))
+
+    // Add new outgoing edges from already-dirty nodes A and B, then re-mark A dirty
+    g.add_edge(a, c)
+    g.add_edge(b, d)
+    g.add_edge(c, d)
+    g.mark_dirty(a)
+    assert(g.is_dirty(c) && g.is_dirty(d))
+
+    order := g.drain_dirty()
+    assert(order.len == 4)
+    assert(find_order_pos(&order, a) < find_order_pos(&order, b))
+    assert(find_order_pos(&order, a) < find_order_pos(&order, c))
+    assert(find_order_pos(&order, b) < find_order_pos(&order, d))
+    assert(find_order_pos(&order, c) < find_order_pos(&order, d))
+
+    // Remove edge A -> B: subsequent invalidations of A must no longer dirty B
+    assert(g.remove_edge(a, b))
+    assert(!g.remove_edge(a, b))
+    assert(!g.remove_edge(u32(999), b))
+    g.mark_dirty(a)
+    assert(g.is_dirty(a) && !g.is_dirty(b) && g.is_dirty(c) && g.is_dirty(d))
+    o2 := g.drain_dirty()
+    assert(o2.len == 3)
+}
+
+@test
+fn test_signal_store_unsubscribe_and_bounds_safety() {
+    mut store := SignalStore<i32>::new()
+    s0 := store.create(1)
+    store.subscribe(s0, u32(10))
+    store.subscribe(s0, u32(20))
+    store.subscribe(s0, u32(30))
+    assert(store.subscriber_count(s0) == 3)
+
+    // Unsubscribe middle dependent; order of remaining subscribers stays intact
+    assert(store.unsubscribe(s0, u32(20)))
+    assert(!store.unsubscribe(s0, u32(20)))
+    assert(store.subscriber_count(s0) == 2)
+
+    store.set(s0, 42)
+    notified := store.drain_notified()
+    assert(notified.len == 2)
+    assert(notified[0] == u32(10) && notified[1] == u32(30))
+
+    // Out-of-bounds signals must never panic or corrupt store state
+    bad := Signal<i32>::from_raw(u32(999))
+    neg := Signal<i32>::from_raw(u32(0xffffffff))
+    assert(!store.is_valid(bad))
+    assert(!store.is_valid(neg))
+    assert(store.try_get_cloned(bad) == .None)
+    assert(store.try_get_cloned(s0) == .Some(42))
+    assert(store.version(bad) == u64(0))
+    assert(!store.is_dirty(bad))
+    store.clear_dirty(bad)
+    store.subscribe(bad, u32(77))
+    assert(!store.unsubscribe(bad, u32(77)))
+    assert(store.subscriber_count(bad) == 0)
+    ver_before := store.global_version()
+    store.set(bad, 123)
+    mut inc := fn(v: &mut i32) { v += 1 }
+    store.update(neg, &mut inc)
+    assert(store.global_version() == ver_before)
+    store.update(s0, &mut inc)
+    assert(store.get_cloned(s0) == 43)
 }
