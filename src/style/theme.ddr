@@ -4,6 +4,90 @@
 import ..core.color as color
 import ..reactive.spring as spring
 import .style as st
+import std.math as math
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+fn srgb_channel_linear(c: f32) -> f64 {
+    v := f64(clamp_f32(c, 0.0, 1.0))
+    if v <= 0.04045 {
+        return v / 12.92
+    }
+    math.pow((v + 0.055) / 1.055, 2.4)
+}
+
+fn relative_luminance(c: color.Color) -> f64 {
+    0.2126 * srgb_channel_linear(c.r) +
+        0.7152 * srgb_channel_linear(c.g) +
+        0.0722 * srgb_channel_linear(c.b)
+}
+
+// WCAG 2.1 contrast ratio in [1.0, 21.0] between two opaque sRGB colors.
+pub fn wcag_contrast_ratio(a: color.Color, b: color.Color) -> f32 {
+    la := relative_luminance(a)
+    lb := relative_luminance(b)
+    hi := if la > lb { la } else { lb }
+    lo := if la < lb { la } else { lb }
+    f32((hi + 0.05) / (lo + 0.05))
+}
+
+fn composite_over(fg: color.Color, bg: color.Color) -> color.Color {
+    a := clamp_f32(fg.a, 0.0, 1.0)
+    inv := 1.0 - a
+    color.Color::rgb(
+        fg.r * a + bg.r * inv,
+        fg.g * a + bg.g * inv,
+        fg.b * a + bg.b * inv,
+    )
+}
+
+fn color_to_oklch(c: color.Color) -> (f32, f32, f32) {
+    lab := c.to_oklab()
+    chroma := (lab.a * lab.a + lab.b * lab.b).sqrt()
+    if chroma < 1e-5 {
+        return (lab.l, 0.0, 0.0)
+    }
+    mut hue := f32(math.atan2(f64(lab.b), f64(lab.a)) * (180.0 / math.PI))
+    if hue < 0.0 {
+        hue += 360.0
+    }
+    (lab.l, chroma, hue)
+}
+
+fn ensure_contrast_oklch(
+    base_l: f32,
+    chroma: f32,
+    hue_deg: f32,
+    bg: color.Color,
+    min_ratio: f32,
+    lighter: bool,
+) -> color.Color {
+    mut l := clamp_f32(base_l, 0.0, 1.0)
+    mut c: f32 = if chroma < 0.0 { 0.0 } else { chroma }
+    mut candidate := color.Color::oklch(l, c, hue_deg, 1.0)
+    if wcag_contrast_ratio(candidate, bg) >= min_ratio {
+        return candidate
+    }
+    step: f32 = if lighter { 0.02 } else { -0.02 }
+    for _ in 0..55 {
+        l = clamp_f32(l + step, 0.0, 1.0)
+        if (lighter && l > 0.84) || (!lighter && l < 0.24) {
+            c = c * 0.90
+        }
+        candidate = color.Color::oklch(l, c, hue_deg, 1.0)
+        if wcag_contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate
+        }
+        if (lighter && l >= 0.999) || (!lighter && l <= 0.001) {
+            break
+        }
+    }
+    candidate
+}
 
 @derive(Eq, Hash, Display)
 pub enum ThemeMode {
@@ -442,6 +526,121 @@ impl Theme {
             motion_panel_ms: m.panel_ms,
             reduced_motion: false,
         }
+    }
+
+    // OKLCH-derived theme factory generating WCAG-accessible hover, muted, selected,
+    // accent, text, and harmonized neutral surface tokens from a single seed accent.
+    pub fn from_seed(dark: bool, accent: color.Color) -> Self {
+        mut t := if dark { Self::dark() } else { Self::light() }
+        opaque_seed := accent.with_alpha(1.0)
+        (seed_l, seed_c, seed_h) := color_to_oklch(opaque_seed)
+
+        // Subtle OKLCH chroma tint on neutral surfaces harmonizes the entire UI ramp with the seed hue.
+        neutral_c: f32 = if seed_c < 0.005 {
+            0.0
+        } else if dark {
+            clamp_f32(seed_c * 0.075, 0.005, 0.013)
+        } else {
+            clamp_f32(seed_c * 0.06, 0.004, 0.011)
+        }
+
+        if dark {
+            t.mode = .Dark
+            t.bg_base = color.Color::oklch(0.155, neutral_c, seed_h, 1.0)
+            t.bg_subtle = color.Color::oklch(0.180, neutral_c, seed_h, 1.0)
+            t.bg_surface = color.Color::oklch(0.205, neutral_c * 1.05, seed_h, 1.0)
+            t.bg_elevated = color.Color::oklch(0.245, neutral_c * 1.10, seed_h, 1.0)
+            t.bg_overlay = color.Color::oklch(0.220, neutral_c * 1.05, seed_h, 0.95)
+            t.bg_hover = color.Color::oklch(0.285, neutral_c * 1.15, seed_h, 1.0)
+            t.bg_active = color.Color::oklch(0.330, neutral_c * 1.20, seed_h, 1.0)
+
+            t.text_primary = ensure_contrast_oklch(0.955, neutral_c * 0.6, seed_h, t.bg_surface, 10.0, true)
+            t.text_secondary = ensure_contrast_oklch(0.790, neutral_c * 0.9, seed_h, t.bg_surface, 6.0, true)
+            t.text_muted = ensure_contrast_oklch(0.650, neutral_c * 0.9, seed_h, t.bg_surface, 4.5, true)
+            t.text_disabled = color.Color::oklch(0.470, neutral_c * 0.8, seed_h, 1.0)
+
+            t.border_subtle = t.text_primary.with_alpha(0.07)
+            t.border_default = t.text_primary.with_alpha(0.12)
+            t.border_strong = t.text_primary.with_alpha(0.22)
+        } else {
+            t.mode = .Light
+            t.bg_base = color.Color::oklch(0.958, neutral_c, seed_h, 1.0)
+            t.bg_subtle = color.Color::oklch(0.935, neutral_c * 1.1, seed_h, 1.0)
+            t.bg_surface = color.Color::oklch(0.992, neutral_c * 0.4, seed_h, 1.0)
+            t.bg_elevated = color.Color::oklch(1.0, 0.0, 0.0, 1.0)
+            t.bg_overlay = color.Color::oklch(0.995, neutral_c * 0.3, seed_h, 0.96)
+            t.bg_hover = color.Color::oklch(0.915, neutral_c * 1.2, seed_h, 1.0)
+            t.bg_active = color.Color::oklch(0.878, neutral_c * 1.3, seed_h, 1.0)
+
+            t.text_primary = ensure_contrast_oklch(0.195, neutral_c * 1.0, seed_h, t.bg_base, 10.0, false)
+            t.text_secondary = ensure_contrast_oklch(0.410, neutral_c * 1.1, seed_h, t.bg_base, 6.0, false)
+            t.text_muted = ensure_contrast_oklch(0.510, neutral_c * 1.0, seed_h, t.bg_base, 4.5, false)
+            t.text_disabled = color.Color::oklch(0.680, neutral_c * 0.8, seed_h, 1.0)
+
+            t.border_subtle = t.text_primary.with_alpha(0.07)
+            t.border_default = t.text_primary.with_alpha(0.13)
+            t.border_strong = t.text_primary.with_alpha(0.24)
+        }
+
+        // Preserve exact seed color when it already passes WCAG AA (>= 4.5:1) against bg_surface;
+        // otherwise lift (dark) or deepen (light) in OKLCH until WCAG AA is met.
+        eff_accent := if wcag_contrast_ratio(opaque_seed, t.bg_surface) >= 4.5 {
+            opaque_seed
+        } else {
+            ensure_contrast_oklch(seed_l, seed_c, seed_h, t.bg_surface, 4.5, dark)
+        }
+        (acc_l, acc_c, acc_h) := color_to_oklch(eff_accent)
+
+        // Choose text_on_accent with maximum WCAG contrast (guaranteed >= 4.5:1 for all sRGB colors).
+        on_light := color.Color::hex(0xffffff)
+        on_dark := color.Color::oklch(0.08, neutral_c * 0.5, seed_h, 1.0)
+        t.text_on_accent = if wcag_contrast_ratio(on_light, eff_accent) >= wcag_contrast_ratio(on_dark, eff_accent) {
+            on_light
+        } else {
+            on_dark
+        }
+
+        t.accent = eff_accent
+        t.accent_muted = eff_accent.with_alpha(if dark { 0.16 } else { 0.12 })
+        t.bg_selected = eff_accent.with_alpha(if dark { 0.22 } else { 0.14 })
+        sel_composite := composite_over(t.bg_selected, t.bg_surface)
+
+        // Derive visibly distinct accent_hover in OKLCH with WCAG AA contrast on both bg_surface & bg_selected.
+        hover_lighter := if dark { acc_l <= 0.80 } else { acc_l < 0.30 }
+        hover_l := clamp_f32(if hover_lighter { acc_l + 0.085 } else { acc_l - 0.08 }, 0.18, 0.92)
+        hover_c := if hover_lighter && hover_l > 0.82 { acc_c * 0.88 } else { acc_c }
+        mut eff_hover := ensure_contrast_oklch(hover_l, hover_c, acc_h, t.bg_surface, 4.5, dark)
+        if wcag_contrast_ratio(eff_hover, sel_composite) < 4.5 {
+            (hl, hc, hh) := color_to_oklch(eff_hover)
+            eff_hover = ensure_contrast_oklch(hl, hc, hh, sel_composite, 4.5, dark)
+        }
+        t.accent_hover = eff_hover
+        t.border_focus = if dark { eff_hover } else { eff_accent }
+
+        // Harmonized semantic status tokens (WCAG AA >= 4.5:1 against bg_surface)
+        if dark {
+            t.success = ensure_contrast_oklch(0.75, 0.15, 148.0, t.bg_surface, 4.5, true)
+            t.warning = ensure_contrast_oklch(0.79, 0.15, 76.0, t.bg_surface, 4.5, true)
+            t.danger = ensure_contrast_oklch(0.68, 0.18, 25.0, t.bg_surface, 4.5, true)
+            t.info = ensure_contrast_oklch(0.75, 0.13, 228.0, t.bg_surface, 4.5, true)
+            t.shadow_color = color.Color::rgba(0.0, 0.0, 0.0, 0.56)
+            t.glass_tint = t.bg_surface.with_alpha(0.64)
+            t.glass_rim = t.text_primary.with_alpha(0.26)
+            t.liquid_tint = t.bg_elevated.with_alpha(0.12)
+            t.liquid_rim = t.text_primary.with_alpha(0.66)
+        } else {
+            t.success = ensure_contrast_oklch(0.50, 0.14, 148.0, t.bg_surface, 4.5, false)
+            t.warning = ensure_contrast_oklch(0.55, 0.14, 70.0, t.bg_surface, 4.5, false)
+            t.danger = ensure_contrast_oklch(0.52, 0.18, 25.0, t.bg_surface, 4.5, false)
+            t.info = ensure_contrast_oklch(0.52, 0.13, 232.0, t.bg_surface, 4.5, false)
+            t.shadow_color = t.text_primary.with_alpha(0.14)
+            t.glass_tint = t.bg_surface.with_alpha(0.74)
+            t.glass_rim = color.Color::rgba(1.0, 1.0, 1.0, 0.76)
+            t.liquid_tint = t.bg_surface.with_alpha(0.14)
+            t.liquid_rim = color.Color::rgba(1.0, 1.0, 1.0, 0.94)
+        }
+
+        t
     }
 
     // --- Curated 2027 OKLCH-Harmonized Theme Presets ---
