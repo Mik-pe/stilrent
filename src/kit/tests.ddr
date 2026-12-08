@@ -4,6 +4,7 @@ import ..core.color as color
 import ..core.geom as geom
 import ..core.input as input
 import ..edit.editor as edit_ed
+import ..edit.search as edit_search
 import ..extra.charts as charts
 import ..runtime.headless as hd
 import ..runtime.node as ui
@@ -88,7 +89,8 @@ fn test_kit_full_component_tree_composition() {
 
     // Inputs + rotary knob + slider + toggle + checkbox
     inp_st := inputs.TextInputState::new("fn main()", "Filter...")
-    sel_st := inputs.SelectState { open: true, selected_idx: 0 }
+    mut sel_st := inputs.SelectState::new(0)
+    sel_st.open = true
     opts := ["Dark", "Light", "High Contrast"]
     cp_st := inputs.ColorPickerState::new(195.0, 0.8, 0.95, 1.0)
 
@@ -822,4 +824,250 @@ fn test_responsive_charts_compact_widths_and_viewport_helper() {
     app.assert_layout_invariants().unwrap()
     assert((app.rect_of("chart_dc_wide").unwrap().w - half_w).abs() < 0.5)
     assert((app.rect_of("chart_bcp_wide").unwrap().w - half_w).abs() < 0.5)
+}
+
+@test
+fn test_text_input_double_click_no_clobber_undo_blink_and_scroll() {
+    th := theme.Theme::dark()
+    mut st := inputs.TextInputState::new("hello world stilrent", "Type...")
+    st.set_viewport_w(80.0)
+    prim := if target_is("macos") { input.Modifiers::none().with_cmd() } else { input.Modifiers::none().with_ctrl() }
+
+    // 1. Real runtime flow: PointerDown(clicks=2) followed by Click(clicks=2) must NOT clobber word selection with trailing space!
+    _ := st.handle_event(&ui.UiEvent.PointerDown(10, geom.Vec2::new(24.0, 14.0), geom.Vec2::new(124.0, 54.0), .Left, 2), 10)
+    assert(st.selected_text() == "hello")
+    _ := st.handle_event(&ui.UiEvent.Click(10, .Left, 2), 10)
+    assert(st.selected_text() == "hello", f"Click(2) must not clobber PointerDown(2) word selection, got '{st.selected_text()}'")
+
+    // 2. Typing + Undo/Redo (Primary+Z / Primary+Shift+Z)
+    _ := st.handle_event(&ui.UiEvent.Text("hi"), 10)
+    assert(st.value == "hi world stilrent" && st.can_undo())
+    _ := st.handle_event(&ui.UiEvent.Key(.Char(input.KEY_Z), input.KEY_Z, prim), 10)
+    assert(st.value == "hello world stilrent" && st.can_redo())
+    _ := st.handle_event(&ui.UiEvent.Key(.Char(input.KEY_Z), input.KEY_Z, prim.with_shift()), 10)
+    assert(st.value == "hi world stilrent")
+
+    // 3. Horizontal scroll stays synced automatically when caret moves past viewport_w
+    _ := st.handle_event(&ui.UiEvent.Key(.End, 0, input.Modifiers::none()), 10)
+    assert(st.scroll_x > 0.0, "moving caret to end of overflowing input must sync scroll_x > 0")
+    _ := st.handle_event(&ui.UiEvent.Key(.Home, 0, input.Modifiers::none()), 10)
+    assert(st.scroll_x == 0.0, "moving caret to Home must sync scroll_x == 0")
+
+    // 4. Blinking caret toggles on Tick after 530ms and resets solid on input
+    _ := st.handle_event(&ui.UiEvent.Tick(1000.0), 10)
+    assert(st.caret_visible())
+    _ := st.handle_event(&ui.UiEvent.Tick(1600.0), 10)
+    assert(!st.caret_visible())
+    _ := st.handle_event(&ui.UiEvent.Tick(2100.0), 10)
+    assert(st.caret_visible())
+
+    // 5. Disabled text_input_pro is NOT focusable and shows NotAllowed cursor
+    st.disabled = true
+    opts := inputs.InputOptions::default()
+    node := inputs.text_input_pro(&th, &st, 10, 200.0, &opts)
+    inner_box := &node.children[0]
+    assert(!inner_box.focusable && inner_box.click_id == 0 && inner_box.drag_id == 0 && inner_box.cursor == .NotAllowed)
+}
+
+@test
+fn test_textarea_utf8_wrap_vertical_nav_undo_and_triple_click() {
+    mut ta := inputs.TextAreaState::new("åäö xyz\n12\nåäö 1234567890 åäö åäö", "Notes...")
+    ta.set_viewport(90.0, 60.0)
+    prim := if target_is("macos") { input.Modifiers::none().with_cmd() } else { input.Modifiers::none().with_ctrl() }
+
+    // 1. Triple-click via PointerDown(3) + Click(3) preserves line selection (not clobbered by select_all)
+    _ := ta.handle_event(&ui.UiEvent.PointerDown(20, geom.Vec2::new(14.0, 10.0), geom.Vec2::new(114.0, 110.0), .Left, 3), 20)
+    assert(ta.selected_text() == "åäö xyz\n")
+    _ := ta.handle_event(&ui.UiEvent.Click(20, .Left, 3), 20)
+    assert(ta.selected_text() == "åäö xyz\n")
+
+    // 2. Bare Left collapses selection to start
+    _ := ta.handle_event(&ui.UiEvent.Key(.Left, 0, input.Modifiers::none()), 20)
+    assert(!ta.has_selection() && ta.cursor == 0)
+
+    // 3. UTF-8 visual col preserved across short middle line (col 5 -> line 2 len 2 -> line 3 col 5)
+    for _ in 0..5 {
+        _ := ta.handle_event(&ui.UiEvent.Key(.Right, 0, input.Modifiers::none()), 20)
+    }
+    (l0, c0) := ta.cursor_line_col()
+    assert(l0 == 1 && c0 == 6) // 1-based col 6 after "åäö x"
+    _ := ta.handle_event(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), 20)
+    (l1, c1) := ta.cursor_line_col()
+    assert(l1 == 2 && c1 == 3) // end of "12"
+    _ := ta.handle_event(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), 20)
+    (l2, c2) := ta.cursor_line_col()
+    assert(l2 == 3 && c2 == 6, f"expected preferred visual col 6 on UTF-8 line 3, got ({l2}, {c2})")
+
+    // 4. Undo / Redo on TextAreaState
+    _ := ta.handle_event(&ui.UiEvent.Text("!"), 20)
+    assert(ta.can_undo())
+    _ := ta.handle_event(&ui.UiEvent.Key(.Char(input.KEY_Z), input.KEY_Z, prim), 20)
+    assert(ta.value == "åäö xyz\n12\nåäö 1234567890 åäö åäö")
+}
+
+@test
+fn test_number_input_direct_typing_wheel_and_select_dropdown_keyboard_scrim() {
+    th := theme.Theme::dark()
+
+    // 1. NumberInputState direct numeric typing + Backspace + Return commit + clamping + Wheel
+    mut num := inputs.NumberInputState::new(10.0, 0.0, 100.0, 2.5, 1, "ms")
+    _ := num.handle_event(&ui.UiEvent.FocusChanged(50), 50, 51, 52)
+    _ := num.handle_event(&ui.UiEvent.Text("42.5"), 50, 51, 52)
+    assert(num.editing && num.formatted_value() == "42.5")
+    _ := num.handle_event(&ui.UiEvent.Key(.Backspace, 0, input.Modifiers::none()), 50, 51, 52)
+    assert(num.formatted_value() == "42.")
+    _ := num.handle_event(&ui.UiEvent.Text("0"), 50, 51, 52)
+    committed := num.handle_event(&ui.UiEvent.Key(.Return, 0, input.Modifiers::none()), 50, 51, 52)
+    assert(committed && (num.value - 42.0).abs() < 0.01 && !num.editing)
+    // Wheel up increases by 1 step
+    w_ok := num.handle_event(&ui.UiEvent.Wheel(50, geom.Vec2::new(0.0, -12.0), geom.Vec2::zero(), input.Modifiers::none()), 50, 51, 52)
+    assert(w_ok && (num.value - 44.5).abs() < 0.01)
+
+    // 2. SelectState trigger toggle, Arrow/Home/End/Return, Escape, and outside-click scrim dismiss
+    mut sel := inputs.SelectState::new(0)
+    mut opts: []string = []
+    for i in 0..12 { opts.push(f"Option {i}") }
+    _ := sel.handle_event(&ui.UiEvent.Click(60, .Left, 1), opts.len, 60, 70)
+    assert(sel.open && sel.highlighted_idx == 0)
+    _ := sel.handle_event(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), opts.len, 60, 70)
+    _ := sel.handle_event(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), opts.len, 60, 70)
+    assert(sel.highlighted_idx == 2)
+    picked := sel.handle_event(&ui.UiEvent.Key(.Return, 0, input.Modifiers::none()), opts.len, 60, 70)
+    assert(picked == .Some(2) && !sel.open && sel.selected_idx == 2)
+
+    // Reopen and dismiss via scrim click
+    _ := sel.handle_event(&ui.UiEvent.Click(60, .Left, 1), opts.len, 60, 70)
+    assert(sel.open)
+    dd := inputs.select_dropdown(&th, &opts, &sel, "sel_test", 180.0, 60, 70)
+    // trigger + scrim modal + anchored menu = 3 children
+    assert(dd.children.len == 3)
+    _ := sel.handle_event(&ui.UiEvent.Click(inputs.SELECT_DISMISS_ID, .Left, 1), opts.len, 60, 70)
+    assert(!sel.open)
+}
+
+@test
+fn test_slider_click_to_jump_keyboard_radio_and_disabled_controls() {
+    th := theme.Theme::dark()
+
+    // 1. Slider click-on-track jumps immediately + drag outside bounds clamps + keyboard arrows adjust
+    mut drag := ctrl.DragTrackState::new()
+    sid := u64(8100)
+    // Track width 213px, thumb_r 6.5 -> usable = 200px, local_x = 106.5 -> exact 50% (50.0)
+    r_click := drag.handle_slider_event(
+        &ui.UiEvent.PointerDown(sid, geom.Vec2::new(106.5, 10.0), geom.Vec2::new(206.5, 110.0), .Left, 1),
+        sid, 10.0, 0.0, 100.0, 213.0, 6.5,
+    )
+    assert(r_click.is_some() && (r_click.unwrap() - 50.0).abs() < 0.2)
+    // Drag past right edge -> clamps cleanly to 100.0
+    r_out := drag.handle_slider_event(
+        &ui.UiEvent.DragMove(sid, geom.Vec2::new(500.0, 110.0), geom.Vec2::new(293.5, 0.0)),
+        sid, 50.0, 0.0, 100.0, 213.0, 6.5,
+    )
+    assert(r_out == .Some(f32(100.0)))
+    _ := drag.handle_slider_event(&ui.UiEvent.DragEnd(sid, geom.Vec2::new(500.0, 110.0)), sid, 100.0, 0.0, 100.0, 213.0, 6.5)
+    // Keyboard Home -> 0.0, Right -> +2.0, Shift+Right -> +10.0
+    r_home := drag.handle_slider_event(&ui.UiEvent.Key(.Home, 0, input.Modifiers::none()), sid, 100.0, 0.0, 100.0, 213.0, 6.5)
+    assert(r_home == .Some(f32(0.0)))
+    r_right := drag.handle_slider_event(&ui.UiEvent.Key(.Right, 0, input.Modifiers::none()), sid, 0.0, 0.0, 100.0, 213.0, 6.5)
+    assert(r_right.is_some() && (r_right.unwrap() - 2.0).abs() < 0.01)
+
+    // 2. Radio group + group_nav_key + disabled controls NotAllowed cursor
+    rad_labels := ["Alpha", "Beta", "Gamma"]
+    rg := ctrl.radio_group(&th, &rad_labels, 1, u64(8200), true)
+    assert(rg.children.len == 3 && rg.children[1].focusable)
+    assert(ctrl.group_nav_key(&ui.UiEvent.Key(.Right, 0, input.Modifiers::none()), 1, 3) == .Some(2))
+    assert(ctrl.group_nav_key(&ui.UiEvent.Key(.Left, 0, input.Modifiers::none()), 0, 3) == .Some(2))
+
+    dis_btn := ctrl.button_full(&th, "Disabled", "", .Primary, .Md, true, u64(8300))
+    assert(dis_btn.cursor == .NotAllowed && !dis_btn.focusable && dis_btn.click_id == 0)
+    dis_sw := ctrl.toggle_switch_full(&th, false, "Off", true, u64(8301))
+    assert(dis_sw.cursor == .NotAllowed && !dis_sw.focusable)
+    dis_cb := ctrl.checkbox_full(&th, true, "Locked", true, u64(8302))
+    assert(dis_cb.cursor == .NotAllowed && !dis_cb.focusable)
+}
+
+@test
+fn test_code_editor_view_clip_search_bracket_blink_and_table_tree_nav() {
+    th := theme.Theme::dark()
+    mut ed := edit_ed.CodeEditorState::new("fn main() {\n    hello := (1 + 2)\n    return hello\n}\n", .Dunder)
+    _ := ed.search.find_all(&ed.buffer, "hello", edit_search.SearchOptions::default())
+    ed.scroll_x = 32.0
+
+    // Unfocused view emits PushClip around code region and suppresses carets
+    node_unfoc := data.code_editor_view_ex(&th, &mut ed, 500.0, 240.0, 900, 901, true, false, 100)
+    mut saw_clip := false
+    mut saw_pop := false
+    match &node_unfoc.kind {
+        .Canvas(cp) => {
+            for i in 0..cp.ops.len {
+                match &cp.ops[i] {
+                    .PushClip(r, _) => {
+                        if (r.x - ed.gutter_width).abs() < 0.5 { saw_clip = true }
+                    },
+                    .PopClip => { saw_pop = true },
+                    _ => {},
+                }
+            }
+        },
+        _ => assert(false, "expected Canvas"),
+    }
+    assert(saw_clip && saw_pop, "code_editor_view must clip text region strictly to [gutter_w..code_w]")
+
+    // TreeView keyboard nav + disclosure chevron Pointer cursor
+    mut trows: []data.TreeRow = []
+    trows.push(data.TreeRow::branch(1, 0, "src", "", false, true))
+    trows.push(data.TreeRow::leaf(2, 1, "lib.ddr", "", false))
+    assert(data.tree_view_handle_key(&ui.UiEvent.Key(.Right, 0, input.Modifiers::none()), &trows, 1) == .Toggle(1))
+    assert(data.tree_view_handle_key(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), &trows, 1) == .Select(2))
+    tv := data.tree_view(&th, &trows, 400, 410, 420)
+    assert(tv.children[0].children[0].cursor == .Pointer, "tree_view chevron must keep Pointer cursor")
+
+    // VirtualTable keyboard nav, scroll-into-view & column resize
+    assert(data.table_handle_key(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), 0, 50, 10) == .Some(1))
+    assert(data.table_handle_key(&ui.UiEvent.Key(.End, 0, input.Modifiers::none()), 1, 50, 10) == .Some(49))
+    assert((data.table_scroll_into_view(0.0, 20, 28.0, 280.0) - 308.0).abs() < 0.1)
+
+    mut cols: []data.TableColumn = []
+    cols.push(data.TableColumn::new("File", 120.0))
+    cols.push(data.TableColumn::numeric("Size", 80.0))
+    resized := data.table_handle_column_resize(&ui.UiEvent.DragMove(950, geom.Vec2::zero(), geom.Vec2::new(40.0, 0.0)), &mut cols, 950, 48.0)
+    assert(resized && (cols[0].width - 160.0).abs() < 0.1)
+    _ := data.table_handle_column_resize(&ui.UiEvent.DragMove(950, geom.Vec2::zero(), geom.Vec2::new(-200.0, 0.0)), &mut cols, 950, 48.0)
+    assert((cols[0].width - 48.0).abs() < 0.1, "column resize must clamp to min_col_w")
+}
+
+@test
+fn test_command_palette_windowed_scroll_events_and_tooltip_delay() {
+    th := theme.Theme::dark()
+    mut cmds: []overlays.CommandItem = []
+    for i in 0..20 {
+        cmds.push(overlays.CommandItem::new(u64(i + 1), f"Command {i}", "Tools", ""))
+    }
+    mut pal := overlays.CommandPaletteState::new()
+    pal.toggle(&cmds)
+    assert(pal.open && pal.scroll_offset == 0)
+
+    // Stepping Down 12 times slides scroll_offset so selected_idx=12 stays inside visible 10-item window!
+    for _ in 0..12 {
+        _ := pal.handle_ui_event(&ui.UiEvent.Key(.Down, 0, input.Modifiers::none()), &cmds, 500, 600)
+    }
+    assert(pal.selected_idx == 12 && pal.scroll_offset == 3)
+    node := overlays.command_palette(&th, &pal, &cmds, 499, 500, 600)
+    assert(node.children[0].children[1].children.len == 10)
+
+    // Typing filters and Return executes + closes
+    _ := pal.handle_ui_event(&ui.UiEvent.Text("19"), &cmds, 500, 600)
+    exec := pal.handle_ui_event(&ui.UiEvent.Key(.Return, 0, input.Modifiers::none()), &cmds, 500, 600)
+    assert(exec == .Some(u64(20)) && !pal.open)
+
+    // TooltipState hover delay + click dismiss
+    mut tip := overlays.TooltipState::new().with_delay(300.0)
+    _ := tip.handle_event(&ui.UiEvent.Hover(77, true), 100.0)
+    assert(!tip.is_visible_for(77))
+    _ := tip.handle_event(&ui.UiEvent.Tick(250.0), 250.0)
+    assert(!tip.is_visible_for(77))
+    _ := tip.handle_event(&ui.UiEvent.Tick(450.0), 450.0)
+    assert(tip.is_visible_for(77))
+    _ := tip.handle_event(&ui.UiEvent.Click(77, .Left, 1), 460.0)
+    assert(!tip.is_visible_for(77))
 }

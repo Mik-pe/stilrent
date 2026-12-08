@@ -91,6 +91,32 @@ pub struct CodeEditorState {
     drag_anchor: i32,
     last_origin_x: f32,
     last_origin_y: f32,
+    folds_dirty: bool,
+    last_line_count: i32,
+    last_caret_activity_ms: i64,
+}
+
+// Local cross-platform modifier helpers (isolated for Wave 2 swap to input.Modifiers::primary()/word_mod()).
+fn is_macos_host() -> bool {
+    target_is("macos")
+}
+
+fn is_primary_mod(mods: input.Modifiers) -> bool {
+    if is_macos_host() { mods.cmd() } else { mods.ctrl() }
+}
+
+fn is_word_mod(mods: input.Modifiers) -> bool {
+    if is_macos_host() { mods.alt() } else { mods.ctrl() }
+}
+
+fn text_may_affect_folds(txt: &string) -> bool {
+    for i in 0..txt.len {
+        b := txt[i]
+        if b == u8(10) || b == u8(123) || b == u8(125) || b == u8(58) {
+            return true
+        }
+    }
+    false
 }
 
 fn editor_key_matches(code: input.KeyCode, vk: u16, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) -> bool {
@@ -149,9 +175,26 @@ impl CodeEditorState {
             drag_anchor: 0,
             last_origin_x: 0.0,
             last_origin_y: 0.0,
+            folds_dirty: false,
+            last_line_count: 0,
+            last_caret_activity_ms: 0,
         }
+        ed.last_line_count = ed.buffer.line_count()
         ed.recompute_folds()
         ed
+    }
+
+    pub fn touch_caret(&mut self, now_ms: i64) {
+        if now_ms > 0 {
+            self.last_caret_activity_ms = now_ms
+        }
+    }
+
+    pub fn is_caret_visible(&self, now_ms: i64) -> bool {
+        if now_ms <= 0 || self.last_caret_activity_ms <= 0 { return true }
+        elapsed := now_ms - self.last_caret_activity_ms
+        if elapsed < 0 || elapsed < 530 { return true }
+        ((elapsed / 530) % 2) == 0
     }
 
     pub fn set_viewport(&mut self, w: f32, h: f32) {
@@ -255,19 +298,40 @@ impl CodeEditorState {
             start_l := stack_lines.pop()
             _ := stack_indents.pop()
             if total - 1 > start_l {
+                mut was_collapsed := false
+                for ci in 0..prev_collapsed.len {
+                    if prev_collapsed[ci] == start_l { was_collapsed = true; break }
+                }
                 self.folds.push(FoldRegion {
                     start_line: start_l,
                     end_line: total - 1,
-                    collapsed: false,
+                    collapsed: was_collapsed,
                 })
             }
         }
+        self.folds_dirty = false
+        self.last_line_count = total
+    }
+
+    pub fn ensure_folds(&mut self) {
+        if self.folds_dirty {
+            self.recompute_folds()
+        }
+    }
+
+    pub fn has_collapsed_folds(&self) -> bool {
+        for i in 0..self.folds.len {
+            if self.folds[i].collapsed { return true }
+        }
+        false
     }
 
     pub fn toggle_fold(&mut self, start_line: i32) -> bool {
+        self.ensure_folds()
         for i in 0..self.folds.len {
             if self.folds[i].start_line == start_line {
                 self.folds[i].collapsed = !self.folds[i].collapsed
+                self.clamp_scroll()
                 return true
             }
         }
@@ -284,13 +348,59 @@ impl CodeEditorState {
         false
     }
 
+    pub fn visible_row_count(&self) -> i32 {
+        total := self.buffer.line_count()
+        if !self.has_collapsed_folds() { return total }
+        mut n := 0
+        for l in 0..total {
+            if !self.is_line_hidden(l) { n += 1 }
+        }
+        if n > 0 { n } else { 1 }
+    }
+
+    pub fn line_to_visual_row(&self, target_line: i32) -> i32 {
+        if target_line <= 0 { return 0 }
+        if !self.has_collapsed_folds() { return target_line }
+        total := self.buffer.line_count()
+        lim := if target_line < total { target_line } else { total - 1 }
+        mut vis := 0
+        for l in 0..lim {
+            if !self.is_line_hidden(l) { vis += 1 }
+        }
+        vis
+    }
+
+    pub fn visual_row_to_line(&self, target_vis: i32) -> i32 {
+        total := self.buffer.line_count()
+        if total <= 0 || target_vis <= 0 { return 0 }
+        if !self.has_collapsed_folds() {
+            return if target_vis >= total { total - 1 } else { target_vis }
+        }
+        mut vis := 0
+        mut last_vis_line := 0
+        for l in 0..total {
+            if !self.is_line_hidden(l) {
+                last_vis_line = l
+                if vis == target_vis { return l }
+                vis += 1
+            }
+        }
+        last_vis_line
+    }
+
     pub fn visible_line_range(&self) -> (i32, i32) {
         total := self.buffer.line_count()
         if total <= 0 { return (0, 0) }
-        first := i32((self.scroll_y / self.line_height).floor())
+        first_vis := i32((self.scroll_y / self.line_height).floor())
+        fv := if first_vis < 0 { 0 } else { first_vis }
         vis_count := i32((self.viewport_h / self.line_height).ceil()) + 2
-        s := if first < 0 { 0 } else if first >= total { total - 1 } else { first }
-        e := if s + vis_count >= total { total - 1 } else { s + vis_count }
+        if !self.has_collapsed_folds() {
+            s := if fv >= total { total - 1 } else { fv }
+            e := if s + vis_count >= total { total - 1 } else { s + vis_count }
+            return (s, e)
+        }
+        s := self.visual_row_to_line(fv)
+        e := self.visual_row_to_line(fv + vis_count)
         (s, e)
     }
 
@@ -300,7 +410,7 @@ impl CodeEditorState {
     }
 
     pub fn clamp_scroll(&mut self) {
-        total_h := f32(self.buffer.line_count()) * self.line_height + self.pad_y * 2.0
+        total_h := f32(self.visible_row_count()) * self.line_height + self.pad_y * 2.0
         max_y := if total_h > self.viewport_h { total_h - self.viewport_h + self.line_height * 2.0 } else { 0.0 }
         if self.scroll_y < 0.0 { self.scroll_y = 0.0 }
         if self.scroll_y > max_y { self.scroll_y = max_y }
@@ -310,7 +420,8 @@ impl CodeEditorState {
     pub fn ensure_cursor_visible(&mut self) {
         p := self.cursors.primary_cursor()
         (line, col) := self.buffer.byte_to_line_col(p.head)
-        top_y := f32(line) * self.line_height
+        vis_row := self.line_to_visual_row(line)
+        top_y := f32(vis_row) * self.line_height
         bot_y := top_y + self.line_height + self.pad_y
         if top_y < self.scroll_y {
             self.scroll_y = top_y
@@ -318,16 +429,7 @@ impl CodeEditorState {
             self.scroll_y = bot_y - self.viewport_h
         }
         // Compute UTF-8 visual character column on this line for exact horizontal scroll tracking
-        ls := self.buffer.line_start_byte(line)
-        mut vis_col := 0
-        mut bp := ls
-        target_b := ls + col
-        while bp < target_b {
-            nxt := self.buffer.next_char_boundary(bp)
-            if nxt <= bp { break }
-            bp = nxt
-            vis_col += 1
-        }
+        vis_col := self.buffer.byte_col_to_visual_col(line, col)
         cx := f32(vis_col) * self.char_width
         text_w := if self.viewport_w > self.gutter_width + self.pad_x {
             self.viewport_w - self.gutter_width - self.pad_x
@@ -377,57 +479,13 @@ impl CodeEditorState {
     pub fn offset_from_local_pos(&self, local_x: f32, local_y: f32) -> i32 {
         total := self.buffer.line_count()
         if total <= 0 { return 0 }
-        (start_l, _) := self.visible_line_range()
-        rel_y := local_y - self.pad_y + (self.scroll_y - f32(start_l) * self.line_height)
-        target_vis := i32((rel_y / self.line_height).floor())
-
-        mut line := start_l
-        if target_vis < 0 {
-            mut rem := -target_vis
-            mut l := start_l - 1
-            while l >= 0 && rem > 0 {
-                if !self.is_line_hidden(l) {
-                    line = l
-                    rem -= 1
-                }
-                l -= 1
-            }
-            if rem > 0 { line = 0 }
-        } else {
-            mut vis_seen := 0
-            mut last_visible := start_l
-            mut l := start_l
-            while l < total {
-                if !self.is_line_hidden(l) {
-                    last_visible = l
-                    if vis_seen == target_vis {
-                        line = l
-                        break
-                    }
-                    vis_seen += 1
-                }
-                l += 1
-            }
-            if l >= total {
-                line = last_visible
-            }
-        }
-        if line < 0 { line = 0 }
-        if line >= total { line = total - 1 }
+        abs_vis_y := local_y - self.pad_y + self.scroll_y
+        target_vis := i32((abs_vis_y / self.line_height).floor())
+        line := self.visual_row_to_line(if target_vis < 0 { 0 } else { target_vis })
 
         col_px := local_x - (self.gutter_width + self.pad_x) + self.scroll_x
         target_chars := if col_px <= 0.0 { 0 } else { i32((col_px / self.char_width).round()) }
-        ls := self.buffer.line_start_byte(line)
-        le := self.buffer.line_end_byte(line)
-        mut pos := ls
-        mut c := 0
-        while c < target_chars && pos < le {
-            nxt := self.buffer.next_char_boundary(pos)
-            if nxt <= pos || nxt > le { break }
-            pos = nxt
-            c += 1
-        }
-        pos
+        self.buffer.line_visual_col_to_byte(line, target_chars)
     }
 
     pub fn hit_test_point(&self, local_x: f32, local_y: f32) -> i32 {
@@ -528,7 +586,7 @@ impl CodeEditorState {
         mods: input.Modifiers,
         clip_in: string,
     ) -> Option<string> {
-        if !mods.cmd() { return .None }
+        if !is_primary_mod(mods) { return .None }
         if editor_key_matches(code, raw_vk, input.KEY_C, 99, 67) {
             return self.handle_clipboard(.Copy, "")
         }
@@ -547,9 +605,17 @@ impl CodeEditorState {
 
     fn after_edit(&mut self, edited_line: i32) {
         self.highlighter.invalidate_from(edited_line)
-        self.recompute_folds()
+        if self.buffer.line_count() != self.last_line_count {
+            self.folds_dirty = true
+            self.last_line_count = self.buffer.line_count()
+        }
         self.ensure_cursor_visible()
         self.sync_syntax()
+    }
+
+    fn after_structural_edit(&mut self, edited_line: i32) {
+        self.folds_dirty = true
+        self.after_edit(edited_line)
     }
 
     pub fn handle_event(&mut self, ev: &input.InputEvent, now_ms: i64) -> bool {
@@ -585,14 +651,18 @@ impl CodeEditorState {
             },
             .TextInput(txt) => {
                 if self.read_only || txt.len == 0 { return false }
+                self.touch_caret(now_ms)
                 (edit_line, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                if text_may_affect_folds(&txt) { self.folds_dirty = true }
                 self.cursors.insert_text(&mut self.buffer, txt.clone(), now_ms)
                 self.after_edit(edit_line)
                 true
             },
             .ImeCommit(txt) => {
                 if self.read_only || txt.len == 0 { return false }
+                self.touch_caret(now_ms)
                 (edit_line, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                if text_may_affect_folds(&txt) { self.folds_dirty = true }
                 self.cursors.insert_text(&mut self.buffer, txt.clone(), now_ms)
                 self.after_edit(edit_line)
                 true
@@ -605,15 +675,45 @@ impl CodeEditorState {
     }
 
     fn handle_key(&mut self, code: input.KeyCode, vk: u16, mods: input.Modifiers, now_ms: i64) -> bool {
-        // Cmd shortcuts
-        if mods.cmd() {
+        self.touch_caret(now_ms)
+        primary := is_primary_mod(mods)
+        word_m := is_word_mod(mods)
+        is_mac := is_macos_host()
+
+        // Alt+Cmd+Up/Down (macOS) or Ctrl+Alt+Up/Down (Linux/Web): add cursor above/below
+        if primary && mods.alt() {
+            if code == .Up {
+                self.cursors.add_cursor_vertical(&self.buffer, -1)
+                self.ensure_cursor_visible()
+                return true
+            }
+            if code == .Down {
+                self.cursors.add_cursor_vertical(&self.buffer, 1)
+                self.ensure_cursor_visible()
+                return true
+            }
+        }
+
+        // Primary shortcuts (Cmd on macOS, Ctrl on Linux/non-Mac Web)
+        if primary {
             if editor_key_matches(code, vk, input.KEY_Z, 122, 90) {
                 if self.read_only { return false }
                 res := if mods.shift() { self.buffer.redo() } else { self.buffer.undo() }
                 match res {
                     .Some(pos) => {
                         self.cursors.set_single(pos, pos)
-                        self.after_edit(0)
+                        self.after_structural_edit(0)
+                        return true
+                    },
+                    .None => { return false },
+                }
+            }
+            if !is_mac && editor_key_matches(code, vk, input.KEY_Y, 121, 89) {
+                if self.read_only { return false }
+                match self.buffer.redo() {
+                    .Some(pos) => {
+                        self.cursors.set_single(pos, pos)
+                        self.after_structural_edit(0)
                         return true
                     },
                     .None => { return false },
@@ -627,7 +727,7 @@ impl CodeEditorState {
                 if mods.shift() && !self.read_only {
                     (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
                     self.cursors.duplicate_lines(&mut self.buffer, now_ms)
-                    self.after_edit(l)
+                    self.after_structural_edit(l)
                     return true
                 }
                 return self.cursors.select_next_occurrence(&self.buffer)
@@ -641,41 +741,62 @@ impl CodeEditorState {
                     return true
                 }
             }
-            if code == .Left {
-                self.cursors.move_line_start(&self.buffer, mods.shift())
-                self.ensure_cursor_visible()
-                return true
-            }
-            if code == .Right {
-                self.cursors.move_line_end(&self.buffer, mods.shift())
-                self.ensure_cursor_visible()
-                return true
-            }
-            if code == .Up {
-                self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { 0 }, 0)
-                self.ensure_cursor_visible()
-                return true
-            }
-            if code == .Down {
-                end := self.buffer.len()
-                self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { end }, end)
-                self.ensure_cursor_visible()
-                return true
+            if is_mac {
+                if code == .Left {
+                    self.cursors.move_line_start(&self.buffer, mods.shift())
+                    self.ensure_cursor_visible()
+                    return true
+                }
+                if code == .Right {
+                    self.cursors.move_line_end(&self.buffer, mods.shift())
+                    self.ensure_cursor_visible()
+                    return true
+                }
+                if code == .Up {
+                    self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { 0 }, 0)
+                    self.ensure_cursor_visible()
+                    return true
+                }
+                if code == .Down {
+                    end := self.buffer.len()
+                    self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { end }, end)
+                    self.ensure_cursor_visible()
+                    return true
+                }
+                if code == .Backspace {
+                    if self.read_only { return false }
+                    (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
+                    self.cursors.delete_to_line_start(&mut self.buffer, now_ms)
+                    self.after_edit(if l > 0 { l - 1 } else { 0 })
+                    return true
+                }
+            } else {
+                if code == .Home {
+                    self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { 0 }, 0)
+                    self.ensure_cursor_visible()
+                    return true
+                }
+                if code == .End {
+                    end := self.buffer.len()
+                    self.cursors.set_single(if mods.shift() { self.cursors.primary_cursor().anchor } else { end }, end)
+                    self.ensure_cursor_visible()
+                    return true
+                }
             }
         }
 
-        // Alt+Up / Alt+Down: move lines (or Alt+Cmd+Up/Down: add cursor above/below)
-        if mods.alt() && !mods.cmd() && !self.read_only {
+        // Alt+Up / Alt+Down: move lines
+        if mods.alt() && !primary && !self.read_only {
             if code == .Up {
                 (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
                 self.cursors.move_lines_up(&mut self.buffer, now_ms)
-                self.after_edit(if l > 0 { l - 1 } else { 0 })
+                self.after_structural_edit(if l > 0 { l - 1 } else { 0 })
                 return true
             }
             if code == .Down {
                 (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
                 self.cursors.move_lines_down(&mut self.buffer, now_ms)
-                self.after_edit(l)
+                self.after_structural_edit(l)
                 return true
             }
         }
@@ -689,12 +810,12 @@ impl CodeEditorState {
                 false
             },
             .Left => {
-                self.cursors.move_left(&self.buffer, mods.shift(), mods.alt())
+                self.cursors.move_left(&self.buffer, mods.shift(), word_m)
                 self.ensure_cursor_visible()
                 true
             },
             .Right => {
-                self.cursors.move_right(&self.buffer, mods.shift(), mods.alt())
+                self.cursors.move_right(&self.buffer, mods.shift(), word_m)
                 self.ensure_cursor_visible()
                 true
             },
@@ -733,14 +854,14 @@ impl CodeEditorState {
             .Backspace => {
                 if self.read_only { return false }
                 (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
-                self.cursors.backspace(&mut self.buffer, mods.alt(), now_ms)
+                self.cursors.backspace(&mut self.buffer, word_m, now_ms)
                 self.after_edit(if l > 0 { l - 1 } else { 0 })
                 true
             },
             .Delete => {
                 if self.read_only { return false }
                 (l, _) := self.buffer.byte_to_line_col(self.cursors.primary_cursor().start())
-                self.cursors.delete_forward(&mut self.buffer, mods.alt(), now_ms)
+                self.cursors.delete_forward(&mut self.buffer, word_m, now_ms)
                 self.after_edit(l)
                 true
             },
@@ -954,4 +1075,42 @@ impl CodeEditorState {
     // Scroll back up past 0 clamps cleanly to 0
     ed2.handle_wheel(0.0, -500.0, 200.0)
     assert(ed2.scroll_y == 0.0)
+}
+
+@test fn edit_syntax_newline_invalidation_utf8_vertical_and_folds() {
+    // 1. Inserting a newline at line 0 must NOT leave stale shifted syntax spans on later lines!
+    src := "fn a() {\n    x := 1\n    return x\n}"
+    mut ed := CodeEditorState::new(src, .Dunder)
+    ed.sync_syntax()
+    assert(ed.highlighter.spans_for_line(2)[0].kind == .Keyword) // "return" on line 2
+    assert(ed.handle_event(&input.InputEvent.TextInput("// header\n"), 100))
+    // Now "return" moved to line 3 — line 3 must have Keyword span for "return", not stale "}"!
+    s3 := ed.highlighter.spans_for_line(3)
+    assert(s3.len > 0 && s3[0].kind == .Keyword, "newline insert must invalidate shifted cached syntax lines")
+
+    // 2. UTF-8 word_bounds_at & visual-column vertical navigation across multibyte lines
+    mut ued := CodeEditorState::new("åäö xyz\nabc def", .PlainText)
+    (ws, we) := ued.buffer.word_bounds_at(0)
+    assert(ued.buffer.slice(ws, we) == "åäö")
+    ued.cursors.set_single(6, 6) // visual col 3 after "åäö" (6 bytes)
+    ued.cursors.move_vertical(&ued.buffer, 1, false)
+    (l1, c1) := ued.buffer.byte_to_line_col(ued.cursors.primary_cursor().head)
+    assert(l1 == 1 && c1 == 3, f"expected visual col 3 on ASCII line 1, got ({l1}, {c1})")
+
+    // 3. Alt+Primary+Down adds cursor below
+    prim_alt := (if is_macos_host() { input.Modifiers::none().with_cmd() } else { input.Modifiers::none().with_ctrl() }).with_alt()
+    ued.cursors.set_single(0, 0)
+    assert(ued.handle_key_event(.Down, input.KEY_DOWN, prim_alt, 200))
+    assert(ued.cursors.len() == 2)
+
+    // 4. Folded region maps visual rows & pointer clicks accurately
+    mut fed := CodeEditorState::new("fn f() {\n    a := 1\n    b := 2\n}\nfn g() {}", .Dunder)
+    fed.set_viewport(600.0, 200.0)
+    assert(fed.toggle_fold(0))
+    assert(fed.is_line_hidden(1) && fed.is_line_hidden(2) && !fed.is_line_hidden(4))
+    assert(fed.visual_row_to_line(1) == 3 && fed.visual_row_to_line(2) == 4)
+    // Clicking visual row 2 lands on line 4 ("fn g() {}")
+    fed.handle_pointer_down(EDITOR_GUTTER_W + EDITOR_PAD_X + 3.0 * EDITOR_CHAR_W, EDITOR_PAD_Y + 2.5 * EDITOR_LINE_H, 1, false)
+    (fl, fc) := fed.buffer.byte_to_line_col(fed.cursors.primary_cursor().head)
+    assert(fl == 4 && fc == 3, f"expected click on visual row 2 to hit line 4 col 3, got ({fl}, {fc})")
 }

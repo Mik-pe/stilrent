@@ -27,6 +27,15 @@ fn modal_scrim_color(th: &theme.Theme) -> color.Color {
     }
 }
 
+// Helper for modal dialog dismiss handling (Escape key or backdrop/close-button Click on dismiss_id).
+pub fn modal_should_dismiss(ev: &ui.UiEvent, dismiss_id: u64) -> bool {
+    match ev {
+        .Key(code, _, _) if code == .Escape => true,
+        .Click(cid, btn, _) if btn == .Left && dismiss_id != 0 && cid == dismiss_id => true,
+        _ => false,
+    }
+}
+
 // --- Modal Dialog ---
 
 pub fn modal(
@@ -183,8 +192,13 @@ pub fn morph_popover(
         .border(1.0, if open { th.accent.with_alpha(0.55) } else { th.border_default })
         .hover_bg(if open { th.accent_muted } else { th.bg_hover })
         .active_bg(th.bg_active)
+        .focus_border(th.border_focus)
         .cursor(.Pointer)
         .on_click(trigger_click_id)
+        .focusable(trigger_click_id, 0)
+        .role(.Button)
+        .aria_label(trigger_label.clone())
+        .aria_expanded(open)
         .child(
             ui.text(trigger_label)
                 .font_size(th.font_size_sm)
@@ -206,15 +220,87 @@ pub fn morph_popover(
     morph_popover_with(th, morph_key, open, placement, width, move trigger, move content)
 }
 
+// Native hover-delay controller for tooltips (prevents instant tooltip flicker on mouse sweep).
+pub struct TooltipState {
+    hovered_id: u64,
+    hover_start_ms: f64,
+    visible: bool,
+    delay_ms: f64,
+}
+
+impl TooltipState {
+    pub fn new() -> Self {
+        Self { hovered_id: 0, hover_start_ms: 0.0, visible: false, delay_ms: 450.0 }
+    }
+
+    pub fn with_delay(move mut self, delay_ms: f64) -> Self {
+        self.delay_ms = if delay_ms >= 0.0 { delay_ms } else { 450.0 }
+        self
+    }
+
+    pub fn is_visible_for(&self, id: u64) -> bool {
+        self.visible && id != 0 && self.hovered_id == id
+    }
+
+    pub fn hide(&mut self) {
+        self.hovered_id = 0
+        self.visible = false
+    }
+
+    // Returns true if visibility changed.
+    pub fn handle_event(&mut self, ev: &ui.UiEvent, now_ms: f64) -> bool {
+        match ev {
+            .Hover(hid, entered) => {
+                if entered {
+                    if self.hovered_id != hid {
+                        self.hovered_id = hid
+                        self.hover_start_ms = now_ms
+                        was_vis := self.visible
+                        self.visible = self.delay_ms <= 0.0
+                        return self.visible != was_vis
+                    }
+                    false
+                } else if self.hovered_id == hid {
+                    was_vis := self.visible
+                    self.hovered_id = 0
+                    self.visible = false
+                    was_vis
+                } else {
+                    false
+                }
+            },
+            .Tick(ms) => {
+                if self.hovered_id != 0 && !self.visible && ms - self.hover_start_ms >= self.delay_ms {
+                    self.visible = true
+                    return true
+                }
+                false
+            },
+            .PointerDown(_, _, _, _, _) | .Click(_, _, _) => {
+                was_vis := self.visible
+                self.visible = false
+                was_vis
+            },
+            .Key(code, _, _) if code == .Escape => {
+                was_vis := self.visible
+                self.visible = false
+                was_vis
+            },
+            _ => false,
+        }
+    }
+}
+
 pub fn tooltip(th: &theme.Theme, anchor_key: string, placement: ov.Placement, label: string) -> ui.Node {
     mut tip := ui.div()
         .key(f"tooltip_{anchor_key}")
+        .max_w(280.0)
         .px_py(8.0, 4.0)
         .overlay_surface(th)
         .rounded(th.radius_sm + 1.0)
         .border(1.0, th.border_strong)
         .shadow(th.shadow_sm())
-        .child(ui.text(label).font_size(th.font_size_xs).text_color(th.text_primary).no_wrap())
+        .child(ui.text(label).font_size(th.font_size_xs).text_color(th.text_primary))
 
     if !th.motion.is_instant() {
         tip = tip
@@ -582,6 +668,14 @@ impl ContextMenuState {
                     self.sub_active_idx = ctx_step_selectable(sub, self.sub_active_idx, -1)
                     return .None
                 },
+                .Home => {
+                    self.sub_active_idx = ctx_first_selectable(sub)
+                    return .None
+                },
+                .End => {
+                    self.sub_active_idx = ctx_last_selectable(sub)
+                    return .None
+                },
                 .Left | .Escape => {
                     self.open_submenu_idx = -1
                     self.sub_active_idx = -1
@@ -619,6 +713,22 @@ impl ContextMenuState {
             },
             .Up => {
                 self.active_idx = ctx_step_selectable(items, self.active_idx, -1)
+                if self.open_submenu_idx != self.active_idx {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                }
+                .None
+            },
+            .Home => {
+                self.active_idx = ctx_first_selectable(items)
+                if self.open_submenu_idx != self.active_idx {
+                    self.open_submenu_idx = -1
+                    self.sub_active_idx = -1
+                }
+                .None
+            },
+            .End => {
+                self.active_idx = ctx_last_selectable(items)
                 if self.open_submenu_idx != self.active_idx {
                     self.open_submenu_idx = -1
                     self.sub_active_idx = -1
@@ -1691,10 +1801,29 @@ impl CommandItem {
     }
 }
 
+const CMD_PALETTE_MAX_VISIBLE: i32 = 10
+
+fn cmd_prev_utf8_idx(s: &string, idx: i32) -> i32 {
+    if idx <= 0 { return 0 }
+    mut p := idx - 1
+    while p > 0 && s[p].bit_and(u8(0xc0)) == u8(0x80) {
+        p -= 1
+    }
+    p
+}
+
+fn render_palette_search_icon(c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.StrokeCircle(geom.Vec2::new(6.8, 6.8), 4.5, 1.6, c))
+    ops.push(.Line(geom.Vec2::new(10.1, 10.1), geom.Vec2::new(13.8, 13.8), 1.8, c))
+    ui.canvas(move ops).size(16.0, 16.0).shrink(0.0)
+}
+
 pub struct CommandPaletteState {
     open: bool,
     query: string,
     selected_idx: i32,
+    scroll_offset: i32,
     ranked_indices: []i32,
     ranked_scores: []i32,
 }
@@ -1705,9 +1834,14 @@ impl CommandPaletteState {
             open: false,
             query: "",
             selected_idx: 0,
+            scroll_offset: 0,
             ranked_indices: [],
             ranked_scores: [],
         }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false
     }
 
     pub fn toggle(&mut self, items: &[]CommandItem) {
@@ -1715,6 +1849,7 @@ impl CommandPaletteState {
         if self.open {
             self.query = ""
             self.selected_idx = 0
+            self.scroll_offset = 0
             self.filter(items)
         }
     }
@@ -1722,7 +1857,32 @@ impl CommandPaletteState {
     pub fn set_query(&mut self, q: string, items: &[]CommandItem) {
         self.query = q.clone()
         self.selected_idx = 0
+        self.scroll_offset = 0
         self.filter(items)
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        if self.ranked_indices.len == 0 {
+            self.selected_idx = 0
+            self.scroll_offset = 0
+            return
+        }
+        if self.selected_idx < 0 { self.selected_idx = 0 }
+        if self.selected_idx >= self.ranked_indices.len {
+            self.selected_idx = self.ranked_indices.len - 1
+        }
+        if self.selected_idx < self.scroll_offset {
+            self.scroll_offset = self.selected_idx
+        } else if self.selected_idx >= self.scroll_offset + CMD_PALETTE_MAX_VISIBLE {
+            self.scroll_offset = self.selected_idx - CMD_PALETTE_MAX_VISIBLE + 1
+        }
+        max_off := if self.ranked_indices.len > CMD_PALETTE_MAX_VISIBLE {
+            self.ranked_indices.len - CMD_PALETTE_MAX_VISIBLE
+        } else {
+            0
+        }
+        if self.scroll_offset > max_off { self.scroll_offset = max_off }
+        if self.scroll_offset < 0 { self.scroll_offset = 0 }
     }
 
     pub fn filter(&mut self, items: &[]CommandItem) {
@@ -1733,6 +1893,7 @@ impl CommandPaletteState {
                 self.ranked_indices.push(i)
                 self.ranked_scores.push(0)
             }
+            self.ensure_selected_visible()
             return
         }
         for i in 0..items.len {
@@ -1762,9 +1923,7 @@ impl CommandPaletteState {
             self.ranked_indices[j + 1] = idx_v
             self.ranked_scores[j + 1] = sc_v
         }
-        if self.selected_idx >= self.ranked_indices.len {
-            self.selected_idx = if self.ranked_indices.len > 0 { self.ranked_indices.len - 1 } else { 0 }
-        }
+        self.ensure_selected_visible()
     }
 
     pub fn move_up(&mut self) {
@@ -1774,11 +1933,13 @@ impl CommandPaletteState {
         } else {
             self.selected_idx = self.ranked_indices.len - 1
         }
+        self.ensure_selected_visible()
     }
 
     pub fn move_down(&mut self) {
         if self.ranked_indices.len == 0 { return }
         self.selected_idx = (self.selected_idx + 1) % self.ranked_indices.len
+        self.ensure_selected_visible()
     }
 
     pub fn selected_command_id(&self, items: &[]CommandItem) -> Option<u64> {
@@ -1788,6 +1949,109 @@ impl CommandPaletteState {
         item_idx := self.ranked_indices[self.selected_idx]
         if item_idx < 0 || item_idx >= items.len { return .None }
         .Some(items[item_idx].id)
+    }
+
+    // Complete self-contained event handler for CommandPalette (Escape, Up/Down/PageUp/PageDown/Home/End,
+    // Return, Backspace, Text typing, backdrop dismiss click, and item click). Returns Some(command_id) when executed.
+    pub fn handle_ui_event(
+        &mut self,
+        ev: &ui.UiEvent,
+        items: &[]CommandItem,
+        dismiss_id: u64,
+        item_base_click_id: u64,
+    ) -> Option<u64> {
+        if !self.open { return .None }
+        match ev {
+            .Click(cid, btn, _) if btn == .Left => {
+                if dismiss_id != 0 && cid == dismiss_id {
+                    self.close()
+                    return .None
+                }
+                if cid >= item_base_click_id {
+                    target := cid - item_base_click_id
+                    for i in 0..items.len {
+                        if items[i].id == target {
+                            self.close()
+                            return .Some(target)
+                        }
+                    }
+                }
+                .None
+            },
+            .Text(s) => {
+                if s.len > 0 {
+                    next_q := self.query.clone() + s.clone()
+                    self.set_query(next_q, items)
+                }
+                .None
+            },
+            .Key(code, _, mods) => {
+                is_prim := if target_is("macos") { mods.cmd() } else { mods.ctrl() }
+                match code {
+                    .Escape => {
+                        self.close()
+                        .None
+                    },
+                    .Down => {
+                        self.move_down()
+                        .None
+                    },
+                    .Up => {
+                        self.move_up()
+                        .None
+                    },
+                    .PageDown => {
+                        if self.ranked_indices.len > 0 {
+                            nxt := self.selected_idx + CMD_PALETTE_MAX_VISIBLE
+                            self.selected_idx = if nxt >= self.ranked_indices.len { self.ranked_indices.len - 1 } else { nxt }
+                            self.ensure_selected_visible()
+                        }
+                        .None
+                    },
+                    .PageUp => {
+                        if self.ranked_indices.len > 0 {
+                            nxt := self.selected_idx - CMD_PALETTE_MAX_VISIBLE
+                            self.selected_idx = if nxt < 0 { 0 } else { nxt }
+                            self.ensure_selected_visible()
+                        }
+                        .None
+                    },
+                    .Home => {
+                        self.selected_idx = 0
+                        self.ensure_selected_visible()
+                        .None
+                    },
+                    .End => {
+                        if self.ranked_indices.len > 0 {
+                            self.selected_idx = self.ranked_indices.len - 1
+                            self.ensure_selected_visible()
+                        }
+                        .None
+                    },
+                    .Backspace => {
+                        if self.query.len > 0 {
+                            if is_prim {
+                                self.set_query("", items)
+                            } else {
+                                prev := cmd_prev_utf8_idx(&self.query, self.query.len)
+                                next_q := if prev > 0 { self.query[0..prev] } else { "" }
+                                self.set_query(next_q, items)
+                            }
+                        }
+                        .None
+                    },
+                    .Return => {
+                        res := self.selected_command_id(items)
+                        if res.is_some() {
+                            self.close()
+                        }
+                        res
+                    },
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        }
     }
 }
 
@@ -1804,9 +2068,16 @@ pub fn command_palette(
     }
 
     mut list := ui.col().w_pct(100.0).min_w(0.0).p(6.0).gap(2.0).max_h(340.0)
-    shown := if state.ranked_indices.len > 10 { 10 } else { state.ranked_indices.len }
+    total := state.ranked_indices.len
+    mut win_start := state.scroll_offset
+    if win_start < 0 { win_start = 0 }
+    if total > CMD_PALETTE_MAX_VISIBLE && win_start > total - CMD_PALETTE_MAX_VISIBLE {
+        win_start = total - CMD_PALETTE_MAX_VISIBLE
+    }
+    if total <= CMD_PALETTE_MAX_VISIBLE { win_start = 0 }
+    win_end := if win_start + CMD_PALETTE_MAX_VISIBLE < total { win_start + CMD_PALETTE_MAX_VISIBLE } else { total }
     sel_morph_id := id.hash_combine(u64(0xC0AD_5E11), item_base_click_id)
-    if shown == 0 {
+    if total == 0 {
         list.push_child(
             ui.row()
                 .w_pct(100.0)
@@ -1815,7 +2086,7 @@ pub fn command_palette(
                 .child(ui.text("No matching commands").font_size(th.font_size_sm).text_color(th.text_muted).no_wrap())
         )
     } else {
-        for r in 0..shown {
+        for r in win_start..win_end {
             item_idx := state.ranked_indices[r]
             it := &items[item_idx]
             is_sel := r == state.selected_idx
@@ -1873,6 +2144,27 @@ pub fn command_palette(
     query_empty := state.query.len == 0
     header_alpha: f32 = if th.material_preset == .Clean || th.reduce_transparency { 1.0 } else { 0.55 }
 
+    mut query_row := ui.row().flex_1().min_w(0.0).items(.Center).gap(1.0).clip_content()
+    if query_empty {
+        query_row.push_child(ui.div().w(1.5).h(16.0).rounded(0.75).bg(th.accent).shrink(0.0))
+        query_row.push_child(
+            ui.text("Type a command or search...")
+                .font_size(th.font_size_md)
+                .text_color(th.text_muted)
+                .ellipsis()
+                .flex_1()
+                .min_w(0.0)
+        )
+    } else {
+        query_row.push_child(
+            ui.text(state.query.clone())
+                .font_size(th.font_size_md)
+                .text_color(th.text_primary)
+                .no_wrap()
+        )
+        query_row.push_child(ui.div().w(1.5).h(16.0).rounded(0.75).bg(th.accent).shrink(0.0))
+    }
+
     mut card := ui.col()
         .key(f"cmd_palette_{dismiss_id}")
         .w_pct(92.0)
@@ -1890,18 +2182,12 @@ pub fn command_palette(
                 .gap(10.0)
                 .items(.Center)
                 .bg(th.bg_elevated.with_alpha(header_alpha))
-                .border(1.0, th.border_subtle)
+                .border_b(1.0, th.border_subtle)
+                .cursor(.IBeam)
                 .focusable(input_focus_id, 0)
                 .on_click(input_focus_id)
-                .child(ui.text("⌘").font_size(th.font_size_md).bold().text_color(th.accent).no_wrap())
-                .child(
-                    ui.text(if query_empty { "Type a command or search..." } else { state.query.clone() })
-                        .font_size(th.font_size_md)
-                        .text_color(if query_empty { th.text_muted } else { th.text_primary })
-                        .no_wrap()
-                        .flex_1()
-                        .min_w(0.0)
-                )
+                .child(render_palette_search_icon(th.accent))
+                .child(move query_row)
                 .child(ctrl.badge(th, f"{state.ranked_indices.len}", .Neutral))
         )
         .child(move list)
