@@ -2102,15 +2102,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       activePointerId = -1;
       document.documentElement.style.cursor = '';
     }
-    if (pressedButtons !== 0) {
-      const mask = pressedButtons;
-      pressedButtons = 0;
-      for (let b = 0; b < 3; b++) {
-        if (mask & (1 << b)) {
-          instance.exports.stilrent_web_mouse_up(-10000, -10000, b, 0);
-        }
-      }
-    }
+    pressedButtons = 0;
     instance.exports.stilrent_web_mouse_leave();
     instance.exports.stilrent_web_focus(0);
     if (!document.hidden) scheduleFrame();
