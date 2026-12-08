@@ -190,20 +190,10 @@ fn is_cmd_key(code: input.KeyCode, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) ->
 }
 
 fn key_matches_vk(code: input.KeyCode, raw_vk: u16, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) -> bool {
-    raw_vk == mac_vk || is_cmd_key(code, mac_vk, lo_ascii, hi_ascii)
-}
-
-// Local cross-platform modifier helpers (isolated for Wave 2 swap to input.Modifiers::primary()/word_mod()).
-fn is_macos_host() -> bool {
-    target_is("macos")
-}
-
-fn is_primary_mod(mods: input.Modifiers) -> bool {
-    if is_macos_host() { mods.cmd() } else { mods.ctrl() }
-}
-
-fn is_word_mod(mods: input.Modifiers) -> bool {
-    if is_macos_host() { mods.alt() } else { mods.ctrl() }
+    match code {
+        .Char(ch) => raw_vk == mac_vk || ch == mac_vk || ch == lo_ascii || ch == hi_ascii,
+        _ => false,
+    }
 }
 
 struct TextSnapshot {
@@ -450,6 +440,9 @@ pub struct TextInputState {
     now_ms: f64,
     undo_stack: []TextSnapshot,
     redo_stack: []TextSnapshot,
+    ime_preedit: string,
+    ime_cursor_start: i32,
+    ime_cursor_end: i32,
 }
 
 impl TextInputState {
@@ -475,6 +468,9 @@ impl TextInputState {
             now_ms: 0.0,
             undo_stack: [],
             redo_stack: [],
+            ime_preedit: "",
+            ime_cursor_start: 0,
+            ime_cursor_end: 0,
         }
     }
 
@@ -804,7 +800,7 @@ impl TextInputState {
 
     // Handles Primary+C / Primary+X / Primary+V returning Some(copied_or_cut_text) for Copy & Cut, or None for Paste / no-op.
     pub fn handle_clipboard_key(&mut self, code: input.KeyCode, mods: input.Modifiers, clip_read: string) -> Option<string> {
-        if self.disabled || !is_primary_mod(mods) { return .None }
+        if self.disabled || !mods.primary() { return .None }
         if is_cmd_key(code, input.KEY_C, 99, 67) {
             sel := self.selected_text()
             return if sel.len > 0 { .Some(sel) } else { .None }
@@ -828,6 +824,26 @@ impl TextInputState {
         .None
     }
 
+    // Pure-view redraw helper: returns (value_changed, ui_changed) where ui_changed is true whenever
+    // focus, cursor, selection, scroll, caret blink visibility, or IME preedit changed.
+    pub fn handle_event_redraw(&mut self, ev: &ui.UiEvent, focus_id: u64) -> (bool, bool) {
+        prev_foc := self.focused
+        prev_cur := self.cursor
+        prev_anc := self.anchor
+        prev_sx := self.scroll_x
+        prev_vis := self.caret_visible()
+        prev_ime_len := self.ime_preedit.len
+        val_changed := self.handle_event(ev, focus_id)
+        ui_changed := val_changed ||
+            self.focused != prev_foc ||
+            self.cursor != prev_cur ||
+            self.anchor != prev_anc ||
+            (self.scroll_x - prev_sx).abs() > 0.01 ||
+            self.caret_visible() != prev_vis ||
+            self.ime_preedit.len != prev_ime_len
+        (val_changed, ui_changed)
+    }
+
     // Returns true if text value changed
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
         if self.disabled { return false }
@@ -847,17 +863,39 @@ impl TextInputState {
                 if !self.focused {
                     self.is_selecting = false
                     self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                    self.ime_cursor_start = 0
+                    self.ime_cursor_end = 0
                 } else if !was_foc {
                     self.touch_caret()
                     self.ensure_caret_visible()
                 }
                 false
             },
+            .WindowFocus(win_focused) => {
+                if !win_focused {
+                    self.is_selecting = false
+                    self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                    self.ime_cursor_start = 0
+                    self.ime_cursor_end = 0
+                }
+                false
+            },
+            .ImePreedit(txt, cs, ce) => {
+                if !self.focused { return false }
+                self.ime_preedit = txt.clone()
+                self.ime_cursor_start = cs
+                self.ime_cursor_end = ce
+                self.touch_caret()
+                false
+            },
             .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
                 if cid == focus_id && btn == .Left {
                     self.last_origin_x = win_pos.x - local_pos.x
                     self.handled_pointer_down = true
-                    self.click_at(local_pos.x, clicks, false, self.has_left_icon)
+                    self.ime_preedit = ""
+                    self.click_at(local_pos.x, clicks, input.current_modifiers().shift(), self.has_left_icon)
                 }
                 false
             },
@@ -868,6 +906,13 @@ impl TextInputState {
                 false
             },
             .DragEnd(did, _) => {
+                if did == focus_id {
+                    self.end_drag()
+                    self.handled_pointer_down = false
+                }
+                false
+            },
+            .DragCancel(did) => {
                 if did == focus_id {
                     self.end_drag()
                     self.handled_pointer_down = false
@@ -893,15 +938,17 @@ impl TextInputState {
             },
             .Text(s) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 self.insert_text(s.clone())
                 true
             },
             .Key(code, raw_vk, mods) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 shift := mods.shift()
-                primary := is_primary_mod(mods)
-                word_m := is_word_mod(mods)
-                is_mac := is_macos_host()
+                primary := mods.primary()
+                word_m := mods.word_mod()
+                is_mac := input.host_is_macos()
 
                 if primary {
                     if key_matches_vk(code, raw_vk, input.KEY_A, 97, 65) {
@@ -1031,7 +1078,8 @@ fn build_single_line_text_viewport(
     h := opts.height - 6.0
     text_y := (h - font_sz * 1.2) * 0.5
 
-    showing_ph := state.value.len == 0
+    has_preedit := state.focused && state.ime_preedit.len > 0 && !opts.password
+    showing_ph := state.value.len == 0 && !has_preedit
     vp_w := if est_vp_w > 40.0 { est_vp_w } else { 140.0 }
     mut ops: []ui.CanvasOp = []
 
@@ -1044,12 +1092,22 @@ fn build_single_line_text_viewport(
             ops.push(.FillRoundedRect(geom.Rect::new(1.0, caret_y, 1.5, 15.0), geom.CornerRadii::all(0.75), acc))
         }
     } else {
-        disp := if opts.password { mask_password_string(&state.value) } else { state.value.clone() }
+        mut disp := ""
+        if has_preedit {
+            pre_s := if state.cursor > 0 { state.value[0..state.cursor] } else { "" }
+            post_s := if state.cursor < state.value.len { state.value[state.cursor..state.value.len] } else { "" }
+            with_pe := pre_s + state.ime_preedit.clone()
+            disp = with_pe + post_s
+        } else if opts.password {
+            disp = mask_password_string(&state.value)
+        } else {
+            disp = state.value.clone()
+        }
         sx := compute_input_scroll_x(state, vp_w, font_sz, opts.mono, opts.password)
         acc := validation_accent(th, opts.validation)
 
         // Selection highlight rectangle
-        if state.focused && state.has_selection() {
+        if state.focused && state.has_selection() && !has_preedit {
             (a, b) := state.selection_range()
             pre_raw := if a > 0 { state.value[0..a] } else { "" }
             sel_raw := state.value[a..b]
@@ -1069,11 +1127,33 @@ fn build_single_line_text_viewport(
         fg := if state.disabled { th.text_disabled } else { th.text_primary }
         ops.push(.Text(geom.Vec2::new(-sx, text_y), disp, font_sz, fam, fg))
 
+        // IME preedit composition underline
+        if has_preedit {
+            pre_raw := if state.cursor > 0 { state.value[0..state.cursor] } else { "" }
+            px0 := measure_text_px(&pre_raw, font_sz, opts.mono) - sx
+            pw := measure_text_px(&state.ime_preedit, font_sz, opts.mono)
+            ul_y := text_y + font_sz * 1.15
+            ops.push(.FillRect(geom.Rect::new(px0, ul_y, if pw > 2.0 { pw } else { 2.0 }, 1.5), acc))
+        }
+
         // Glowing 1.5px vertical caret (blinking)
         if state.focused && state.caret_visible() {
             cur_raw := if state.cursor > 0 { state.value[0..state.cursor] } else { "" }
             cur_d := if opts.password { mask_password_string(&cur_raw) } else { cur_raw }
-            cx := measure_text_px(&cur_d, font_sz, opts.mono) - sx
+            mut cx := measure_text_px(&cur_d, font_sz, opts.mono) - sx
+            if has_preedit {
+                pe_end := if state.ime_cursor_end > 0 && state.ime_cursor_end <= state.ime_preedit.len {
+                    state.ime_cursor_end
+                } else {
+                    state.ime_preedit.len
+                }
+                if pe_end >= state.ime_preedit.len {
+                    cx += measure_text_px(&state.ime_preedit, font_sz, opts.mono)
+                } else if pe_end > 0 {
+                    pe_sub := state.ime_preedit[0..pe_end]
+                    cx += measure_text_px(&pe_sub, font_sz, opts.mono)
+                }
+            }
             caret_y := (h - 15.0) * 0.5
             ops.push(.FillRoundedRect(geom.Rect::new(cx - 1.0, caret_y - 1.0, 3.5, 17.0), geom.CornerRadii::all(1.5), acc.with_alpha(0.30)))
             ops.push(.FillRoundedRect(geom.Rect::new(cx, caret_y, 1.5, 15.0), geom.CornerRadii::all(0.75), acc))
@@ -1364,6 +1444,7 @@ pub struct TextAreaState {
     now_ms: f64,
     undo_stack: []TextSnapshot,
     redo_stack: []TextSnapshot,
+    ime_preedit: string,
 }
 
 impl TextAreaState {
@@ -1390,6 +1471,7 @@ impl TextAreaState {
             now_ms: 0.0,
             undo_stack: [],
             redo_stack: [],
+            ime_preedit: "",
         }
     }
 
@@ -1729,7 +1811,7 @@ impl TextAreaState {
     }
 
     pub fn handle_clipboard_key(&mut self, code: input.KeyCode, mods: input.Modifiers, clip_read: string) -> Option<string> {
-        if self.disabled || !is_primary_mod(mods) { return .None }
+        if self.disabled || !mods.primary() { return .None }
         if is_cmd_key(code, input.KEY_C, 99, 67) {
             sel := self.selected_text()
             return if sel.len > 0 { .Some(sel) } else { .None }
@@ -1753,6 +1835,26 @@ impl TextAreaState {
         .None
     }
 
+    // Pure-view redraw helper: returns (value_changed, ui_changed) whenever text, focus, cursor,
+    // selection, scroll, caret blink visibility, or IME preedit changed.
+    pub fn handle_event_redraw(&mut self, ev: &ui.UiEvent, focus_id: u64) -> (bool, bool) {
+        prev_foc := self.focused
+        prev_cur := self.cursor
+        prev_anc := self.anchor
+        prev_sy := self.scroll_y
+        prev_vis := self.caret_visible()
+        prev_ime_len := self.ime_preedit.len
+        val_changed := self.handle_event(ev, focus_id)
+        ui_changed := val_changed ||
+            self.focused != prev_foc ||
+            self.cursor != prev_cur ||
+            self.anchor != prev_anc ||
+            (self.scroll_y - prev_sy).abs() > 0.01 ||
+            self.caret_visible() != prev_vis ||
+            self.ime_preedit.len != prev_ime_len
+        (val_changed, ui_changed)
+    }
+
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
         if self.disabled { return false }
         match ev {
@@ -1771,10 +1873,25 @@ impl TextAreaState {
                 if !self.focused {
                     self.is_selecting = false
                     self.handled_pointer_down = false
+                    self.ime_preedit = ""
                 } else if !was_foc {
                     self.touch_caret()
                     self.ensure_caret_visible()
                 }
+                false
+            },
+            .WindowFocus(win_focused) => {
+                if !win_focused {
+                    self.is_selecting = false
+                    self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                }
+                false
+            },
+            .ImePreedit(txt, _, _) => {
+                if !self.focused { return false }
+                self.ime_preedit = txt.clone()
+                self.touch_caret()
                 false
             },
             .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
@@ -1782,7 +1899,8 @@ impl TextAreaState {
                     self.last_origin_x = win_pos.x - local_pos.x
                     self.last_origin_y = win_pos.y - local_pos.y
                     self.handled_pointer_down = true
-                    self.click_at(local_pos.x, local_pos.y, clicks, false)
+                    self.ime_preedit = ""
+                    self.click_at(local_pos.x, local_pos.y, clicks, input.current_modifiers().shift())
                 }
                 false
             },
@@ -1793,6 +1911,13 @@ impl TextAreaState {
                 false
             },
             .DragEnd(did, _) => {
+                if did == focus_id {
+                    self.end_drag()
+                    self.handled_pointer_down = false
+                }
+                false
+            },
+            .DragCancel(did) => {
                 if did == focus_id {
                     self.end_drag()
                     self.handled_pointer_down = false
@@ -1822,15 +1947,17 @@ impl TextAreaState {
             },
             .Text(s) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 self.insert_text(s.clone())
                 true
             },
             .Key(code, raw_vk, mods) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 shift := mods.shift()
-                primary := is_primary_mod(mods)
-                word_m := is_word_mod(mods)
-                is_mac := is_macos_host()
+                primary := mods.primary()
+                word_m := mods.word_mod()
+                is_mac := input.host_is_macos()
 
                 if primary {
                     if key_matches_vk(code, raw_vk, input.KEY_A, 97, 65) {
@@ -2598,6 +2725,12 @@ impl SelectState {
                 self.focused = fid == trigger_click_id
                 .None
             },
+            .WindowFocus(win_focused) => {
+                if !win_focused && self.open {
+                    self.close()
+                }
+                .None
+            },
             .Click(cid, btn, _) if btn == .Left => {
                 if cid == trigger_click_id && trigger_click_id != 0 {
                     self.focused = true
@@ -2788,7 +2921,7 @@ pub fn select_dropdown(
             .squircle(th.squircle_exp)
             .overlay_surface(th)
             .border(1.0, th.border_strong)
-            .on_hover(u64(0x5711_5E1E))
+            .blocks_pointer()
             .child(move items_box)
         if !th.motion.is_instant() {
             menu = menu
