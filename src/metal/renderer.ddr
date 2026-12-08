@@ -30,8 +30,10 @@ struct MetalSels {
     rpd_cls: objc.Id,
     command_buffer: objc.Sel,
     commit: objc.Sel,
+    wait_until_scheduled: objc.Sel,
     wait_until_completed: objc.Sel,
     present_drawable: objc.Sel,
+    present: objc.Sel,
     drawable_texture: objc.Sel,
     buf_contents: objc.Sel,
     compute_encoder: objc.Sel,
@@ -67,8 +69,10 @@ unsafe fn init_metal_sels() -> MetalSels {
         rpd_cls: objc.cls(c"MTLRenderPassDescriptor"),
         command_buffer: objc.sel(c"commandBuffer"),
         commit: objc.sel(c"commit"),
+        wait_until_scheduled: objc.sel(c"waitUntilScheduled"),
         wait_until_completed: objc.sel(c"waitUntilCompleted"),
         present_drawable: objc.sel(c"presentDrawable:"),
+        present: objc.sel(c"present"),
         drawable_texture: objc.sel(c"texture"),
         buf_contents: objc.sel(c"contents"),
         compute_encoder: objc.sel(c"computeCommandEncoder"),
@@ -113,17 +117,19 @@ pub struct MetalRenderer {
     nearest_sampler: objc.Id,
     sels: MetalSels,
 
-    // 3-slot upload buffer ring pool (geometric power-of-2 growth)
+    // 3-slot upload buffer ring pool (geometric power-of-2 growth) + per-slot in-flight command buffer tracking
     inst_ring: [objc.Id; 3],
     inst_cap: [usize; 3],
     extra_ring: [objc.Id; 3],
     extra_cap: [usize; 3],
     cell_ring: [objc.Id; 3],
     cell_cap: [usize; 3],
+    cmd_ring: [objc.Id; 3],
     frame_slot: i32,
 
     // Persistent per-frame scratch buffers (zero heap churn after warmup)
     grid_order_scratch: []i32,
+    glass_slots_scratch: []GlassSlot,
     readback_scratch: []u8,
 
     // High-precision per-frame GPU/encode timing telemetry (microseconds)
@@ -412,8 +418,10 @@ impl MetalRenderer {
                 extra_cap: [0, 0, 0],
                 cell_ring: [nil, nil, nil],
                 cell_cap: [0, 0, 0],
+                cmd_ring: [nil, nil, nil],
                 frame_slot: 0,
                 grid_order_scratch: [],
+                glass_slots_scratch: [],
                 readback_scratch: [],
                 last_encode_us: 0.0,
                 last_gpu_submit_us: 0.0,
@@ -479,8 +487,10 @@ impl MetalRenderer {
                 extra_cap: [0, 0, 0],
                 cell_ring: [nil, nil, nil],
                 cell_cap: [0, 0, 0],
+                cmd_ring: [nil, nil, nil],
                 frame_slot: 0,
                 grid_order_scratch: [],
+                glass_slots_scratch: [],
                 readback_scratch: [],
                 last_encode_us: 0.0,
                 last_gpu_submit_us: 0.0,
@@ -600,8 +610,10 @@ impl MetalRenderer {
                     extra_cap: [0, 0, 0],
                     cell_ring: [nil, nil, nil],
                     cell_cap: [0, 0, 0],
+                    cmd_ring: [nil, nil, nil],
                     frame_slot: 0,
                     grid_order_scratch: [],
+                    glass_slots_scratch: [],
                     readback_scratch: [],
                     last_encode_us: 0.0,
                     last_gpu_submit_us: 0.0,
@@ -661,6 +673,11 @@ impl MetalRenderer {
         if target_is("macos") {
             unsafe {
                 for i in 0..RING_SLOTS {
+                    if !self.cmd_ring[i].is_null() {
+                        objc.msg_void(self.cmd_ring[i], self.sels.wait_until_completed)
+                        objc.release(self.cmd_ring[i])
+                        self.cmd_ring[i] = ffi.null_mut<ffi.c_void>()
+                    }
                     objc.release(self.inst_ring[i])
                     objc.release(self.extra_ring[i])
                     objc.release(self.cell_ring[i])
@@ -795,6 +812,7 @@ impl MetalRenderer {
 
     pub fn atlas_fill_ratio(&self) -> f32 { self.atlas.fill_ratio() }
     pub fn atlas_generation(&self) -> u32 { self.atlas.generation }
+    pub fn needs_redraw_for_atlas(&self) -> bool { self.atlas.needs_reset() }
 
     // Rasterize (on demand) and emit pixel-snapped or smoothly GPU-scaled GlyphQuads into `scene`
     // with top-left origin `(x, y)`. Returns total horizontal advance in logical points.
@@ -1311,7 +1329,7 @@ impl MetalRenderer {
     }
 
     unsafe fn emit_cell_grid_range(
-        &self,
+        &mut self,
         enc: objc.Id,
         sc: &scene.GpuScene,
         cell_buf: objc.Id,
@@ -1319,7 +1337,6 @@ impl MetalRenderer {
         max_z: i32,
         check_max: bool,
         dirty: &mut GlassDirtyTracker,
-        glass_slots: &mut []GlassSlot,
     ) -> bool {
         if grid_cursor >= self.grid_order_scratch.len { return false }
         if check_max && sc.cell_grids[self.grid_order_scratch[grid_cursor]].z_layer > max_z {
@@ -1334,7 +1351,7 @@ impl MetalRenderer {
             grid_cursor += 1
             if gd.cell_count <= 0 { continue }
             dirty.mark_rect(
-                glass_slots,
+                &mut self.glass_slots_scratch,
                 gd.origin_x,
                 gd.origin_y,
                 gd.origin_x + f32(gd.cols) * gd.cell_w,
@@ -1383,6 +1400,13 @@ impl MetalRenderer {
         sc.sort_by_layer()
         slot := self.frame_slot
         self.frame_slot = (self.frame_slot + 1) % RING_SLOTS
+
+        // Ensure the GPU has finished reading this ring slot from 3 frames ago before overwriting!
+        if !self.cmd_ring[slot].is_null() {
+            objc.msg_void(self.cmd_ring[slot], self.sels.wait_until_completed)
+            objc.release(self.cmd_ring[slot])
+            self.cmd_ring[slot] = ffi.null_mut<ffi.c_void>()
+        }
 
         // 1. Upload instances, extras, and cell grid entries into the active ring slot
         inst_count := sc.instances.len
@@ -1460,10 +1484,9 @@ impl MetalRenderer {
         mut cur_backdrop := ffi.null_mut<ffi.c_void>()
         mut blur_passes: i32 = 0
         mut dirty := GlassDirtyTracker::new()
-        mut glass_slots: []GlassSlot = []
+        self.glass_slots_scratch.clear()
         if has_glass {
-            glass_slots.reserve(16)
-            dirty.prepare(&mut glass_slots, &sc.instances)
+            dirty.prepare(&mut self.glass_slots_scratch, &sc.instances)
         }
         self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
 
@@ -1472,13 +1495,13 @@ impl MetalRenderer {
         while idx < inst_count {
             inst_z := sc.instances[idx].z_layer
             // Emit any CellGrids whose z_layer is strictly below this SDF batch (so modals/overlays paint ON TOP!)
-            if grid_cursor < grid_count && self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z - 1, true, &mut dirty, &mut glass_slots) {
+            if grid_cursor < grid_count && self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z - 1, true, &mut dirty) {
                 self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
                 bound_tex_id = 0
             }
 
             if has_glass && is_glass_inst(&sc.instances[idx]) {
-                dirty.advance_to(&glass_slots, idx)
+                dirty.advance_to(&self.glass_slots_scratch, idx)
                 // Flush same-z CellGrids only if not nested inside this glass panel (preserves sibling terminals while keeping child terminals ON TOP!)
                 if grid_cursor < grid_count {
                     gd_next := sc.cell_grids[self.grid_order_scratch[grid_cursor]]
@@ -1486,7 +1509,7 @@ impl MetalRenderer {
                         gx1 := gd_next.origin_x + f32(gd_next.cols) * gd_next.cell_w
                         gy1 := gd_next.origin_y + f32(gd_next.rows) * gd_next.cell_h
                         if !rect_inside_inst(gd_next.origin_x, gd_next.origin_y, gx1, gy1, &sc.instances[idx]) {
-                            if self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z, true, &mut dirty, &mut glass_slots) {
+                            if self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, inst_z, true, &mut dirty) {
                                 self.bind_sdf_state(enc, inst_buf, extra_buf, uniforms, cur_backdrop)
                                 bound_tex_id = 0
                             }
@@ -1495,12 +1518,12 @@ impl MetalRenderer {
                 }
 
                 // Refresh 5-mip Kawase backdrop ONLY when this specific glass panel is dirty!
-                if dirty.is_inst_dirty(&glass_slots, idx) {
+                if dirty.is_inst_dirty(&self.glass_slots_scratch, idx) {
                     objc.msg_void(enc, self.sels.end_encoding)
                     self.encode_backdrop_blur(cmd, target_tex)
                     blur_passes += 1
                     cur_backdrop = self.backdrop_tex
-                    dirty.mark_all_clean(&mut glass_slots)
+                    dirty.mark_all_clean(&mut self.glass_slots_scratch)
                     enc = self.begin_pass(cmd, target_tex, w_px, h_px, false, clear)
                     if enc.is_null() {
                         return .Err("failed to resume render pass after glass blur")
@@ -1512,7 +1535,7 @@ impl MetalRenderer {
                 // Batch consecutive clean non-overlapping glass rects at this z_layer sharing this captured backdrop
                 mut g_end := idx + 1
                 while g_end < inst_count && is_glass_inst(&sc.instances[g_end]) && sc.instances[g_end].z_layer == inst_z {
-                    if dirty.is_inst_dirty(&glass_slots, g_end) { break }
+                    if dirty.is_inst_dirty(&self.glass_slots_scratch, g_end) { break }
                     mut overlaps_prev := false
                     for prev in idx..g_end {
                         if inst_overlap_strict(&sc.instances[prev], &sc.instances[g_end]) {
@@ -1532,9 +1555,9 @@ impl MetalRenderer {
                     usize(g_end - idx),
                     usize(idx),
                 )
-                dirty.advance_to(&glass_slots, g_end)
+                dirty.advance_to(&self.glass_slots_scratch, g_end)
                 for k in idx..g_end {
-                    dirty.mark_inst(&mut glass_slots, &sc.instances[k])
+                    dirty.mark_inst(&mut self.glass_slots_scratch, &sc.instances[k])
                 }
                 idx = g_end
                 continue
@@ -1565,7 +1588,7 @@ impl MetalRenderer {
             )
             if has_glass && dirty.undirty_count > 0 {
                 for k in idx..batch_end {
-                    dirty.mark_inst(&mut glass_slots, &sc.instances[k])
+                    dirty.mark_inst(&mut self.glass_slots_scratch, &sc.instances[k])
                     if dirty.undirty_count <= 0 { break }
                 }
             }
@@ -1574,7 +1597,7 @@ impl MetalRenderer {
 
         // 3. Emit any remaining CellGrids (z_layer >= last SDF instance)
         if grid_cursor < grid_count {
-            _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, 0, false, &mut dirty, &mut glass_slots)
+            _ := self.emit_cell_grid_range(enc, sc, cell_buf, &mut grid_cursor, 0, false, &mut dirty)
         }
 
         self.last_glass_blur_passes = blur_passes
@@ -1863,6 +1886,20 @@ impl MetalRenderer {
         width_px: i32,
         height_px: i32,
     ) -> Result<(), string> {
+        self.render_to_drawable_synced(sc, clear, drawable, width_px, height_px, false)
+    }
+
+    // Live presentation with optional synchronous CATransaction handoff (`wait_scheduled = true`
+    // pairs with `CAMetalLayer.presentsWithTransaction = YES` during macOS live window resize).
+    pub fn render_to_drawable_synced(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        drawable: objc.Id,
+        width_px: i32,
+        height_px: i32,
+        wait_scheduled: bool,
+    ) -> Result<(), string> {
         if target_is("macos") {
             if drawable.is_null() || width_px <= 0 || height_px <= 0 {
                 return .Ok(())
@@ -1883,6 +1920,7 @@ impl MetalRenderer {
                 cmd := objc.msg_ptr(self.queue, self.sels.command_buffer)
                 if cmd.is_null() { return .Err("failed to create MTLCommandBuffer") }
 
+                used_slot := self.frame_slot
                 if sc.has_glass() {
                     if !self.ensure_canvas(eff_w, eff_h) {
                         return .Err("failed to allocate offscreen canvas for glass pass")
@@ -1907,8 +1945,17 @@ impl MetalRenderer {
                 t_enc1 := clock.monotonic_ns()
                 self.last_encode_us = f64(t_enc1 - t_enc0) / 1000.0
 
-                objc.msg_set_ptr(cmd, self.sels.present_drawable, drawable)
-                objc.msg_void(cmd, self.sels.commit)
+                // Track in-flight command buffer for this ring slot so CPU can never overwrite GPU data!
+                self.cmd_ring[used_slot] = objc.retain(cmd)
+
+                if wait_scheduled {
+                    objc.msg_void(cmd, self.sels.commit)
+                    objc.msg_void(cmd, self.sels.wait_until_scheduled)
+                    objc.msg_void(drawable, self.sels.present)
+                } else {
+                    objc.msg_set_ptr(cmd, self.sels.present_drawable, drawable)
+                    objc.msg_void(cmd, self.sels.commit)
+                }
                 self.last_gpu_submit_us = f64(clock.monotonic_ns() - t_enc1) / 1000.0
                 self.last_readback_us = 0.0
             }
@@ -1993,4 +2040,50 @@ fn test_glass_dirty_tracker_no_overflow_and_gpu_pass_count() {
     gpu_overlap_ms := (r.last_encode_us() + r.last_gpu_submit_us()) / 1000.0
     assert(passes_overlap == 2, f"expected 2 blur passes with overlapping glass popup, got {passes_overlap}")
     print(f"PASS: 2880x1800 Retina glass batching: disjoint={passes_disjoint} pass ({gpu_disjoint_ms}ms GPU), overlap={passes_overlap} passes ({gpu_overlap_ms}ms GPU)")
+}
+
+@test
+fn test_vertex_clip_culling_and_atlas_reset_flag() {
+    mut r := match MetalRenderer::new() {
+        .Ok(rr) => rr,
+        .Err(e) => { print(f"MetalRenderer::new failed: {e}"); assert(false); return },
+    }
+    defer { r.dispose() }
+    assert(!r.needs_redraw_for_atlas())
+
+    mut sc := scene.GpuScene::new(100.0, 100.0, 1.0)
+    // Clip to [20..60, 20..60]
+    sc.push_clip(geom.Rect::new(20.0, 20.0, 40.0, 40.0), 0.0)
+    // Partially clipped red rect [0..100, 0..100] -> must paint ONLY inside [20..60, 20..60]
+    sc.push_rect(
+        geom.Rect::new(0.0, 0.0, 100.0, 100.0),
+        geom.CornerRadii::zero(),
+        color.Color::rgba(1.0, 0.0, 0.0, 1.0),
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+    // Completely clipped-out green rect [70..95, 70..95] -> must be vertex-culled
+    sc.push_rect(
+        geom.Rect::new(70.0, 70.0, 25.0, 25.0),
+        geom.CornerRadii::zero(),
+        color.Color::rgba(0.0, 1.0, 0.0, 1.0),
+        0.0,
+        color.Color::transparent(),
+        1.0,
+    )
+    sc.pop_clip()
+
+    mut rgba: []u8 = []
+    (w, h) := r.render_headless_rgba(&mut sc, color.Color::rgba(0.0, 0.0, 0.0, 1.0), &mut rgba).unwrap()
+    assert(w == 100 && h == 100)
+    // Inside clip (40, 40) -> red
+    off_in := (40 * 100 + 40) * 4
+    assert(rgba[off_in] > 240 && rgba[off_in + 1] < 10 && rgba[off_in + 2] < 10)
+    // Outside clip (10, 10) -> clear black
+    off_out := (10 * 100 + 10) * 4
+    assert(rgba[off_out] < 10 && rgba[off_out + 1] < 10 && rgba[off_out + 2] < 10)
+    // Culled green rect position (80, 80) -> clear black
+    off_cull := (80 * 100 + 80) * 4
+    assert(rgba[off_cull] < 10 && rgba[off_cull + 1] < 10 && rgba[off_cull + 2] < 10)
 }

@@ -43,8 +43,96 @@ pub const DEFAULT_UNIFIED_TITLEBAR_HEIGHT: f32 = 52.0
 pub const DEFAULT_TRAFFIC_LIGHT_INSET: f32 = 84.0
 // NSDragOperationCopy = 1
 const NS_DRAG_OP_COPY: usize = 1
+// NSTrackingMouseEnteredAndExited(0x01) | NSTrackingCursorUpdate(0x04) | NSTrackingActiveAlways(0x80) | NSTrackingInVisibleRect(0x200)
+const NS_TRACKING_AREA_OPTS: usize = 0x285
+const NS_NOT_FOUND: usize = 0x7fff_ffff_ffff_ffff
 
 const DROP_BUF_CAP: i32 = 4096
+const IME_BUF_CAP: i32 = 1024
+
+fn cursor_kind_to_u32(kind: input.CursorKind) -> u32 {
+    match kind {
+        .Arrow => 0,
+        .IBeam => 1,
+        .Pointer => 2,
+        .ResizeEW => 3,
+        .ResizeNS => 4,
+        .ResizeNWSE => 5,
+        .ResizeNESW => 6,
+        .Grab => 7,
+        .Grabbing => 8,
+        .Crosshair => 9,
+        .NotAllowed => 10,
+    }
+}
+
+fn cursor_kind_from_u32(code: u32) -> input.CursorKind {
+    if code == 1 { return .IBeam }
+    if code == 2 { return .Pointer }
+    if code == 3 { return .ResizeEW }
+    if code == 4 { return .ResizeNS }
+    if code == 5 { return .ResizeNWSE }
+    if code == 6 { return .ResizeNESW }
+    if code == 7 { return .Grab }
+    if code == 8 { return .Grabbing }
+    if code == 9 { return .Crosshair }
+    if code == 10 { return .NotAllowed }
+    .Arrow
+}
+
+// Converts a UTF-16 code unit offset (AppKit NSRange) to a UTF-8 byte offset in `s`.
+pub fn utf16_index_to_utf8_byte(s: &str, u16_idx: usize) -> i32 {
+    if u16_idx == 0 || s.len == 0 { return 0 }
+    bs := s.as_bytes()
+    mut units: usize = 0
+    mut i: i32 = 0
+    while i < bs.len {
+        if units >= u16_idx { return i }
+        b := bs[i]
+        if b < 0x80 {
+            units += 1
+            i += 1
+        } else if b.bit_and(0xe0) == 0xc0 {
+            units += 1
+            i += 2
+        } else if b.bit_and(0xf0) == 0xe0 {
+            units += 1
+            i += 3
+        } else if b.bit_and(0xf8) == 0xf0 {
+            // Supplementary Unicode scalar values occupy 2 UTF-16 code units (surrogate pair)
+            units += 2
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    bs.len
+}
+
+pub fn utf8_to_utf16_len(s: &str) -> usize {
+    bs := s.as_bytes()
+    mut units: usize = 0
+    mut i: i32 = 0
+    while i < bs.len {
+        b := bs[i]
+        if b < 0x80 {
+            units += 1
+            i += 1
+        } else if b.bit_and(0xe0) == 0xc0 {
+            units += 1
+            i += 2
+        } else if b.bit_and(0xf0) == 0xe0 {
+            units += 1
+            i += 3
+        } else if b.bit_and(0xf8) == 0xf0 {
+            units += 2
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    units
+}
 
 pub type LiveResizeCallback = extern "C" fn(*mut ffi.c_void, f32, f32, f32)
 
@@ -59,6 +147,10 @@ pub struct WindowCallbackState {
     scale_changed: u32,
     focus_changed: u32,
     focused: u32,
+    mouse_exited: u32,
+    screen_changed: u32,
+    cursor_dirty: u32,
+    current_cursor_code: u32,
     live_resize: u32,
     has_live_resize_cb: u32,
     in_live_cb: u32,
@@ -76,6 +168,20 @@ pub struct WindowCallbackState {
     titlebar_height: f32,
     left_mouse_down: u32,
     last_left_down_event: objc.Id,
+    ime_active: u32,
+    ime_rect_x: f32,
+    ime_rect_y: f32,
+    ime_rect_w: f32,
+    ime_rect_h: f32,
+    ime_has_marked: u32,
+    ime_preedit_dirty: u32,
+    ime_preedit_len: i32,
+    ime_preedit_utf16_len: usize,
+    ime_preedit_sel_loc: usize,
+    ime_preedit_sel_len: usize,
+    ime_preedit_buf: [u8; 1024],
+    ime_commit_len: i32,
+    ime_commit_buf: [u8; 1024],
     drop_len: i32,
     drop_buf: [u8; 4096],
 }
@@ -331,6 +437,63 @@ pub unsafe fn record_view_left_mouse_up(view: objc.Id) {
     st.write(v)
 }
 
+pub unsafe fn view_has_marked_text_flag(view: objc.Id) -> bool {
+    if view.is_null() { return false }
+    st_raw := objc.get_ivar_ptr(view, c"_state_ptr")
+    if st_raw.is_null() { return false }
+    st_raw.cast<WindowCallbackState>().read().ime_has_marked != 0
+}
+
+// Drains any IME preedit / commit text written by NSTextInputClient callbacks during handleEvent:.
+// Returns `(preedit_changed, preedit_str, preedit_start_byte, preedit_end_byte, commit_str)`.
+pub unsafe fn view_drain_ime_state(view: objc.Id) -> (bool, string, i32, i32, string) {
+    if view.is_null() { return (false, "", 0, 0, "") }
+    st_raw := objc.get_ivar_ptr(view, c"_state_ptr")
+    if st_raw.is_null() { return (false, "", 0, 0, "") }
+    st := st_raw.cast<WindowCallbackState>()
+    mut v := st.read()
+    pre_dirty := v.ime_preedit_dirty != 0
+    pre_len := v.ime_preedit_len
+    pre_sel_loc := v.ime_preedit_sel_loc
+    pre_sel_len := v.ime_preedit_sel_len
+    com_len := v.ime_commit_len
+    if !pre_dirty && com_len <= 0 {
+        return (false, "", 0, 0, "")
+    }
+    mut pre_str := ""
+    mut pre_b0: i32 = 0
+    mut pre_b1: i32 = 0
+    if pre_dirty && pre_len > 0 {
+        n := if pre_len <= IME_BUF_CAP { pre_len } else { IME_BUF_CAP }
+        mut seg: []u8 = []
+        seg.reserve(n)
+        for k in 0..n { seg.push(v.ime_preedit_buf[k]) }
+        match utf8.decode(&seg) {
+            .Ok(s) => {
+                pre_b0 = utf16_index_to_utf8_byte(s.as_str(), pre_sel_loc)
+                pre_b1 = utf16_index_to_utf8_byte(s.as_str(), pre_sel_loc + pre_sel_len)
+                pre_str = move s
+            },
+            .Err(_) => {},
+        }
+    }
+    mut com_str := ""
+    if com_len > 0 {
+        n := if com_len <= IME_BUF_CAP { com_len } else { IME_BUF_CAP }
+        mut seg: []u8 = []
+        seg.reserve(n)
+        for k in 0..n { seg.push(v.ime_commit_buf[k]) }
+        match utf8.decode(&seg) {
+            .Ok(s) => { com_str = move s },
+            .Err(_) => {},
+        }
+    }
+    v.ime_preedit_dirty = 0
+    v.ime_commit_len = 0
+    st.write(v)
+    (pre_dirty, move pre_str, pre_b0, pre_b1, move com_str)
+}
+
 // Returns true when `win_pt` (NSEvent.locationInWindow) lands inside any visible native traffic light button.
 pub unsafe fn point_hits_traffic_lights(win: objc.Id, win_pt: objc.CGPoint) -> bool {
     if win.is_null() { return false }
@@ -477,6 +640,7 @@ extern "C" fn on_window_did_become_key(self_obj: objc.Id, _sel: objc.Sel, _note:
         mut v := st.read()
         v.focus_changed = 1
         v.focused = 1
+        v.cursor_dirty = 1
         st.write(v)
     }
 }
@@ -489,6 +653,8 @@ extern "C" fn on_window_did_resign_key(self_obj: objc.Id, _sel: objc.Sel, _note:
         mut v := st.read()
         v.focus_changed = 1
         v.focused = 0
+        v.left_mouse_down = 0
+        v.cursor_dirty = 1
         st.write(v)
     }
 }
@@ -500,6 +666,9 @@ extern "C" fn on_window_start_live_resize(self_obj: objc.Id, _sel: objc.Sel, _no
         st := st_raw.cast<WindowCallbackState>()
         mut v := st.read()
         v.live_resize = 1
+        if !v.ns_layer.is_null() {
+            objc.msg_set_bool(v.ns_layer, objc.sel(c"setPresentsWithTransaction:"), 1)
+        }
         st.write(v)
     }
 }
@@ -512,9 +681,37 @@ extern "C" fn on_window_end_live_resize(self_obj: objc.Id, _sel: objc.Sel, _note
         mut v := st.read()
         v.live_resize = 0
         v.resized = 1
+        if !v.ns_layer.is_null() {
+            objc.msg_set_bool(v.ns_layer, objc.sel(c"setPresentsWithTransaction:"), 0)
+        }
         if v.full_size_content_view != 0 && v.titlebar_height > 0.0 {
             align_traffic_lights_for_height(v.ns_window, v.titlebar_height)
         }
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_did_exit_fullscreen(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.resized = 1
+        if v.full_size_content_view != 0 && v.titlebar_height > 0.0 {
+            align_traffic_lights_for_height(v.ns_window, v.titlebar_height)
+        }
+        st.write(v)
+    }
+}
+
+extern "C" fn on_window_did_change_screen(self_obj: objc.Id, _sel: objc.Sel, _note: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.screen_changed = 1
         st.write(v)
     }
 }
@@ -538,6 +735,209 @@ extern "C" fn view_noop_event(_self_obj: objc.Id, _sel: objc.Sel, _ev: objc.Id) 
 
 extern "C" fn view_wants_update_layer(_self_obj: objc.Id, _sel: objc.Sel) -> u8 {
     1
+}
+
+extern "C" fn view_mouse_entered(self_obj: objc.Id, _sel: objc.Sel, _ev: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.cursor_dirty = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn view_mouse_exited(self_obj: objc.Id, _sel: objc.Sel, _ev: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.mouse_exited = 1
+        v.cursor_dirty = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn view_cursor_update(self_obj: objc.Id, _sel: objc.Sel, _ev: objc.Id) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        v.cursor_dirty = 0
+        kind := cursor_kind_from_u32(v.current_cursor_code)
+        st.write(v)
+        cursor.set_cursor(kind)
+    }
+}
+
+// Unwraps NSString or NSAttributedString into a UTF-8 Dunder string.
+unsafe fn unwrap_ns_or_attributed_string(obj: objc.Id) -> string {
+    if obj.is_null() { return "" }
+    str_sel := objc.sel(c"string")
+    if objc.msg_get_bool_ptr(obj, objc.sel(c"respondsToSelector:"), str_sel) != 0 {
+        inner := objc.msg_ptr(obj, str_sel)
+        return objc.nsstring_to_string(inner)
+    }
+    objc.nsstring_to_string(obj)
+}
+
+extern "C" fn view_insert_text(self_obj: objc.Id, _sel: objc.Sel, str_obj: objc.Id, _repl: objc.NSRange) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        text := unwrap_ns_or_attributed_string(str_obj)
+        bs := text.as_str().as_bytes()
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        if v.ime_has_marked != 0 {
+            v.ime_has_marked = 0
+            v.ime_preedit_len = 0
+            v.ime_preedit_utf16_len = 0
+            v.ime_preedit_sel_loc = 0
+            v.ime_preedit_sel_len = 0
+            v.ime_preedit_dirty = 1
+        }
+        n := if bs.len <= IME_BUF_CAP { bs.len } else { IME_BUF_CAP }
+        for k in 0..n {
+            v.ime_commit_buf[k] = bs[k]
+        }
+        v.ime_commit_len = n
+        st.write(v)
+    }
+}
+
+extern "C" fn view_set_marked_text(
+    self_obj: objc.Id,
+    _sel: objc.Sel,
+    str_obj: objc.Id,
+    sel_range: objc.NSRange,
+    _repl: objc.NSRange,
+) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        text := unwrap_ns_or_attributed_string(str_obj)
+        bs := text.as_str().as_bytes()
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        n := if bs.len <= IME_BUF_CAP { bs.len } else { IME_BUF_CAP }
+        for k in 0..n {
+            v.ime_preedit_buf[k] = bs[k]
+        }
+        v.ime_preedit_len = n
+        v.ime_preedit_utf16_len = utf8_to_utf16_len(text.as_str())
+        v.ime_preedit_sel_loc = sel_range.location
+        v.ime_preedit_sel_len = sel_range.length
+        v.ime_has_marked = if n > 0 { 1 } else { 0 }
+        v.ime_preedit_dirty = 1
+        st.write(v)
+    }
+}
+
+extern "C" fn view_unmark_text(self_obj: objc.Id, _sel: objc.Sel) {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return }
+        st := st_raw.cast<WindowCallbackState>()
+        mut v := st.read()
+        if v.ime_has_marked != 0 {
+            v.ime_has_marked = 0
+            v.ime_preedit_len = 0
+            v.ime_preedit_utf16_len = 0
+            v.ime_preedit_sel_loc = 0
+            v.ime_preedit_sel_len = 0
+            v.ime_preedit_dirty = 1
+            st.write(v)
+        }
+    }
+}
+
+extern "C" fn view_has_marked_text(self_obj: objc.Id, _sel: objc.Sel) -> u8 {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() { return 0 }
+        if st_raw.cast<WindowCallbackState>().read().ime_has_marked != 0 { 1 } else { 0 }
+    }
+}
+
+extern "C" fn view_marked_range(self_obj: objc.Id, _sel: objc.Sel) -> objc.NSRange {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() {
+            return objc.NSRange { location: NS_NOT_FOUND, length: 0 }
+        }
+        v := st_raw.cast<WindowCallbackState>().read()
+        if v.ime_has_marked != 0 && v.ime_preedit_utf16_len > 0 {
+            return objc.NSRange { location: 0, length: v.ime_preedit_utf16_len }
+        }
+        objc.NSRange { location: NS_NOT_FOUND, length: 0 }
+    }
+}
+
+extern "C" fn view_selected_range(self_obj: objc.Id, _sel: objc.Sel) -> objc.NSRange {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() {
+            return objc.NSRange { location: 0, length: 0 }
+        }
+        v := st_raw.cast<WindowCallbackState>().read()
+        if v.ime_has_marked != 0 {
+            return objc.NSRange { location: v.ime_preedit_sel_loc, length: v.ime_preedit_sel_len }
+        }
+        objc.NSRange { location: 0, length: 0 }
+    }
+}
+
+extern "C" fn view_do_command_by_selector(_self_obj: objc.Id, _sel: objc.Sel, _cmd: objc.Sel) {}
+
+extern "C" fn view_valid_attributes_for_marked_text(_self_obj: objc.Id, _sel: objc.Sel) -> objc.Id {
+    unsafe { objc.msg_ptr(objc.cls(c"NSArray"), objc.sel(c"array")) }
+}
+
+extern "C" fn view_attributed_substring(
+    _self_obj: objc.Id,
+    _sel: objc.Sel,
+    _range: objc.NSRange,
+    _actual: *mut objc.NSRange,
+) -> objc.Id {
+    ffi.null_mut<ffi.c_void>()
+}
+
+extern "C" fn view_first_rect_for_char_range(
+    self_obj: objc.Id,
+    _sel: objc.Sel,
+    _range: objc.NSRange,
+    _actual: *mut objc.NSRange,
+) -> objc.CGRect {
+    unsafe {
+        st_raw := objc.get_ivar_ptr(self_obj, c"_state_ptr")
+        if st_raw.is_null() {
+            return objc.CGRect { origin: objc.CGPoint { x: 0.0, y: 0.0 }, size: objc.CGSize { width: 1.0, height: 18.0 } }
+        }
+        v := st_raw.cast<WindowCallbackState>().read()
+        if v.ns_window.is_null() || v.ns_view.is_null() {
+            return objc.CGRect { origin: objc.CGPoint { x: 0.0, y: 0.0 }, size: objc.CGSize { width: 1.0, height: 18.0 } }
+        }
+        bounds := objc.msg_get_rect(v.ns_view, objc.sel(c"bounds"))
+        h := if bounds.size.height > 0.0 { bounds.size.height } else { f64(v.height) }
+        rx := if v.ime_active != 0 { f64(v.ime_rect_x) } else { 20.0 }
+        ry_top := if v.ime_active != 0 { f64(v.ime_rect_y) } else { 60.0 }
+        rw := if v.ime_active != 0 && v.ime_rect_w > 1.0 { f64(v.ime_rect_w) } else { 1.0 }
+        rh := if v.ime_active != 0 && v.ime_rect_h > 1.0 { f64(v.ime_rect_h) } else { 20.0 }
+        view_rect := objc.CGRect {
+            origin: objc.CGPoint { x: rx, y: h - ry_top - rh },
+            size: objc.CGSize { width: rw, height: rh },
+        }
+        win_rect := objc.msg_convert_rect_view(v.ns_view, objc.sel(c"convertRect:toView:"), view_rect, ffi.null_mut<ffi.c_void>())
+        objc.msg_convert_rect(v.ns_window, objc.sel(c"convertRectToScreen:"), win_rect)
+    }
+}
+
+extern "C" fn view_char_index_for_point(_self_obj: objc.Id, _sel: objc.Sel, _pt: objc.CGPoint) -> usize {
+    0
 }
 
 extern "C" fn view_dragging_entered(_self_obj: objc.Id, _sel: objc.Sel, _sender: objc.Id) -> usize {
@@ -605,6 +1005,8 @@ unsafe fn ensure_window_delegate_class() -> objc.Class {
     _ := objc.class_addMethod(cls, objc.sel(c"windowDidResignKey:"), on_window_did_resign_key, c"v@:@".as_ptr())
     _ := objc.class_addMethod(cls, objc.sel(c"windowWillStartLiveResize:"), on_window_start_live_resize, c"v@:@".as_ptr())
     _ := objc.class_addMethod(cls, objc.sel(c"windowDidEndLiveResize:"), on_window_end_live_resize, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidExitFullScreen:"), on_window_did_exit_fullscreen, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"windowDidChangeScreen:"), on_window_did_change_screen, c"v@:@".as_ptr())
     objc.objc_registerClassPair(cls)
     cls
 }
@@ -625,9 +1027,28 @@ unsafe fn ensure_metal_view_class() -> objc.Class {
     _ := objc.class_addMethod(cls, objc.sel(c"flagsChanged:"), view_noop_event, c"v@:@".as_ptr())
     _ := objc.class_addMethod(cls, objc.sel(c"scrollWheel:"), view_noop_event, c"v@:@".as_ptr())
     _ := objc.class_addMethod(cls, objc.sel(c"magnifyWithEvent:"), view_noop_event, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"mouseEntered:"), view_mouse_entered, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"mouseExited:"), view_mouse_exited, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(cls, objc.sel(c"cursorUpdate:"), view_cursor_update, c"v@:@".as_ptr())
     _ := objc.class_add_method_ret_bool(cls, objc.sel(c"wantsUpdateLayer"), view_wants_update_layer, c"B@:".as_ptr())
     _ := objc.class_add_method_id_ret_usize(cls, objc.sel(c"draggingEntered:"), view_dragging_entered, c"Q@:@".as_ptr())
     _ := objc.class_add_method_id_ret_bool(cls, objc.sel(c"performDragOperation:"), view_perform_drag_op, c"B@:@".as_ptr())
+    // NSTextInputClient protocol methods for macOS dead keys (é, ü, ñ) & CJK IME composition
+    _ := objc.class_add_method_id_range(cls, objc.sel(c"insertText:replacementRange:"), view_insert_text, c"v@:@{_NSRange=QQ}".as_ptr())
+    _ := objc.class_add_method_id_2ranges(cls, objc.sel(c"setMarkedText:selectedRange:replacementRange:"), view_set_marked_text, c"v@:@{_NSRange=QQ}{_NSRange=QQ}".as_ptr())
+    _ := objc.class_add_method_void(cls, objc.sel(c"unmarkText"), view_unmark_text, c"v@:".as_ptr())
+    _ := objc.class_add_method_ret_bool(cls, objc.sel(c"hasMarkedText"), view_has_marked_text, c"B@:".as_ptr())
+    _ := objc.class_add_method_ret_range(cls, objc.sel(c"markedRange"), view_marked_range, c"{_NSRange=QQ}@:".as_ptr())
+    _ := objc.class_add_method_ret_range(cls, objc.sel(c"selectedRange"), view_selected_range, c"{_NSRange=QQ}@:".as_ptr())
+    _ := objc.class_add_method_sel(cls, objc.sel(c"doCommandBySelector:"), view_do_command_by_selector, c"v@::".as_ptr())
+    _ := objc.class_add_method_ret_id(cls, objc.sel(c"validAttributesForMarkedText"), view_valid_attributes_for_marked_text, c"@@:".as_ptr())
+    _ := objc.class_add_method_range_ptr_ret_id(cls, objc.sel(c"attributedSubstringForProposedRange:actualRange:"), view_attributed_substring, c"@@:{_NSRange=QQ}^{_NSRange=QQ}".as_ptr())
+    _ := objc.class_add_method_range_ptr_ret_rect(cls, objc.sel(c"firstRectForCharacterRange:actualRange:"), view_first_rect_for_char_range, c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}".as_ptr())
+    _ := objc.class_add_method_point_ret_usize(cls, objc.sel(c"characterIndexForPoint:"), view_char_index_for_point, c"Q@:{CGPoint=dd}".as_ptr())
+    ime_proto := objc.objc_getProtocol(c"NSTextInputClient".as_ptr())
+    if !ime_proto.is_null() {
+        _ := objc.class_addProtocol(cls, ime_proto)
+    }
     objc.objc_registerClassPair(cls)
     cls
 }
@@ -785,6 +1206,23 @@ impl MacWindow {
             // Attach CAMetalLayer BEFORE setWantsLayer:YES (layer-hosting view pattern).
             objc.msg_set_ptr(view, objc.sel(c"setLayer:"), layer)
             objc.msg_set_bool(view, objc.sel(c"setWantsLayer:"), 1)
+
+            // Install NSTrackingArea so mouseExited: and cursorUpdate: fire reliably across the view.
+            ta_alloc := objc.alloc(c"NSTrackingArea")
+            if !ta_alloc.is_null() {
+                ta := objc.msg_init_tracking_area(
+                    ta_alloc,
+                    objc.sel(c"initWithRect:options:owner:userInfo:"),
+                    objc.CGRect { origin: objc.CGPoint { x: 0.0, y: 0.0 }, size: objc.CGSize { width: 0.0, height: 0.0 } },
+                    NS_TRACKING_AREA_OPTS,
+                    view,
+                    ffi.null_mut<ffi.c_void>(),
+                )
+                if !ta.is_null() {
+                    objc.msg_set_ptr(view, objc.sel(c"addTrackingArea:"), ta)
+                    objc.release(ta)
+                }
+            }
 
             if cfg.accept_file_drops {
                 file_url_uti := objc.nsstring_cstr(c"public.file-url")
@@ -1094,16 +1532,96 @@ impl MacWindow {
             pool := objc.pool_push()
             defer { objc.pool_pop(pool) }
             ap_cls := objc.cls(c"NSAppearance")
-            if ap_cls.is_null() { return }
-            ap_name := if dark {
-                objc.nsstring_cstr(c"NSAppearanceNameDarkAqua")
-            } else {
-                objc.nsstring_cstr(c"NSAppearanceNameAqua")
+            if !ap_cls.is_null() {
+                ap_name := if dark {
+                    objc.nsstring_cstr(c"NSAppearanceNameDarkAqua")
+                } else {
+                    objc.nsstring_cstr(c"NSAppearanceNameAqua")
+                }
+                appearance := objc.msg_ptr_ptr(ap_cls, objc.sel(c"appearanceNamed:"), ap_name)
+                if !appearance.is_null() {
+                    objc.msg_set_ptr(self.window, objc.sel(c"setAppearance:"), appearance)
+                }
             }
-            appearance := objc.msg_ptr_ptr(ap_cls, objc.sel(c"appearanceNamed:"), ap_name)
-            if !appearance.is_null() {
-                objc.msg_set_ptr(self.window, objc.sel(c"setAppearance:"), appearance)
+        }
+        if dark {
+            self.set_background_color(0.067, 0.075, 0.090, 1.0)
+        } else {
+            self.set_background_color(0.961, 0.965, 0.973, 1.0)
+        }
+    }
+
+    // Sets the native NSWindow background color so startup & rapid live resize never flash light gray.
+    pub fn set_background_color(&self, r: f32, g: f32, b: f32, a: f32) {
+        if !target_is("macos") || self.window.is_null() { return }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            col_cls := objc.cls(c"NSColor")
+            if col_cls.is_null() { return }
+            ns_col := objc.msg_rgba_color(
+                col_cls,
+                objc.sel(c"colorWithSRGBRed:green:blue:alpha:"),
+                f64(r),
+                f64(g),
+                f64(b),
+                f64(a),
+            )
+            if !ns_col.is_null() {
+                objc.msg_set_ptr(self.window, objc.sel(c"setBackgroundColor:"), ns_col)
             }
+        }
+    }
+
+    // Returns true once whenever the window moves to a different NSScreen (e.g. 60Hz <-> 120Hz ProMotion).
+    pub fn screen_changed(&mut self) -> bool {
+        if self.state_ptr.is_null() { return false }
+        unsafe {
+            mut st := self.state_ptr.read()
+            was := st.screen_changed != 0
+            if was {
+                st.screen_changed = 0
+                self.state_ptr.write(st)
+            }
+            was
+        }
+    }
+
+    // Updates the focused text input rect (logical top-left coordinates) for macOS IME candidate placement.
+    pub fn set_text_input_rect(&mut self, rect: Option<geom.Rect>) {
+        if self.state_ptr.is_null() { return }
+        unsafe {
+            mut st := self.state_ptr.read()
+            match rect {
+                .Some(r) => {
+                    st.ime_active = 1
+                    st.ime_rect_x = r.x
+                    st.ime_rect_y = r.y
+                    st.ime_rect_w = r.w
+                    st.ime_rect_h = r.h
+                },
+                .None => {
+                    st.ime_active = 0
+                    st.ime_rect_x = 0.0
+                    st.ime_rect_y = 0.0
+                    st.ime_rect_w = 0.0
+                    st.ime_rect_h = 0.0
+                },
+            }
+            self.state_ptr.write(st)
+        }
+    }
+
+    pub fn consume_mouse_exited(&mut self) -> bool {
+        if self.state_ptr.is_null() { return false }
+        unsafe {
+            mut st := self.state_ptr.read()
+            was := st.mouse_exited != 0
+            if was {
+                st.mouse_exited = 0
+                self.state_ptr.write(st)
+            }
+            was
         }
     }
 
@@ -1157,7 +1675,17 @@ impl MacWindow {
     }
 
     pub fn set_cursor(&mut self, kind: input.CursorKind) {
-        if self.current_cursor == kind { return }
+        mut dirty := false
+        if !self.state_ptr.is_null() {
+            unsafe {
+                mut st := self.state_ptr.read()
+                dirty = st.cursor_dirty != 0
+                st.current_cursor_code = cursor_kind_to_u32(kind)
+                st.cursor_dirty = 0
+                self.state_ptr.write(st)
+            }
+        }
+        if self.current_cursor == kind && !dirty { return }
         self.current_cursor = kind
         cursor.set_cursor(kind)
     }

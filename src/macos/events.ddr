@@ -91,7 +91,7 @@ pub fn normalize_scroll_deltas(raw_dx: f64, raw_dy: f64, precise: bool) -> (f32,
 }
 
 fn is_non_char_mac_vk(vk: u16) -> bool {
-    vk == input.KEY_RETURN || vk == input.KEY_TAB || vk == input.KEY_SPACE ||
+    vk == input.KEY_RETURN || vk == input.KEY_KP_ENTER || vk == input.KEY_TAB || vk == input.KEY_SPACE ||
         vk == input.KEY_BACKSPACE || vk == input.KEY_FORWARD_DELETE || vk == input.KEY_ESCAPE ||
         vk == input.KEY_LEFT || vk == input.KEY_RIGHT || vk == input.KEY_UP || vk == input.KEY_DOWN ||
         vk == input.KEY_HOME || vk == input.KEY_END || vk == input.KEY_PAGE_UP || vk == input.KEY_PAGE_DOWN ||
@@ -146,7 +146,7 @@ pub fn resolve_effective_vk(raw_vk: u16, chars_no_mods: &str) -> u16 {
     if b == b'8' { return input.KEY_8 }
     if b == b'9' { return input.KEY_9 }
     if b == b'+' || b == b'=' { return input.KEY_EQUAL }
-    if b == b'-' { return input.KEY_MINUS }
+    if b == b'-' || b == b'_' { return input.KEY_MINUS }
     if b == b'[' { return input.KEY_LBRACKET }
     if b == b']' { return input.KEY_RBRACKET }
     if b == b'/' { return input.KEY_SLASH }
@@ -299,6 +299,13 @@ pub unsafe fn translate_ns_event(
         if is_unified && (kind == NSEVENT_LEFT_MOUSE_DOWN || kind == NSEVENT_RIGHT_MOUSE_DOWN) &&
             is_in_unified_titlebar_interior(x, y, view_w, tb_h)
         {
+            app_cls := objc.cls(c"NSApplication")
+            if !app_cls.is_null() {
+                ns_app := objc.msg_ptr(app_cls, objc.sel(c"sharedApplication"))
+                if !ns_app.is_null() && objc.msg_get_u8(ns_app, objc.sel(c"isActive")) == 0 {
+                    objc.msg_set_bool(ns_app, objc.sel(c"activateIgnoringOtherApps:"), 1)
+                }
+            }
             if !ns_win.is_null() && objc.msg_get_u8(ns_win, objc.sel(c"isKeyWindow")) == 0 {
                 objc.msg_set_ptr(ns_win, objc.sel(c"makeKeyAndOrderFront:"), ffi.null_mut<ffi.c_void>())
             }
@@ -356,7 +363,14 @@ pub unsafe fn translate_ns_event(
 
     if kind == NSEVENT_KEY_DOWN {
         raw_vk := objc.msg_get_u16(ev, objc.sel(c"keyCode"))
-        no_mod_ns := objc.msg_ptr(ev, objc.sel(c"charactersIgnoringModifiers"))
+        // On macOS 10.15+, charactersByApplyingModifiers:0 truly strips Shift as well as Cmd/Ctrl/Alt,
+        // keeping Cmd+Shift+Plus / Cmd+Shift+Minus canonical across international layouts!
+        apply_sel := objc.sel(c"charactersByApplyingModifiers:")
+        no_mod_ns := if objc.msg_get_bool_ptr(ev, objc.sel(c"respondsToSelector:"), apply_sel) != 0 {
+            objc.msg_ptr_u64(ev, apply_sel, u64(0))
+        } else {
+            objc.msg_ptr(ev, objc.sel(c"charactersIgnoringModifiers"))
+        }
         no_mod_str := objc.nsstring_to_string(no_mod_ns)
         eff_vk := resolve_effective_vk(raw_vk, no_mod_str.as_str())
         kc := input.keycode_from_mac_vk(eff_vk)
@@ -371,6 +385,33 @@ pub unsafe fn translate_ns_event(
             return true
         }
 
+        // Route text keys (and any key during active dead-key / CJK IME composition) through
+        // AppKit's NSTextInputContext so dead keys (´+e -> é) & CJK IME work natively!
+        was_marked := win.view_has_marked_text_flag(view)
+        if was_marked || (!mods.cmd() && !mods.ctrl() && !is_non_char_mac_vk(eff_vk)) {
+            input_ctx := objc.msg_ptr(view, objc.sel(c"inputContext"))
+            if !input_ctx.is_null() {
+                _ := objc.msg_get_bool_ptr(input_ctx, objc.sel(c"handleEvent:"), ev)
+                (pre_dirty, pre_str, pre_b0, pre_b1, com_str) := win.view_drain_ime_state(view)
+                is_marked := win.view_has_marked_text_flag(view)
+                if pre_dirty {
+                    out.push(.ImePreedit(move pre_str, pre_b0, pre_b1))
+                }
+                if com_str.len > 0 {
+                    if was_marked {
+                        out.push(.ImeCommit(move com_str))
+                        return false
+                    }
+                    out.push(.KeyDown(kc, eff_vk, is_rep, mods, com_str.clone()))
+                    out.push(.TextInput(move com_str))
+                    return false
+                }
+                if is_marked || was_marked {
+                    return false
+                }
+            }
+        }
+
         out.push(.KeyDown(kc, eff_vk, is_rep, mods, clean_text.clone()))
         if clean_text.len > 0 && !mods.cmd() && !mods.ctrl() {
             out.push(.TextInput(move clean_text))
@@ -380,7 +421,12 @@ pub unsafe fn translate_ns_event(
 
     if kind == NSEVENT_KEY_UP {
         raw_vk := objc.msg_get_u16(ev, objc.sel(c"keyCode"))
-        no_mod_ns := objc.msg_ptr(ev, objc.sel(c"charactersIgnoringModifiers"))
+        apply_sel := objc.sel(c"charactersByApplyingModifiers:")
+        no_mod_ns := if objc.msg_get_bool_ptr(ev, objc.sel(c"respondsToSelector:"), apply_sel) != 0 {
+            objc.msg_ptr_u64(ev, apply_sel, u64(0))
+        } else {
+            objc.msg_ptr(ev, objc.sel(c"charactersIgnoringModifiers"))
+        }
         no_mod_str := objc.nsstring_to_string(no_mod_ns)
         eff_vk := resolve_effective_vk(raw_vk, no_mod_str.as_str())
         kc := input.keycode_from_mac_vk(eff_vk)
