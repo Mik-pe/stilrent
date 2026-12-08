@@ -30,10 +30,43 @@ pub fn max_f32(a: f32, b: f32) -> f32 {
 }
 
 pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    // Clamp hi first then lo so `lo` (min) wins over `hi` (max) per CSS Box Sizing.
     mut r := v
-    if r < lo { r = lo }
     if r > hi { r = hi }
+    if r < lo { r = lo }
     r
+}
+
+pub fn effective_avail(avail: f32, max_len: st.Length, basis: f32) -> f32 {
+    max_v := resolve_max(max_len, basis)
+    if is_constrained(avail) {
+        min_f32(avail, max_v)
+    } else if is_constrained(max_v) {
+        max_v
+    } else {
+        UNCONSTRAINED
+    }
+}
+
+pub fn apply_aspect_and_clamp(
+    raw_w: f32,
+    raw_h: f32,
+    has_definite_w: bool,
+    has_definite_h: bool,
+    style: &st.Style,
+    avail_w: f32,
+    avail_h: f32,
+) -> geom.Size {
+    mut w := clamp_axis(raw_w, style.min_width, style.max_width, avail_w)
+    mut h := clamp_axis(raw_h, style.min_height, style.max_height, avail_h)
+    if style.aspect_ratio > 0.0 {
+        if has_definite_w && !has_definite_h {
+            h = clamp_axis(w / style.aspect_ratio, style.min_height, style.max_height, avail_h)
+        } else if has_definite_h && !has_definite_w {
+            w = clamp_axis(h * style.aspect_ratio, style.min_width, style.max_width, avail_w)
+        }
+    }
+    geom.Size::new(w, h)
 }
 
 pub fn resolve_length(len: st.Length, basis: f32) -> Option<f32> {
@@ -201,11 +234,20 @@ pub struct LayoutNode {
     cached_min_content: geom.Size,
     cached_max_content: geom.Size,
 
-    // 1-slot (avail_w, avail_h) intrinsic measurement cache to prevent O(2^d) nested auto-flex blowup
-    has_cached_meas: bool,
-    cached_meas_aw: f32,
-    cached_meas_ah: f32,
-    cached_meas_size: geom.Size,
+    // 4-slot inline (avail_w, avail_h) intrinsic measurement cache (zero heap alloc)
+    // to prevent O(2^d) nested auto-flex blowup and cache thrashing across min/max/final probes.
+    meas_cache_len: i32,
+    meas_cache_next: i32,
+    meas_cache_aw: [f32; 4],
+    meas_cache_ah: [f32; 4],
+    meas_cache_w: [f32; 4],
+    meas_cache_h: [f32; 4],
+
+    // Cached inner (avail_w, avail_h) for last leaf_measure_fn call so layout_node_at
+    // avoids redundant text re-measurement when measure_intrinsic already ran at the same size.
+    has_leaf_meas_cache: bool,
+    leaf_meas_iw: f32,
+    leaf_meas_ih: f32,
 
     has_abs_child: bool,
     alive: bool,
@@ -236,14 +278,57 @@ impl LayoutNode {
             max_content_dirty: true,
             cached_min_content: geom.Size::zero(),
             cached_max_content: geom.Size::zero(),
-            has_cached_meas: false,
-            cached_meas_aw: 0.0,
-            cached_meas_ah: 0.0,
-            cached_meas_size: geom.Size::zero(),
+            meas_cache_len: 0,
+            meas_cache_next: 0,
+            meas_cache_aw: [0.0; 4],
+            meas_cache_ah: [0.0; 4],
+            meas_cache_w: [0.0; 4],
+            meas_cache_h: [0.0; 4],
+            has_leaf_meas_cache: false,
+            leaf_meas_iw: 0.0,
+            leaf_meas_ih: 0.0,
             has_abs_child: false,
             alive: true,
             generation: generation,
         }
+    }
+
+    fn clear_meas_caches(&mut self) {
+        self.meas_cache_len = 0
+        self.meas_cache_next = 0
+        self.has_leaf_meas_cache = false
+    }
+
+    fn lookup_meas_cache(&self, aw: f32, ah: f32) -> Option<geom.Size> {
+        for i in 0..self.meas_cache_len {
+            if self.meas_cache_aw[i] == aw && self.meas_cache_ah[i] == ah {
+                return .Some(geom.Size::new(self.meas_cache_w[i], self.meas_cache_h[i]))
+            }
+        }
+        .None
+    }
+
+    fn store_meas_cache(&mut self, aw: f32, ah: f32, sz: geom.Size) {
+        for i in 0..self.meas_cache_len {
+            if self.meas_cache_aw[i] == aw && self.meas_cache_ah[i] == ah {
+                self.meas_cache_w[i] = sz.w
+                self.meas_cache_h[i] = sz.h
+                return
+            }
+        }
+        slot := if self.meas_cache_len < 4 {
+            idx := self.meas_cache_len
+            self.meas_cache_len += 1
+            idx
+        } else {
+            idx := self.meas_cache_next
+            self.meas_cache_next = (idx + 1) % 4
+            idx
+        }
+        self.meas_cache_aw[slot] = aw
+        self.meas_cache_ah[slot] = ah
+        self.meas_cache_w[slot] = sz.w
+        self.meas_cache_h[slot] = sz.h
     }
 }
 
@@ -378,6 +463,7 @@ impl LayoutTree {
         idx := node.index()
         self.nodes[idx].has_measure_hook = true
         self.nodes[idx].measure_tag = measure_tag
+        self.nodes[idx].clear_meas_caches()
         self.mark_dirty(node)
     }
 
@@ -484,6 +570,7 @@ impl LayoutTree {
             }
         }
         self.nodes[pidx].children.clear()
+        self.nodes[pidx].has_abs_child = false
         self.mark_dirty(parent)
     }
 
@@ -519,6 +606,7 @@ impl LayoutTree {
         self.nodes[idx].has_intrinsic = true
         self.nodes[idx].baseline = baseline
         if changed {
+            self.nodes[idx].clear_meas_caches()
             self.mark_dirty(node)
         }
     }
@@ -530,6 +618,7 @@ impl LayoutTree {
             self.nodes[idx].has_intrinsic = false
             self.nodes[idx].intrinsic_size = geom.Size::zero()
             self.nodes[idx].baseline = -1.0
+            self.nodes[idx].clear_meas_caches()
             self.mark_dirty(node)
         }
     }
@@ -575,7 +664,7 @@ impl LayoutTree {
         self.nodes[idx].min_content_dirty = true
         self.nodes[idx].max_content_dirty = true
         self.nodes[idx].has_cached_layout = false
-        self.nodes[idx].has_cached_meas = false
+        self.nodes[idx].clear_meas_caches()
         count := self.nodes[idx].children.len
         for i in 0..count {
             cid := self.nodes[idx].children[i]
@@ -602,7 +691,7 @@ impl LayoutTree {
             self.nodes[idx].min_content_dirty = true
             self.nodes[idx].max_content_dirty = true
             self.nodes[idx].has_cached_layout = false
-            self.nodes[idx].has_cached_meas = false
+            self.nodes[idx].clear_meas_caches()
             cur = self.nodes[idx].parent
         }
     }
@@ -649,12 +738,67 @@ impl LayoutTree {
         self.nodes[node.index()].content_size
     }
 
+    fn find_descendant_baseline(&self, node: id.NodeId, box_height: f32) -> f32 {
+        if !self.is_alive(node) { return -1.0 }
+        n := &self.nodes[node.index()]
+        if n.style.display == .None { return -1.0 }
+        top_inset := n.style.padding.top + n.style.border_width.top
+        if n.baseline >= 0.0 {
+            return top_inset + n.baseline
+        }
+        // Per CSS Flexbox §9.4, overflow-clipping/scroll boxes synthesize baseline from margin-box bottom
+        if n.children.len == 0 || n.style.overflow_y != .Visible {
+            return -1.0
+        }
+        inner_h := max_f32(0.0, box_height - top_inset - n.style.padding.bottom - n.style.border_width.bottom)
+        is_row := n.style.display == .Flex && (n.style.flex_direction == .Row || n.style.flex_direction == .RowReverse)
+        for i in 0..n.children.len {
+            cid := n.children[i]
+            if !self.is_alive(cid) { continue }
+            cn := &self.nodes[cid.index()]
+            if cn.style.display == .None || cn.style.position == .Absolute { continue }
+            child_h := if cn.has_cached_layout {
+                cn.local_rect.h
+            } else if cn.has_intrinsic {
+                cn.intrinsic_size.h + cn.style.padding.vertical() + cn.style.border_width.vertical()
+            } else {
+                match resolve_length(cn.style.height, inner_h) {
+                    .Some(v) => v,
+                    .None => inner_h,
+                }
+            }
+            cbl := self.find_descendant_baseline(cid, child_h)
+            if cbl >= 0.0 {
+                // Estimate child's Y offset inside container (exact if cached, else aligned estimate)
+                child_y := if cn.has_cached_layout && cn.local_rect.y > 0.0 {
+                    cn.local_rect.y
+                } else if is_row {
+                    eff_align := match cn.style.align_self {
+                        .Auto => n.style.align_items,
+                        .Start => .Start,
+                        .Center => .Center,
+                        .End => .End,
+                        .Stretch => .Stretch,
+                        .Baseline => .Baseline,
+                    }
+                    match eff_align {
+                        .Center => top_inset + cn.style.margin.top + max_f32(0.0, inner_h - child_h - cn.style.margin.vertical()) * 0.5,
+                        .End => top_inset + max_f32(0.0, inner_h - child_h - cn.style.margin.bottom),
+                        _ => top_inset + cn.style.margin.top,
+                    }
+                } else {
+                    top_inset + cn.style.margin.top
+                }
+                return child_y + cbl
+            }
+        }
+        -1.0
+    }
+
     pub fn node_baseline(&self, node: id.NodeId, box_height: f32) -> f32 {
         if !self.is_alive(node) { return box_height }
-        n := &self.nodes[node.index()]
-        if n.baseline >= 0.0 {
-            return n.style.padding.top + n.style.border_width.top + n.baseline
-        }
+        bl := self.find_descendant_baseline(node, box_height)
+        if bl >= 0.0 { return bl }
         box_height
     }
 
@@ -689,62 +833,41 @@ impl LayoutTree {
             if !is_constrained(avail_w) && !is_constrained(avail_h) && !self.nodes[idx].max_content_dirty {
                 return self.nodes[idx].cached_max_content
             }
-            if self.nodes[idx].has_cached_meas &&
-                self.nodes[idx].cached_meas_aw == avail_w &&
-                self.nodes[idx].cached_meas_ah == avail_h {
-                return self.nodes[idx].cached_meas_size
+            match self.nodes[idx].lookup_meas_cache(avail_w, avail_h) {
+                .Some(cached) => return cached,
+                .None => {},
             }
             inner_aw := match ew {
                 .Some(v) => max_f32(0.0, clamp_axis(v, style.min_width, style.max_width, avail_w) - pad_h),
                 .None => {
-                    max_w := resolve_max(style.max_width, avail_w)
-                    eff_aw := if is_constrained(avail_w) {
-                        min_f32(avail_w, max_w)
-                    } else if is_constrained(max_w) {
-                        max_w
-                    } else {
-                        UNCONSTRAINED
-                    }
+                    eff_aw := effective_avail(avail_w, style.max_width, avail_w)
                     if is_constrained(eff_aw) { max_f32(0.0, eff_aw - pad_h) } else { UNCONSTRAINED }
                 }
             }
             inner_ah := match eh {
                 .Some(v) => max_f32(0.0, clamp_axis(v, style.min_height, style.max_height, avail_h) - pad_v),
                 .None => {
-                    max_h := resolve_max(style.max_height, avail_h)
-                    eff_ah := if is_constrained(avail_h) {
-                        min_f32(avail_h, max_h)
-                    } else if is_constrained(max_h) {
-                        max_h
-                    } else {
-                        UNCONSTRAINED
-                    }
+                    eff_ah := effective_avail(avail_h, style.max_height, avail_h)
                     if is_constrained(eff_ah) { max_f32(0.0, eff_ah - pad_v) } else { UNCONSTRAINED }
                 }
             }
-            mfn := self.leaf_measure_fn
-            (measured, bl) := mfn(self.leaf_measure_ctx, self.nodes[idx].measure_tag, inner_aw, inner_ah)
-            self.nodes[idx].intrinsic_size = measured
-            self.nodes[idx].has_intrinsic = true
-            self.nodes[idx].baseline = bl
-
-            mut w := match ew { .Some(v) => v, .None => measured.w + pad_h }
-            mut h := match eh { .Some(v) => v, .None => measured.h + pad_v }
-            if style.aspect_ratio > 0.0 {
-                if ew.is_some() && eh.is_none() {
-                    h = w / style.aspect_ratio
-                } else if eh.is_some() && ew.is_none() {
-                    w = h * style.aspect_ratio
-                }
+            if !self.nodes[idx].has_leaf_meas_cache ||
+                (self.nodes[idx].leaf_meas_iw - inner_aw).abs() > 0.05 ||
+                (self.nodes[idx].leaf_meas_ih - inner_ah).abs() > 0.05 {
+                mfn := self.leaf_measure_fn
+                (measured, bl) := mfn(self.leaf_measure_ctx, self.nodes[idx].measure_tag, inner_aw, inner_ah)
+                self.nodes[idx].intrinsic_size = measured
+                self.nodes[idx].has_intrinsic = true
+                self.nodes[idx].baseline = bl
+                self.nodes[idx].has_leaf_meas_cache = true
+                self.nodes[idx].leaf_meas_iw = inner_aw
+                self.nodes[idx].leaf_meas_ih = inner_ah
             }
-            result := geom.Size::new(
-                clamp_axis(w, style.min_width, style.max_width, avail_w),
-                clamp_axis(h, style.min_height, style.max_height, avail_h),
-            )
-            self.nodes[idx].has_cached_meas = true
-            self.nodes[idx].cached_meas_aw = avail_w
-            self.nodes[idx].cached_meas_ah = avail_h
-            self.nodes[idx].cached_meas_size = result
+
+            raw_w := match ew { .Some(v) => v, .None => self.nodes[idx].intrinsic_size.w + pad_h }
+            raw_h := match eh { .Some(v) => v, .None => self.nodes[idx].intrinsic_size.h + pad_v }
+            result := apply_aspect_and_clamp(raw_w, raw_h, ew.is_some(), eh.is_some(), &style, avail_w, avail_h)
+            self.nodes[idx].store_meas_cache(avail_w, avail_h, result)
             self.any_cached = true
             if !is_constrained(avail_w) && !is_constrained(avail_h) {
                 self.nodes[idx].cached_max_content = result
@@ -757,56 +880,42 @@ impl LayoutTree {
         if self.nodes[idx].has_intrinsic && self.nodes[idx].children.len == 0 {
             iw := self.nodes[idx].intrinsic_size.w + pad_h
             ih := self.nodes[idx].intrinsic_size.h + pad_v
-            mut w := match ew { .Some(v) => v, .None => iw }
-            mut h := match eh { .Some(v) => v, .None => ih }
-            if style.aspect_ratio > 0.0 {
-                if ew.is_some() && eh.is_none() {
-                    h = w / style.aspect_ratio
-                } else if eh.is_some() && ew.is_none() {
-                    w = h * style.aspect_ratio
-                }
-            }
-            return geom.Size::new(
-                clamp_axis(w, style.min_width, style.max_width, avail_w),
-                clamp_axis(h, style.min_height, style.max_height, avail_h),
-            )
+            raw_w := match ew { .Some(v) => v, .None => iw }
+            raw_h := match eh { .Some(v) => v, .None => ih }
+            return apply_aspect_and_clamp(raw_w, raw_h, ew.is_some(), eh.is_some(), &style, avail_w, avail_h)
         }
 
         // Empty leaf without intrinsic size
         if self.nodes[idx].children.len == 0 {
-            mut w := match ew { .Some(v) => v, .None => pad_h }
-            mut h := match eh { .Some(v) => v, .None => pad_v }
-            if style.aspect_ratio > 0.0 {
-                if ew.is_some() && eh.is_none() {
-                    h = w / style.aspect_ratio
-                } else if eh.is_some() && ew.is_none() {
-                    w = h * style.aspect_ratio
-                }
-            }
-            return geom.Size::new(
-                clamp_axis(w, style.min_width, style.max_width, avail_w),
-                clamp_axis(h, style.min_height, style.max_height, avail_h),
-            )
+            raw_w := match ew { .Some(v) => v, .None => pad_h }
+            raw_h := match eh { .Some(v) => v, .None => pad_v }
+            return apply_aspect_and_clamp(raw_w, raw_h, ew.is_some(), eh.is_some(), &style, avail_w, avail_h)
         }
 
         // Check unconstrained cached max_content if both axes unconstrained
         if !is_constrained(avail_w) && !is_constrained(avail_h) && !self.nodes[idx].max_content_dirty {
             return self.nodes[idx].cached_max_content
         }
-        // Check 1-slot exact (avail_w, avail_h) cache to prevent repeated subtree measurements
-        if self.nodes[idx].has_cached_meas &&
-            self.nodes[idx].cached_meas_aw == avail_w &&
-            self.nodes[idx].cached_meas_ah == avail_h {
-            return self.nodes[idx].cached_meas_size
+        // Check 4-slot exact (avail_w, avail_h) cache to prevent repeated subtree measurements
+        match self.nodes[idx].lookup_meas_cache(avail_w, avail_h) {
+            .Some(cached) => return cached,
+            .None => {},
         }
 
+        // Respect container max_width / max_height even when width / height is Auto!
         inner_avail_w := match ew {
             .Some(v) => max_f32(0.0, clamp_axis(v, style.min_width, style.max_width, avail_w) - pad_h),
-            .None => if is_constrained(avail_w) { max_f32(0.0, avail_w - pad_h) } else { UNCONSTRAINED },
+            .None => {
+                eff_aw := effective_avail(avail_w, style.max_width, avail_w)
+                if is_constrained(eff_aw) { max_f32(0.0, eff_aw - pad_h) } else { UNCONSTRAINED }
+            }
         }
         inner_avail_h := match eh {
             .Some(v) => max_f32(0.0, clamp_axis(v, style.min_height, style.max_height, avail_h) - pad_v),
-            .None => if is_constrained(avail_h) { max_f32(0.0, avail_h - pad_v) } else { UNCONSTRAINED },
+            .None => {
+                eff_ah := effective_avail(avail_h, style.max_height, avail_h)
+                if is_constrained(eff_ah) { max_f32(0.0, eff_ah - pad_v) } else { UNCONSTRAINED }
+            }
         }
 
         content := match style.display {
@@ -814,23 +923,10 @@ impl LayoutTree {
             _ => flexbox.measure_flex_content(self, node, inner_avail_w, inner_avail_h),
         }
 
-        mut w := match ew { .Some(v) => v, .None => content.w + pad_h }
-        mut h := match eh { .Some(v) => v, .None => content.h + pad_v }
-        if style.aspect_ratio > 0.0 {
-            if ew.is_some() && eh.is_none() {
-                h = w / style.aspect_ratio
-            } else if eh.is_some() && ew.is_none() {
-                w = h * style.aspect_ratio
-            }
-        }
-        result := geom.Size::new(
-            clamp_axis(w, style.min_width, style.max_width, avail_w),
-            clamp_axis(h, style.min_height, style.max_height, avail_h),
-        )
-        self.nodes[idx].has_cached_meas = true
-        self.nodes[idx].cached_meas_aw = avail_w
-        self.nodes[idx].cached_meas_ah = avail_h
-        self.nodes[idx].cached_meas_size = result
+        raw_w := match ew { .Some(v) => v, .None => content.w + pad_h }
+        raw_h := match eh { .Some(v) => v, .None => content.h + pad_v }
+        result := apply_aspect_and_clamp(raw_w, raw_h, ew.is_some(), eh.is_some(), &style, avail_w, avail_h)
+        self.nodes[idx].store_meas_cache(avail_w, avail_h, result)
         self.any_cached = true
         if !is_constrained(avail_w) && !is_constrained(avail_h) {
             self.nodes[idx].cached_max_content = result
@@ -869,13 +965,30 @@ impl LayoutTree {
             return
         }
 
-        rw := match resolve_length(style.width, available.w) {
-            .Some(v) => clamp_axis(v, style.min_width, style.max_width, available.w),
-            .None => clamp_axis(available.w, style.min_width, style.max_width, available.w),
+        ew := resolve_length(style.width, available.w)
+        eh := resolve_length(style.height, available.h)
+        needs_intr_w := ew.is_none() && !is_constrained(available.w)
+        needs_intr_h := eh.is_none() && !is_constrained(available.h)
+        root_intr := if needs_intr_w || needs_intr_h {
+            self.measure_intrinsic(root, available.w, available.h)
+        } else {
+            geom.Size::zero()
         }
-        rh := match resolve_length(style.height, available.h) {
+        rw := match ew {
+            .Some(v) => clamp_axis(v, style.min_width, style.max_width, available.w),
+            .None => if is_constrained(available.w) {
+                clamp_axis(available.w, style.min_width, style.max_width, available.w)
+            } else {
+                clamp_axis(root_intr.w, style.min_width, style.max_width, available.w)
+            },
+        }
+        rh := match eh {
             .Some(v) => clamp_axis(v, style.min_height, style.max_height, available.h),
-            .None => clamp_axis(available.h, style.min_height, style.max_height, available.h),
+            .None => if is_constrained(available.h) {
+                clamp_axis(available.h, style.min_height, style.max_height, available.h)
+            } else {
+                clamp_axis(root_intr.h, style.min_height, style.max_height, available.h)
+            },
         }
         root_rect := geom.Rect::new(0.0, 0.0, rw, rh)
         self.any_cached = true
@@ -894,7 +1007,7 @@ impl LayoutTree {
         self.nodes[idx].dirty = true
         self.nodes[idx].has_cached_layout = false
         self.nodes[idx].cached_rect = geom.Rect::zero()
-        self.nodes[idx].has_cached_meas = false
+        self.nodes[idx].clear_meas_caches()
         self.nodes[idx].min_content_dirty = true
         self.nodes[idx].max_content_dirty = true
         child_count := self.nodes[idx].children.len
@@ -956,11 +1069,18 @@ impl LayoutTree {
             if self.nodes[idx].has_measure_hook && self.has_leaf_measure {
                 inner_w := max_f32(0.0, local.w - style.padding.horizontal() - style.border_width.horizontal())
                 inner_h := max_f32(0.0, local.h - style.padding.vertical() - style.border_width.vertical())
-                mfn := self.leaf_measure_fn
-                (measured, bl) := mfn(self.leaf_measure_ctx, self.nodes[idx].measure_tag, inner_w, inner_h)
-                self.nodes[idx].intrinsic_size = measured
-                self.nodes[idx].has_intrinsic = true
-                self.nodes[idx].baseline = bl
+                if !self.nodes[idx].has_leaf_meas_cache ||
+                    (self.nodes[idx].leaf_meas_iw - inner_w).abs() > 0.05 ||
+                    (self.nodes[idx].leaf_meas_ih - inner_h).abs() > 0.05 {
+                    mfn := self.leaf_measure_fn
+                    (measured, bl) := mfn(self.leaf_measure_ctx, self.nodes[idx].measure_tag, inner_w, inner_h)
+                    self.nodes[idx].intrinsic_size = measured
+                    self.nodes[idx].has_intrinsic = true
+                    self.nodes[idx].baseline = bl
+                    self.nodes[idx].has_leaf_meas_cache = true
+                    self.nodes[idx].leaf_meas_iw = inner_w
+                    self.nodes[idx].leaf_meas_ih = inner_h
+                }
             }
             if self.nodes[idx].has_intrinsic {
                 self.nodes[idx].content_size = geom.Size::new(
@@ -1046,37 +1166,49 @@ impl LayoutTree {
             ew := resolve_length(cstyle.width, cb_w)
             eh := resolve_length(cstyle.height, cb_h)
 
-            intrinsic := self.measure_intrinsic(cid, cb_w, cb_h)
+            has_w := ew.is_some() || (left.is_some() && right.is_some())
+            has_h := eh.is_some() || (top.is_some() && bottom.is_some())
 
-            mut w := match ew {
+            resolved_w := match ew {
                 .Some(v) => v,
-                .None => {
-                    if left.is_some() && right.is_some() {
-                        max_f32(0.0, cb_w - left.unwrap() - right.unwrap() - cstyle.margin.horizontal())
-                    } else {
-                        intrinsic.w
-                    }
+                .None => if left.is_some() && right.is_some() {
+                    max_f32(0.0, cb_w - left.unwrap() - right.unwrap() - cstyle.margin.horizontal())
+                } else {
+                    0.0
                 }
             }
-            mut h := match eh {
+            resolved_h := match eh {
                 .Some(v) => v,
-                .None => {
-                    if top.is_some() && bottom.is_some() {
-                        max_f32(0.0, cb_h - top.unwrap() - bottom.unwrap() - cstyle.margin.vertical())
-                    } else {
-                        intrinsic.h
-                    }
+                .None => if top.is_some() && bottom.is_some() {
+                    max_f32(0.0, cb_h - top.unwrap() - bottom.unwrap() - cstyle.margin.vertical())
+                } else {
+                    0.0
                 }
             }
-            if cstyle.aspect_ratio > 0.0 {
-                if ew.is_some() && eh.is_none() && !(top.is_some() && bottom.is_some()) {
-                    h = w / cstyle.aspect_ratio
-                } else if eh.is_some() && ew.is_none() && !(left.is_some() && right.is_some()) {
-                    w = h * cstyle.aspect_ratio
+
+            // Skip unnecessary subtree measurement when both axes are already definite,
+            // and pass resolved width/height (e.g. from left+right) when measuring the auto axis!
+            intrinsic := if !has_w || !has_h {
+                meas_aw := if has_w {
+                    clamp_axis(resolved_w, cstyle.min_width, cstyle.max_width, cb_w)
+                } else {
+                    cb_w
                 }
+                meas_ah := if has_h {
+                    clamp_axis(resolved_h, cstyle.min_height, cstyle.max_height, cb_h)
+                } else {
+                    cb_h
+                }
+                self.measure_intrinsic(cid, meas_aw, meas_ah)
+            } else {
+                geom.Size::zero()
             }
-            w = clamp_axis(w, cstyle.min_width, cstyle.max_width, cb_w)
-            h = clamp_axis(h, cstyle.min_height, cstyle.max_height, cb_h)
+
+            raw_w := if has_w { resolved_w } else { intrinsic.w }
+            raw_h := if has_h { resolved_h } else { intrinsic.h }
+            final_sz := apply_aspect_and_clamp(raw_w, raw_h, has_w, has_h, &cstyle, cb_w, cb_h)
+            w := final_sz.w
+            h := final_sz.h
 
             x := match left {
                 .Some(l) => cb_x + l + cstyle.margin.left,

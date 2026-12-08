@@ -48,6 +48,7 @@ struct FlexItem {
     cross_size: f32,
     min_cross: f32,
     max_cross: f32,
+    main_is_auto: bool,
     cross_is_auto: bool,
     align: st.Align,
     margin_main_start: f32,
@@ -59,6 +60,9 @@ struct FlexItem {
     // Track width used during initial cross measurement (to re-measure Row items if resolved width changed)
     measured_main: f32,
     measured_constrained_main: bool,
+    // Track width used during initial main measurement for Column items
+    measured_cross: f32,
+    measured_constrained_cross: bool,
     // Scratch for iterative constraint freezing
     active_weight: f32,
     raw_factor: f32,
@@ -89,6 +93,30 @@ struct FlexLine {
     end_idx: i32,
     cross_size: f32,
     max_baseline: f32,
+}
+
+fn compute_line_cross_metrics(items: &[]FlexItem, start_idx: i32, end_idx: i32, is_row: bool) -> (f32, f32) {
+    mut max_cross: f32 = 0.0
+    mut max_bl_ascent: f32 = 0.0
+    mut max_bl_descent: f32 = 0.0
+    mut has_baseline := false
+    for i in start_idx..end_idx {
+        if is_row && items[i].align == .Baseline {
+            has_baseline = true
+            asc := items[i].margin_cross_start + items[i].baseline
+            desc := (items[i].cross_size - items[i].baseline) + items[i].margin_cross_end
+            if asc > max_bl_ascent { max_bl_ascent = asc }
+            if desc > max_bl_descent { max_bl_descent = desc }
+        } else {
+            oc := items[i].outer_cross()
+            if oc > max_cross { max_cross = oc }
+        }
+    }
+    if has_baseline {
+        bl_total := max_bl_ascent + max_bl_descent
+        if bl_total > max_cross { max_cross = bl_total }
+    }
+    (max_cross, max_bl_ascent)
 }
 
 // Resolve flexible lengths on one line slice [start_idx, end_idx) per CSS Flexbox §9.7
@@ -254,9 +282,9 @@ fn collect_flex_items(
         m_cross_end := if is_row { cs.margin.bottom } else { cs.margin.right }
 
         min_main := arena.resolve_min(min_main_len, avail_main)
-        max_main := arena.resolve_max(max_main_len, avail_main)
+        max_main := arena.max_f32(min_main, arena.resolve_max(max_main_len, avail_main))
         min_cross := arena.resolve_min(min_cross_len, avail_cross)
-        max_cross := arena.resolve_max(max_cross_len, avail_cross)
+        max_cross := arena.max_f32(min_cross, arena.resolve_max(max_cross_len, avail_cross))
 
         explicit_basis := arena.resolve_length(cs.flex_basis, avail_main)
         explicit_main := arena.resolve_length(main_len, avail_main)
@@ -267,13 +295,20 @@ fn collect_flex_items(
             .Some(v) => .Some(v),
             .None => explicit_main,
         }
-        needs_intrinsic := explicit_main_val.is_none() || explicit_cross.is_none()
+        main_is_auto := explicit_main_val.is_none()
+        align := resolve_align_self(cs.align_self, pstyle.align_items)
+        needs_intrinsic := main_is_auto || explicit_cross.is_none()
         mut measured_main: f32 = 0.0
         mut measured_constrained_main := false
+        mut measured_cross: f32 = 0.0
+        mut measured_constrained_cross := false
         intrinsic := if needs_intrinsic {
             // Pass constrained cross width for column children, or explicit clamped width for row children
             child_av_w := if !is_row && arena.is_constrained(avail_w) {
-                arena.max_f32(0.0, avail_w - cs.margin.horizontal())
+                cw := arena.max_f32(0.0, avail_w - cs.margin.horizontal())
+                measured_cross = cw
+                measured_constrained_cross = true
+                cw
             } else if is_row && explicit_main_val.is_some() {
                 mw := arena.clamp_f32(explicit_main_val.unwrap(), min_main, max_main)
                 measured_main = mw
@@ -301,13 +336,24 @@ fn collect_flex_items(
             .None => if is_row { intrinsic.h } else { intrinsic.w },
         }
 
-        // Aspect ratio derivation when one axis is explicit and the other is auto
+        // Aspect ratio derivation: clamp the definite axis FIRST, and handle auto+Stretch items!
         if cs.aspect_ratio > 0.0 {
-            has_main := explicit_basis.is_some() || explicit_main.is_some()
+            has_main := !main_is_auto
             if has_main && explicit_cross.is_none() {
-                cross_size = if is_row { base_main / cs.aspect_ratio } else { base_main * cs.aspect_ratio }
+                cm := arena.clamp_f32(base_main, min_main, max_main)
+                cross_size = if is_row { cm / cs.aspect_ratio } else { cm * cs.aspect_ratio }
             } else if explicit_cross.is_some() && !has_main {
-                base_main = if is_row { cross_size * cs.aspect_ratio } else { cross_size / cs.aspect_ratio }
+                cc := arena.clamp_f32(cross_size, min_cross, max_cross)
+                base_main = if is_row { cc * cs.aspect_ratio } else { cc / cs.aspect_ratio }
+            } else if !has_main && explicit_cross.is_none() && align == .Stretch && arena.is_constrained(avail_cross) {
+                stretched_cross := arena.clamp_f32(
+                    arena.max_f32(0.0, avail_cross - m_cross_start - m_cross_end),
+                    min_cross,
+                    max_cross,
+                )
+                if stretched_cross > 0.0 {
+                    base_main = if is_row { stretched_cross * cs.aspect_ratio } else { stretched_cross / cs.aspect_ratio }
+                }
             }
         }
 
@@ -315,7 +361,6 @@ fn collect_flex_items(
         clamped_cross := arena.clamp_f32(cross_size, min_cross, max_cross)
 
         eff_shrink: f32 = if scrolls_main { 0.0 } else { cs.flex_shrink }
-        align := resolve_align_self(cs.align_self, pstyle.align_items)
         bl := if is_row { tree.node_baseline(cid, clamped_cross) } else { clamped_cross }
 
         items.push(FlexItem {
@@ -329,6 +374,7 @@ fn collect_flex_items(
             cross_size: clamped_cross,
             min_cross: min_cross,
             max_cross: max_cross,
+            main_is_auto: main_is_auto,
             cross_is_auto: explicit_cross.is_none(),
             align: align,
             margin_main_start: m_main_start,
@@ -339,6 +385,8 @@ fn collect_flex_items(
             baseline: bl,
             measured_main: measured_main,
             measured_constrained_main: measured_constrained_main,
+            measured_cross: measured_cross,
+            measured_constrained_cross: measured_constrained_cross,
             active_weight: 0.0,
             raw_factor: 0.0,
             constraint_delta: 0.0,
@@ -392,7 +440,6 @@ pub fn measure_flex_content(tree: &mut arena.LayoutTree, parent: id.NodeId, avai
     for li in 0..lines.len {
         ln := lines[li]
         mut line_main: f32 = 0.0
-        mut line_cross: f32 = 0.0
         count := ln.end_idx - ln.start_idx
         // Preserve intrinsic main width before flex resolution (so min_content / max_content stay exact)
         for i in ln.start_idx..ln.end_idx {
@@ -407,10 +454,7 @@ pub fn measure_flex_content(tree: &mut arena.LayoutTree, parent: id.NodeId, avai
             resolve_line_main_sizes(&mut items, ln.start_idx, ln.end_idx, avail_main, main_gap)
             remeasure_line_cross_sizes(tree, &mut items, ln.start_idx, ln.end_idx, true, avail_cross)
         }
-        for i in ln.start_idx..ln.end_idx {
-            oc := items[i].outer_cross()
-            if oc > line_cross { line_cross = oc }
-        }
+        (line_cross, _) := compute_line_cross_metrics(&items, ln.start_idx, ln.end_idx, is_row)
         if line_main > max_main { max_main = line_main }
         total_cross += line_cross
         if li > 0 { total_cross += cross_gap }
@@ -472,26 +516,7 @@ pub fn layout_flex_children(
         remeasure_line_cross_sizes(tree, &mut items, s, e, is_row, avail_cross)
 
         // Compute line cross size & baseline metrics
-        mut max_cross: f32 = 0.0
-        mut max_bl_ascent: f32 = 0.0
-        mut max_bl_descent: f32 = 0.0
-        mut has_baseline := false
-        for i in s..e {
-            if is_row && items[i].align == .Baseline {
-                has_baseline = true
-                asc := items[i].margin_cross_start + items[i].baseline
-                desc := (items[i].cross_size - items[i].baseline) + items[i].margin_cross_end
-                if asc > max_bl_ascent { max_bl_ascent = asc }
-                if desc > max_bl_descent { max_bl_descent = desc }
-            } else {
-                oc := items[i].outer_cross()
-                if oc > max_cross { max_cross = oc }
-            }
-        }
-        if has_baseline {
-            bl_total := max_bl_ascent + max_bl_descent
-            if bl_total > max_cross { max_cross = bl_total }
-        }
+        (max_cross, max_bl_ascent) := compute_line_cross_metrics(&items, s, e, is_row)
         lines[li].cross_size = max_cross
         lines[li].max_baseline = max_bl_ascent
     }
@@ -561,9 +586,21 @@ pub fn layout_flex_children(
 
             // Cross size (stretch if Align::Stretch and cross dimension is Auto)
             mut final_cross := it.cross_size
+            mut final_main := it.main_size
             if it.align == .Stretch && it.cross_is_auto {
                 stretched := arena.max_f32(0.0, ln.cross_size - it.margin_cross_start - it.margin_cross_end)
                 final_cross = it.clamp_cross(stretched)
+                // If a Column child stretched to a different width than it was measured at,
+                // keep aspect_ratio or wrapped auto height accurate!
+                if !is_row && it.main_is_auto && it.flex_grow <= 0.0 {
+                    if it.aspect_ratio > 0.0 && final_cross > 0.0 {
+                        final_main = it.clamp_main(final_cross / it.aspect_ratio)
+                    } else if (!it.measured_constrained_cross || (final_cross - it.measured_cross).abs() > 0.25) &&
+                        (tree.child_count(it.node_id) > 0 || tree.has_measure_hook(it.node_id)) {
+                        intr := tree.measure_intrinsic(it.node_id, final_cross, arena.UNCONSTRAINED)
+                        final_main = it.clamp_main(intr.h)
+                    }
+                }
             }
 
             // Cross offset within line
@@ -585,8 +622,8 @@ pub fn layout_flex_children(
 
             child_x := if is_row { pad_left + main_pos } else { pad_left + cross_pos }
             child_y := if is_row { pad_top + cross_pos } else { pad_top + main_pos }
-            child_w := if is_row { it.main_size } else { final_cross }
-            child_h := if is_row { final_cross } else { it.main_size }
+            child_w := if is_row { final_main } else { final_cross }
+            child_h := if is_row { final_cross } else { final_main }
 
             // Track scrollable content bounds (including child's trailing margin)
             end_x := child_x + child_w + (if is_row { it.margin_main_end } else { it.margin_cross_end }) - pstyle.border_width.left
@@ -597,7 +634,7 @@ pub fn layout_flex_children(
             child_local := geom.Rect::new(child_x, child_y, child_w, child_h)
             tree.layout_node_at(it.node_id, child_local, parent_abs_x, parent_abs_y, scale)
 
-            main_cursor += it.outer_main() + main_gap + extra_between
+            main_cursor += final_main + it.margin_main_start + it.margin_main_end + main_gap + extra_between
         }
 
         cross_cursor += ln.cross_size + cross_gap

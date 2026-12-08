@@ -123,6 +123,14 @@ impl TextFontMetrics {
             line_height: size * 1.25,
         }
     }
+
+    // Half-leading centered baseline offset from the top of a line box of height `line_h`.
+    // Matches CSS / CoreText vertical alignment when `line_h > ascent + descent`.
+    pub fn baseline_in_line(&self, line_h: f32) -> f32 {
+        glyph_h := self.ascent + self.descent
+        half_leading := if line_h > glyph_h { (line_h - glyph_h) * 0.5 } else { 0.0 }
+        self.ascent + half_leading
+    }
 }
 
 // Pluggable Copy TextMeasurer (uses ctx + fn pointers so both stateless deterministic measurers
@@ -198,6 +206,7 @@ fn mono_measure_impl(_ctx: usize, text: &str, font: FontSpec) -> f32 {
 
 fn proportional_char_factor(b: u8, tabular_nums: bool) -> f32 {
     // Realistic proportional width table for ASCII; multi-byte defaults to 0.58
+    if b == 9 { return 1.12 }  // tab (4 spaces)
     if b == 32 { return 0.28 } // space
     if b == 105 || b == 108 || b == 73 || b == 106 || b == 33 || b == 46 || b == 44 || b == 58 || b == 59 || b == 124 || b == 39 {
         return 0.28 // i l I j ! . , : ; | '
@@ -281,6 +290,62 @@ impl TextMeasurer {
         f := self.metrics_fn
         f(self.ctx, font)
     }
+
+    // Measure X offset from line start to UTF-8 `byte_offset` (clamped to char boundary).
+    pub fn measure_prefix_x(&self, text: &str, byte_offset: i32, font: FontSpec) -> f32 {
+        bytes := text.as_bytes()
+        off := clamp_char_boundary(bytes, byte_offset)
+        if off <= 0 { return 0.0 }
+        self.measure(&text[0..off], font)
+    }
+
+    // Fast O(log L) binary-search single-line hit-test: local X -> nearest UTF-8 byte offset.
+    pub fn hit_test_line(&self, text: &str, px: f32, font: FontSpec) -> i32 {
+        bytes := text.as_bytes()
+        if bytes.len == 0 || px <= 0.0 { return 0 }
+        full_w := self.measure(text, font)
+        if px >= full_w { return bytes.len }
+        hit_test_run_bsearch(text, bytes, 0, bytes.len, full_w, px, font, self)
+    }
+}
+
+fn hit_test_run_bsearch(
+    text: &str,
+    bytes: &[]u8,
+    run_start: i32,
+    run_end: i32,
+    run_width: f32,
+    target_x: f32,
+    font: FontSpec,
+    measurer: TextMeasurer,
+) -> i32 {
+    if run_start >= run_end || target_x <= 0.0 { return run_start }
+    if target_x >= run_width { return run_end }
+    mut lo := run_start
+    mut lo_x: f32 = 0.0
+    mut hi := run_end
+    mut hi_x := run_width
+
+    while next_char_boundary(bytes, lo) < hi {
+        mid_raw := lo + (hi - lo) / 2
+        mut mid := clamp_char_boundary(bytes, mid_raw)
+        if mid <= lo {
+            mid = next_char_boundary(bytes, lo)
+        }
+        if mid >= hi {
+            break
+        }
+        mx := measurer.measure(&text[run_start..mid], font)
+        if mx <= target_x {
+            lo = mid
+            lo_x = mx
+        } else {
+            hi = mid
+            hi_x = mx
+        }
+    }
+    mid_x := (lo_x + hi_x) * 0.5
+    if target_x < mid_x { lo } else { hi }
 }
 
 // --- Rich Text Runs & Options ---
@@ -477,7 +542,7 @@ fn resolve_style_at(byte_pos: i32, opts: &ParagraphOptions, spans: &[]TextRun) -
 }
 
 // Split [range_start, range_end) into contiguous uniformly styled segments according to `spans`.
-fn build_segments(range_start: i32, range_end: i32, opts: &ParagraphOptions, spans: &[]TextRun) -> []StyleSegment {
+fn build_segments(bytes: &[]u8, range_start: i32, range_end: i32, opts: &ParagraphOptions, spans: &[]TextRun) -> []StyleSegment {
     mut out: []StyleSegment = []
     if range_start >= range_end { return out }
     if spans.len == 0 {
@@ -493,13 +558,13 @@ fn build_segments(range_start: i32, range_end: i32, opts: &ParagraphOptions, spa
         return out
     }
 
-    // Collect sorted unique boundary points within [range_start, range_end]
+    // Collect sorted unique UTF-8-safe boundary points within [range_start, range_end]
     mut pts: []i32 = []
     pts.push(range_start)
     pts.push(range_end)
     for i in 0..spans.len {
-        s := spans[i].start
-        e := spans[i].end
+        s := clamp_char_boundary(bytes, spans[i].start)
+        e := clamp_char_boundary(bytes, spans[i].end)
         if s > range_start && s < range_end { pts.push(s) }
         if e > range_start && e < range_end { pts.push(e) }
     }
@@ -526,12 +591,12 @@ fn build_segments(range_start: i32, range_end: i32, opts: &ParagraphOptions, spa
     out
 }
 
-fn measure_range(text: &str, start: i32, end: i32, opts: &ParagraphOptions, spans: &[]TextRun, measurer: TextMeasurer) -> f32 {
+fn measure_range(text: &str, bytes: &[]u8, start: i32, end: i32, opts: &ParagraphOptions, spans: &[]TextRun, measurer: TextMeasurer) -> f32 {
     if start >= end { return 0.0 }
     if spans.len == 0 {
         return measurer.measure(&text[start..end], opts.base_font)
     }
-    segs := build_segments(start, end, opts, spans)
+    segs := build_segments(bytes, start, end, opts, spans)
     mut total: f32 = 0.0
     for i in 0..segs.len {
         seg := &segs[i]
@@ -544,7 +609,8 @@ fn is_space_byte(b: u8) -> bool {
     b == 32 || b == 9 // ' ' or '\t'
 }
 
-// Find largest char boundary <= end whose measured width from start fits <= limit.
+// Find largest UTF-8 char boundary <= end whose measured width from start fits <= limit.
+// Uses O(log L) binary search directly on UTF-8 boundaries (zero allocations).
 fn fit_prefix(
     text: &str,
     bytes: &[]u8,
@@ -557,22 +623,34 @@ fn fit_prefix(
     force_at_least_one: bool,
 ) -> i32 {
     if start >= end { return start }
-    mut pos := start
-    mut last_fit := start
-    while pos < end {
-        next := next_char_boundary(bytes, pos)
-        w := measure_range(text, start, next, opts, spans, measurer)
-        if w <= limit + 0.05 {
-            last_fit = next
-            pos = next
-        } else {
+    if limit < 0.0 {
+        return if force_at_least_one { next_char_boundary(bytes, start) } else { start }
+    }
+    if measure_range(text, bytes, start, end, opts, spans, measurer) <= limit + 0.05 {
+        return end
+    }
+    mut lo := start
+    mut hi := end
+    while next_char_boundary(bytes, lo) < hi {
+        mid_raw := lo + (hi - lo) / 2
+        mut mid := clamp_char_boundary(bytes, mid_raw)
+        if mid <= lo {
+            mid = next_char_boundary(bytes, lo)
+        }
+        if mid >= hi {
             break
         }
+        w := measure_range(text, bytes, start, mid, opts, spans, measurer)
+        if w <= limit + 0.05 {
+            lo = mid
+        } else {
+            hi = mid
+        }
     }
-    if force_at_least_one && last_fit == start && start < end {
+    if force_at_least_one && lo == start && start < end {
         return next_char_boundary(bytes, start)
     }
-    last_fit
+    lo
 }
 
 struct RawLine {
@@ -628,16 +706,9 @@ impl TextSetter {
                 } else if !has_width_limit || eff_wrap == .NoWrap {
                     raw_lines.push(RawLine { start: p_start, end: p_end, truncated: false })
                 } else {
-                    // Wrap hard paragraph [p_start, p_end)
+                    // Wrap hard paragraph [p_start, p_end) without O(N^2) remaining-paragraph re-measurement
                     mut cur := p_start
                     while cur < p_end {
-                        full_w := measure_range(s, cur, p_end, &opts, spans, self.measurer)
-                        if full_w <= wrap_limit + 0.05 {
-                            raw_lines.push(RawLine { start: cur, end: p_end, truncated: false })
-                            cur = p_end
-                            break
-                        }
-
                         // Find word break opportunity that fits within wrap_limit
                         mut last_good_end: i32 = -1
                         mut next_line_start: i32 = cur
@@ -648,7 +719,7 @@ impl TextSetter {
                             while word_end < p_end && !is_space_byte(bytes[word_end]) {
                                 word_end = next_char_boundary(bytes, word_end)
                             }
-                            w := measure_range(s, cur, word_end, &opts, spans, self.measurer)
+                            w := measure_range(s, bytes, cur, word_end, &opts, spans, self.measurer)
                             if w <= wrap_limit + 0.05 {
                                 last_good_end = word_end
                                 // Skip whitespace after this word for next line
@@ -663,7 +734,25 @@ impl TextSetter {
                             }
                         }
 
-                        if last_good_end > cur {
+                        if scan == p_end && last_good_end >= cur {
+                            if last_good_end == p_end {
+                                raw_lines.push(RawLine { start: cur, end: p_end, truncated: false })
+                                cur = p_end
+                            } else if measure_range(s, bytes, cur, p_end, &opts, spans, self.measurer) <= wrap_limit + 0.05 {
+                                raw_lines.push(RawLine { start: cur, end: p_end, truncated: false })
+                                cur = p_end
+                            } else if last_good_end > cur {
+                                raw_lines.push(RawLine { start: cur, end: last_good_end, truncated: false })
+                                cur = p_end
+                            } else {
+                                cut := fit_prefix(s, bytes, cur, p_end, wrap_limit, &opts, spans, self.measurer, true)
+                                raw_lines.push(RawLine { start: cur, end: cut, truncated: false })
+                                cur = cut
+                                while cur < p_end && is_space_byte(bytes[cur]) {
+                                    cur += 1
+                                }
+                            }
+                        } else if last_good_end > cur {
                             raw_lines.push(RawLine { start: cur, end: last_good_end, truncated: false })
                             cur = next_line_start
                         } else {
@@ -702,7 +791,7 @@ impl TextSetter {
         if eff_overflow == .Ellipsis && raw_lines.len > 0 {
             last_i := raw_lines.len - 1
             if has_width_limit {
-                last_w := measure_range(s, raw_lines[last_i].start, raw_lines[last_i].end, &opts, spans, self.measurer)
+                last_w := measure_range(s, bytes, raw_lines[last_i].start, raw_lines[last_i].end, &opts, spans, self.measurer)
                 if overflowed_lines || last_w > wrap_limit + 0.05 {
                     avail := wrap_limit - ellipsis_w - ellipsis_gap
                     cut := if avail > 0.0 {
@@ -736,10 +825,11 @@ impl TextSetter {
 
         for i in 0..raw_lines.len {
             rl := raw_lines[i]
-            segs := build_segments(rl.start, rl.end, &opts, spans)
+            segs := build_segments(bytes, rl.start, rl.end, &opts, spans)
             run_start := runs_out.len
             mut line_w: f32 = 0.0
             mut max_ascent := base_m.ascent
+            mut max_descent := base_m.descent
             mut max_h := line_h
 
             for j in 0..segs.len {
@@ -751,6 +841,7 @@ impl TextSetter {
                     sm.line_height
                 }
                 if sm.ascent > max_ascent { max_ascent = sm.ascent }
+                if sm.descent > max_descent { max_descent = sm.descent }
                 if sh > max_h { max_h = sh }
                 sw := self.measurer.measure(&s[seg.start..seg.end], seg.font)
                 runs_out.push(PlacedRun {
@@ -793,10 +884,15 @@ impl TextSetter {
                 line_w += ellipsis_w
             }
 
+            // Half-leading vertical baseline centering across mixed font runs on this line
+            glyph_h := max_ascent + max_descent
+            half_leading := if max_h > glyph_h { (max_h - glyph_h) * 0.5 } else { 0.0 }
+            line_baseline := cur_y + max_ascent + half_leading
+
             run_end := runs_out.len
             // Harmonize baseline & height across runs on this line
             for r in run_start..run_end {
-                runs_out[r].baseline = cur_y + max_ascent
+                runs_out[r].baseline = line_baseline
                 runs_out[r].height = max_h
             }
 
@@ -806,7 +902,7 @@ impl TextSetter {
                 end: rl.end,
                 x: 0.0,
                 y: cur_y,
-                baseline: cur_y + max_ascent,
+                baseline: line_baseline,
                 width: line_w,
                 height: max_h,
                 run_start: run_start,
@@ -877,7 +973,7 @@ impl Paragraph {
 
     pub fn first_baseline(&self) -> f32 {
         if self.lines.len > 0 { return self.lines[0].baseline }
-        self.base_metrics.ascent
+        self.base_metrics.baseline_in_line(self.base_metrics.line_height)
     }
 
     // Exact caret rectangle (x, y, caret_width, line_height) for a UTF-8 byte offset.
@@ -913,7 +1009,19 @@ impl Paragraph {
         s := self.text.as_str()
         ln := &self.lines[line_idx]
         if byte_offset <= ln.start { return ln.x }
-        if byte_offset >= ln.end { return ln.x + ln.width }
+        if byte_offset >= ln.end {
+            if !ln.truncated {
+                return ln.x + ln.width
+            }
+            mut text_end_x := ln.x
+            for r in ln.run_start..ln.run_end {
+                run := &self.runs[r]
+                if !run.is_ellipsis {
+                    text_end_x = run.x + run.width
+                }
+            }
+            return text_end_x
+        }
 
         for r in ln.run_start..ln.run_end {
             run := &self.runs[r]
@@ -954,25 +1062,13 @@ impl Paragraph {
         s := self.text.as_str()
         bytes := s.as_bytes()
 
-        // Walk runs on that line to find nearest glyph boundary
+        // Walk runs on that line and O(log L) binary-search nearest glyph boundary
         for r in ln.run_start..ln.run_end {
             run := &self.runs[r]
             if run.is_ellipsis { continue }
             if px <= run.x { return run.start }
             if px <= run.x + run.width {
-                mut cur := run.start
-                mut prev_x := run.x
-                while cur < run.end {
-                    next := next_char_boundary(bytes, cur)
-                    next_x := run.x + measurer.measure(&s[run.start..next], run.font)
-                    mid := (prev_x + next_x) * 0.5
-                    if px < mid {
-                        return cur
-                    }
-                    prev_x = next_x
-                    cur = next
-                }
-                return run.end
+                return hit_test_run_bsearch(s, bytes, run.start, run.end, run.width, px - run.x, run.font, measurer)
             }
         }
         ln.end

@@ -126,6 +126,15 @@ fn primary_overflow(rect: geom.Rect, vp: geom.Rect, placement: Placement) -> f32
     }
 }
 
+fn safe_viewport(viewport: geom.Rect, margin: f32) -> geom.Rect {
+    m: f32 = if margin > 0.0 { margin } else { 0.0 }
+    vw := if viewport.w > 0.0 { viewport.w } else { 0.0 }
+    vh := if viewport.h > 0.0 { viewport.h } else { 0.0 }
+    mx := if m * 2.0 > vw { vw * 0.5 } else { m }
+    my := if m * 2.0 > vh { vh * 0.5 } else { m }
+    geom.Rect::new(viewport.x + mx, viewport.y + my, vw - mx * 2.0, vh - my * 2.0)
+}
+
 pub fn solve_anchored_with_margin(
     anchor: geom.Rect,
     popup_size: geom.Size,
@@ -134,8 +143,12 @@ pub fn solve_anchored_with_margin(
     offset: f32,
     margin: f32,
 ) -> AnchoredResult {
-    safe_vp := viewport.inset(geom.Edges::all(margin))
-    initial := raw_position(anchor, popup_size, placement, offset)
+    safe_vp := safe_viewport(viewport, margin)
+    eff_popup := geom.Size::new(
+        if popup_size.w > 0.0 { popup_size.w } else { 0.0 },
+        if popup_size.h > 0.0 { popup_size.h } else { 0.0 },
+    )
+    initial := raw_position(anchor, eff_popup, placement, offset)
     ov_primary := primary_overflow(initial, safe_vp, placement)
 
     mut chosen_placement := placement
@@ -144,7 +157,7 @@ pub fn solve_anchored_with_margin(
 
     if ov_primary > 0.0 {
         alt_placement := flip_placement(placement)
-        alt_rect := raw_position(anchor, popup_size, alt_placement, offset)
+        alt_rect := raw_position(anchor, eff_popup, alt_placement, offset)
         ov_alt := primary_overflow(alt_rect, safe_vp, alt_placement)
         if ov_alt < ov_primary {
             chosen_placement = alt_placement
@@ -176,20 +189,91 @@ pub fn solve_anchored(
     solve_anchored_with_margin(anchor, popup_size, viewport, placement, offset, 4.0)
 }
 
-pub fn solve_modal_centered(modal_size: geom.Size, viewport: geom.Rect) -> geom.Rect {
-    w := if modal_size.w > viewport.w { viewport.w } else { modal_size.w }
-    h := if modal_size.h > viewport.h { viewport.h } else { modal_size.h }
-    x := viewport.x + (viewport.w - w) * 0.5
-    y := viewport.y + (viewport.h - h) * 0.5
+pub fn solve_modal_centered_with_margin(modal_size: geom.Size, viewport: geom.Rect, margin: f32) -> geom.Rect {
+    safe_vp := safe_viewport(viewport, margin)
+    mw := if modal_size.w > 0.0 { modal_size.w } else { 0.0 }
+    mh := if modal_size.h > 0.0 { modal_size.h } else { 0.0 }
+    w := if mw > safe_vp.w { safe_vp.w } else { mw }
+    h := if mh > safe_vp.h { safe_vp.h } else { mh }
+    x := safe_vp.x + (safe_vp.w - w) * 0.5
+    y := safe_vp.y + (safe_vp.h - h) * 0.5
     geom.Rect::new(x, y, w, h)
+}
+
+pub fn solve_modal_centered(modal_size: geom.Size, viewport: geom.Rect) -> geom.Rect {
+    solve_modal_centered_with_margin(modal_size, viewport, 0.0)
 }
 
 pub fn is_anchor_visible(anchor: geom.Rect, viewport: geom.Rect) -> bool {
     anchor.intersects(viewport)
 }
 
+// Dual-axis native context-menu solver: opens bottom-right of cursor by default,
+// independently flipping horizontally to the left of cursor near the right edge and
+// vertically above cursor near the bottom edge so the menu never opens underneath the cursor.
 pub fn solve_context_menu(cursor: geom.Vec2, menu_size: geom.Size, viewport: geom.Rect) -> geom.Rect {
-    anchor := geom.Rect::new(cursor.x, cursor.y, 1.0, 1.0)
-    res := solve_anchored_with_margin(anchor, menu_size, viewport, .BottomStart, 0.0, 4.0)
-    res.rect
+    safe_vp := safe_viewport(viewport, 4.0)
+    mw := if menu_size.w > 0.0 { menu_size.w } else { 0.0 }
+    mh := if menu_size.h > 0.0 { menu_size.h } else { 0.0 }
+    w := if mw > safe_vp.w { safe_vp.w } else { mw }
+    h := if mh > safe_vp.h { safe_vp.h } else { mh }
+
+    // Horizontal: prefer right of cursor; flip left of cursor if overflowing right edge
+    mut rx := cursor.x
+    ov_right := rx + w - safe_vp.right()
+    if ov_right > 0.0 {
+        alt_x := cursor.x - w
+        ov_left := safe_vp.x - alt_x
+        eff_ov_left := if ov_left > 0.0 { ov_left } else { 0.0 }
+        if eff_ov_left < ov_right {
+            rx = alt_x
+        }
+    }
+
+    // Vertical: prefer below cursor; flip above cursor if overflowing bottom edge
+    mut ry := cursor.y
+    ov_bottom := ry + h - safe_vp.bottom()
+    if ov_bottom > 0.0 {
+        alt_y := cursor.y - h
+        ov_top := safe_vp.y - alt_y
+        eff_ov_top := if ov_top > 0.0 { ov_top } else { 0.0 }
+        if eff_ov_top < ov_bottom {
+            ry = alt_y
+        }
+    }
+
+    cx := clamp_f(rx, safe_vp.x, safe_vp.right() - w)
+    cy := clamp_f(ry, safe_vp.y, safe_vp.bottom() - h)
+    geom.Rect::new(cx, cy, w, h)
+}
+
+// Cascading submenu solver: prefers RightStart next to `parent_item`, flips to LeftStart when
+// overflowing right, and shifts/aligns vertically inside viewport safe bounds.
+pub fn solve_submenu(
+    parent_item: geom.Rect,
+    submenu_size: geom.Size,
+    viewport: geom.Rect,
+    offset: f32,
+    margin: f32,
+) -> AnchoredResult {
+    safe_vp := safe_viewport(viewport, margin)
+    eff_sz := geom.Size::new(
+        if submenu_size.w > 0.0 { submenu_size.w } else { 0.0 },
+        if submenu_size.h > 0.0 { submenu_size.h } else { 0.0 },
+    )
+    res := solve_anchored_with_margin(parent_item, eff_sz, viewport, .RightStart, offset, margin)
+    // If the submenu bottom overflows viewport, align its bottom edge with parent_item.bottom() if it fits better
+    mut rect := res.rect
+    mut placement := res.placement
+    if parent_item.y + rect.h > safe_vp.bottom() {
+        alt_y := parent_item.bottom() - rect.h
+        cy := clamp_f(alt_y, safe_vp.y, safe_vp.bottom() - rect.h)
+        rect = geom.Rect::new(rect.x, cy, rect.w, rect.h)
+        placement = if res.flipped { .LeftEnd } else { .RightEnd }
+    }
+    AnchoredResult {
+        rect: rect,
+        placement: placement,
+        flipped: res.flipped,
+    }
 }
