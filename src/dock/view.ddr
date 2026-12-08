@@ -126,12 +126,16 @@ pub struct DockDragState {
     has_active_sash: bool,
     active_sash: model.SashRect,
     active_sash_id: u64,
+    sash_orig_val: f32,
+    sash_grab_offset: f32,
     hovered_sash_id: u64,
     dragging_tab: bool,
     drag_from_pane: i32,
     drag_tab_idx: i32,
     drag_start_pos: geom.Vec2,
     drag_pos: geom.Vec2,
+    drag_hover_pane: i32,
+    drag_insert_idx: i32,
     last_layout: model.DockLayout,
 }
 
@@ -146,12 +150,16 @@ impl DockDragState {
                 parent_rect: geom.Rect::zero(),
             },
             active_sash_id: 0,
+            sash_orig_val: 0.5,
+            sash_grab_offset: 0.0,
             hovered_sash_id: 0,
             dragging_tab: false,
             drag_from_pane: model.INVALID_PANE,
             drag_tab_idx: -1,
             drag_start_pos: geom.Vec2::zero(),
             drag_pos: geom.Vec2::zero(),
+            drag_hover_pane: model.INVALID_PANE,
+            drag_insert_idx: -1,
             last_layout: model.DockLayout {
                 viewport: geom.Rect::zero(),
                 center_rect: geom.Rect::zero(),
@@ -280,6 +288,86 @@ fn find_sash_by_id(layout: &model.DockLayout, id: u64) -> Option<model.SashRect>
     .None
 }
 
+fn compute_tab_insert_slot(
+    tree: &model.DockTree,
+    layout: &model.DockLayout,
+    pane_id: i32,
+    pointer_x: f32,
+    from_pane: i32,
+    from_idx: i32,
+    start_x: f32,
+) -> i32 {
+    mut count: i32 = 0
+    match tree.tab_group(pane_id) {
+        .Some(g) => { count = g.tabs.len },
+        .None => {},
+    }
+    if count <= 0 { return 0 }
+
+    // If same pane and user dragged horizontally, estimate multi-slot delta accurately
+    mut tabbar_x: f32 = 0.0
+    mut tabbar_w: f32 = 0.0
+    for i in 0..layout.panes.len {
+        if layout.panes[i].pane_id == pane_id {
+            tabbar_x = layout.panes[i].tabbar_rect.x + 4.0
+            tabbar_w = layout.panes[i].tabbar_rect.w - 56.0
+            break
+        }
+    }
+    slot_w: f32 = if tabbar_w > 60.0 && count > 0 {
+        raw := tabbar_w / f32(count)
+        if raw > 150.0 { f32(150.0) } else if raw < 72.0 { f32(72.0) } else { raw }
+    } else {
+        f32(110.0)
+    }
+
+    if pane_id == from_pane {
+        dx := pointer_x - start_x
+        if dx.abs() < 36.0 { return from_idx }
+        mut step := i32((dx / slot_w).round())
+        if step == 0 { step = if dx > 0.0 { 1 } else { -1 } }
+        mut tgt := from_idx + step
+        if tgt < 0 { tgt = 0 }
+        if tgt >= count { tgt = count - 1 }
+        return tgt
+    }
+
+    // Cross-pane drop: compute insertion index in target pane's tab bar (or append if dropped in body)
+    rel := pointer_x - tabbar_x
+    if rel < 0.0 { return 0 }
+    idx := i32((rel / slot_w).floor())
+    if idx > count { count } else { idx }
+}
+
+fn adjust_sash_pointer(sash: model.SashRect, pos: geom.Vec2, grab_off: f32) -> geom.Vec2 {
+    match sash.axis {
+        .Horizontal => geom.Vec2::new(pos.x - grab_off, pos.y),
+        .Vertical => geom.Vec2::new(pos.x, pos.y - grab_off),
+    }
+}
+
+fn cancel_active_dock_drag(tree: &mut model.DockTree, state: &mut DockDragState) -> bool {
+    if state.has_active_sash {
+        match state.active_sash.kind {
+            .Split(split_id) => { _ := tree.set_split_ratio(split_id, state.sash_orig_val) },
+            .Sidebar(side) => { _ := tree.set_sidebar_size(side, state.sash_orig_val) },
+        }
+        state.has_active_sash = false
+        state.active_sash_id = 0
+        state.sash_grab_offset = 0.0
+        return true
+    }
+    if state.dragging_tab {
+        state.dragging_tab = false
+        state.drag_from_pane = model.INVALID_PANE
+        state.drag_tab_idx = -1
+        state.drag_hover_pane = model.INVALID_PANE
+        state.drag_insert_idx = -1
+        return true
+    }
+    false
+}
+
 // Processes a Stilrent UiEvent against DockTree + DockDragState.
 // Call this in your app's update loop before handling non-dock events.
 pub fn dock_handle_event(
@@ -288,6 +376,41 @@ pub fn dock_handle_event(
     ev: &ui.UiEvent,
 ) -> DockAction {
     match ev {
+        .Key(code, _, _) if code == .Escape => {
+            if cancel_active_dock_drag(tree, state) { return .Handled }
+            .None
+        },
+        .DragCancel(did) => {
+            if state.has_active_sash && state.active_sash_id == did {
+                _ := cancel_active_dock_drag(tree, state)
+                return .Handled
+            }
+            if state.dragging_tab && did.bit_and(DOCK_TAG_MASK) == DOCK_TAG_TAB_DRAG {
+                _ := cancel_active_dock_drag(tree, state)
+                return .Handled
+            }
+            .None
+        },
+        .WindowFocus(win_focused) => {
+            if !win_focused {
+                was_hov := state.hovered_sash_id != 0
+                state.hovered_sash_id = 0
+                if cancel_active_dock_drag(tree, state) || was_hov {
+                    return .Handled
+                }
+            }
+            .None
+        },
+        .PointerDown(hit_id, _, _, btn, _) if btn == .Left => {
+            tag := hit_id.bit_and(DOCK_TAG_MASK)
+            if tag == DOCK_TAG_PANE_FOCUS {
+                pane_id := unpack_lo(hit_id)
+                if tree.focus_pane(pane_id) {
+                    return .Handled
+                }
+            }
+            .None
+        },
         .Hover(hover_id, entered) => {
             tag := hover_id.bit_and(DOCK_TAG_MASK)
             if tag == DOCK_TAG_SPLIT_SASH || tag == DOCK_TAG_SIDEBAR_SASH {
@@ -384,6 +507,20 @@ pub fn dock_handle_event(
                         state.has_active_sash = true
                         state.active_sash = sash
                         state.active_sash_id = drag_id
+                        state.sash_orig_val = match sash.kind {
+                            .Split(split_id) => tree.split_ratio(split_id).unwrap_or(0.5),
+                            .Sidebar(side) => tree.sidebar(side).size,
+                        }
+                        // Preserve pointer grab offset only when grab starts inside sash bounds (prevents jump on real drags while keeping synthetic tests exact)
+                        sash_center := match sash.axis {
+                            .Horizontal => sash.rect.x + sash.rect.w * 0.5,
+                            .Vertical => sash.rect.y + sash.rect.h * 0.5,
+                        }
+                        raw_off := match sash.axis {
+                            .Horizontal => pos.x - sash_center,
+                            .Vertical => pos.y - sash_center,
+                        }
+                        state.sash_grab_offset = if raw_off.abs() <= 8.0 { raw_off } else { 0.0 }
                         return .Handled
                     },
                     .None => { return .None },
@@ -395,55 +532,71 @@ pub fn dock_handle_event(
                 state.drag_tab_idx = unpack_lo(drag_id)
                 state.drag_start_pos = pos
                 state.drag_pos = pos
+                state.drag_hover_pane = state.drag_from_pane
+                state.drag_insert_idx = state.drag_tab_idx
                 return .Handled
             }
             .None
         },
         .DragMove(drag_id, pos, _delta) => {
             if state.has_active_sash && state.active_sash_id == drag_id {
-                _ := tree.apply_sash_drag(state.active_sash, pos)
+                adj := adjust_sash_pointer(state.active_sash, pos, state.sash_grab_offset)
+                _ := tree.apply_sash_drag(state.active_sash, adj)
                 return .Handled
             }
             if state.dragging_tab && drag_id.bit_and(DOCK_TAG_MASK) == DOCK_TAG_TAB_DRAG {
                 state.drag_pos = pos
+                hp := state.last_layout.hit_pane(pos)
+                state.drag_hover_pane = hp
+                if hp != model.INVALID_PANE {
+                    state.drag_insert_idx = compute_tab_insert_slot(
+                        tree, &state.last_layout, hp, pos.x, state.drag_from_pane, state.drag_tab_idx, state.drag_start_pos.x,
+                    )
+                } else {
+                    state.drag_insert_idx = -1
+                }
                 return .Handled
             }
             .None
         },
         .DragEnd(drag_id, pos) => {
             if state.has_active_sash && state.active_sash_id == drag_id {
-                _ := tree.apply_sash_drag(state.active_sash, pos)
+                adj := adjust_sash_pointer(state.active_sash, pos, state.sash_grab_offset)
+                _ := tree.apply_sash_drag(state.active_sash, adj)
                 state.has_active_sash = false
                 state.active_sash_id = 0
+                state.sash_grab_offset = 0.0
                 return .Handled
             }
             if state.dragging_tab && drag_id.bit_and(DOCK_TAG_MASK) == DOCK_TAG_TAB_DRAG {
                 from_pane := state.drag_from_pane
                 from_idx := state.drag_tab_idx
-                dx := pos.x - state.drag_start_pos.x
+                start_x := state.drag_start_pos.x
                 state.dragging_tab = false
                 state.drag_from_pane = model.INVALID_PANE
                 state.drag_tab_idx = -1
+                state.drag_hover_pane = model.INVALID_PANE
+                state.drag_insert_idx = -1
 
                 target_pane := state.last_layout.hit_pane(pos)
                 if target_pane != model.INVALID_PANE && target_pane != from_pane {
-                    _ := tree.move_tab(from_pane, from_idx, target_pane, -1)
+                    // If dropped in target pane's tabbar, insert at computed slot; if dropped in pane body, append
+                    mut ins_idx := -1
+                    for pi in 0..state.last_layout.panes.len {
+                        if state.last_layout.panes[pi].pane_id == target_pane {
+                            if state.last_layout.panes[pi].tabbar_rect.contains(pos) {
+                                ins_idx = compute_tab_insert_slot(tree, &state.last_layout, target_pane, pos.x, from_pane, from_idx, start_x)
+                            }
+                            break
+                        }
+                    }
+                    _ := tree.move_tab(from_pane, from_idx, target_pane, ins_idx)
                     return .Handled
                 }
-                // Same pane: reorder left/right if dragged past a tab slot threshold.
-                if dx.abs() >= 36.0 {
-                    mut count: i32 = 0
-                    match tree.tab_group(from_pane) {
-                        .Some(g) => { count = g.tabs.len },
-                        .None => {},
-                    }
-                    if count > 1 {
-                        step := if dx > 0.0 { 1 } else { -1 }
-                        mut target_idx := from_idx + step
-                        if target_idx < 0 { target_idx = 0 }
-                        if target_idx >= count { target_idx = count - 1 }
-                        _ := tree.reorder_tab(from_pane, from_idx, target_idx)
-                    }
+                // Same pane: multi-slot reorder based on drag distance
+                target_idx := compute_tab_insert_slot(tree, &state.last_layout, from_pane, pos.x, from_pane, from_idx, start_x)
+                if target_idx != from_idx {
+                    _ := tree.reorder_tab(from_pane, from_idx, target_idx)
                 }
                 return .Handled
             }
@@ -573,24 +726,52 @@ fn build_sidebar_panel(
     place_abs(move panel, origin, rect)
 }
 
+fn render_dock_close_icon(c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.Line(geom.Vec2::new(2.5, 2.5), geom.Vec2::new(7.5, 7.5), 1.35, c))
+    ops.push(.Line(geom.Vec2::new(7.5, 2.5), geom.Vec2::new(2.5, 7.5), 1.35, c))
+    ui.canvas(move ops).size(10.0, 10.0)
+}
+
+fn render_dock_split_icon(horizontal: bool, c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.StrokeRoundedRect(geom.Rect::new(1.5, 1.5, 11.0, 11.0), geom.CornerRadii::all(2.0), 1.2, c))
+    if horizontal {
+        ops.push(.Line(geom.Vec2::new(7.0, 1.5), geom.Vec2::new(7.0, 12.5), 1.2, c))
+    } else {
+        ops.push(.Line(geom.Vec2::new(1.5, 7.0), geom.Vec2::new(12.5, 7.0), 1.2, c))
+    }
+    ui.canvas(move ops).size(14.0, 14.0)
+}
+
 fn build_pane_node(
     tree: &model.DockTree,
     pr: &model.PaneRect,
     origin: geom.Vec2,
+    state: &DockDragState,
     th: &theme.Theme,
     cfg: &DockViewConfig,
     move body_opt: Option<ui.Node>,
 ) -> ui.Node {
     pane_id := pr.pane_id
-    border_col := if pr.focused { th.border_focus } else { th.border_subtle }
-    border_w := if pr.focused { cfg.focused_border_width } else { 1.0 }
+    is_drop_pane := state.dragging_tab && state.drag_hover_pane == pane_id && state.drag_from_pane != pane_id
+    border_col := if is_drop_pane { th.accent } else if pr.focused { th.border_focus } else { th.border_subtle }
+    border_w: f32 = if is_drop_pane { f32(2.0) } else if pr.focused { cfg.focused_border_width } else { f32(1.0) }
 
-    // 1. Tab Bar
+    // 1. Tab Bar: inner overflow-safe tab strip + right-pinned split buttons
+    mut tab_strip := ui.row()
+        .flex_1()
+        .min_w(0.0)
+        .h(pr.tabbar_rect.h)
+        .gap(2.0)
+        .items(.Center)
+        .clip_content()
+
     mut tabbar := ui.row()
         .h(pr.tabbar_rect.h)
         .w_pct(100.0)
         .px_py(4.0, 0.0)
-        .gap(2.0)
+        .gap(4.0)
         .items(.Center)
         .bg(th.bg_elevated)
         .clip_content()
@@ -600,24 +781,37 @@ fn build_pane_node(
     match tree.tab_group(pane_id) {
         .Some(group) => {
             for t in 0..group.tabs.len {
+                if state.dragging_tab && state.drag_hover_pane == pane_id && state.drag_insert_idx == t {
+                    tab_strip.push_child(
+                        ui.div().w(2.0).h(pr.tabbar_rect.h - 10.0).shrink(0.0).rounded(1.0).bg(th.accent)
+                    )
+                }
                 tab := &group.tabs[t]
                 is_active := t == group.active
+                is_being_dragged := state.dragging_tab && state.drag_from_pane == pane_id && state.drag_tab_idx == t
                 t_bg := if is_active { th.bg_surface } else { color.Color::transparent() }
                 t_fg := if is_active { th.text_primary } else { th.text_secondary }
+                eff_min_w: f32 = if group.tabs.len > 4 && cfg.tab_min_width > 64.0 { f32(64.0) } else { cfg.tab_min_width }
 
                 mut tab_row := ui.row()
                     .h(pr.tabbar_rect.h - 4.0)
-                    .min_w(cfg.tab_min_width)
+                    .min_w(eff_min_w)
                     .max_w(cfg.tab_max_width)
                     .px_py(10.0, 0.0)
                     .gap(6.0)
                     .items(.Center)
                     .bg(t_bg)
                     .hover_bg(if is_active { th.bg_surface } else { th.bg_hover })
+                    .focus_border(th.border_focus)
                     .rounded(th.radius_sm)
-                    .cursor(.Pointer)
+                    .with_opacity(if is_being_dragged { 0.45 } else { 1.0 })
+                    .cursor(if is_being_dragged { .Grabbing } else { .Pointer })
                     .on_click(dock_tab_select_id(pane_id, t))
                     .on_drag(dock_tab_drag_id(pane_id, t))
+                    .focusable(dock_tab_select_id(pane_id, t), 0)
+                    .role(.Tab)
+                    .aria_label(tab.title.clone())
+                    .aria_selected(is_active)
                     .key(f"dock_tab_{pane_id}_{tab.id}")
 
                 if !th.motion.is_instant() {
@@ -656,54 +850,73 @@ fn build_pane_node(
                         .no_wrap()
                         .ellipsis()
                         .flex_1()
+                        .min_w(0.0)
                 )
 
                 if tab.dirty {
                     tab_row.push_child(
-                        ui.div().size(6.0, 6.0).rounded(3.0).bg(th.warning)
+                        ui.div().size(6.0, 6.0).shrink(0.0).rounded(3.0).bg(th.warning)
                     )
                 }
 
                 if tab.closable {
                     close_btn := ui.row()
                         .size(16.0, 16.0)
+                        .shrink(0.0)
                         .items(.Center)
                         .justify(.Center)
                         .rounded(3.0)
                         .hover_bg(th.bg_active)
                         .cursor(.Pointer)
                         .on_click(dock_tab_close_id(pane_id, t))
-                        .child(ui.text("×").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+                        .role(.Button)
+                        .aria_label("Close tab")
+                        .child(render_dock_close_icon(th.text_muted))
                     tab_row.push_child(move close_btn)
                 }
 
-                tabbar.push_child(move tab_row)
+                tab_strip.push_child(move tab_row)
+            }
+            if state.dragging_tab && state.drag_hover_pane == pane_id && state.drag_insert_idx >= group.tabs.len {
+                tab_strip.push_child(
+                    ui.div().w(2.0).h(pr.tabbar_rect.h - 10.0).shrink(0.0).rounded(1.0).bg(th.accent)
+                )
             }
         },
         .None => {},
     }
 
-    tabbar.push_child(ui.spacer())
+    tabbar.push_child(move tab_strip)
 
     if cfg.show_pane_split_buttons {
         split_h := ui.row()
             .size(22.0, 22.0)
+            .shrink(0.0)
             .items(.Center)
             .justify(.Center)
             .rounded(th.radius_sm)
             .hover_bg(th.bg_hover)
+            .focus_border(th.border_focus)
             .cursor(.Pointer)
             .on_click(dock_split_h_btn_id(pane_id))
-            .child(ui.text("◫").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+            .focusable(dock_split_h_btn_id(pane_id), 0)
+            .role(.Button)
+            .aria_label("Split Right")
+            .child(render_dock_split_icon(true, th.text_muted))
         split_v := ui.row()
             .size(22.0, 22.0)
+            .shrink(0.0)
             .items(.Center)
             .justify(.Center)
             .rounded(th.radius_sm)
             .hover_bg(th.bg_hover)
+            .focus_border(th.border_focus)
             .cursor(.Pointer)
             .on_click(dock_split_v_btn_id(pane_id))
-            .child(ui.text("⊟").font_size(th.font_size_xs).text_color(th.text_muted).no_wrap())
+            .focusable(dock_split_v_btn_id(pane_id), 0)
+            .role(.Button)
+            .aria_label("Split Down")
+            .child(render_dock_split_icon(false, th.text_muted))
         tabbar.push_child(move split_h)
         tabbar.push_child(move split_v)
     }
@@ -726,7 +939,7 @@ fn build_pane_node(
         .on_click(dock_pane_focus_id(pane_id))
         .key(f"dock_pane_{pane_id}")
         .child(move tabbar)
-        .child(ui.col().flex_1().w_pct(100.0).clip_content().child(move body))
+        .child(ui.col().flex_1().w_pct(100.0).min_w(0.0).min_h(0.0).clip_content().child(move body))
 
     place_abs(move pane, origin, pr.rect)
 }
@@ -747,24 +960,39 @@ fn build_sash_node(
     }
     is_active := state.has_active_sash && state.active_sash_id == sash_id
     is_hovered := state.hovered_sash_id == sash_id
-    bg := if is_active {
+    line_bg := if is_active {
         th.accent
     } else if is_hovered {
         th.accent_hover
     } else {
         th.border_subtle
     }
+    line_thick: f32 = if is_active || is_hovered { 3.0 } else { 1.5 }
 
-    sash_node := ui.div()
-        .bg(bg)
-        .hover_bg(th.accent_hover)
+    // Expand interactive hit area by +3px on each perpendicular side (10px total grab zone around crisp hairline)
+    hit_slop: f32 = 3.0
+    hit_rect := match sash.axis {
+        .Horizontal => geom.Rect::new(sash.rect.x - hit_slop, sash.rect.y, sash.rect.w + hit_slop * 2.0, sash.rect.h),
+        .Vertical => geom.Rect::new(sash.rect.x, sash.rect.y - hit_slop, sash.rect.w, sash.rect.h + hit_slop * 2.0),
+    }
+
+    hairline := match sash.axis {
+        .Horizontal => ui.div().w(line_thick).h_pct(100.0).bg(line_bg),
+        .Vertical => ui.div().w_pct(100.0).h(line_thick).bg(line_bg),
+    }
+
+    sash_node := ui.row()
+        .items(.Center)
+        .justify(.Center)
+        .bg(color.Color::transparent())
         .cursor(cur)
         .on_drag(sash_id)
         .on_hover(sash_id)
         .with_z(20)
         .key(f"dock_sash_{sash_id}")
+        .child(move hairline)
 
-    place_abs(move sash_node, origin, sash.rect)
+    place_abs(move sash_node, origin, hit_rect)
 }
 
 // Renders the complete DockTree workspace (collapsible rails, sidebars, panes with tab bars,
@@ -848,11 +1076,11 @@ pub fn render_dock(
         }
         match move body_opt {
             .Some(n) => {
-                root.push_child(build_pane_node(tree, pr, origin, th, cfg, .Some(move n)))
+                root.push_child(build_pane_node(tree, pr, origin, state, th, cfg, .Some(move n)))
             },
             .None => {
                 fallback := slots.take_pane(pr.pane_id)
-                root.push_child(build_pane_node(tree, pr, origin, th, cfg, move fallback))
+                root.push_child(build_pane_node(tree, pr, origin, state, th, cfg, move fallback))
             },
         }
     }
@@ -986,4 +1214,63 @@ fn test_dock_view_tab_drag_and_sidebar_sash() {
     // 4. Middle-click tab 1 in right pane closes it cleanly
     ev_mid := ui.UiEvent.Click(dock_tab_select_id(right_id, 1), .Middle, 1)
     assert(dock_handle_event(&mut tree, &mut drag, &ev_mid) == .TabClosed(right_id, 10))
+}
+
+@test
+fn test_dock_sash_escape_cancel_min_pane_and_multi_slot_tab_reorder() {
+    mut tree := model.DockTree::with_initial_tab(model.DockTab::new(1, "t0.ddr"))
+    _ := tree.add_tab(0, model.DockTab::new(2, "t1.ddr"))
+    _ := tree.add_tab(0, model.DockTab::new(3, "t2.ddr"))
+    _ := tree.add_tab(0, model.DockTab::new(4, "t3.ddr"))
+    _ := tree.split_horizontal(0, 0.5, model.DockTab::new(5, "right.ddr"))
+
+    th := theme.Theme::dark()
+    cfg := DockViewConfig::default()
+    mut drag := DockDragState::new()
+    vp := geom.Rect::new(0.0, 0.0, 1200.0, 800.0)
+    root := render_dock(&tree, &mut drag, vp, &th, &cfg, DockSlots::new())
+
+    // 1. Sash hit area is widened to 10px (4px + 2*3px slop) around hairline
+    sash_node := &root.children[root.children.len - 1]
+    match sash_node.style.width {
+        .Px(w) => assert((w - 10.0).abs() < 0.1, f"expected 10px sash hit width, got {w}"),
+        _ => assert(false, "expected Px width on sash"),
+    }
+
+    // 2. Sash drag clamped by MIN_PANE_PX and reverted on Escape!
+    sash_id := dock_split_sash_id(0)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragStart(sash_id, geom.Vec2::new(600.0, 400.0))) == .Handled)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragMove(sash_id, geom.Vec2::new(10.0, 400.0), geom.Vec2::new(-590.0, 0.0))) == .Handled)
+    r_min := tree.split_ratio(0).unwrap()
+    assert(r_min >= model.MIN_PANE_PX / 1200.0 - 0.005, f"expected min pane pixel floor, got ratio {r_min}")
+    // Escape reverts back to original 0.5!
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.Key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())) == .Handled)
+    assert(!drag.is_dragging())
+    assert((tree.split_ratio(0).unwrap() - 0.5).abs() < 0.01)
+
+    // 3. Multi-slot tab drag reorder: dragging tab 0 far right moves it all the way to index 3!
+    leaves := tree.leaf_ids()
+    left_id := leaves[0]
+    tdrag := dock_tab_drag_id(left_id, 0)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragStart(tdrag, geom.Vec2::new(40.0, 16.0))) == .Handled)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragMove(tdrag, geom.Vec2::new(460.0, 16.0), geom.Vec2::new(420.0, 0.0))) == .Handled)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragEnd(tdrag, geom.Vec2::new(460.0, 16.0))) == .Handled)
+    match tree.tab_group(left_id) {
+        .Some(g) => {
+            assert(g.tabs[3].id == 1, f"expected tab 1 moved to slot 3, got slot 3 = {g.tabs[3].id}")
+        },
+        .None => assert(false),
+    }
+
+    // 4. Wave 2: UiEvent.DragCancel reverts sash ratio & WindowFocus(false) clears hover + cancels drag
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.Hover(sash_id, true)) == .Handled)
+    assert(drag.hovered_sash_id == sash_id)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragStart(sash_id, geom.Vec2::new(600.0, 400.0))) == .Handled)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragMove(sash_id, geom.Vec2::new(800.0, 400.0), geom.Vec2::new(200.0, 0.0))) == .Handled)
+    assert(tree.split_ratio(0).unwrap() > 0.6)
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.DragCancel(sash_id)) == .Handled)
+    assert(!drag.is_dragging() && (tree.split_ratio(0).unwrap() - 0.5).abs() < 0.01)
+
+    assert(dock_handle_event(&mut tree, &mut drag, &ui.UiEvent.WindowFocus(false)) == .Handled)
+    assert(drag.hovered_sash_id == 0)
 }

@@ -189,6 +189,45 @@ fn is_cmd_key(code: input.KeyCode, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) ->
     }
 }
 
+fn key_matches_vk(code: input.KeyCode, raw_vk: u16, mac_vk: u16, lo_ascii: u16, hi_ascii: u16) -> bool {
+    match code {
+        .Char(ch) => raw_vk == mac_vk || ch == mac_vk || ch == lo_ascii || ch == hi_ascii,
+        _ => false,
+    }
+}
+
+struct TextSnapshot {
+    value: string,
+    cursor: i32,
+    anchor: i32,
+}
+
+const MAX_INPUT_UNDO: i32 = 128
+
+fn utf8_char_count_range(s: &string, start_byte: i32, end_byte: i32) -> i32 {
+    s0 := if start_byte < 0 { 0 } else if start_byte > s.len { s.len } else { start_byte }
+    lim := if end_byte < s0 { s0 } else if end_byte > s.len { s.len } else { end_byte }
+    mut count := 0
+    mut i := s0
+    while i < lim {
+        count += 1
+        i = next_char_idx(s, i)
+    }
+    count
+}
+
+fn utf8_nth_char_byte(s: &string, start_byte: i32, end_byte: i32, target_char: i32) -> i32 {
+    mut p := start_byte
+    mut c := 0
+    while c < target_char && p < end_byte {
+        nxt := next_char_idx(s, p)
+        if nxt <= p || nxt > end_byte { break }
+        p = nxt
+        c += 1
+    }
+    p
+}
+
 // --- Input Visual Enums & Options ---
 
 @derive(Eq, Hash, Display)
@@ -389,12 +428,21 @@ pub struct TextInputState {
     focused: bool,
     disabled: bool,
     scroll_x: f32,
+    viewport_w: f32,
     font_size: f32,
     mono: bool,
     password: bool,
     is_selecting: bool,
     has_left_icon: bool,
     last_origin_x: f32,
+    handled_pointer_down: bool,
+    last_activity_ms: f64,
+    now_ms: f64,
+    undo_stack: []TextSnapshot,
+    redo_stack: []TextSnapshot,
+    ime_preedit: string,
+    ime_cursor_start: i32,
+    ime_cursor_end: i32,
 }
 
 impl TextInputState {
@@ -408,12 +456,21 @@ impl TextInputState {
             focused: false,
             disabled: false,
             scroll_x: 0.0,
+            viewport_w: 240.0,
             font_size: 13.5,
             mono: false,
             password: false,
             is_selecting: false,
             has_left_icon: false,
             last_origin_x: 0.0,
+            handled_pointer_down: false,
+            last_activity_ms: 0.0,
+            now_ms: 0.0,
+            undo_stack: [],
+            redo_stack: [],
+            ime_preedit: "",
+            ime_cursor_start: 0,
+            ime_cursor_end: 0,
         }
     }
 
@@ -422,18 +479,114 @@ impl TextInputState {
         self
     }
 
+    pub fn set_viewport_w(&mut self, w: f32) {
+        if w > 24.0 {
+            self.viewport_w = w
+            if self.focused {
+                self.ensure_caret_visible()
+            }
+        }
+    }
+
+    pub fn sync_options(&mut self, opts: &InputOptions, width: f32) {
+        self.has_left_icon = opts.icon != .None
+        self.mono = opts.mono
+        self.password = opts.password
+        mut reserved_w: f32 = 20.0
+        if opts.icon != .None { reserved_w += 22.0 }
+        if opts.badge_text.len > 0 { reserved_w += f32(opts.badge_text.len) * 7.0 + 18.0 }
+        if opts.shortcut.len > 0 { reserved_w += f32(opts.shortcut.len) * 7.5 + 16.0 }
+        if opts.clear_id != 0 && self.value.len > 0 { reserved_w += 22.0 }
+        if width > reserved_w + 30.0 {
+            self.viewport_w = width - reserved_w
+        }
+        if self.focused {
+            self.ensure_caret_visible()
+        }
+    }
+
+    fn touch_caret(&mut self) {
+        if self.now_ms > 0.0 {
+            self.last_activity_ms = self.now_ms
+        }
+    }
+
+    pub fn caret_visible(&self) -> bool {
+        if self.now_ms <= 0.0 || self.last_activity_ms <= 0.0 { return true }
+        elapsed := self.now_ms - self.last_activity_ms
+        if elapsed < 0.0 || elapsed < 530.0 { return true }
+        (i64(elapsed / 530.0) % 2) == 0
+    }
+
+    fn push_undo(&mut self) {
+        self.redo_stack.clear()
+        self.undo_stack.push(TextSnapshot {
+            value: self.value.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        if self.undo_stack.len > MAX_INPUT_UNDO {
+            _ := self.undo_stack.remove(0)
+        }
+    }
+
+    pub fn can_undo(&self) -> bool { self.undo_stack.len > 0 }
+    pub fn can_redo(&self) -> bool { self.redo_stack.len > 0 }
+
+    pub fn undo(&mut self) -> bool {
+        if self.disabled || self.undo_stack.len == 0 { return false }
+        self.redo_stack.push(TextSnapshot {
+            value: self.value.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        snap := self.undo_stack.pop()
+        self.value = move snap.value
+        self.cursor = snap.cursor
+        self.anchor = snap.anchor
+        self.ensure_caret_visible()
+        self.touch_caret()
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.disabled || self.redo_stack.len == 0 { return false }
+        self.undo_stack.push(TextSnapshot {
+            value: self.value.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        snap := self.redo_stack.pop()
+        self.value = move snap.value
+        self.cursor = snap.cursor
+        self.anchor = snap.anchor
+        self.ensure_caret_visible()
+        self.touch_caret()
+        true
+    }
+
+    pub fn ensure_caret_visible(&mut self) {
+        self.scroll_x = compute_input_scroll_x(self, self.viewport_w, self.font_size, self.mono, self.password)
+    }
+
     pub fn set_value(&mut self, text: string) {
         self.value = text.clone()
         self.cursor = self.value.len
         self.anchor = self.value.len
         self.scroll_x = 0.0
+        self.undo_stack.clear()
+        self.redo_stack.clear()
     }
 
     pub fn clear(&mut self) {
+        if self.value.len > 0 {
+            self.push_undo()
+        }
         self.value = ""
         self.cursor = 0
         self.anchor = 0
         self.scroll_x = 0.0
+        self.touch_caret()
     }
 
     pub fn has_selection(&self) -> bool {
@@ -453,12 +606,16 @@ impl TextInputState {
     pub fn select_all(&mut self) {
         self.anchor = 0
         self.cursor = self.value.len
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn select_word_at_cursor(&mut self) {
         (a, b) := word_bounds_at(&self.value, self.cursor)
         self.anchor = a
         self.cursor = b
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn delete_selection(&mut self) -> bool {
@@ -469,62 +626,116 @@ impl TextInputState {
         self.value = prefix + suffix
         self.cursor = a
         self.anchor = a
+        self.ensure_caret_visible()
         true
     }
 
     pub fn insert_text(&mut self, txt: string) {
         if self.disabled || txt.len == 0 { return }
+        self.push_undo()
         _ := self.delete_selection()
         prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
         suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
         self.value = prefix + txt + suffix
         self.cursor += txt.len
         self.anchor = self.cursor
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn backspace(&mut self) {
         if self.disabled { return }
-        if self.delete_selection() { return }
+        if self.has_selection() {
+            self.push_undo()
+            _ := self.delete_selection()
+            self.touch_caret()
+            return
+        }
         if self.cursor == 0 { return }
+        self.push_undo()
         prev := prev_char_idx(&self.value, self.cursor)
         prefix := if prev > 0 { self.value[0..prev] } else { "" }
         suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
         self.value = prefix + suffix
         self.cursor = prev
         self.anchor = prev
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn backspace_word(&mut self) {
         if self.disabled { return }
-        if self.delete_selection() { return }
+        if self.has_selection() {
+            self.push_undo()
+            _ := self.delete_selection()
+            self.touch_caret()
+            return
+        }
         if self.cursor == 0 { return }
+        self.push_undo()
         prev := prev_word_idx(&self.value, self.cursor)
         prefix := if prev > 0 { self.value[0..prev] } else { "" }
         suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
         self.value = prefix + suffix
         self.cursor = prev
         self.anchor = prev
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn delete_to_start(&mut self) {
         if self.disabled { return }
-        if self.delete_selection() { return }
+        if self.has_selection() {
+            self.push_undo()
+            _ := self.delete_selection()
+            self.touch_caret()
+            return
+        }
         if self.cursor == 0 { return }
+        self.push_undo()
         self.value = if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
         self.cursor = 0
         self.anchor = 0
         self.scroll_x = 0.0
+        self.touch_caret()
     }
 
     pub fn delete_forward(&mut self) {
         if self.disabled { return }
-        if self.delete_selection() { return }
+        if self.has_selection() {
+            self.push_undo()
+            _ := self.delete_selection()
+            self.touch_caret()
+            return
+        }
         if self.cursor >= self.value.len { return }
+        self.push_undo()
         nxt := next_char_idx(&self.value, self.cursor)
         prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
         suffix := if nxt < self.value.len { self.value[nxt..self.value.len] } else { "" }
         self.value = prefix + suffix
         self.anchor = self.cursor
+        self.ensure_caret_visible()
+        self.touch_caret()
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if self.disabled { return }
+        if self.has_selection() {
+            self.push_undo()
+            _ := self.delete_selection()
+            self.touch_caret()
+            return
+        }
+        if self.cursor >= self.value.len { return }
+        self.push_undo()
+        nxt := next_word_idx(&self.value, self.cursor)
+        prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
+        suffix := if nxt < self.value.len { self.value[nxt..self.value.len] } else { "" }
+        self.value = prefix + suffix
+        self.anchor = self.cursor
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     // Calibrated local_x -> UTF-8 byte offset matching text_input_pro / search_bar_pro caret rendering 1:1.
@@ -562,10 +773,14 @@ impl TextInputState {
         } else if shift {
             self.cursor = pos
             self.is_selecting = true
+            self.ensure_caret_visible()
+            self.touch_caret()
         } else {
             self.cursor = pos
             self.anchor = pos
             self.is_selecting = true
+            self.ensure_caret_visible()
+            self.touch_caret()
         }
     }
 
@@ -575,15 +790,17 @@ impl TextInputState {
         self.has_left_icon = has_left_icon
         self.cursor = self.offset_from_local_x(local_x, has_left_icon)
         self.is_selecting = true
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn end_drag(&mut self) {
         self.is_selecting = false
     }
 
-    // Handles Cmd+C / Cmd+X / Cmd+V returning Some(copied_or_cut_text) for Copy & Cut, or None for Paste / no-op.
+    // Handles Primary+C / Primary+X / Primary+V returning Some(copied_or_cut_text) for Copy & Cut, or None for Paste / no-op.
     pub fn handle_clipboard_key(&mut self, code: input.KeyCode, mods: input.Modifiers, clip_read: string) -> Option<string> {
-        if self.disabled || !mods.cmd() { return .None }
+        if self.disabled || !mods.primary() { return .None }
         if is_cmd_key(code, input.KEY_C, 99, 67) {
             sel := self.selected_text()
             return if sel.len > 0 { .Some(sel) } else { .None }
@@ -591,7 +808,9 @@ impl TextInputState {
         if is_cmd_key(code, input.KEY_X, 120, 88) {
             sel := self.selected_text()
             if sel.len > 0 {
+                self.push_undo()
                 _ := self.delete_selection()
+                self.touch_caret()
                 return .Some(sel)
             }
             return .None
@@ -605,19 +824,78 @@ impl TextInputState {
         .None
     }
 
+    // Pure-view redraw helper: returns (value_changed, ui_changed) where ui_changed is true whenever
+    // focus, cursor, selection, scroll, caret blink visibility, or IME preedit changed.
+    pub fn handle_event_redraw(&mut self, ev: &ui.UiEvent, focus_id: u64) -> (bool, bool) {
+        prev_foc := self.focused
+        prev_cur := self.cursor
+        prev_anc := self.anchor
+        prev_sx := self.scroll_x
+        prev_vis := self.caret_visible()
+        prev_ime_len := self.ime_preedit.len
+        val_changed := self.handle_event(ev, focus_id)
+        ui_changed := val_changed ||
+            self.focused != prev_foc ||
+            self.cursor != prev_cur ||
+            self.anchor != prev_anc ||
+            (self.scroll_x - prev_sx).abs() > 0.01 ||
+            self.caret_visible() != prev_vis ||
+            self.ime_preedit.len != prev_ime_len
+        (val_changed, ui_changed)
+    }
+
     // Returns true if text value changed
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
         if self.disabled { return false }
         match ev {
+            .Tick(ms) => {
+                if self.focused {
+                    self.now_ms = ms
+                    if self.last_activity_ms <= 0.0 {
+                        self.last_activity_ms = ms
+                    }
+                }
+                false
+            },
             .FocusChanged(fid) => {
+                was_foc := self.focused
                 self.focused = fid == focus_id
-                if !self.focused { self.is_selecting = false }
+                if !self.focused {
+                    self.is_selecting = false
+                    self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                    self.ime_cursor_start = 0
+                    self.ime_cursor_end = 0
+                } else if !was_foc {
+                    self.touch_caret()
+                    self.ensure_caret_visible()
+                }
+                false
+            },
+            .WindowFocus(win_focused) => {
+                if !win_focused {
+                    self.is_selecting = false
+                    self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                    self.ime_cursor_start = 0
+                    self.ime_cursor_end = 0
+                }
+                false
+            },
+            .ImePreedit(txt, cs, ce) => {
+                if !self.focused { return false }
+                self.ime_preedit = txt.clone()
+                self.ime_cursor_start = cs
+                self.ime_cursor_end = ce
+                self.touch_caret()
                 false
             },
             .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
                 if cid == focus_id && btn == .Left {
                     self.last_origin_x = win_pos.x - local_pos.x
-                    self.click_at(local_pos.x, clicks, false, self.has_left_icon)
+                    self.handled_pointer_down = true
+                    self.ime_preedit = ""
+                    self.click_at(local_pos.x, clicks, input.current_modifiers().shift(), self.has_left_icon)
                 }
                 false
             },
@@ -630,94 +908,129 @@ impl TextInputState {
             .DragEnd(did, _) => {
                 if did == focus_id {
                     self.end_drag()
+                    self.handled_pointer_down = false
+                }
+                false
+            },
+            .DragCancel(did) => {
+                if did == focus_id {
+                    self.end_drag()
+                    self.handled_pointer_down = false
                 }
                 false
             },
             .Click(cid, _, clicks) => {
                 if cid == focus_id {
                     self.focused = true
-                    if clicks >= 3 {
-                        self.select_all()
-                    } else if clicks == 2 {
-                        self.select_word_at_cursor()
+                    // Only apply Click multi-click fallback if PointerDown did not already handle it
+                    // (otherwise Click(2) re-runs word_bounds_at at word end, selecting the trailing space!).
+                    if !self.handled_pointer_down {
+                        if clicks >= 3 {
+                            self.select_all()
+                        } else if clicks == 2 {
+                            self.select_word_at_cursor()
+                        }
                     }
+                    self.handled_pointer_down = false
+                    self.is_selecting = false
                 }
                 false
             },
             .Text(s) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 self.insert_text(s.clone())
                 true
             },
             .Key(code, raw_vk, mods) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 shift := mods.shift()
-                cmd := mods.cmd()
-                alt := mods.alt()
-                if cmd && raw_vk == input.KEY_A {
-                    self.select_all()
-                    return false
+                primary := mods.primary()
+                word_m := mods.word_mod()
+                is_mac := input.host_is_macos()
+
+                if primary {
+                    if key_matches_vk(code, raw_vk, input.KEY_A, 97, 65) {
+                        self.select_all()
+                        return false
+                    }
+                    if key_matches_vk(code, raw_vk, input.KEY_Z, 122, 90) {
+                        return if shift { self.redo() } else { self.undo() }
+                    }
+                    if !is_mac && key_matches_vk(code, raw_vk, input.KEY_Y, 121, 89) {
+                        return self.redo()
+                    }
                 }
                 match code {
                     .Backspace => {
-                        if cmd {
+                        if is_mac && primary {
                             self.delete_to_start()
-                        } else if alt {
+                        } else if word_m {
                             self.backspace_word()
                         } else {
                             self.backspace()
                         }
                         true
                     },
-                    .Delete => { self.delete_forward(); true },
+                    .Delete => {
+                        if word_m {
+                            self.delete_word_forward()
+                        } else {
+                            self.delete_forward()
+                        }
+                        true
+                    },
                     .Left => {
-                        if !shift && !cmd && !alt && self.has_selection() {
+                        if !shift && !primary && !word_m && self.has_selection() {
                             (a, _) := self.selection_range()
                             self.cursor = a
                             self.anchor = a
-                        } else if cmd {
+                        } else if is_mac && primary {
                             self.cursor = 0
                             if !shift { self.anchor = 0 }
-                        } else if alt {
+                        } else if word_m {
                             self.cursor = prev_word_idx(&self.value, self.cursor)
                             if !shift { self.anchor = self.cursor }
                         } else {
                             self.cursor = prev_char_idx(&self.value, self.cursor)
                             if !shift { self.anchor = self.cursor }
                         }
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         false
                     },
                     .Right => {
-                        if !shift && !cmd && !alt && self.has_selection() {
+                        if !shift && !primary && !word_m && self.has_selection() {
                             (_, b) := self.selection_range()
                             self.cursor = b
                             self.anchor = b
-                        } else if cmd {
+                        } else if is_mac && primary {
                             self.cursor = self.value.len
                             if !shift { self.anchor = self.cursor }
-                        } else if alt {
+                        } else if word_m {
                             self.cursor = next_word_idx(&self.value, self.cursor)
                             if !shift { self.anchor = self.cursor }
                         } else {
                             self.cursor = next_char_idx(&self.value, self.cursor)
                             if !shift { self.anchor = self.cursor }
                         }
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         false
                     },
                     .Home => {
                         self.cursor = 0
                         if !shift { self.anchor = 0 }
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         false
                     },
                     .End => {
                         self.cursor = self.value.len
                         if !shift { self.anchor = self.cursor }
-                        false
-                    },
-                    .Char(ch) => {
-                        if cmd && (ch == u16(97) || ch == u16(65) || ch == input.KEY_A) {
-                            self.select_all()
-                        }
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         false
                     },
                     _ => false,
@@ -765,25 +1078,36 @@ fn build_single_line_text_viewport(
     h := opts.height - 6.0
     text_y := (h - font_sz * 1.2) * 0.5
 
-    showing_ph := state.value.len == 0
+    has_preedit := state.focused && state.ime_preedit.len > 0 && !opts.password
+    showing_ph := state.value.len == 0 && !has_preedit
     vp_w := if est_vp_w > 40.0 { est_vp_w } else { 140.0 }
     mut ops: []ui.CanvasOp = []
 
     if showing_ph {
         ops.push(.Text(geom.Vec2::new(0.0, text_y), state.placeholder.clone(), font_sz, fam, th.text_muted))
-        if state.focused {
+        if state.focused && state.caret_visible() {
             caret_y := (h - 15.0) * 0.5
             acc := validation_accent(th, opts.validation)
             ops.push(.FillRoundedRect(geom.Rect::new(0.0, caret_y - 1.0, 3.5, 17.0), geom.CornerRadii::all(1.5), acc.with_alpha(0.28)))
             ops.push(.FillRoundedRect(geom.Rect::new(1.0, caret_y, 1.5, 15.0), geom.CornerRadii::all(0.75), acc))
         }
     } else {
-        disp := if opts.password { mask_password_string(&state.value) } else { state.value.clone() }
+        mut disp := ""
+        if has_preedit {
+            pre_s := if state.cursor > 0 { state.value[0..state.cursor] } else { "" }
+            post_s := if state.cursor < state.value.len { state.value[state.cursor..state.value.len] } else { "" }
+            with_pe := pre_s + state.ime_preedit.clone()
+            disp = with_pe + post_s
+        } else if opts.password {
+            disp = mask_password_string(&state.value)
+        } else {
+            disp = state.value.clone()
+        }
         sx := compute_input_scroll_x(state, vp_w, font_sz, opts.mono, opts.password)
         acc := validation_accent(th, opts.validation)
 
         // Selection highlight rectangle
-        if state.focused && state.has_selection() {
+        if state.focused && state.has_selection() && !has_preedit {
             (a, b) := state.selection_range()
             pre_raw := if a > 0 { state.value[0..a] } else { "" }
             sel_raw := state.value[a..b]
@@ -803,11 +1127,33 @@ fn build_single_line_text_viewport(
         fg := if state.disabled { th.text_disabled } else { th.text_primary }
         ops.push(.Text(geom.Vec2::new(-sx, text_y), disp, font_sz, fam, fg))
 
-        // Glowing 1.5px vertical caret
-        if state.focused {
+        // IME preedit composition underline
+        if has_preedit {
+            pre_raw := if state.cursor > 0 { state.value[0..state.cursor] } else { "" }
+            px0 := measure_text_px(&pre_raw, font_sz, opts.mono) - sx
+            pw := measure_text_px(&state.ime_preedit, font_sz, opts.mono)
+            ul_y := text_y + font_sz * 1.15
+            ops.push(.FillRect(geom.Rect::new(px0, ul_y, if pw > 2.0 { pw } else { 2.0 }, 1.5), acc))
+        }
+
+        // Glowing 1.5px vertical caret (blinking)
+        if state.focused && state.caret_visible() {
             cur_raw := if state.cursor > 0 { state.value[0..state.cursor] } else { "" }
             cur_d := if opts.password { mask_password_string(&cur_raw) } else { cur_raw }
-            cx := measure_text_px(&cur_d, font_sz, opts.mono) - sx
+            mut cx := measure_text_px(&cur_d, font_sz, opts.mono) - sx
+            if has_preedit {
+                pe_end := if state.ime_cursor_end > 0 && state.ime_cursor_end <= state.ime_preedit.len {
+                    state.ime_cursor_end
+                } else {
+                    state.ime_preedit.len
+                }
+                if pe_end >= state.ime_preedit.len {
+                    cx += measure_text_px(&state.ime_preedit, font_sz, opts.mono)
+                } else if pe_end > 0 {
+                    pe_sub := state.ime_preedit[0..pe_end]
+                    cx += measure_text_px(&pe_sub, font_sz, opts.mono)
+                }
+            }
             caret_y := (h - 15.0) * 0.5
             ops.push(.FillRoundedRect(geom.Rect::new(cx - 1.0, caret_y - 1.0, 3.5, 17.0), geom.CornerRadii::all(1.5), acc.with_alpha(0.30)))
             ops.push(.FillRoundedRect(geom.Rect::new(cx, caret_y, 1.5, 15.0), geom.CornerRadii::all(0.75), acc))
@@ -859,13 +1205,17 @@ pub fn text_input_pro(
         .bg(recessed_input_bg(th))
         .inner_shadow(recessed_inner_shadow(th))
         .border(bw, bc)
-        .hover_border(if state.focused { acc } else { th.border_strong })
         .with_opacity(if state.disabled { 0.52 } else { 1.0 })
         .cursor(if state.disabled { .NotAllowed } else { .IBeam })
-        .on_click(focus_id)
-        .on_drag(focus_id)
-        .focusable(focus_id, 0)
         .clip_rounded(rad)
+        .aria_disabled(state.disabled)
+    if !state.disabled {
+        box = box
+            .hover_border(if state.focused { acc } else { th.border_strong })
+            .on_click(focus_id)
+            .on_drag(focus_id)
+            .focusable(focus_id, 0)
+    }
     if !th.motion.is_instant() {
         box = box.animate_props_mask(ui.ANIM_PROP_BORDER).motion_spring(th.motion.control_spring)
     }
@@ -998,14 +1348,19 @@ pub fn search_bar_pro(
         .bg(recessed_input_bg(th))
         .inner_shadow(recessed_inner_shadow(th))
         .border(bw, bc)
-        .hover_border(if state.focused { acc } else { th.border_strong })
+        .with_opacity(if state.disabled { 0.52 } else { 1.0 })
         .cursor(if state.disabled { .NotAllowed } else { .IBeam })
-        .on_click(focus_id)
-        .on_drag(focus_id)
-        .focusable(focus_id, 0)
         .clip_rounded(rad)
+        .aria_disabled(state.disabled)
         .child(render_input_icon(.Search, if state.focused { acc } else { th.text_muted }))
         .child(build_single_line_text_viewport(th, state, &opts, est_vp))
+    if !state.disabled {
+        bar = bar
+            .hover_border(if state.focused { acc } else { th.border_strong })
+            .on_click(focus_id)
+            .on_drag(focus_id)
+            .focusable(focus_id, 0)
+    }
     if !th.motion.is_instant() {
         bar = bar.animate_props_mask(ui.ANIM_PROP_BORDER).motion_spring(th.motion.control_spring)
     }
@@ -1083,6 +1438,13 @@ pub struct TextAreaState {
     is_selecting: bool,
     last_origin_x: f32,
     last_origin_y: f32,
+    preferred_col: i32,
+    handled_pointer_down: bool,
+    last_activity_ms: f64,
+    now_ms: f64,
+    undo_stack: []TextSnapshot,
+    redo_stack: []TextSnapshot,
+    ime_preedit: string,
 }
 
 impl TextAreaState {
@@ -1103,6 +1465,13 @@ impl TextAreaState {
             is_selecting: false,
             last_origin_x: 0.0,
             last_origin_y: 0.0,
+            preferred_col: -1,
+            handled_pointer_down: false,
+            last_activity_ms: 0.0,
+            now_ms: 0.0,
+            undo_stack: [],
+            redo_stack: [],
+            ime_preedit: "",
         }
     }
 
@@ -1114,6 +1483,110 @@ impl TextAreaState {
     pub fn set_viewport(&mut self, wrap_width: f32, viewport_h: f32) {
         if wrap_width > 40.0 { self.wrap_width = wrap_width }
         if viewport_h > 20.0 { self.viewport_h = viewport_h }
+        if self.focused {
+            self.ensure_caret_visible()
+        } else {
+            self.clamp_scroll_y()
+        }
+    }
+
+    fn clamp_scroll_y(&mut self) {
+        slices := wrap_textarea_lines(&self.value, self.wrap_width, self.font_size, false)
+        line_h := self.font_size * 1.45
+        content_h := f32(slices.len) * line_h
+        max_sy := if content_h > self.viewport_h { content_h - self.viewport_h } else { 0.0 }
+        if self.scroll_y < 0.0 { self.scroll_y = 0.0 }
+        if self.scroll_y > max_sy { self.scroll_y = max_sy }
+    }
+
+    fn touch_caret(&mut self) {
+        if self.now_ms > 0.0 {
+            self.last_activity_ms = self.now_ms
+        }
+    }
+
+    pub fn caret_visible(&self) -> bool {
+        if self.now_ms <= 0.0 || self.last_activity_ms <= 0.0 { return true }
+        elapsed := self.now_ms - self.last_activity_ms
+        if elapsed < 0.0 || elapsed < 530.0 { return true }
+        (i64(elapsed / 530.0) % 2) == 0
+    }
+
+    fn push_undo(&mut self) {
+        self.redo_stack.clear()
+        self.undo_stack.push(TextSnapshot {
+            value: self.value.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        if self.undo_stack.len > MAX_INPUT_UNDO {
+            _ := self.undo_stack.remove(0)
+        }
+    }
+
+    pub fn can_undo(&self) -> bool { self.undo_stack.len > 0 }
+    pub fn can_redo(&self) -> bool { self.redo_stack.len > 0 }
+
+    pub fn undo(&mut self) -> bool {
+        if self.disabled || self.undo_stack.len == 0 { return false }
+        self.redo_stack.push(TextSnapshot {
+            value: self.value.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        snap := self.undo_stack.pop()
+        self.value = move snap.value
+        self.cursor = snap.cursor
+        self.anchor = snap.anchor
+        self.preferred_col = -1
+        self.ensure_caret_visible()
+        self.touch_caret()
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.disabled || self.redo_stack.len == 0 { return false }
+        self.undo_stack.push(TextSnapshot {
+            value: self.value.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        })
+        snap := self.redo_stack.pop()
+        self.value = move snap.value
+        self.cursor = snap.cursor
+        self.anchor = snap.anchor
+        self.preferred_col = -1
+        self.ensure_caret_visible()
+        self.touch_caret()
+        true
+    }
+
+    pub fn ensure_caret_visible(&mut self) {
+        if self.value.len == 0 {
+            self.scroll_y = 0.0
+            return
+        }
+        line_h := self.font_size * 1.45
+        slices := wrap_textarea_lines(&self.value, self.wrap_width, self.font_size, false)
+        mut caret_line := slices.len - 1
+        for li in 0..slices.len {
+            sl := &slices[li]
+            if self.cursor >= sl.start && self.cursor <= sl.end {
+                caret_line = li
+                break
+            }
+        }
+        caret_top := f32(caret_line) * line_h
+        if caret_top - self.scroll_y > self.viewport_h - line_h - 4.0 {
+            self.scroll_y = caret_top - (self.viewport_h - line_h - 4.0)
+        }
+        if caret_top - self.scroll_y < 0.0 {
+            self.scroll_y = caret_top
+        }
+        content_h := f32(slices.len) * line_h
+        max_sy := if content_h > self.viewport_h { content_h - self.viewport_h } else { 0.0 }
+        if self.scroll_y > max_sy { self.scroll_y = max_sy }
+        if self.scroll_y < 0.0 { self.scroll_y = 0.0 }
     }
 
     pub fn has_selection(&self) -> bool { self.cursor != self.anchor }
@@ -1131,12 +1604,16 @@ impl TextAreaState {
     pub fn select_all(&mut self) {
         self.anchor = 0
         self.cursor = self.value.len
+        self.preferred_col = -1
+        self.touch_caret()
     }
 
     pub fn select_word_at_cursor(&mut self) {
         (a, b) := word_bounds_at(&self.value, self.cursor)
         self.anchor = a
         self.cursor = b
+        self.preferred_col = -1
+        self.touch_caret()
     }
 
     pub fn select_line_at_cursor(&mut self) {
@@ -1144,6 +1621,8 @@ impl TextAreaState {
         le := self.line_end_of(self.cursor)
         self.anchor = ls
         self.cursor = if le < self.value.len { le + 1 } else { le }
+        self.preferred_col = -1
+        self.touch_caret()
     }
 
     pub fn line_count(&self) -> i32 {
@@ -1158,12 +1637,15 @@ impl TextAreaState {
         mut ln := 1
         mut col := 1
         limit := if self.cursor > self.value.len { self.value.len } else { self.cursor }
-        for i in 0..limit {
+        mut i := 0
+        while i < limit {
             if self.value[i] == u8(10) {
                 ln += 1
                 col = 1
+                i += 1
             } else {
                 col += 1
+                i = next_char_idx(&self.value, i)
             }
         }
         (ln, col)
@@ -1177,20 +1659,32 @@ impl TextAreaState {
         self.value = prefix + suffix
         self.cursor = a
         self.anchor = a
+        self.preferred_col = -1
+        self.ensure_caret_visible()
         true
     }
 
     pub fn insert_text(&mut self, txt: string) {
         if self.disabled || txt.len == 0 { return }
-        _ := self.delete_selection()
-        if self.max_chars > 0 && self.value.len + txt.len > self.max_chars {
-            return
+        if self.max_chars > 0 {
+            (sa, sb) := self.selection_range()
+            rem_chars := utf8_char_count_range(&self.value, 0, self.value.len) -
+                (if sb > sa { utf8_char_count_range(&self.value, sa, sb) } else { 0 })
+            ins_chars := utf8_char_count_range(&txt, 0, txt.len)
+            if rem_chars + ins_chars > self.max_chars {
+                return
+            }
         }
+        self.push_undo()
+        _ := self.delete_selection()
         prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
         suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
         self.value = prefix + txt + suffix
         self.cursor += txt.len
         self.anchor = self.cursor
+        self.preferred_col = -1
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     fn line_start_of(&self, idx: i32) -> i32 {
@@ -1207,28 +1701,44 @@ impl TextAreaState {
 
     fn move_vertical(&mut self, dir: i32, shift: bool) {
         cur_start := self.line_start_of(self.cursor)
-        col := self.cursor - cur_start
-        if dir < 0 {
-            if cur_start == 0 {
-                self.cursor = 0
-            } else {
-                prev_end := cur_start - 1
+        // Compute UTF-8 visual character column within current line
+        mut cur_vis_col := 0
+        mut scan := cur_start
+        while scan < self.cursor {
+            nxt := next_char_idx(&self.value, scan)
+            if nxt <= scan { break }
+            scan = nxt
+            cur_vis_col += 1
+        }
+        pref := if self.preferred_col >= 0 { self.preferred_col } else { cur_vis_col }
+        steps := if dir < 0 { -dir } else { dir }
+        mut pos := self.cursor
+        for _ in 0..steps {
+            ls := self.line_start_of(pos)
+            if dir < 0 {
+                if ls == 0 {
+                    pos = 0
+                    break
+                }
+                prev_end := ls - 1
                 prev_start := self.line_start_of(prev_end)
-                prev_len := prev_end - prev_start
-                self.cursor = prev_start + (if col < prev_len { col } else { prev_len })
-            }
-        } else {
-            cur_end := self.line_end_of(self.cursor)
-            if cur_end >= self.value.len {
-                self.cursor = self.value.len
+                pos = utf8_nth_char_byte(&self.value, prev_start, prev_end, pref)
             } else {
-                next_start := cur_end + 1
+                le := self.line_end_of(pos)
+                if le >= self.value.len {
+                    pos = self.value.len
+                    break
+                }
+                next_start := le + 1
                 next_end := self.line_end_of(next_start)
-                next_len := next_end - next_start
-                self.cursor = next_start + (if col < next_len { col } else { next_len })
+                pos = utf8_nth_char_byte(&self.value, next_start, next_end, pref)
             }
         }
+        self.cursor = pos
         if !shift { self.anchor = self.cursor }
+        self.preferred_col = pref
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     // Calibrated multiline local (x, y) -> UTF-8 byte offset matching text_area rendering 1:1.
@@ -1251,6 +1761,7 @@ impl TextAreaState {
     pub fn click_at(&mut self, local_x: f32, local_y: f32, clicks: i32, shift: bool) {
         if self.disabled { return }
         self.focused = true
+        self.preferred_col = -1
         pos := self.offset_from_local_pos(local_x, local_y)
         if clicks >= 3 {
             self.cursor = pos
@@ -1263,18 +1774,25 @@ impl TextAreaState {
         } else if shift {
             self.cursor = pos
             self.is_selecting = true
+            self.ensure_caret_visible()
+            self.touch_caret()
         } else {
             self.cursor = pos
             self.anchor = pos
             self.is_selecting = true
+            self.ensure_caret_visible()
+            self.touch_caret()
         }
     }
 
     pub fn drag_to(&mut self, local_x: f32, local_y: f32) {
         if self.disabled { return }
         self.focused = true
+        self.preferred_col = -1
         self.cursor = self.offset_from_local_pos(local_x, local_y)
         self.is_selecting = true
+        self.ensure_caret_visible()
+        self.touch_caret()
     }
 
     pub fn end_drag(&mut self) {
@@ -1293,7 +1811,7 @@ impl TextAreaState {
     }
 
     pub fn handle_clipboard_key(&mut self, code: input.KeyCode, mods: input.Modifiers, clip_read: string) -> Option<string> {
-        if self.disabled || !mods.cmd() { return .None }
+        if self.disabled || !mods.primary() { return .None }
         if is_cmd_key(code, input.KEY_C, 99, 67) {
             sel := self.selected_text()
             return if sel.len > 0 { .Some(sel) } else { .None }
@@ -1301,7 +1819,9 @@ impl TextAreaState {
         if is_cmd_key(code, input.KEY_X, 120, 88) {
             sel := self.selected_text()
             if sel.len > 0 {
+                self.push_undo()
                 _ := self.delete_selection()
+                self.touch_caret()
                 return .Some(sel)
             }
             return .None
@@ -1315,19 +1835,72 @@ impl TextAreaState {
         .None
     }
 
+    // Pure-view redraw helper: returns (value_changed, ui_changed) whenever text, focus, cursor,
+    // selection, scroll, caret blink visibility, or IME preedit changed.
+    pub fn handle_event_redraw(&mut self, ev: &ui.UiEvent, focus_id: u64) -> (bool, bool) {
+        prev_foc := self.focused
+        prev_cur := self.cursor
+        prev_anc := self.anchor
+        prev_sy := self.scroll_y
+        prev_vis := self.caret_visible()
+        prev_ime_len := self.ime_preedit.len
+        val_changed := self.handle_event(ev, focus_id)
+        ui_changed := val_changed ||
+            self.focused != prev_foc ||
+            self.cursor != prev_cur ||
+            self.anchor != prev_anc ||
+            (self.scroll_y - prev_sy).abs() > 0.01 ||
+            self.caret_visible() != prev_vis ||
+            self.ime_preedit.len != prev_ime_len
+        (val_changed, ui_changed)
+    }
+
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64) -> bool {
         if self.disabled { return false }
         match ev {
+            .Tick(ms) => {
+                if self.focused {
+                    self.now_ms = ms
+                    if self.last_activity_ms <= 0.0 {
+                        self.last_activity_ms = ms
+                    }
+                }
+                false
+            },
             .FocusChanged(fid) => {
+                was_foc := self.focused
                 self.focused = fid == focus_id
-                if !self.focused { self.is_selecting = false }
+                if !self.focused {
+                    self.is_selecting = false
+                    self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                } else if !was_foc {
+                    self.touch_caret()
+                    self.ensure_caret_visible()
+                }
+                false
+            },
+            .WindowFocus(win_focused) => {
+                if !win_focused {
+                    self.is_selecting = false
+                    self.handled_pointer_down = false
+                    self.ime_preedit = ""
+                }
+                false
+            },
+            .ImePreedit(txt, _, _) => {
+                if !self.focused { return false }
+                self.ime_preedit = txt.clone()
+                self.touch_caret()
                 false
             },
             .PointerDown(cid, local_pos, win_pos, btn, clicks) => {
                 if cid == focus_id && btn == .Left {
                     self.last_origin_x = win_pos.x - local_pos.x
                     self.last_origin_y = win_pos.y - local_pos.y
-                    self.click_at(local_pos.x, local_pos.y, clicks, false)
+                    self.handled_pointer_down = true
+                    self.ime_preedit = ""
+                    self.click_at(local_pos.x, local_pos.y, clicks, input.current_modifiers().shift())
                 }
                 false
             },
@@ -1340,6 +1913,14 @@ impl TextAreaState {
             .DragEnd(did, _) => {
                 if did == focus_id {
                     self.end_drag()
+                    self.handled_pointer_down = false
+                }
+                false
+            },
+            .DragCancel(did) => {
+                if did == focus_id {
+                    self.end_drag()
+                    self.handled_pointer_down = false
                 }
                 false
             },
@@ -1352,63 +1933,184 @@ impl TextAreaState {
             .Click(cid, _, clicks) => {
                 if cid == focus_id {
                     self.focused = true
-                    if clicks >= 3 { self.select_all() }
+                    if !self.handled_pointer_down {
+                        if clicks >= 3 {
+                            self.select_line_at_cursor()
+                        } else if clicks == 2 {
+                            self.select_word_at_cursor()
+                        }
+                    }
+                    self.handled_pointer_down = false
+                    self.is_selecting = false
                 }
                 false
             },
             .Text(s) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 self.insert_text(s.clone())
                 true
             },
             .Key(code, raw_vk, mods) => {
                 if !self.focused { return false }
+                self.ime_preedit = ""
                 shift := mods.shift()
-                cmd := mods.cmd()
-                alt := mods.alt()
-                if cmd && raw_vk == input.KEY_A {
-                    self.select_all()
-                    return false
+                primary := mods.primary()
+                word_m := mods.word_mod()
+                is_mac := input.host_is_macos()
+
+                if primary {
+                    if key_matches_vk(code, raw_vk, input.KEY_A, 97, 65) {
+                        self.select_all()
+                        return false
+                    }
+                    if key_matches_vk(code, raw_vk, input.KEY_Z, 122, 90) {
+                        return if shift { self.redo() } else { self.undo() }
+                    }
+                    if !is_mac && key_matches_vk(code, raw_vk, input.KEY_Y, 121, 89) {
+                        return self.redo()
+                    }
                 }
                 match code {
                     .Return => { self.insert_text("\n"); true },
                     .Backspace => {
-                        if self.delete_selection() { return true }
+                        if self.has_selection() {
+                            self.push_undo()
+                            _ := self.delete_selection()
+                            self.touch_caret()
+                            return true
+                        }
                         if self.cursor == 0 { return false }
-                        prev := if alt { prev_word_idx(&self.value, self.cursor) } else { prev_char_idx(&self.value, self.cursor) }
+                        self.push_undo()
+                        prev := if is_mac && primary {
+                            ls := self.line_start_of(self.cursor)
+                            if self.cursor > ls { ls } else { prev_char_idx(&self.value, self.cursor) }
+                        } else if word_m {
+                            prev_word_idx(&self.value, self.cursor)
+                        } else {
+                            prev_char_idx(&self.value, self.cursor)
+                        }
                         prefix := if prev > 0 { self.value[0..prev] } else { "" }
                         suffix := if self.cursor < self.value.len { self.value[self.cursor..self.value.len] } else { "" }
                         self.value = prefix + suffix
                         self.cursor = prev
                         self.anchor = prev
+                        self.preferred_col = -1
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         true
                     },
                     .Delete => {
-                        if self.delete_selection() { return true }
+                        if self.has_selection() {
+                            self.push_undo()
+                            _ := self.delete_selection()
+                            self.touch_caret()
+                            return true
+                        }
                         if self.cursor >= self.value.len { return false }
-                        nxt := next_char_idx(&self.value, self.cursor)
+                        self.push_undo()
+                        nxt := if word_m { next_word_idx(&self.value, self.cursor) } else { next_char_idx(&self.value, self.cursor) }
                         prefix := if self.cursor > 0 { self.value[0..self.cursor] } else { "" }
                         suffix := if nxt < self.value.len { self.value[nxt..self.value.len] } else { "" }
                         self.value = prefix + suffix
                         self.anchor = self.cursor
+                        self.preferred_col = -1
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         true
                     },
                     .Left => {
-                        if cmd { self.cursor = self.line_start_of(self.cursor) }
-                        else if alt { self.cursor = prev_word_idx(&self.value, self.cursor) }
-                        else { self.cursor = prev_char_idx(&self.value, self.cursor) }
-                        if !shift { self.anchor = self.cursor }
+                        if !shift && !primary && !word_m && self.has_selection() {
+                            (a, _) := self.selection_range()
+                            self.cursor = a
+                            self.anchor = a
+                        } else if is_mac && primary {
+                            self.cursor = self.line_start_of(self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        } else if word_m {
+                            self.cursor = prev_word_idx(&self.value, self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        } else {
+                            self.cursor = prev_char_idx(&self.value, self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        }
+                        self.preferred_col = -1
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         false
                     },
                     .Right => {
-                        if cmd { self.cursor = self.line_end_of(self.cursor) }
-                        else if alt { self.cursor = next_word_idx(&self.value, self.cursor) }
-                        else { self.cursor = next_char_idx(&self.value, self.cursor) }
-                        if !shift { self.anchor = self.cursor }
+                        if !shift && !primary && !word_m && self.has_selection() {
+                            (_, b) := self.selection_range()
+                            self.cursor = b
+                            self.anchor = b
+                        } else if is_mac && primary {
+                            self.cursor = self.line_end_of(self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        } else if word_m {
+                            self.cursor = next_word_idx(&self.value, self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        } else {
+                            self.cursor = next_char_idx(&self.value, self.cursor)
+                            if !shift { self.anchor = self.cursor }
+                        }
+                        self.preferred_col = -1
+                        self.ensure_caret_visible()
+                        self.touch_caret()
                         false
                     },
-                    .Up => { self.move_vertical(-1, shift); false },
-                    .Down => { self.move_vertical(1, shift); false },
+                    .Up => {
+                        if is_mac && primary {
+                            self.cursor = 0
+                            if !shift { self.anchor = 0 }
+                            self.preferred_col = -1
+                            self.ensure_caret_visible()
+                            self.touch_caret()
+                        } else {
+                            self.move_vertical(-1, shift)
+                        }
+                        false
+                    },
+                    .Down => {
+                        if is_mac && primary {
+                            self.cursor = self.value.len
+                            if !shift { self.anchor = self.cursor }
+                            self.preferred_col = -1
+                            self.ensure_caret_visible()
+                            self.touch_caret()
+                        } else {
+                            self.move_vertical(1, shift)
+                        }
+                        false
+                    },
+                    .Home => {
+                        self.cursor = if !is_mac && primary { 0 } else { self.line_start_of(self.cursor) }
+                        if !shift { self.anchor = self.cursor }
+                        self.preferred_col = -1
+                        self.ensure_caret_visible()
+                        self.touch_caret()
+                        false
+                    },
+                    .End => {
+                        self.cursor = if !is_mac && primary { self.value.len } else { self.line_end_of(self.cursor) }
+                        if !shift { self.anchor = self.cursor }
+                        self.preferred_col = -1
+                        self.ensure_caret_visible()
+                        self.touch_caret()
+                        false
+                    },
+                    .PageUp => {
+                        line_h := self.font_size * 1.45
+                        step := i32((self.viewport_h / line_h).floor())
+                        self.move_vertical(if step > 1 { -step } else { -1 }, shift)
+                        false
+                    },
+                    .PageDown => {
+                        line_h := self.font_size * 1.45
+                        step := i32((self.viewport_h / line_h).floor())
+                        self.move_vertical(if step > 1 { step } else { 1 }, shift)
+                        false
+                    },
                     _ => false,
                 }
             },
@@ -1428,9 +2130,8 @@ fn wrap_textarea_lines(s: &string, max_w: f32, font_sz: f32, mono: bool) -> []Wr
         out.push(WrappedSlice { start: 0, end: 0 })
         return out
     }
-    avg_char_w := if mono { font_sz * 0.6 } else { font_sz * 0.54 }
-    max_chars := if max_w > 40.0 { i32(max_w / avg_char_w) } else { 32 }
-    limit_chars := if max_chars < 12 { 12 } else { max_chars }
+    eff_w := if max_w > 48.0 { max_w } else { 200.0 }
+    mono_cw := font_sz * 0.603
 
     mut ls := 0
     mut i := 0
@@ -1438,23 +2139,33 @@ fn wrap_textarea_lines(s: &string, max_w: f32, font_sz: f32, mono: bool) -> []Wr
         is_nl := i < s.len && s[i] == u8(10)
         is_end := i == s.len
         if is_nl || is_end {
-            // Soft-wrap [ls..i] into chunks of at most limit_chars
             if i == ls {
                 out.push(WrappedSlice { start: ls, end: ls })
             } else {
                 mut cur := ls
                 while cur < i {
-                    mut nxt := cur + limit_chars
-                    if nxt >= i {
+                    mut p := cur
+                    mut w: f32 = 0.0
+                    mut last_space := -1
+                    while p < i {
+                        nxt := next_char_idx(s, p)
+                        cw := if mono { mono_cw } else { sf_pro_char_em(s[p]) * font_sz }
+                        if w + cw > eff_w && p > cur {
+                            break
+                        }
+                        if s[p] == u8(32) { last_space = p }
+                        w += cw
+                        p = nxt
+                    }
+                    if p >= i {
                         out.push(WrappedSlice { start: cur, end: i })
                         cur = i
+                    } else if last_space > cur {
+                        out.push(WrappedSlice { start: cur, end: last_space })
+                        cur = last_space + 1
                     } else {
-                        // Prefer breaking on space
-                        mut brk := nxt
-                        while brk > cur && s[brk] != u8(32) { brk -= 1 }
-                        if brk <= cur { brk = nxt }
-                        out.push(WrappedSlice { start: cur, end: brk })
-                        cur = if brk < i && s[brk] == u8(32) { brk + 1 } else { brk }
+                        out.push(WrappedSlice { start: cur, end: p })
+                        cur = p
                     }
                 }
             }
@@ -1490,7 +2201,7 @@ pub fn text_area(
     mut ops: []ui.CanvasOp = []
     if state.value.len == 0 {
         ops.push(.Text(geom.Vec2::new(2.0, 2.0), state.placeholder.clone(), font_sz, u32(0), th.text_muted))
-        if state.focused {
+        if state.focused && state.caret_visible() {
             ops.push(.FillRoundedRect(geom.Rect::new(1.0, 1.0, 3.5, 17.0), geom.CornerRadii::all(1.5), acc.with_alpha(0.28)))
             ops.push(.FillRoundedRect(geom.Rect::new(2.0, 2.0, 1.5, 15.0), geom.CornerRadii::all(0.75), acc))
         }
@@ -1539,10 +2250,10 @@ pub fn text_area(
             }
 
             if line_txt.len > 0 {
-                ops.push(.Text(geom.Vec2::new(0.0, y + 1.0), line_txt, font_sz, u32(0), th.text_primary))
+                ops.push(.Text(geom.Vec2::new(0.0, y + 1.0), line_txt, font_sz, u32(0), if state.disabled { th.text_disabled } else { th.text_primary }))
             }
 
-            if state.focused && li == caret_line {
+            if state.focused && state.caret_visible() && li == caret_line {
                 pre_c := if state.cursor > sl.start && state.cursor <= sl.end {
                     state.value[sl.start..state.cursor]
                 } else { "" }
@@ -1561,12 +2272,10 @@ pub fn text_area(
         .bg(recessed_input_bg(th))
         .inner_shadow(recessed_inner_shadow(th))
         .border(bw, bc)
-        .hover_border(if state.focused { acc } else { th.border_strong })
+        .with_opacity(if state.disabled { 0.52 } else { 1.0 })
         .cursor(if state.disabled { .NotAllowed } else { .IBeam })
-        .on_click(focus_id)
-        .on_drag(focus_id)
-        .focusable(focus_id, 0)
         .clip_rounded(rad)
+        .aria_disabled(state.disabled)
         .child(
             ui.div()
                 .w_pct(100.0)
@@ -1574,6 +2283,13 @@ pub fn text_area(
                 .px_py(10.0, 6.0)
                 .child(ui.canvas(move ops).w_pct(100.0).h(canvas_h))
         )
+    if !state.disabled {
+        box = box
+            .hover_border(if state.focused { acc } else { th.border_strong })
+            .on_click(focus_id)
+            .on_drag(focus_id)
+            .focusable(focus_id, 0)
+    }
     if !th.motion.is_instant() {
         box = box.animate_props_mask(ui.ANIM_PROP_BORDER).motion_spring(th.motion.control_spring)
     }
@@ -1612,6 +2328,48 @@ pub fn text_area(
 
 // --- Pro Tabular Numeric Stepper (NumberInputState & number_input) ---
 
+fn parse_f64_simple(s: &string) -> Option<f64> {
+    if s.len == 0 { return .None }
+    mut i := 0
+    while i < s.len && s[i] == u8(32) { i += 1 }
+    if i >= s.len { return .None }
+    mut neg := false
+    if s[i] == u8(45) {
+        neg = true
+        i += 1
+    } else if s[i] == u8(43) {
+        i += 1
+    }
+    mut int_part: f64 = 0.0
+    mut frac_part: f64 = 0.0
+    mut frac_div: f64 = 1.0
+    mut seen_dot := false
+    mut digits := 0
+    while i < s.len {
+        b := s[i]
+        if b >= u8(48) && b <= u8(57) {
+            d := f64(b - u8(48))
+            if seen_dot {
+                frac_div *= 10.0
+                frac_part += d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+            digits += 1
+        } else if b == u8(46) && !seen_dot {
+            seen_dot = true
+        } else if b == u8(32) {
+            // allow trailing space
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    val := int_part + frac_part
+    .Some(if neg { -val } else { val })
+}
+
 pub struct NumberInputState {
     value: f64,
     min_val: f64,
@@ -1621,6 +2379,8 @@ pub struct NumberInputState {
     unit: string,
     focused: bool,
     disabled: bool,
+    editing: bool,
+    edit_buf: string,
 }
 
 impl NumberInputState {
@@ -1636,6 +2396,8 @@ impl NumberInputState {
             unit: unit.clone(),
             focused: false,
             disabled: false,
+            editing: false,
+            edit_buf: "",
         }
         s.set_value(value)
         s
@@ -1646,19 +2408,46 @@ impl NumberInputState {
         if clamped < self.min_val { clamped = self.min_val }
         if clamped > self.max_val { clamped = self.max_val }
         self.value = clamped
+        self.editing = false
+        self.edit_buf = ""
     }
 
     pub fn increment(&mut self, mult: f64) {
         if self.disabled { return }
+        if self.editing { _ := self.commit_edit() }
         self.set_value(self.value + self.step * mult)
     }
 
     pub fn decrement(&mut self, mult: f64) {
         if self.disabled { return }
+        if self.editing { _ := self.commit_edit() }
         self.set_value(self.value - self.step * mult)
     }
 
+    pub fn commit_edit(&mut self) -> bool {
+        if !self.editing { return false }
+        self.editing = false
+        buf := self.edit_buf.clone()
+        self.edit_buf = ""
+        match parse_f64_simple(&buf) {
+            .Some(v) => {
+                prev := self.value
+                self.set_value(v)
+                return (self.value - prev).abs() > 1e-9
+            },
+            .None => false,
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = false
+        self.edit_buf = ""
+    }
+
     pub fn formatted_value(&self) -> string {
+        if self.editing {
+            return self.edit_buf.clone()
+        }
         if self.decimals == 0 {
             iv := i64(self.value.round())
             return f"{iv}"
@@ -1681,7 +2470,15 @@ impl NumberInputState {
     pub fn handle_event(&mut self, ev: &ui.UiEvent, focus_id: u64, dec_id: u64, inc_id: u64) -> bool {
         if self.disabled { return false }
         match ev {
-            .FocusChanged(fid) => { self.focused = fid == focus_id; false },
+            .FocusChanged(fid) => {
+                next_foc := fid == focus_id
+                mut changed := false
+                if self.focused && !next_foc && self.editing {
+                    changed = self.commit_edit()
+                }
+                self.focused = next_foc
+                changed
+            },
             .Click(cid, _, _) => {
                 if cid == focus_id {
                     self.focused = true
@@ -1697,12 +2494,56 @@ impl NumberInputState {
                 }
                 false
             },
+            .Wheel(hid, delta, _, mods) => {
+                if hid == focus_id && delta.y.abs() > 0.1 {
+                    mult := if mods.shift() { 10.0 } else { 1.0 }
+                    if delta.y < 0.0 {
+                        self.increment(mult)
+                    } else {
+                        self.decrement(mult)
+                    }
+                    return true
+                }
+                false
+            },
+            .Text(s) => {
+                if !self.focused || s.len == 0 { return false }
+                mut filtered := ""
+                for i in 0..s.len {
+                    b := s[i]
+                    ok := (b >= u8(48) && b <= u8(57)) || b == u8(45) || b == u8(43) || (b == u8(46) && self.decimals > 0)
+                    if ok {
+                        filtered = filtered + s[i..(i + 1)]
+                    }
+                }
+                if filtered.len == 0 { return false }
+                if !self.editing {
+                    self.editing = true
+                    self.edit_buf = filtered
+                } else {
+                    self.edit_buf = self.edit_buf + filtered
+                }
+                false
+            },
             .Key(code, _, mods) => {
                 if !self.focused { return false }
                 mult := if mods.shift() { 10.0 } else { 1.0 }
                 match code {
                     .Up => { self.increment(mult); true },
                     .Down => { self.decrement(mult); true },
+                    .Return => self.commit_edit(),
+                    .Escape => { self.cancel_edit(); false },
+                    .Backspace => {
+                        if !self.editing {
+                            self.editing = true
+                            self.edit_buf = self.formatted_value()
+                        }
+                        if self.edit_buf.len > 0 {
+                            prev := prev_char_idx(&self.edit_buf, self.edit_buf.len)
+                            self.edit_buf = if prev > 0 { self.edit_buf[0..prev] } else { "" }
+                        }
+                        false
+                    },
                     _ => false,
                 }
             },
@@ -1738,10 +2579,14 @@ pub fn number_input(
         .gap(5.0)
         .items(.Center)
         .justify(.Center)
-        .cursor(.IBeam)
-        .on_click(focus_id)
-        .focusable(focus_id, 0)
-        .child(ui.text(state.formatted_value()).font_size(th.font_size_sm + 0.5).mono().bold().text_color(th.text_primary).no_wrap())
+        .cursor(if state.disabled { .NotAllowed } else { .IBeam })
+        .child(ui.text(state.formatted_value()).font_size(th.font_size_sm + 0.5).mono().bold().text_color(if state.disabled { th.text_disabled } else { th.text_primary }).no_wrap())
+    if !state.disabled {
+        center_row = center_row
+            .on_click(focus_id)
+            .on_scroll(focus_id)
+            .focusable(focus_id, 0)
+    }
 
     if state.unit.len > 0 {
         center_row.push_child(
@@ -1754,6 +2599,30 @@ pub fn number_input(
         )
     }
 
+    mut dec_btn := ui.row()
+        .w(26.0)
+        .h(30.0)
+        .items(.Center)
+        .justify(.Center)
+        .bg(th.bg_elevated.with_alpha(0.5))
+        .cursor(if state.disabled { .NotAllowed } else { .Pointer })
+        .child(ui.canvas(move dec_ops).size(12.0, 12.0))
+    if !state.disabled {
+        dec_btn = dec_btn.hover_bg(th.bg_hover).active_bg(th.bg_active).on_click(dec_id)
+    }
+
+    mut inc_btn := ui.row()
+        .w(26.0)
+        .h(30.0)
+        .items(.Center)
+        .justify(.Center)
+        .bg(th.bg_elevated.with_alpha(0.5))
+        .cursor(if state.disabled { .NotAllowed } else { .Pointer })
+        .child(ui.canvas(move inc_ops).size(12.0, 12.0))
+    if !state.disabled {
+        inc_btn = inc_btn.hover_bg(th.bg_hover).active_bg(th.bg_active).on_click(inc_id)
+    }
+
     mut box := ui.row()
         .w_pct(100.0)
         .h(30.0)
@@ -1763,42 +2632,21 @@ pub fn number_input(
         .bg(recessed_input_bg(th))
         .inner_shadow(recessed_inner_shadow(th))
         .border(bw, bc)
-        .hover_border(if state.focused { acc } else { th.border_strong })
         .with_opacity(if state.disabled { 0.52 } else { 1.0 })
         .clip_rounded(rad)
+        .aria_disabled(state.disabled)
+    if !state.disabled {
+        box = box.hover_border(if state.focused { acc } else { th.border_strong })
+    }
     if !th.motion.is_instant() {
         box = box.animate_props_mask(ui.ANIM_PROP_BORDER).motion_spring(th.motion.control_spring)
     }
     box = box
-        .child(
-            ui.row()
-                .w(26.0)
-                .h(30.0)
-                .items(.Center)
-                .justify(.Center)
-                .bg(th.bg_elevated.with_alpha(0.5))
-                .hover_bg(th.bg_hover)
-                .active_bg(th.bg_active)
-                .cursor(.Pointer)
-                .on_click(dec_id)
-                .child(ui.canvas(move dec_ops).size(12.0, 12.0))
-        )
+        .child(move dec_btn)
         .child(ui.div().w(1.0).h(30.0).bg(th.border_subtle))
         .child(move center_row)
         .child(ui.div().w(1.0).h(30.0).bg(th.border_subtle))
-        .child(
-            ui.row()
-                .w(26.0)
-                .h(30.0)
-                .items(.Center)
-                .justify(.Center)
-                .bg(th.bg_elevated.with_alpha(0.5))
-                .hover_bg(th.bg_hover)
-                .active_bg(th.bg_active)
-                .cursor(.Pointer)
-                .on_click(inc_id)
-                .child(ui.canvas(move inc_ops).size(12.0, 12.0))
-        )
+        .child(move inc_btn)
 
     wrapped := focus_halo_wrapper(th, state.focused, .Normal, rad, width, move box)
     if label.len == 0 {
@@ -1811,16 +2659,154 @@ pub fn number_input(
     outer
 }
 
-// --- Select Dropdown (with Anchored Popup & Vector Chevron) ---
+// --- Select Dropdown (with Anchored Popup, Click-Outside Dismiss, Keyboard Nav & Vector Chevron) ---
+
+pub const SELECT_DISMISS_ID: u64 = u64(0x5E1E_D150)
+
+fn render_check_icon(c: color.Color) -> ui.Node {
+    mut ops: []ui.CanvasOp = []
+    ops.push(.Line(geom.Vec2::new(2.2, 6.4), geom.Vec2::new(5.0, 9.2), 1.6, c))
+    ops.push(.Line(geom.Vec2::new(5.0, 9.2), geom.Vec2::new(10.0, 3.4), 1.6, c))
+    ui.canvas(move ops).size(12.0, 12.0)
+}
 
 pub struct SelectState {
     open: bool,
     selected_idx: i32,
+    highlighted_idx: i32,
+    focused: bool,
+    dismiss_id: u64,
 }
 
 impl SelectState {
     pub fn new(selected_idx: i32) -> Self {
-        Self { open: false, selected_idx: selected_idx }
+        Self {
+            open: false,
+            selected_idx: selected_idx,
+            highlighted_idx: selected_idx,
+            focused: false,
+            dismiss_id: SELECT_DISMISS_ID,
+        }
+    }
+
+    pub fn with_dismiss_id(move mut self, dismiss_id: u64) -> Self {
+        self.dismiss_id = dismiss_id
+        self
+    }
+
+    pub fn toggle(&mut self, option_count: i32) {
+        self.open = !self.open
+        if self.open {
+            if self.selected_idx >= 0 && self.selected_idx < option_count {
+                self.highlighted_idx = self.selected_idx
+            } else if option_count > 0 {
+                self.highlighted_idx = 0
+            } else {
+                self.highlighted_idx = -1
+            }
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false
+    }
+
+    // Handles trigger click, option click, outside-click scrim dismiss, and keyboard Arrow/Home/End/Return/Space/Escape.
+    // Returns Some(new_selected_idx) when a selection is committed.
+    pub fn handle_event(
+        &mut self,
+        ev: &ui.UiEvent,
+        option_count: i32,
+        trigger_click_id: u64,
+        item_base_click_id: u64,
+    ) -> Option<i32> {
+        match ev {
+            .FocusChanged(fid) => {
+                self.focused = fid == trigger_click_id
+                .None
+            },
+            .WindowFocus(win_focused) => {
+                if !win_focused && self.open {
+                    self.close()
+                }
+                .None
+            },
+            .Click(cid, btn, _) if btn == .Left => {
+                if cid == trigger_click_id && trigger_click_id != 0 {
+                    self.focused = true
+                    self.toggle(option_count)
+                    return .None
+                }
+                if self.open && cid == self.dismiss_id && self.dismiss_id != 0 {
+                    self.close()
+                    return .None
+                }
+                if self.open && option_count > 0 && cid >= item_base_click_id && cid < item_base_click_id + u64(option_count) {
+                    idx := i32(cid - item_base_click_id)
+                    self.selected_idx = idx
+                    self.highlighted_idx = idx
+                    self.open = false
+                    return .Some(idx)
+                }
+                .None
+            },
+            .PointerDown(hid, _, _, _, _) => {
+                if self.open && hid == self.dismiss_id && self.dismiss_id != 0 {
+                    self.close()
+                }
+                .None
+            },
+            .Key(code, _, _) => {
+                if self.open {
+                    match code {
+                        .Escape => {
+                            self.close()
+                            return .None
+                        },
+                        .Down => {
+                            if option_count > 0 {
+                                self.highlighted_idx = if self.highlighted_idx < 0 { 0 } else { (self.highlighted_idx + 1) % option_count }
+                            }
+                            return .None
+                        },
+                        .Up => {
+                            if option_count > 0 {
+                                self.highlighted_idx = if self.highlighted_idx <= 0 { option_count - 1 } else { self.highlighted_idx - 1 }
+                            }
+                            return .None
+                        },
+                        .Home => {
+                            if option_count > 0 { self.highlighted_idx = 0 }
+                            return .None
+                        },
+                        .End => {
+                            if option_count > 0 { self.highlighted_idx = option_count - 1 }
+                            return .None
+                        },
+                        .Return | .Space => {
+                            if self.highlighted_idx >= 0 && self.highlighted_idx < option_count {
+                                self.selected_idx = self.highlighted_idx
+                                self.open = false
+                                return .Some(self.selected_idx)
+                            }
+                            self.close()
+                            return .None
+                        },
+                        _ => return .None,
+                    }
+                } else if self.focused {
+                    match code {
+                        .Down | .Up | .Space | .Return => {
+                            self.toggle(option_count)
+                            return .None
+                        },
+                        _ => return .None,
+                    }
+                }
+                .None
+            },
+            _ => .None,
+        }
     }
 }
 
@@ -1853,10 +2839,14 @@ pub fn select_dropdown(
         .bg(th.bg_elevated)
         .border(if state.open { 1.25 } else { 1.0 }, if state.open { th.border_focus } else { th.border_default })
         .hover_bg(th.bg_hover)
+        .focus_border(th.border_focus)
         .cursor(.Pointer)
         .on_click(trigger_click_id)
         .focusable(trigger_click_id, 0)
-        .child(ui.text(cur_label).font_size(th.font_size_sm).text_color(th.text_primary).ellipsis().flex_1())
+        .role(.ComboBox)
+        .aria_label(cur_label.clone())
+        .aria_expanded(state.open)
+        .child(ui.text(cur_label).font_size(th.font_size_sm).text_color(th.text_primary).ellipsis().flex_1().min_w(0.0))
         .child(render_chevron_icon(state.open, th.text_muted))
     if !th.motion.is_instant() {
         trigger = trigger.press_scale(th.motion.press_scale)
@@ -1866,51 +2856,82 @@ pub fn select_dropdown(
     wrap.push_child(move trigger)
 
     if state.open {
-        mut menu := ui.col()
-            .key(f"select_menu_{trigger_key}")
-            .w(w)
-            .p(4.0)
-            .gap(2.0)
-            .rounded(th.radius_md)
-            .squircle(th.squircle_exp)
-            .overlay_surface(th)
-        if !th.motion.is_instant() {
-            menu = menu
-                .scale_origin(0.5, 0.0)
-                .enter(ui.EnterSpec::fade_scale(0.96).with_offset(0.0, -4.0).with_spring(th.motion.overlay_spring))
-                .exit(ui.ExitSpec::fade_scale(0.96).with_offset(0.0, -3.0).with_duration(110.0))
+        if state.dismiss_id != 0 {
+            wrap.push_child(
+                ui.modal(color.Color::transparent(), 0.0, state.dismiss_id)
+                    .key(f"select_scrim_{trigger_key}")
+                    .with_z(290)
+            )
+        }
+        needs_scroll := options.len > 8
+        mut items_box := if needs_scroll {
+            ui.scroll_y(item_base_click_id + u64(0x7000))
+                .key(f"select_scroll_{trigger_key}")
+                .w_pct(100.0)
+                .h(224.0)
+                .gap(2.0)
+        } else {
+            ui.col().w_pct(100.0).gap(2.0)
         }
 
         for i in 0..options.len {
             is_sel := i == state.selected_idx
-            menu.push_child(
+            is_hl := i == state.highlighted_idx
+            row_bg := if is_hl {
+                th.bg_selected
+            } else if is_sel {
+                th.bg_selected.with_alpha(0.6)
+            } else {
+                color.Color::transparent()
+            }
+            mut chk_slot := ui.row().w(14.0).h(14.0).shrink(0.0).items(.Center).justify(.Center)
+            if is_sel {
+                chk_slot.push_child(render_check_icon(th.accent))
+            }
+            items_box.push_child(
                 ui.row()
                     .w_pct(100.0)
                     .px_py(8.0, 5.0)
                     .gap(6.0)
                     .items(.Center)
                     .rounded(th.radius_sm)
-                    .bg(if is_sel { th.bg_selected } else { color.Color::transparent() })
+                    .bg(row_bg)
                     .hover_bg(th.bg_hover)
                     .cursor(.Pointer)
                     .on_click(item_base_click_id + u64(i))
-                    .child(
-                        ui.text(if is_sel { "✓" } else { " " })
-                            .font_size(th.font_size_xs)
-                            .mono()
-                            .text_color(th.accent)
-                            .no_wrap()
-                    )
+                    .role(.ListItem)
+                    .aria_selected(is_sel)
+                    .child(move chk_slot)
                     .child(
                         ui.text(options[i].clone())
                             .font_size(th.font_size_sm)
-                            .text_color(if is_sel { th.text_primary } else { th.text_secondary })
-                            .no_wrap()
+                            .text_color(if is_sel || is_hl { th.text_primary } else { th.text_secondary })
+                            .ellipsis()
+                            .flex_1()
+                            .min_w(0.0)
                     )
             )
         }
+
+        mut menu := ui.col()
+            .key(f"select_menu_{trigger_key}")
+            .w(w)
+            .p(4.0)
+            .rounded(th.radius_md)
+            .squircle(th.squircle_exp)
+            .overlay_surface(th)
+            .border(1.0, th.border_strong)
+            .blocks_pointer()
+            .child(move items_box)
+        if !th.motion.is_instant() {
+            menu = menu
+                .scale_origin(0.5, 0.0)
+                .enter(ui.EnterSpec::fade_scale(0.96).with_offset(0.0, -4.0).with_spring(th.motion.overlay_spring))
+                .exit(ui.ExitSpec::fade_scale(0.96).with_offset(0.0, -3.0).with_duration(110.0))
+        }
         wrap.push_child(
             ui.anchored_to_key(trigger_key, .BottomStart, 4.0)
+                .with_z(300)
                 .child(move menu)
         )
     }
