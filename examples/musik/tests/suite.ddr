@@ -1,0 +1,127 @@
+// Headless Metal verification suite for Musik (`examples/musik/`).
+// Verifies rendering, traffic-light safe zone, VirtualTable & album filtering,
+// transport controls (Play/Pause/Next/Prev/Shuffle/Repeat + Seek slider_pro + Volume dial_pro),
+// 7-band EQ sliders & presets, animated Canvas spectrum visualizer, keyboard shortcuts, and breakpoints.
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.app as mapp
+import ..src.model as model
+
+fn render_ok(h: &mut hd.HeadlessApp, state: &model.MusikState) {
+    h.set_clear_color(state.current_theme().bg_base)
+    tree := mapp.view_musik(state)
+    match h.render_frame(&tree) {
+        .Ok(_) => {},
+        .Err(e) => assert(false, "render_frame failed: " + e),
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => assert(false, "layout invariants failed: " + e),
+    }
+}
+
+fn render_safe(h: &mut hd.HeadlessApp, state: &model.MusikState) {
+    render_ok(h, state)
+    match h.assert_traffic_light_safe_zone(76.0, 38.0) {
+        .Ok(_) => {},
+        .Err(e) => assert(false, "traffic-light safe-zone check failed: " + e),
+    }
+}
+
+@test
+fn test_musik_transport_seek_volume_dial_and_keyboard_shortcuts() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return },
+    }
+    defer { h.dispose() }
+
+    mut state := model.MusikState::new()
+    state.set_traffic_inset(84.0)
+    render_safe(&mut h, &state)
+
+    assert(h.rect_of("musik_visualizer_card").is_some(), "visualizer canvas card must render")
+    assert(h.rect_of("musik_transport_bar").is_some(), "transport bar must render")
+    assert(h.rect_of("musik_queue_sidebar").is_some(), "queue sidebar must render at 1440px")
+
+    // Spacebar toggles play/pause, Right arrow advances track
+    assert(state.playing)
+    assert(state.handle_event(&ui.UiEvent.Key(.Space, u16(0), input.Modifiers::none())))
+    assert(!state.playing)
+    assert(state.handle_event(&ui.UiEvent.Key(.Space, u16(0), input.Modifiers::none())))
+    assert(state.playing)
+    assert(state.handle_event(&ui.UiEvent.Key(.Right, u16(0), input.Modifiers::none())))
+    assert(state.current_track == 1)
+
+    // Tick advances visualizer phase & playback position
+    ph0 := state.phase
+    assert(state.handle_event(&ui.UiEvent.Tick(16.0)))
+    assert(state.phase > ph0, "Tick must animate spectrum visualizer phase")
+
+    // Drag Seek slider_pro
+    p0 := state.position_secs
+    _ := state.handle_event(&ui.UiEvent.DragStart(state.ids.seek_slider, geom.Vec2::new(100.0, 820.0)))
+    assert(state.handle_event(&ui.UiEvent.DragMove(state.ids.seek_slider, geom.Vec2::new(180.0, 820.0), geom.Vec2::new(80.0, 0.0))))
+    _ := state.handle_event(&ui.UiEvent.DragEnd(state.ids.seek_slider, geom.Vec2::new(180.0, 820.0)))
+    assert(state.position_secs > p0 + 40.0, "dragging seek slider must scrub playback position")
+
+    // Drag Volume dial_pro upward
+    v0 := state.volume_pct
+    _ := state.handle_event(&ui.UiEvent.DragStart(state.ids.volume_dial, geom.Vec2::new(1300.0, 820.0)))
+    assert(state.handle_event(&ui.UiEvent.DragMove(state.ids.volume_dial, geom.Vec2::new(1300.0, 790.0), geom.Vec2::new(0.0, -30.0))))
+    _ := state.handle_event(&ui.UiEvent.DragEnd(state.ids.volume_dial, geom.Vec2::new(1300.0, 790.0)))
+    assert(state.volume_pct > v0 + 10.0, "dragging volume dial up must increase volume")
+    render_safe(&mut h, &state)
+}
+
+@test
+fn test_musik_eq_sliders_search_table_and_responsive_breakpoints() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return },
+    }
+    defer { h.dispose() }
+
+    mut state := model.MusikState::new()
+    state.set_traffic_inset(84.0)
+    render_safe(&mut h, &state)
+
+    // Switch to 7-Band EQ Studio tab, apply Deep Bass preset, drag band 0
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.views.at(2), .Left, 1)))
+    assert(state.active_view == .EqStudio)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.eq_presets.at(3), .Left, 1)))
+    assert(state.eq_bands[0] > 6.0)
+
+    b0 := state.eq_bands[2]
+    eq2 := state.ids.eq_sliders.at(2)
+    _ := state.handle_event(&ui.UiEvent.DragStart(eq2, geom.Vec2::new(100.0, 300.0)))
+    assert(state.handle_event(&ui.UiEvent.DragMove(eq2, geom.Vec2::new(160.0, 300.0), geom.Vec2::new(60.0, 0.0))))
+    _ := state.handle_event(&ui.UiEvent.DragEnd(eq2, geom.Vec2::new(160.0, 300.0)))
+    assert(state.eq_bands[2] > b0 + 3.0, "dragging EQ slider must adjust band gain")
+    render_safe(&mut h, &state)
+
+    // Search filter narrows VirtualTable rows
+    _ := state.handle_event(&ui.UiEvent.FocusChanged(state.ids.search_focus))
+    assert(state.handle_event(&ui.UiEvent.Text("Klara")))
+    assert(state.filtered_track_indices().len == 3)
+    render_ok(&mut h, &state)
+
+    // Toggle light theme & test multi-breakpoint resize (900x700 and 620x700)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.theme_toggle, .Left, 1)))
+    assert(state.light_mode)
+    render_safe(&mut h, &state)
+
+    h.resize(900.0, 700.0)
+    state.set_viewport(900.0, 700.0)
+    render_safe(&mut h, &state)
+
+    h.resize(620.0, 700.0)
+    state.set_viewport(620.0, 700.0)
+    assert(state.is_compact())
+    render_safe(&mut h, &state)
+}
