@@ -93,10 +93,6 @@ fn clamp_dt_secs(now_ms: f64, last_ms: f64) -> f32 {
     if raw > 0.1 { f32(0.1) } else { raw }
 }
 
-fn button_mask_bit(btn: i32) -> u32 {
-    if btn >= 0 && btn < 16 { u32(1).shl(u32(btn)) } else { u32(0) }
-}
-
 fn resize_metrics_changed(
     cur_w: f32,
     cur_h: f32,
@@ -153,8 +149,6 @@ pub struct WebSession {
     dark_pref: bool,
     reduced_motion: bool,
     host_is_macos: bool,
-    pointer_buttons_down: u32,
-    last_hover_hit_idx: i32,
 
     // Frame pacing & telemetry
     start_ms: f64,
@@ -218,6 +212,7 @@ impl WebSession {
         mut saw_resize := false
         for i in 0..self.raw_events.len {
             ev := &self.raw_events[i]
+            mut chord_consumed := false
             match ev {
                 .Resize(w, h) => {
                     self.width = w
@@ -232,54 +227,30 @@ impl WebSession {
                     saw_resize = true
                     continue
                 },
-                .MouseMove(x, y, _) => {
-                    prev_ui_len := self.ui_events.len
-                    prev_cursor := self.interaction.active_cursor()
-                    cur_hit := self.interaction.hit_test_index(geom.Vec2::new(x, y))
-                    self.interaction.process_input(ev, &mut self.surface, elapsed_ms, &mut self.ui_events)
-                    if self.ui_events.len > prev_ui_len ||
-                        self.interaction.active_cursor() != prev_cursor ||
-                        cur_hit != self.last_hover_hit_idx ||
-                        self.pointer_buttons_down != 0
-                    {
-                        self.dirty = true
-                    }
-                    self.last_hover_hit_idx = cur_hit
-                    continue
-                },
-                .KeyUp(_, _, _) => {
-                    prev_ui_len := self.ui_events.len
-                    self.interaction.process_input(ev, &mut self.surface, elapsed_ms, &mut self.ui_events)
-                    if self.ui_events.len > prev_ui_len {
-                        self.dirty = true
-                    }
-                    continue
-                },
                 .KeyDown(code, vk, _, mods, _) => {
-                    self.dirty = true
-                    had_chord := self.keymap.has_pending_chord()
-                    match self.keymap.dispatch(&self.contexts, code, vk, mods, elapsed_ms) {
-                        .Some(act) => self.ui_events.push(.Action(move act)),
-                        .None => {
-                            if !had_chord && self.keymap.has_pending_chord() {
-                                continue
-                            }
+                    (act_opt, cc) := self.keymap.dispatch_with_chord_status(&self.contexts, code, vk, mods, elapsed_ms)
+                    chord_consumed = cc
+                    match act_opt {
+                        .Some(act) => {
+                            self.dirty = true
+                            self.ui_events.push(.Action(move act))
                         },
+                        .None => {},
                     }
                 },
                 .Focus(focused) => {
-                    self.dirty = true
                     if !focused {
                         self.keymap.cancel_chord()
-                        self.pointer_buttons_down = 0
-                        self.last_hover_hit_idx = -1
                     }
                 },
-                _ => {
-                    self.dirty = true
-                },
+                _ => {},
             }
-            self.interaction.process_input(ev, &mut self.surface, elapsed_ms, &mut self.ui_events)
+            if chord_consumed {
+                continue
+            }
+            if self.interaction.process_input_dirty(ev, &mut self.surface, elapsed_ms, &mut self.ui_events) {
+                self.dirty = true
+            }
         }
         if saw_resize {
             self.ui_events.push(.Resize(geom.Size::new(self.width, self.height), self.scale))
@@ -345,12 +316,12 @@ impl WebSession {
                 }
                 dt_th := theme.Theme::dark()
                 wrapped := dt_ov.wrap_with_devtools(move app_tree, &self.devtools, &dt_th)
-                self.pipeline.run_frame(
+                self.pipeline.run_frame_ms(
                     &wrapped,
                     self.width,
                     self.height,
                     self.scale,
-                    f32(elapsed_ms * 0.001),
+                    elapsed_ms,
                     &mut self.surface,
                     &mut self.interaction,
                     &mut self.renderer,
@@ -358,12 +329,12 @@ impl WebSession {
                     noop_web_hook,
                 )
             } else {
-                self.pipeline.run_frame(
+                self.pipeline.run_frame_ms(
                     &app_tree,
                     self.width,
                     self.height,
                     self.scale,
-                    f32(elapsed_ms * 0.001),
+                    elapsed_ms,
                     &mut self.surface,
                     &mut self.interaction,
                     &mut self.renderer,
@@ -378,8 +349,10 @@ impl WebSession {
             }
             t2 := clock.monotonic_ns()
 
+            if self.renderer.needs_redraw_for_atlas() {
+                self.dirty = true
+            }
             self.frame_count += 1
-            self.last_hover_hit_idx = -1
             frame_us := f64(t1 - t0) / 1000.0
             gpu_us := f64(t2 - t1) / 1000.0
             total_us := f64(t2 - t0) / 1000.0
@@ -479,8 +452,6 @@ pub fn mount_pure_app<S>(
             dark_pref: dark_pref,
             reduced_motion: reduced_motion,
             host_is_macos: init_is_mac,
-            pointer_buttons_down: 0,
-            last_hover_hit_idx: -1,
             start_ms: now,
             last_frame_ms: 0.0,
             frame_count: 0,
@@ -534,13 +505,15 @@ pub extern "C" fn stilrent_web_tick(now_ms: f64) -> i32 {
 
 @export("stilrent_web_set_host_is_macos")
 pub extern "C" fn stilrent_web_set_host_is_macos(is_mac: i32) {
+    mac := is_mac != 0
+    input.set_host_is_macos(mac)
     unsafe {
-        WEB_HOST_IS_MACOS = if is_mac != 0 { 1 } else { 0 }
+        WEB_HOST_IS_MACOS = if mac { 1 } else { 0 }
         addr := WEB_SESSION_ADDR
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => { sess.host_is_macos = is_mac != 0 },
+            .Some(sess) => { sess.host_is_macos = mac },
             .None => {},
         }
     }
@@ -618,10 +591,7 @@ pub extern "C" fn stilrent_web_mouse_down(x: f32, y: f32, btn: i32, clicks: i32,
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => {
-                sess.pointer_buttons_down = sess.pointer_buttons_down.bit_or(button_mask_bit(btn))
-                sess.push_raw_event(.MouseDown(x, y, mouse_btn_from_code(btn), clicks, input.Modifiers::from_bits(mods)))
-            },
+            .Some(sess) => sess.push_raw_event(.MouseDown(x, y, mouse_btn_from_code(btn), clicks, input.Modifiers::from_bits(mods))),
             .None => {},
         }
     }
@@ -634,10 +604,7 @@ pub extern "C" fn stilrent_web_mouse_up(x: f32, y: f32, btn: i32, mods: u32) {
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => {
-                sess.pointer_buttons_down = sess.pointer_buttons_down.bit_and(button_mask_bit(btn).bit_not())
-                sess.push_raw_event(.MouseUp(x, y, mouse_btn_from_code(btn), input.Modifiers::from_bits(mods)))
-            },
+            .Some(sess) => sess.push_raw_event(.MouseUp(x, y, mouse_btn_from_code(btn), input.Modifiers::from_bits(mods))),
             .None => {},
         }
     }
@@ -650,11 +617,7 @@ pub extern "C" fn stilrent_web_mouse_leave() {
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => {
-                if sess.pointer_buttons_down == 0 {
-                    sess.push_raw_event(.MouseMove(-10000.0, -10000.0, input.Modifiers::none()))
-                }
-            },
+            .Some(sess) => sess.push_raw_event(.MouseLeave),
             .None => {},
         }
     }
@@ -907,22 +870,23 @@ fn test_web_runtime_helpers_and_keymap_defaults() {
     assert(scroll_phase_from_code(2) == .Changed)
     assert(scroll_phase_from_code(4) == .Momentum)
 
-    // Button bitmask helper
-    assert(button_mask_bit(0) == u32(1))
-    assert(button_mask_bit(2) == u32(4))
-    assert(button_mask_bit(-1) == u32(0))
-
-    // Default keymap has standard shortcuts enabled on Web
-    mut kmap := km.Keymap::with_defaults()
+    // Host macOS flag export propagates to core.input.host_is_macos() & Keymap::with_defaults()!
+    stilrent_web_set_host_is_macos(1)
+    assert(input.host_is_macos())
+    mut kmap_mac := km.Keymap::with_defaults()
     ctxs: []string = []
     cmd := input.Modifiers::none().with_cmd()
-    assert(kmap.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, cmd, 10.0) == .Some("command_palette"))
-    assert(kmap.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd, 20.0) == .Some("undo"))
-    assert(kmap.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd.with_shift(), 30.0) == .Some("redo"))
+    ctrl := input.Modifiers::none().with_ctrl()
+    assert(kmap_mac.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, cmd, 10.0) == .Some("command_palette"))
+    assert(kmap_mac.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd, 20.0) == .Some("undo"))
+    assert(kmap_mac.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd.with_shift(), 30.0) == .Some("redo"))
 
-    // Host macOS flag export works cleanly even before session mount
-    stilrent_web_set_host_is_macos(1)
-    unsafe { assert(WEB_HOST_IS_MACOS == 1) }
+    // Non-macOS browser (Windows/Linux): primary() switches to Ctrl + Ctrl+Y redo!
     stilrent_web_set_host_is_macos(0)
-    unsafe { assert(WEB_HOST_IS_MACOS == 0) }
+    assert(!input.host_is_macos())
+    mut kmap_win := km.Keymap::with_defaults()
+    assert(kmap_win.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, ctrl, 40.0) == .Some("command_palette"))
+    assert(kmap_win.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, ctrl, 50.0) == .Some("undo"))
+    assert(kmap_win.dispatch(&ctxs, .Char(input.KEY_Y), input.KEY_Y, ctrl, 60.0) == .Some("redo"))
+    input.reset_host_is_macos_default()
 }
