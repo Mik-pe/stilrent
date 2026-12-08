@@ -1,0 +1,643 @@
+// Musik UI (`examples/musik/src/app.ddr`) — Hi-Fi Vinyl & Lossless Audio Player.
+// 100% Pure-View Stilrent v3 Showcase:
+//   - Album cards (`docs/concept-art/musik.jpg`) + sortable `kit.data.virtual_table` track library
+//   - Animated GPU `Canvas` 28-bar Spectrum Visualizer + spinning vinyl platter (EQ-coupled!)
+//   - 7-Band Interactive Parametric EQ (`ctrl.slider_pro` sliders + audiophile presets)
+//   - Full Hi-Fi Transport Bar (Play/Pause/Prev/Next/Shuffle/Repeat + Seek `slider_pro` + Volume `dial_pro`)
+//   - Queue Sidebar, live `inputs.search_bar`, and Space/Arrow keyboard shortcuts
+
+import std.math as math
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as kit_data
+import stilrent.kit.inputs as inputs
+import stilrent.kit.titlebar as kit_tb
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .model as model
+
+const PI_F: f32 = 3.14159265
+
+fn gold_accent(light: bool) -> color.Color {
+    if light { color.Color::hex(0xB96E1E) } else { color.Color::hex(0xE8A855) }
+}
+
+fn cyan_vu(light: bool) -> color.Color {
+    if light { color.Color::hex(0x1B7F79) } else { color.Color::hex(0x4FD1C5) }
+}
+
+fn card(state: &model.MusikState, th: &theme.Theme, move n: ui.Node) -> ui.Node {
+    mut out := n
+        .rounded(15.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+    if state.light_mode {
+        out = out.paper_grain(0.024)
+    } else {
+        out = out.anodized_sheen(0.028)
+    }
+    out
+}
+
+fn icon_btn(
+    th: &theme.Theme,
+    icon_name: string,
+    active: bool,
+    click_id: u64,
+    label: string,
+    accent: color.Color,
+) -> ui.Node {
+    tint := if active { accent } else { th.text_secondary }
+    mut btn := ui.row()
+        .size(32.0, 32.0)
+        .shrink(0.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(9.0)
+        .bg(if active { accent.with_alpha(0.16) } else { th.bg_surface })
+        .hover_bg(th.bg_hover)
+        .border(1.0, if active { accent.with_alpha(0.55) } else { th.border_subtle })
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .role(.Button)
+        .aria_label(label)
+        .child(ui.icon(icon_name, 15.0, tint))
+    if !th.motion.is_instant() {
+        btn = btn.press_scale(0.94)
+    }
+    btn
+}
+
+// --- Animated GPU Canvas: Vinyl Platter + 28-Bar Live Spectrum Visualizer ---
+
+fn view_visualizer_stage(state: &model.MusikState, th: &theme.Theme, stage_w: f32, is_compact: bool) -> ui.Node {
+    tr := &state.tracks[state.current_track]
+    alb := &state.albums[tr.album_idx]
+    gold := gold_accent(state.light_mode)
+    teal := cyan_vu(state.light_mode)
+
+    vb_w: f32 = 560.0
+    vb_h: f32 = 156.0
+    mut ops: []ui.CanvasOp = []
+
+    // Background audio studio floor
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, vb_w, vb_h), geom.CornerRadii::all(12.0), th.bg_subtle))
+
+    // Left: Hi-Fi Vinyl Platter rotating with `state.phase`
+    vx: f32 = 76.0
+    vy: f32 = 78.0
+    ops.push(.RadialGlow(geom.Vec2::new(vx, vy), 68.0, gold.with_alpha(if state.playing { 0.22 } else { 0.08 })))
+    ops.push(.FillCircle(geom.Vec2::new(vx, vy), 58.0, color.Color::hex(0x131519)))
+    ops.push(.StrokeCircle(geom.Vec2::new(vx, vy), 58.0, 1.5, th.border_strong))
+    ops.push(.StrokeCircle(geom.Vec2::new(vx, vy), 48.0, 0.9, color.Color::rgba(1.0, 1.0, 1.0, 0.08)))
+    ops.push(.StrokeCircle(geom.Vec2::new(vx, vy), 38.0, 0.9, color.Color::rgba(1.0, 1.0, 1.0, 0.08)))
+    ops.push(.StrokeCircle(geom.Vec2::new(vx, vy), 28.0, 0.9, color.Color::rgba(1.0, 1.0, 1.0, 0.08)))
+    // Rotating specular needle arc
+    rot := state.phase * 0.9
+    ops.push(.Arc(geom.Vec2::new(vx, vy), 43.0, 2.0, rot, rot + 0.85, gold.with_alpha(0.55), true))
+    ops.push(.Arc(geom.Vec2::new(vx, vy), 43.0, 2.0, rot + PI_F, rot + PI_F + 0.85, teal.with_alpha(0.35), true))
+    // Center record label
+    ops.push(.FillCircle(geom.Vec2::new(vx, vy), 19.0, color.Color::hex(alb.accent_hex)))
+    ops.push(.FillCircle(geom.Vec2::new(vx, vy), 4.2, color.Color::hex(0x131519)))
+    // Tonearm indicator
+    arm_base := geom.Vec2::new(136.0, 22.0)
+    arm_tip := if state.playing { geom.Vec2::new(112.0, 96.0) } else { geom.Vec2::new(138.0, 94.0) }
+    ops.push(.Line(arm_base, arm_tip, 2.4, th.text_secondary))
+    ops.push(.FillCircle(arm_base, 6.0, th.bg_elevated))
+    ops.push(.StrokeCircle(arm_base, 6.0, 1.4, gold))
+
+    // Right: 28-bar EQ-coupled real-time spectrum analyzer
+    bar_x0: f32 = 160.0
+    bar_count: i32 = 28
+    bar_w: f32 = 10.5
+    bar_gap: f32 = 3.2
+    base_y: f32 = 136.0
+    max_h: f32 = 104.0
+
+    // Reference dB grid lines
+    for gi in 0..4 {
+        gy := base_y - f32(gi + 1) * 24.0
+        ops.push(.Line(geom.Vec2::new(bar_x0, gy), geom.Vec2::new(vb_w - 16.0, gy), 0.75, th.border_subtle))
+    }
+
+    vol_gain: f32 = if state.muted { 0.08 } else { 0.30 + (state.volume_pct / 100.0) * 0.70 }
+    for bi in 0..bar_count {
+        t_norm := f32(bi) / f32(bar_count - 1)
+        eq_idx := (bi * 7) / bar_count
+        eq_db := state.eq_bands[if eq_idx < 7 { eq_idx } else { 6 }]
+        eq_mult := 1.0 + eq_db / 22.0
+
+        w1 := f32(math.sin(f64(state.phase * 1.9 + f32(bi) * 0.45)))
+        w2 := f32(math.cos(f64(state.phase * 1.15 - f32(bi) * 0.28 + f32(state.current_track))))
+        env := 0.50 + 0.32 * w1 + 0.18 * w2
+        idle_scale: f32 = if state.playing { 1.0 } else { 0.16 }
+        raw_h := max_h * env * eq_mult * vol_gain * idle_scale
+        bh: f32 = if raw_h < 6.0 { 6.0 } else if raw_h > max_h { max_h } else { raw_h }
+
+        bx := bar_x0 + f32(bi) * (bar_w + bar_gap)
+        by := base_y - bh
+        c_top := if t_norm < 0.55 { gold } else { teal }
+        ops.push(.LinearGradient(
+            geom.Rect::new(bx, by, bar_w, bh),
+            geom.CornerRadii::all(3.0),
+            180.0,
+            c_top,
+            c_top.with_alpha(0.28),
+        ))
+        // Peak hold LED cap
+        ops.push(.FillRoundedRect(geom.Rect::new(bx, by - 4.0, bar_w, 2.5), geom.CornerRadii::all(1.0), c_top))
+    }
+
+    ops.push(.Text(geom.Vec2::new(bar_x0, 140.0), "60Hz       250Hz        1kHz        4kHz       12kHz", 9.5, u32(4), th.text_muted))
+
+    vis_h: f32 = if is_compact { 132.0 } else { 156.0 }
+    vis_w: f32 = if stage_w > 64.0 { stage_w - 32.0 } else { 320.0 }
+
+    card(
+        state,
+        th,
+        ui.col()
+            .key("musik_visualizer_card")
+            .w_pct(100.0)
+            .p(14.0)
+            .gap(10.0)
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween).wrap().gap(8.0)
+                    .child(
+                        ui.row().gap(10.0).items(.Center)
+                            .child(
+                                ui.image_file_cover("docs/concept-art/musik.jpg")
+                                    .size(42.0, 42.0)
+                                    .clip_rounded(8.0)
+                                    .bg(color.Color::hex(alb.accent_hex))
+                            )
+                            .child(
+                                ui.col().gap(2.0)
+                                    .child(ui.text(tr.title.clone()).font_size(15.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+                                    .child(ui.text(f"{tr.artist}  ·  {tr.album}").font_size(12.0).text_color(th.text_secondary).no_wrap())
+                            )
+                    )
+                    .child(
+                        ui.row().gap(6.0).items(.Center)
+                            .child(ctrl.badge(th, tr.format_str.clone(), .Warning))
+                            .child(ctrl.badge(th, if state.playing { "PLAYING" } else { "PAUSED" }, if state.playing { .Success } else { .Neutral }))
+                    )
+            )
+            .child(
+                ui.canvas(move ops)
+                    .w(vis_w)
+                    .h(vis_h)
+                    .canvas_viewbox(vb_w, vb_h)
+            )
+    )
+}
+
+fn view_header(
+    state: &model.MusikState,
+    th: &theme.Theme,
+    vw: f32,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    is_compact: bool,
+) -> ui.Node {
+    gold := gold_accent(state.light_mode)
+
+    left := ui.row()
+        .gap(9.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(ui.icon("headphones", 18.0, gold))
+        .child(ui.text("Musik").font_size(17.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+
+    search_w: f32 = if is_compact { 145.0 } else if vw < 1100.0 { 200.0 } else { 270.0 }
+    filtered := state.filtered_track_indices()
+    summary := if state.search.value.len > 0 { f"{filtered.len} tracks" } else { "" }
+    center := ui.div()
+        .key("musik_search_box")
+        .w(search_w)
+        .child(inputs.search_bar(th, &state.search, state.ids.search_focus, state.ids.search_clear, summary, search_w))
+
+    mut right := ui.row().gap(8.0).items(.Center).shrink(0.0)
+    if !is_compact {
+        mut v_tabs: []ctrl.TabItem = []
+        v_tabs.push(ctrl.TabItem::new("Library", state.ids.views.at(0)))
+        v_tabs.push(ctrl.TabItem::new("Albums", state.ids.views.at(1)))
+        v_tabs.push(ctrl.TabItem::new("7-Band EQ", state.ids.views.at(2)))
+        right.push_child(
+            ui.div()
+                .key("musik_view_tabs")
+                .child(ctrl.tab_group(th, &v_tabs, state.view_index(), state.ids.view_group, .Segmented))
+        )
+    }
+    right.push_child(icon_btn(th, if state.light_mode { "moon" } else { "sun" }, false, state.ids.theme_toggle, "Toggle light/dark theme", gold))
+    if !is_compact {
+        right.push_child(icon_btn(th, "sidebar-right", state.show_queue, state.ids.queue_toggle, "Toggle queue sidebar", gold))
+    }
+
+    eff_h := if titlebar_h > 0.0 { titlebar_h } else { kit_tb.TITLEBAR_HEIGHT_DEFAULT }
+    kit_tb.unified_titlebar(th, traffic_inset, eff_h, move left, move center, move right)
+        .bg(th.bg_subtle)
+}
+
+fn view_album_cards(state: &model.MusikState, th: &theme.Theme) -> ui.Node {
+    gold := gold_accent(state.light_mode)
+    mut grid := ui.row().key("musik_album_grid").w_pct(100.0).gap(12.0).wrap()
+    for i in 0..state.albums.len {
+        a := &state.albums[i]
+        is_sel := state.album_filter == i
+        mut c := ui.col()
+            .key(f"musik_album_card_{i}")
+            .w(196.0)
+            .p(11.0)
+            .gap(8.0)
+            .rounded(14.0)
+            .squircle(th.squircle_exp)
+            .bg(if is_sel { th.bg_elevated } else { th.bg_surface })
+            .hover_bg(th.bg_hover)
+            .border(1.0, if is_sel { gold.with_alpha(0.80) } else { th.border_default })
+            .cursor(.Pointer)
+            .on_click(state.ids.albums.at(i))
+            .child(
+                ui.div()
+                    .w_pct(100.0)
+                    .h(112.0)
+                    .clip_rounded(10.0)
+                    .bg(color.Color::hex(a.accent_hex))
+                    .child(
+                        ui.image_file_cover("docs/concept-art/musik.jpg")
+                            .w_pct(100.0)
+                            .h(112.0)
+                            .bg(color.Color::hex(a.accent_hex))
+                    )
+                    .child(
+                        ui.row()
+                            .w_pct(100.0)
+                            .h_pct(100.0)
+                            .absolute()
+                            .inset_px(0.0, 0.0, 0.0, 0.0)
+                            .p(8.0)
+                            .items(.End)
+                            .justify(.SpaceBetween)
+                            .bg(color.Color::rgba(0.05, 0.05, 0.06, 0.35))
+                            .child(ctrl.badge(th, a.format_badge.clone(), .Warning))
+                            .child(ui.text(f"{a.year}").font_size(10.5).mono().bold().text_color(color.Color::hex(0xFAF7F2)).no_wrap())
+                    )
+            )
+            .child(ui.text(a.title.clone()).font_size(13.0).bold().text_color(th.text_primary).ellipsis())
+            .child(ui.text(a.artist.clone()).font_size(11.5).text_color(th.text_secondary).ellipsis())
+        if !th.motion.is_instant() {
+            c = c.press_scale(0.98)
+        }
+        grid.push_child(move c)
+    }
+    grid
+}
+
+fn view_track_table(state: &model.MusikState, th: &theme.Theme) -> ui.Node {
+    mut cols: []kit_data.TableColumn = []
+    mut c0 := kit_data.TableColumn::new("#", 38.0)
+    mut c1 := kit_data.TableColumn::new("Track", 0.0)
+    mut c2 := kit_data.TableColumn::new("Artist", 148.0)
+    mut c3 := kit_data.TableColumn::new("Album", 168.0)
+    mut c4 := kit_data.TableColumn::new("Format", 98.0)
+    mut c5 := kit_data.TableColumn::numeric("Time", 64.0)
+    dir := if state.sort_asc { kit_data.SortDir.Asc } else { kit_data.SortDir.Desc }
+    if state.sort_col == 0 { c0.sort_dir = dir }
+    else if state.sort_col == 1 { c1.sort_dir = dir }
+    else if state.sort_col == 2 { c2.sort_dir = dir }
+    else if state.sort_col == 3 { c3.sort_dir = dir }
+    else if state.sort_col == 4 { c4.sort_dir = dir }
+    else if state.sort_col == 5 { c5.sort_dir = dir }
+    cols.push(move c0)
+    cols.push(move c1)
+    cols.push(move c2)
+    cols.push(move c3)
+    cols.push(move c4)
+    cols.push(move c5)
+
+    indices := state.filtered_track_indices()
+    mut rows: []kit_data.TableRowData = []
+    for k in 0..indices.len {
+        ti := indices[k]
+        t := &state.tracks[ti]
+        prefix := if ti == state.current_track { if state.playing { "▶" } else { "❚❚" } } else { f"{t.track_no}" }
+        rows.push(kit_data.TableRowData {
+            id: u64(ti),
+            cells: [
+                prefix,
+                t.title.clone(),
+                t.artist.clone(),
+                t.album.clone(),
+                t.format_str.clone(),
+                model.fmt_time(t.duration_secs),
+            ],
+            selected: ti == state.current_track,
+        })
+    }
+
+    tbl_h: f32 = f32(rows.len) * 32.0 + 44.0
+    eff_h: f32 = if tbl_h < 180.0 { 180.0 } else if tbl_h > 360.0 { 360.0 } else { tbl_h }
+
+    mut hdr_bar := ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween).pb(6.0)
+        .child(ui.text(f"Lossless Library · {rows.len} tracks").font_size(14.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+    if state.album_filter >= 0 {
+        hdr_bar.push_child(ctrl.button_sized(th, "Show All Albums", .Secondary, .Sm, state.ids.album_clear_filter))
+    }
+
+    card(
+        state,
+        th,
+        ui.col()
+            .key("musik_table_card")
+            .w_pct(100.0)
+            .p(14.0)
+            .gap(6.0)
+            .child(move hdr_bar)
+            .child(
+                ui.div()
+                    .w_pct(100.0)
+                    .h(eff_h)
+                    .child(kit_data.virtual_table(
+                        th,
+                        &cols,
+                        &rows,
+                        0,
+                        rows.len,
+                        32.0,
+                        state.ids.table_scroll,
+                        state.ids.table_header_base,
+                        state.ids.table_row_base,
+                    ))
+            )
+    )
+}
+
+fn view_eq_studio(state: &model.MusikState, th: &theme.Theme) -> ui.Node {
+    gold := gold_accent(state.light_mode)
+    teal := cyan_vu(state.light_mode)
+    band_labels: [string; 7] = ["60 Hz · Sub", "170 Hz · Bass", "310 Hz · Warmth", "600 Hz · Low Mid", "1 kHz · Vocal", "3 kHz · Presence", "12 kHz · Air"]
+    preset_labels: [string; 4] = ["Flat Reference", "Warm Vinyl", "Nordic Studio", "Deep Bass"]
+
+    mut presets := ui.row().gap(6.0).wrap().items(.Center)
+    for pi in 0..4 {
+        act := state.active_eq_preset == pi
+        presets.push_child(
+            ui.row()
+                .key(f"musik_eq_preset_{pi}")
+                .px_py(10.0, 5.0)
+                .rounded(999.0)
+                .bg(if act { gold.with_alpha(0.18) } else { th.bg_subtle })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if act { gold.with_alpha(0.70) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.eq_presets.at(pi))
+                .child(ui.text(preset_labels[pi].clone()).font_size(11.0).bold().text_color(if act { gold } else { th.text_secondary }).no_wrap())
+        )
+    }
+
+    mut bands_col := ui.col().w_pct(100.0).gap(10.0)
+    for bi in 0..7 {
+        db := state.eq_bands[bi]
+        v01 := (db + 12.0) / 24.0
+        bands_col.push_child(
+            ctrl.slider_pro_tinted(
+                th,
+                v01,
+                220.0,
+                band_labels[bi].clone(),
+                model.fmt_db(db),
+                teal,
+                gold,
+                state.ids.eq_sliders.at(bi),
+            )
+        )
+    }
+
+    card(
+        state,
+        th,
+        ui.col()
+            .key("musik_eq_card")
+            .w_pct(100.0)
+            .p(16.0)
+            .gap(12.0)
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween).wrap().gap(8.0)
+                    .child(
+                        ui.row().gap(8.0).items(.Center)
+                            .child(ui.icon("sliders", 15.0, gold))
+                            .child(ui.text("7-Band Parametric EQ").font_size(14.5).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+                    )
+                    .child(move presets)
+            )
+            .child(move bands_col)
+    )
+}
+
+fn view_queue_sidebar(state: &model.MusikState, th: &theme.Theme) -> ui.Node {
+    gold := gold_accent(state.light_mode)
+    mut list := ui.col().w_pct(100.0).gap(6.0)
+    for offset in 0..state.tracks.len {
+        ti := (state.current_track + offset) % state.tracks.len
+        t := &state.tracks[ti]
+        is_now := offset == 0
+        list.push_child(
+            ui.row()
+                .key(f"musik_q_{ti}")
+                .w_pct(100.0)
+                .px_py(10.0, 8.0)
+                .gap(8.0)
+                .items(.Center)
+                .rounded(10.0)
+                .bg(if is_now { gold.with_alpha(0.14) } else { color.Color::transparent() })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if is_now { gold.with_alpha(0.55) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.queue_clicks.at(ti))
+                .child(ui.icon(if is_now { "music" } else { "list" }, 13.0, if is_now { gold } else { th.text_muted }))
+                .child(
+                    ui.col().flex_1().min_w(0.0).gap(1.0)
+                        .child(ui.text(t.title.clone()).font_size(12.0).bold().text_color(th.text_primary).ellipsis())
+                        .child(ui.text(t.artist.clone()).font_size(10.5).text_color(th.text_muted).ellipsis())
+                )
+                .child(ui.text(model.fmt_time(t.duration_secs)).font_size(10.5).mono().tabular_nums().text_color(th.text_muted).no_wrap())
+        )
+    }
+
+    ui.col()
+        .key("musik_queue_sidebar")
+        .w(268.0)
+        .shrink(0.0)
+        .h_pct(100.0)
+        .bg(th.bg_subtle)
+        .border_l(1.0, th.border_subtle)
+        .p(12.0)
+        .gap(10.0)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text("UP NEXT QUEUE").font_size(10.5).mono().bold().text_color(th.text_muted).no_wrap())
+                .child(ui.text(f"{state.tracks.len} tracks").font_size(10.5).mono().tabular_nums().text_color(gold).no_wrap())
+        )
+        .child(
+            ui.scroll_y(state.ids.scroll_queue)
+                .flex_1()
+                .min_h(0.0)
+                .w_pct(100.0)
+                .child(move list)
+        )
+}
+
+fn view_transport_bar(state: &model.MusikState, th: &theme.Theme, vw: f32, is_compact: bool) -> ui.Node {
+    tr := &state.tracks[state.current_track]
+    gold := gold_accent(state.light_mode)
+    teal := cyan_vu(state.light_mode)
+    dur := f32(tr.duration_secs)
+    pos_01 := if dur > 0.0 { state.position_secs / dur } else { 0.0 }
+    vol_01: f32 = if state.muted { 0.0 } else { state.volume_pct / 100.0 }
+
+    rep_lbl := match state.repeat_mode {
+        .Off => "Rep: Off",
+        .All => "Rep: All",
+        .One => "Rep: 1",
+    }
+
+    play_btn := ui.row()
+        .key("musik_play_btn")
+        .size(38.0, 38.0)
+        .shrink(0.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(19.0)
+        .bg(gold)
+        .cursor(.Pointer)
+        .on_click(state.ids.play_pause)
+        .child(ui.icon(if state.playing { "pause" } else { "play" }, 16.0, color.Color::hex(0x111317)))
+
+    controls := ui.row()
+        .gap(7.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(ctrl.pill_toggle(th, "Shuffle", state.shuffle, state.ids.shuffle_toggle))
+        .child(icon_btn(th, "skip-back", false, state.ids.prev_track, "Previous track", gold))
+        .child(move play_btn)
+        .child(icon_btn(th, "skip-forward", false, state.ids.next_track, "Next track", gold))
+        .child(ctrl.pill_toggle(th, rep_lbl, state.repeat_mode != .Off, state.ids.repeat_toggle))
+
+    seek_w: f32 = if is_compact { 190.0 } else if vw < 1060.0 { 220.0 } else { 300.0 }
+    seek_box := ui.div()
+        .key("musik_seek_box")
+        .w(seek_w)
+        .child(ctrl.slider_pro(
+            th,
+            pos_01,
+            seek_w,
+            "Seek",
+            f"{model.fmt_time(i32(state.position_secs))} / {model.fmt_time(tr.duration_secs)}",
+            gold,
+            state.ids.seek_slider,
+        ))
+
+    vol_box := ui.row()
+        .gap(8.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(icon_btn(th, if state.muted { "volume-x" } else { "volume-2" }, !state.muted, state.ids.mute_toggle, "Toggle mute", teal))
+        .child(
+            ui.div()
+                .key("musik_vol_dial")
+                .child(ctrl.dial_pro(
+                    th,
+                    vol_01,
+                    64.0,
+                    teal,
+                    if state.muted { "MUTE" } else { f"{i32(state.volume_pct + 0.5)}%" },
+                    "VOL",
+                    state.ids.volume_dial,
+                ))
+        )
+
+    ui.row()
+        .key("musik_transport_bar")
+        .w_pct(100.0)
+        .px_py(16.0, 10.0)
+        .gap(16.0)
+        .items(.Center)
+        .justify(.SpaceBetween)
+        .wrap()
+        .bg(th.bg_subtle)
+        .border_t(1.0, th.border_default)
+        .child(move controls)
+        .child(move seek_box)
+        .child(move vol_box)
+}
+
+fn view_musik_layout(state: &model.MusikState, vw: f32, traffic_inset: f32, titlebar_h: f32) -> ui.Node {
+    th := state.current_theme()
+    is_compact := vw < 840.0
+    show_queue := state.show_queue && vw >= 1060.0
+    stage_w: f32 = if show_queue { vw - 268.0 } else { vw }
+
+    mut main_col := ui.col()
+        .key("musik_main_col")
+        .w_pct(100.0)
+        .gap(14.0)
+        .child(view_visualizer_stage(state, &th, stage_w, is_compact))
+
+    if is_compact {
+        mut v_tabs: []ctrl.TabItem = []
+        v_tabs.push(ctrl.TabItem::new("Library", state.ids.views.at(0)))
+        v_tabs.push(ctrl.TabItem::new("Albums", state.ids.views.at(1)))
+        v_tabs.push(ctrl.TabItem::new("EQ", state.ids.views.at(2)))
+        main_col.push_child(ctrl.tab_group(&th, &v_tabs, state.view_index(), state.ids.view_group, .Segmented))
+    }
+
+    match state.active_view {
+        .Library => {
+            main_col.push_child(view_album_cards(state, &th))
+            main_col.push_child(view_track_table(state, &th))
+        },
+        .Albums => {
+            main_col.push_child(view_album_cards(state, &th))
+            main_col.push_child(view_eq_studio(state, &th))
+        },
+        .EqStudio => {
+            main_col.push_child(view_eq_studio(state, &th))
+            main_col.push_child(view_track_table(state, &th))
+        },
+    }
+
+    mut mid := ui.row().w_pct(100.0).flex_1().min_w(0.0).min_h(0.0)
+    mid.push_child(
+        ui.scroll_y(state.ids.scroll_main)
+            .flex_1()
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_pct(100.0)
+            .p(16.0)
+            .child(move main_col)
+    )
+    if show_queue {
+        mid.push_child(view_queue_sidebar(state, &th))
+    }
+
+    ui.col()
+        .key("musik_root")
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(view_header(state, &th, vw, traffic_inset, titlebar_h, is_compact))
+        .child(move mid)
+        .child(view_transport_bar(state, &th, vw, is_compact))
+}
+
+pub fn view_musik(state: &model.MusikState) -> ui.Node {
+    view_musik_layout(state, state.viewport_w, state.traffic_inset, state.titlebar_height)
+}
+
+pub fn view_musik_with_metrics(state: &model.MusikState, metrics: app_rt.WindowMetrics) -> ui.Node {
+    view_musik_layout(state, metrics.width, metrics.traffic_light_inset, metrics.titlebar_height)
+}

@@ -1,0 +1,615 @@
+// Väder UI (`examples/vader/src/app.ddr`) — Nordic Weather & Atmospheric Observatory.
+// 100% Pure-View Stilrent v3 Showcase:
+//   - Multi-city selector (Stockholm, Göteborg, Kiruna, Reykjavik, Oslo, Köpenhamn)
+//   - Hero Liquid Glass atmospheric observatory card over `docs/concept-art/vader.jpg`
+//   - 24h Temperature `LineAreaChart` & 24h Precipitation `BarChartPro` (live °C/°F conversion)
+//   - Custom GPU `Canvas` Wind-Compass Rose + UV Index & Barometric Pressure Arc Gauges
+//   - 7-Day Forecast rows with proportional temperature range bars + Nordic/Dark/Light themes
+
+import std.math as math
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as kit_data
+import stilrent.kit.titlebar as kit_tb
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .model as model
+
+const PI_F: f32 = 3.14159265
+
+fn sky_blue(light: bool) -> color.Color {
+    if light { color.Color::hex(0x2563EB) } else { color.Color::hex(0x60A5FA) }
+}
+
+fn aurora_teal(light: bool) -> color.Color {
+    if light { color.Color::hex(0x0D9488) } else { color.Color::hex(0x4FD1C5) }
+}
+
+fn solar_amber(light: bool) -> color.Color {
+    if light { color.Color::hex(0xD97706) } else { color.Color::hex(0xF5B553) }
+}
+
+fn card(state: &model.VaderState, th: &theme.Theme, move n: ui.Node) -> ui.Node {
+    mut out := n
+        .rounded(16.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+    if !state.is_light() {
+        out = out.anodized_sheen(0.025)
+    }
+    out
+}
+
+// --- Custom GPU Canvas: Wind-Compass Rose ---
+
+fn view_wind_compass(state: &model.VaderState, th: &theme.Theme) -> ui.Node {
+    c := &state.cities[state.selected_city]
+    sky := sky_blue(state.is_light())
+    teal := aurora_teal(state.is_light())
+
+    cx: f32 = 90.0
+    cy: f32 = 90.0
+    rad: f32 = 66.0
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.RadialGlow(geom.Vec2::new(cx, cy), 72.0, sky.with_alpha(if state.is_light() { 0.08 } else { 0.16 })))
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), rad, th.bg_subtle))
+    ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), rad, 1.5, th.border_default))
+    ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), rad * 0.62, 1.0, th.border_subtle))
+
+    // 16 compass radial tick marks
+    for i in 0..16 {
+        ang := f32(i) * (PI_F * 2.0 / 16.0) - PI_F * 0.5
+        ca := f32(math.cos(f64(ang)))
+        sa := f32(math.sin(f64(ang)))
+        is_card := (i % 4) == 0
+        inner := if is_card { rad - 10.0 } else { rad - 5.5 }
+        p0 := geom.Vec2::new(cx + ca * inner, cy + sa * inner)
+        p1 := geom.Vec2::new(cx + ca * (rad - 1.5), cy + sa * (rad - 1.5))
+        ops.push(.Line(p0, p1, if is_card { 1.8 } else { 1.0 }, if is_card { th.text_secondary } else { th.border_strong }))
+    }
+
+    // Cardinal labels (N, E, S, W)
+    ops.push(.Text(geom.Vec2::new(cx - 4.0, cy - rad - 16.0), "N", 11.0, u32(1), teal))
+    ops.push(.Text(geom.Vec2::new(cx + rad + 6.0, cy - 6.0), "E", 10.5, u32(1), th.text_muted))
+    ops.push(.Text(geom.Vec2::new(cx - 3.5, cy + rad + 4.0), "S", 10.5, u32(1), th.text_muted))
+    ops.push(.Text(geom.Vec2::new(cx - rad - 15.0, cy - 6.0), "W", 10.5, u32(1), th.text_muted))
+
+    // Wind vector arrow rotated to c.wind_deg (0 deg = North = -PI/2)
+    w_rad := (c.wind_deg - 90.0) * (PI_F / 180.0)
+    wx := f32(math.cos(f64(w_rad)))
+    wy := f32(math.sin(f64(w_rad)))
+    tip := geom.Vec2::new(cx + wx * (rad - 14.0), cy + wy * (rad - 14.0))
+    tail := geom.Vec2::new(cx - wx * (rad - 24.0), cy - wy * (rad - 24.0))
+
+    // Arrow head wings
+    wing_l_rad := w_rad + 2.55
+    wing_r_rad := w_rad - 2.55
+    wl := geom.Vec2::new(tip.x + f32(math.cos(f64(wing_l_rad))) * 11.0, tip.y + f32(math.sin(f64(wing_l_rad))) * 11.0)
+    wr := geom.Vec2::new(tip.x + f32(math.cos(f64(wing_r_rad))) * 11.0, tip.y + f32(math.sin(f64(wing_r_rad))) * 11.0)
+
+    ops.push(.Line(tail, tip, 2.6, teal))
+    ops.push(.Line(tip, wl, 2.2, teal))
+    ops.push(.Line(tip, wr, 2.2, teal))
+    ops.push(.FillCircle(tail, 3.5, sky))
+    ops.push(.FillCircle(geom.Vec2::new(cx, cy), 19.0, th.bg_surface))
+    ops.push(.StrokeCircle(geom.Vec2::new(cx, cy), 19.0, 1.2, teal.with_alpha(0.65)))
+    ops.push(.Text(geom.Vec2::new(cx - 12.0, cy - 7.0), model.fmt_1(c.wind_ms), 11.5, u32(4), th.text_primary))
+
+    card(
+        state,
+        th,
+        ui.col()
+            .key("vader_wind_compass_card")
+            .flex_1()
+            .min_w(190.0)
+            .p(14.0)
+            .gap(8.0)
+            .items(.Center)
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                    .child(ui.text("Wind Rose").font_size(13.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+                    .child(ui.text(f"{c.wind_dir_label} · {i32(c.wind_deg)}°").font_size(11.0).mono().tabular_nums().text_color(teal).no_wrap())
+            )
+            .child(ui.canvas(move ops).size(180.0, 180.0).canvas_viewbox(180.0, 180.0))
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                    .child(ui.text(f"Sustained {model.fmt_1(c.wind_ms)} m/s").font_size(11.0).tabular_nums().text_color(th.text_secondary).no_wrap())
+                    .child(ui.text(f"Gust {model.fmt_1(c.gust_ms)} m/s").font_size(11.0).mono().tabular_nums().text_color(th.text_muted).no_wrap())
+            )
+    )
+}
+
+// --- Custom GPU Canvas: Arc Gauge (UV Index & Barometric Pressure) ---
+
+fn view_arc_gauge(
+    state: &model.VaderState,
+    th: &theme.Theme,
+    key_name: string,
+    title: string,
+    val_label: string,
+    sub_label: string,
+    foot_left: string,
+    foot_right: string,
+    frac_01: f32,
+    accent: color.Color,
+) -> ui.Node {
+    clamped: f32 = if frac_01 < 0.0 { 0.0 } else if frac_01 > 1.0 { 1.0 } else { frac_01 }
+    cx: f32 = 90.0
+    cy: f32 = 92.0
+    rad: f32 = 58.0
+    start_a: f32 = PI_F * 0.78
+    sweep: f32 = PI_F * 1.44
+    end_a := start_a + sweep
+    val_a := start_a + sweep * clamped
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.RadialGlow(geom.Vec2::new(cx, cy), 64.0, accent.with_alpha(if state.is_light() { 0.08 } else { 0.16 })))
+    ops.push(.Arc(geom.Vec2::new(cx, cy), rad, 10.0, start_a, end_a, th.border_default, true))
+    if clamped > 0.01 {
+        ops.push(.Arc(geom.Vec2::new(cx, cy), rad, 10.0, start_a, val_a, accent, true))
+    }
+    // Glowing indicator dot at arc tip
+    dx := cx + f32(math.cos(f64(val_a))) * rad
+    dy := cy + f32(math.sin(f64(val_a))) * rad
+    ops.push(.FillCircle(geom.Vec2::new(dx, dy), 5.5, color.Color::hex(0xFFFFFF)))
+    ops.push(.StrokeCircle(geom.Vec2::new(dx, dy), 5.5, 2.0, accent))
+
+    card(
+        state,
+        th,
+        ui.col()
+            .key(key_name)
+            .flex_1()
+            .min_w(190.0)
+            .p(14.0)
+            .gap(6.0)
+            .items(.Center)
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                    .child(ui.text(title).font_size(13.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+                    .child(ui.text(sub_label.clone()).font_size(11.0).bold().text_color(accent).no_wrap())
+            )
+            .child(
+                ui.div()
+                    .size(180.0, 150.0)
+                    .child(ui.canvas(move ops).size(180.0, 150.0).canvas_viewbox(180.0, 150.0))
+                    .child(
+                        ui.col()
+                            .w_pct(100.0)
+                            .h_pct(100.0)
+                            .absolute()
+                            .inset_px(0.0, 0.0, 0.0, 0.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .pt(14.0)
+                            .child(ui.text(val_label).font_size(22.0).mono().bold().tabular_nums().text_color(th.text_primary).no_wrap())
+                            .child(ui.text(sub_label).font_size(10.5).text_color(th.text_muted).no_wrap())
+                    )
+            )
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                    .child(ui.text(foot_left).font_size(11.0).tabular_nums().text_color(th.text_secondary).no_wrap())
+                    .child(ui.text(foot_right).font_size(11.0).mono().tabular_nums().text_color(th.text_muted).no_wrap())
+            )
+    )
+}
+
+fn view_header(
+    state: &model.VaderState,
+    th: &theme.Theme,
+    vw: f32,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    is_compact: bool,
+) -> ui.Node {
+    sky := sky_blue(state.is_light())
+    c := &state.cities[state.selected_city]
+
+    left := ui.row()
+        .gap(9.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(ui.icon("compass", 18.0, sky))
+        .child(ui.text("Väder").font_size(17.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+
+    center := ui.row()
+        .key("vader_coords_pill")
+        .px_py(12.0, 5.5)
+        .gap(8.0)
+        .items(.Center)
+        .rounded(999.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(ui.icon("map-pin", 13.0, sky))
+        .child(ui.text(if is_compact { c.name.clone() } else { f"{c.name}  ·  {c.coords}" }).font_size(12.0).tabular_nums().text_color(th.text_primary).no_wrap())
+
+    mut unit_tabs: []ctrl.TabItem = []
+    unit_tabs.push(ctrl.TabItem::new("°C", state.ids.units.at(0)))
+    unit_tabs.push(ctrl.TabItem::new("°F", state.ids.units.at(1)))
+
+    mut right := ui.row().gap(8.0).items(.Center).shrink(0.0)
+    right.push_child(
+        ui.div()
+            .key("vader_unit_toggle")
+            .child(ctrl.tab_group(th, &unit_tabs, if state.use_fahrenheit { 1 } else { 0 }, state.ids.unit_group, .Segmented))
+    )
+
+    if !is_compact && vw >= 940.0 {
+        mut th_tabs: []ctrl.TabItem = []
+        th_tabs.push(ctrl.TabItem::new("Nordic", state.ids.themes.at(0)))
+        th_tabs.push(ctrl.TabItem::new("Dark", state.ids.themes.at(1)))
+        th_tabs.push(ctrl.TabItem::new("Light", state.ids.themes.at(2)))
+        right.push_child(
+            ui.div()
+                .key("vader_theme_toggle")
+                .child(ctrl.tab_group(th, &th_tabs, state.theme_index(), state.ids.theme_group, .Segmented))
+        )
+    } else {
+        next_ti := (state.theme_index() + 1) % 3
+        right.push_child(
+            ui.row()
+                .size(30.0, 30.0)
+                .shrink(0.0)
+                .items(.Center)
+                .justify(.Center)
+                .rounded(8.0)
+                .bg(th.bg_surface)
+                .hover_bg(th.bg_hover)
+                .border(1.0, th.border_subtle)
+                .cursor(.Pointer)
+                .on_click(state.ids.themes.at(next_ti))
+                .child(ui.icon(if state.is_light() { "moon" } else { "sun" }, 15.0, th.text_secondary))
+        )
+    }
+
+    eff_h := if titlebar_h > 0.0 { titlebar_h } else { kit_tb.TITLEBAR_HEIGHT_DEFAULT }
+    kit_tb.unified_titlebar(th, traffic_inset, eff_h, move left, move center, move right)
+        .bg(th.bg_subtle)
+}
+
+fn view_city_rail(state: &model.VaderState, th: &theme.Theme) -> ui.Node {
+    sky := sky_blue(state.is_light())
+
+    mut list := ui.col().w_pct(100.0).gap(7.0)
+    for i in 0..state.cities.len {
+        ct := &state.cities[i]
+        is_sel := i == state.selected_city
+        mut row := ui.row()
+            .key(f"vader_city_{i}")
+            .w_pct(100.0)
+            .px_py(12.0, 10.0)
+            .gap(10.0)
+            .items(.Center)
+            .justify(.SpaceBetween)
+            .rounded(12.0)
+            .squircle(th.squircle_exp)
+            .bg(if is_sel { th.bg_elevated } else { color.Color::transparent() })
+            .hover_bg(th.bg_hover)
+            .border(1.0, if is_sel { sky.with_alpha(0.70) } else { color.Color::transparent() })
+            .cursor(.Pointer)
+            .on_click(state.ids.cities.at(i))
+            .child(
+                ui.col().flex_1().min_w(0.0).gap(2.0)
+                    .child(ui.text(ct.name.clone()).font_size(13.5).bold().text_color(th.text_primary).no_wrap())
+                    .child(ui.text(ct.condition.clone()).font_size(11.0).text_color(th.text_muted).ellipsis())
+            )
+            .child(
+                ui.col().items(.End).gap(2.0).shrink(0.0)
+                    .child(ui.text(model.fmt_temp(ct.temp_c, state.use_fahrenheit)).font_size(15.5).mono().bold().tabular_nums().text_color(if is_sel { sky } else { th.text_primary }).no_wrap())
+                    .child(ui.text(f"{model.fmt_1(ct.wind_ms)} m/s").font_size(10.0).mono().tabular_nums().text_color(th.text_muted).no_wrap())
+            )
+        if !th.motion.is_instant() {
+            row = row.press_scale(0.99)
+        }
+        list.push_child(move row)
+    }
+
+    ui.col()
+        .key("vader_city_rail")
+        .w(244.0)
+        .shrink(0.0)
+        .h_pct(100.0)
+        .bg(th.bg_subtle)
+        .border_r(1.0, th.border_subtle)
+        .p(12.0)
+        .gap(10.0)
+        .child(ui.text("NORDIC STATIONS").font_size(10.0).mono().bold().text_color(th.text_muted).no_wrap())
+        .child(
+            ui.scroll_y(state.ids.scroll_rail)
+                .flex_1()
+                .min_h(0.0)
+                .w_pct(100.0)
+                .child(move list)
+        )
+}
+
+fn view_compact_cities(state: &model.VaderState, th: &theme.Theme) -> ui.Node {
+    sky := sky_blue(state.is_light())
+    mut pills := ui.row().w_pct(100.0).gap(6.0).wrap()
+    for i in 0..state.cities.len {
+        ct := &state.cities[i]
+        act := i == state.selected_city
+        pills.push_child(
+            ui.row()
+                .px_py(10.0, 5.5)
+                .gap(5.0)
+                .items(.Center)
+                .rounded(999.0)
+                .bg(if act { sky.with_alpha(0.18) } else { th.bg_surface })
+                .border(1.0, if act { sky.with_alpha(0.70) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.cities.at(i))
+                .child(ui.text(ct.name.clone()).font_size(11.5).bold().text_color(if act { sky } else { th.text_primary }).no_wrap())
+                .child(ui.text(model.fmt_temp_short(ct.temp_c, state.use_fahrenheit)).font_size(11.0).mono().tabular_nums().text_color(th.text_muted).no_wrap())
+        )
+    }
+    pills
+}
+
+fn view_hero_liquid_glass(state: &model.VaderState, th: &theme.Theme, is_compact: bool) -> ui.Node {
+    c := &state.cities[state.selected_city]
+    sky := sky_blue(false)
+    teal := aurora_teal(false)
+    hero_h: f32 = if is_compact { 226.0 } else { 236.0 }
+
+    mut glass_th := th.clone()
+    glass_th.liquid_tint = color.Color::rgba(0.06, 0.10, 0.16, 0.48)
+    glass_th.liquid_rim = color.Color::rgba(0.84, 0.93, 1.0, 0.65)
+
+    glass_card := ui.row()
+        .key("vader_hero_glass_card")
+        .w_pct(100.0)
+        .p(if is_compact { 14.0 } else { 20.0 })
+        .gap(16.0)
+        .items(.Center)
+        .justify(.SpaceBetween)
+        .wrap()
+        .rounded(18.0)
+        .liquid_glass_ex(&glass_th, 8.0, 0.44, 0.24)
+        .child(
+            ui.col().gap(4.0)
+                .child(
+                    ui.row().gap(8.0).items(.Center)
+                        .child(ui.icon(c.icon_name.clone(), 20.0, teal))
+                        .child(ui.text(c.name.clone()).font_size(if is_compact { 20.0 } else { 25.0 }).bold().tracking(-0.025).text_color(color.Color::hex(0xF8FAFC)).no_wrap())
+                )
+                .child(ui.text(f"{c.region}  ·  {c.condition}").font_size(12.5).text_color(color.Color::hex(0xCBD5E1)))
+                .child(ui.text(c.advisory.clone()).font_size(11.5).text_color(color.Color::hex(0x94A3B8)))
+        )
+        .child(
+            ui.row().gap(18.0).items(.Center)
+                .child(
+                    ui.col().items(.End).gap(2.0)
+                        .child(ui.text(model.fmt_temp(c.temp_c, state.use_fahrenheit)).font_size(if is_compact { 34.0 } else { 44.0 }).mono().bold().tabular_nums().tracking(-0.03).text_color(color.Color::hex(0xFFFFFF)).no_wrap())
+                        .child(ui.text(f"Feels like {model.fmt_temp(c.feels_like_c, state.use_fahrenheit)}").font_size(11.5).tabular_nums().text_color(sky).no_wrap())
+                )
+                .child(
+                    ui.col().gap(4.0).pl(14.0).border_l(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.22))
+                        .child(ui.text(f"Humidity  {c.humidity_pct}%").font_size(11.5).mono().tabular_nums().text_color(color.Color::hex(0xE2E8F0)).no_wrap())
+                        .child(ui.text(f"Visibility  {model.fmt_1(c.visibility_km)} km").font_size(11.5).mono().tabular_nums().text_color(color.Color::hex(0xE2E8F0)).no_wrap())
+                        .child(ui.text(f"Sun  {c.sunrise}–{c.sunset}").font_size(11.5).mono().tabular_nums().text_color(color.Color::hex(0xCBD5E1)).no_wrap())
+                )
+        )
+
+    ui.div()
+        .key("vader_hero_stage")
+        .w_pct(100.0)
+        .h(hero_h)
+        .clip_rounded(18.0)
+        .border(1.0, th.border_default)
+        .bg(color.Color::hex(0x0E1B2B))
+        .child(
+            ui.image_file_cover("docs/concept-art/vader.jpg")
+                .w_pct(100.0)
+                .h(hero_h)
+                .bg(color.Color::hex(0x132235))
+        )
+        .child(
+            ui.col()
+                .w_pct(100.0)
+                .h_pct(100.0)
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .p(16.0)
+                .justify(.End)
+                .child(move glass_card)
+        )
+}
+
+fn view_seven_day_forecast(state: &model.VaderState, th: &theme.Theme, bar_track_w: f32) -> ui.Node {
+    c := &state.cities[state.selected_city]
+    (g_lo, g_hi) := state.week_temp_bounds()
+    span := g_hi - g_lo
+    sky := sky_blue(state.is_light())
+    amber := solar_amber(state.is_light())
+
+    mut rows := ui.col().w_pct(100.0).gap(6.0)
+    for i in 0..c.weekly.len {
+        d := &c.weekly[i]
+        is_sel := i == state.selected_day
+        f0 := (d.low_c - g_lo) / span
+        f1 := (d.high_c - g_lo) / span
+        left_px := f0 * bar_track_w
+        fill_w: f32 = if (f1 - f0) * bar_track_w >= 14.0 { (f1 - f0) * bar_track_w } else { 14.0 }
+
+        mut bar_ops: []ui.CanvasOp = []
+        bar_ops.push(.FillRoundedRect(geom.Rect::new(0.0, 4.0, bar_track_w, 6.0), geom.CornerRadii::all(3.0), th.bg_subtle))
+        bar_ops.push(.LinearGradient(
+            geom.Rect::new(left_px, 4.0, fill_w, 6.0),
+            geom.CornerRadii::all(3.0),
+            90.0,
+            sky,
+            amber,
+        ))
+
+        rows.push_child(
+            ui.row()
+                .key(f"vader_day_row_{i}")
+                .w_pct(100.0)
+                .px_py(12.0, 9.0)
+                .gap(10.0)
+                .items(.Center)
+                .rounded(11.0)
+                .bg(if is_sel { th.bg_elevated } else { color.Color::transparent() })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if is_sel { sky.with_alpha(0.55) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.days.at(i))
+                .child(ui.text(d.day.clone()).w(46.0).font_size(12.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.icon(d.icon_name.clone(), 15.0, if d.precip_pct >= 50 { sky } else { amber }))
+                .child(ui.text(d.condition.clone()).flex_1().font_size(12.0).text_color(th.text_secondary).ellipsis())
+                .child(ui.text(f"{d.precip_pct}%").w(36.0).font_size(11.0).mono().tabular_nums().text_color(sky).no_wrap())
+                .child(ui.text(model.fmt_temp_short(d.low_c, state.use_fahrenheit)).w(34.0).font_size(12.0).mono().tabular_nums().text_color(th.text_muted).no_wrap())
+                .child(ui.canvas(move bar_ops).size(bar_track_w, 14.0))
+                .child(ui.text(model.fmt_temp_short(d.high_c, state.use_fahrenheit)).w(34.0).font_size(12.0).mono().bold().tabular_nums().text_color(th.text_primary).no_wrap())
+        )
+    }
+
+    card(
+        state,
+        th,
+        ui.col()
+            .key("vader_7day_card")
+            .w_pct(100.0)
+            .p(16.0)
+            .gap(10.0)
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                    .child(ui.text("7-Day Nordic Forecast").font_size(14.5).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+                    .child(ui.text(f"Selected: {c.weekly[state.selected_day].day} · Wind {model.fmt_1(c.weekly[state.selected_day].wind_ms)} m/s").font_size(11.5).tabular_nums().text_color(th.text_muted).no_wrap())
+            )
+            .child(move rows)
+    )
+}
+
+fn view_vader_layout(state: &model.VaderState, vw: f32, traffic_inset: f32, titlebar_h: f32) -> ui.Node {
+    th := state.current_theme()
+    c := &state.cities[state.selected_city]
+    is_compact := vw < 820.0
+    show_rail := !is_compact
+    sky := sky_blue(state.is_light())
+    teal := aurora_teal(state.is_light())
+    amber := solar_amber(state.is_light())
+
+    main_w: f32 = if show_rail { vw - 244.0 } else { vw }
+    chart_total_w: f32 = if main_w - 40.0 >= 320.0 { main_w - 40.0 } else { 320.0 }
+
+    // 24h Temperature LineAreaChart (converted live to °C or °F)
+    unit_sym := if state.use_fahrenheit { "°F" } else { "°C" }
+    mut temp_vals: []f64 = []
+    for i in 0..c.hourly_temp_c.len {
+        v := if state.use_fahrenheit { model.c_to_f64(c.hourly_temp_c[i]) } else { c.hourly_temp_c[i] }
+        temp_vals.push(v)
+    }
+    mut temp_chart := charts.LineAreaChart::new(f"24-Hour Temperature Trajectory ({unit_sym})", .Decimal(1))
+    temp_chart.subtitle = f"{c.name} hourly thermal curve"
+    temp_chart.x_labels = ["00", "02", "04", "06", "08", "10", "12", "14", "16", "18", "20", "22"]
+    temp_chart.add_series(charts.LineSeries::new(f"Temp {unit_sym}", move temp_vals, amber))
+
+    // 24h Precipitation BarChartPro
+    mut precip_vals: []f64 = []
+    for i in 0..c.hourly_precip_mm.len {
+        precip_vals.push(c.hourly_precip_mm[i])
+    }
+    mut precip_chart := charts.BarChartPro::new("24-Hour Precipitation (mm/2h)", .Decimal(1))
+    precip_chart.subtitle = "Radar accumulation intensity"
+    precip_chart.categories = ["00", "02", "04", "06", "08", "10", "12", "14", "16", "18", "20", "22"]
+    precip_chart.add_series(charts.BarSeries::new("Precip mm", move precip_vals, sky))
+
+    mut charts_pair := if main_w < 860.0 {
+        ui.col().w_pct(100.0).gap(14.0)
+            .child(kit_data.line_area_chart_node(&th, &temp_chart, chart_total_w, 224.0))
+            .child(kit_data.bar_chart_pro_node(&th, &precip_chart, chart_total_w, 210.0))
+    } else {
+        half_w := (chart_total_w - 14.0) * 0.5
+        ui.row().w_pct(100.0).gap(14.0)
+            .child(kit_data.line_area_chart_node(&th, &temp_chart, half_w, 232.0))
+            .child(kit_data.bar_chart_pro_node(&th, &precip_chart, half_w, 232.0))
+    }
+
+    // Custom Canvas Atmospheric Gauges Row: Wind Compass + UV Index + Barometric Pressure
+    uv_lbl := if c.uv_index < 3.0 { "Low" } else if c.uv_index < 6.0 { "Moderate" } else { "High" }
+    press_lbl := if c.pressure_hpa >= 1020.0 { "High Ridge" } else if c.pressure_hpa >= 1005.0 { "Steady" } else { "Low Front" }
+    press_frac := (c.pressure_hpa - 970.0) / 70.0
+
+    gauges_row := ui.row()
+        .key("vader_gauges_row")
+        .w_pct(100.0)
+        .gap(14.0)
+        .wrap()
+        .child(view_wind_compass(state, &th))
+        .child(view_arc_gauge(
+            state,
+            &th,
+            "vader_uv_gauge",
+            "UV Index",
+            model.fmt_1(c.uv_index),
+            uv_lbl,
+            "Peak 13:00",
+            "Scale 0–11",
+            c.uv_index / 11.0,
+            amber,
+        ))
+        .child(view_arc_gauge(
+            state,
+            &th,
+            "vader_pressure_gauge",
+            "Barometer",
+            f"{i32(c.pressure_hpa + 0.5)}",
+            press_lbl,
+            "Sea Level",
+            "hPa",
+            press_frac,
+            teal,
+        ))
+
+    bar_w: f32 = if is_compact { 76.0 } else { 148.0 }
+
+    mut main_col := ui.col()
+        .key("vader_main_content")
+        .w_pct(100.0)
+        .gap(16.0)
+    if is_compact {
+        main_col.push_child(view_compact_cities(state, &th))
+    }
+    main_col.push_child(view_hero_liquid_glass(state, &th, is_compact))
+    main_col.push_child(move charts_pair)
+    main_col.push_child(move gauges_row)
+    main_col.push_child(view_seven_day_forecast(state, &th, bar_w))
+
+    mut body := ui.row().w_pct(100.0).flex_1().min_w(0.0).min_h(0.0)
+    if show_rail {
+        body.push_child(view_city_rail(state, &th))
+    }
+    body.push_child(
+        ui.scroll_y(state.ids.scroll_main)
+            .flex_1()
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_pct(100.0)
+            .p(16.0)
+            .child(move main_col)
+    )
+
+    ui.col()
+        .key("vader_root")
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(view_header(state, &th, vw, traffic_inset, titlebar_h, is_compact))
+        .child(move body)
+}
+
+pub fn view_vader(state: &model.VaderState) -> ui.Node {
+    view_vader_layout(state, state.viewport_w, state.traffic_inset, state.titlebar_height)
+}
+
+pub fn view_vader_with_metrics(state: &model.VaderState, metrics: app_rt.WindowMetrics) -> ui.Node {
+    view_vader_layout(state, metrics.width, metrics.traffic_light_inset, metrics.titlebar_height)
+}
