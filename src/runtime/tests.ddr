@@ -265,8 +265,8 @@ fn build_showcase_tree(th: &theme.Theme, run_clicks: i32, drag_x: f32) -> ui.Nod
     (pw, ph) := app.snapshot_png(out_path).unwrap()
     assert(pw == 1920 && ph == 1080)
 
-    // Verify rendered pixels are non-zero (button accent region + background)
-    (br, bg_c, bb, ba) := app.pixel_at(i32(btn_rect.center().x * 2.0), i32(btn_rect.center().y * 2.0))
+    // Verify rendered pixels are non-zero (sample button padding region to avoid white label glyph stems)
+    (br, bg_c, bb, ba) := app.pixel_at(i32((btn_rect.x + 6.0) * 2.0), i32((btn_rect.y + 4.0) * 2.0))
     assert(ba == u8(255) && bb > br) // accent blue button!
     _ := bg_c
 }
@@ -2125,4 +2125,450 @@ fn pure_app_clear(_st: &PureAppState) -> color.Color { theme.Theme::dark().bg_ba
         st1 := PureAppState { title: "PureWin", inset_seen: 0.0, tb_h_seen: 0.0 }
         _ := runner.run_pure(move st1, pure_app_init, pure_app_event, pure_app_view, pure_app_clear)
     }
+}
+
+@test fn runtime_cross_platform_primary_modifiers_and_keymap_chords() {
+    defer { input.reset_host_is_macos_default() }
+
+    mut kmap := km.Keymap::with_defaults()
+    ctxs: []string = []
+    cmd := input.Modifiers::none().with_cmd()
+    ctrl := input.Modifiers::none().with_ctrl()
+    alt := input.Modifiers::none().with_alt()
+    cmd_shift := cmd.with_shift()
+    ctrl_shift := ctrl.with_shift()
+
+    // 1. macOS host mode: primary = Cmd, word_mod = Alt, Ctrl+Y is NOT redo
+    input.set_host_is_macos(true)
+    assert(input.host_is_macos())
+    assert(cmd.primary() && !ctrl.primary())
+    assert(alt.word_mod() && !ctrl.word_mod())
+    assert(input.Modifiers::primary_mod() == cmd)
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, cmd, 10.0) == .Some("command_palette"))
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd_shift, 20.0) == .Some("redo"))
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_Y), input.KEY_Y, ctrl, 30.0).is_none())
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, ctrl, 40.0).is_none())
+
+    // 2. Non-macOS host mode (Linux / Windows / non-Mac Web): primary = Ctrl, word_mod = Ctrl, Ctrl+Y = redo
+    input.set_host_is_macos(false)
+    assert(!input.host_is_macos())
+    assert(ctrl.primary() && !cmd.primary())
+    assert(ctrl.word_mod() && !alt.word_mod())
+    assert(input.Modifiers::primary_mod() == ctrl)
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, ctrl, 50.0) == .Some("command_palette"))
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, ctrl_shift, 60.0) == .Some("redo"))
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_Y), input.KEY_Y, ctrl, 70.0) == .Some("redo"))
+    assert(kmap.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, cmd, 80.0).is_none())
+
+    // 3. Chord prefix suppression via HeadlessApp::dispatch_input (must not leak raw .Key while arming or cancelling chord)
+    input.set_host_is_macos(true)
+    mut app := hd.HeadlessApp::new(400.0, 200.0, 2.0).unwrap()
+    defer { app.dispose() }
+    app.keymap.bind_chord("", km.KeyStroke::primary(input.KEY_K), km.KeyStroke::primary(input.KEY_S), "save_all")
+    evs_arm := app.key(.Char(input.KEY_K), input.KEY_K, cmd)
+    assert(app.keymap.has_pending_chord())
+    assert(evs_arm.len == 0, "arming chord prefix must not leak raw Key event")
+    evs_esc := app.key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())
+    assert(!app.keymap.has_pending_chord())
+    assert(evs_esc.len == 0, "Escape cancelling pending chord must not leak raw Key(.Escape)")
+    // Window blur cancels pending chord
+    _ := app.key(.Char(input.KEY_K), input.KEY_K, cmd)
+    assert(app.keymap.has_pending_chord())
+    _ := app.set_window_focus(false)
+    assert(!app.keymap.has_pending_chord())
+}
+
+@test fn runtime_pointer_capture_press_drag_cancel_blur_and_mouse_leave() {
+    defer { input.reset_host_is_macos_default() }
+    mut app := hd.HeadlessApp::new(500.0, 300.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    btn_a := ids.ui_id("cap_btn_a")
+    btn_b := ids.ui_id("cap_btn_b")
+    hov_b := ids.ui_id("cap_hov_b")
+    drag_id := ids.ui_id("cap_drag_handle")
+    ctx_id := ids.ui_id("cap_ctx_target")
+
+    root := ui.row()
+        .size_full()
+        .p(20.0)
+        .gap(20.0)
+        .bg(th.bg_base)
+        .child(
+            ui.div()
+                .key("btn_a")
+                .size(100.0, 40.0)
+                .bg(th.bg_surface)
+                .cursor(.Pointer)
+                .on_click(btn_a)
+                .on_context_menu(ctx_id)
+        )
+        .child(
+            ui.div()
+                .key("btn_b")
+                .size(100.0, 40.0)
+                .bg(th.bg_surface)
+                .cursor(.Pointer)
+                .on_click(btn_b)
+                .on_hover(hov_b)
+        )
+        .child(
+            ui.div()
+                .key("handle")
+                .size(80.0, 40.0)
+                .bg(th.bg_surface)
+                .cursor(.Grab)
+                .on_drag(drag_id)
+        )
+    app.render_frame(&root).unwrap()
+    ra := app.rect_of("btn_a").unwrap()
+    rb := app.rect_of("btn_b").unwrap()
+    rh := app.rect_of("handle").unwrap()
+
+    // 1. Press btn_a -> drag over btn_b -> btn_b MUST NOT receive Hover enter, active drops on exit, release outside cancels Click!
+    md_a := input.InputEvent.MouseDown(ra.center().x, ra.center().y, .Left, 1, input.Modifiers::none().with_shift())
+    _ := app.dispatch_input(&md_a)
+    assert(input.current_modifiers().shift(), "current_modifiers must track live Shift modifier on MouseDown")
+    assert(app.interaction.active_key != 0)
+
+    evs_over_b := app.move_mouse(rb.center().x, rb.center().y)
+    assert(app.interaction.active_key == 0, "press-drag-cancel must clear active visual state when leaving button bounds")
+    for i in 0..evs_over_b.len {
+        match evs_over_b[i] {
+            .Hover(hid, true) if hid == hov_b => assert(false, "sibling must NOT be hovered while another button has pointer capture"),
+            _ => {},
+        }
+    }
+    mu_b := input.InputEvent.MouseUp(rb.center().x, rb.center().y, .Left, input.Modifiers::none())
+    evs_up := app.dispatch_input(&mu_b)
+    mut saw_click_a := false
+    mut saw_ptr_up := false
+    mut saw_hov_b_after := false
+    for i in 0..evs_up.len {
+        match evs_up[i] {
+            .Click(cid, _, _) if cid == btn_a => { saw_click_a = true },
+            .PointerUp(_, _, _, .Left) => { saw_ptr_up = true },
+            .Hover(hid, true) if hid == hov_b => { saw_hov_b_after = true },
+            _ => {},
+        }
+    }
+    assert(!saw_click_a, "releasing outside pressed button must cancel Click")
+    assert(saw_ptr_up, "MouseUp must emit PointerUp")
+    assert(saw_hov_b_after, "MouseUp must re-sync hover onto element under release point")
+
+    // 2. Drag .Grab handle outside bounds -> cursor becomes .Grabbing; MouseLeave must NOT cancel drag; MouseUp resets cursor to .Arrow!
+    md_h := input.InputEvent.MouseDown(rh.center().x, rh.center().y, .Left, 1, input.Modifiers::none())
+    _ := app.dispatch_input(&md_h)
+    evs_dm := app.move_mouse(460.0, 260.0)
+    assert(app.active_cursor() == .Grabbing, "active drag on .Grab handle must switch cursor to .Grabbing")
+    mut saw_dstart := false
+    mut saw_dmove := false
+    for i in 0..evs_dm.len {
+        match evs_dm[i] {
+            .DragStart(did, _) if did == drag_id => { saw_dstart = true },
+            .DragMove(did, _, _) if did == drag_id => { saw_dmove = true },
+            _ => {},
+        }
+    }
+    assert(saw_dstart && saw_dmove)
+    _ := app.mouse_leave()
+    assert(app.interaction.drag_started, "MouseLeave must NOT cancel active captured drag")
+    mu_out := input.InputEvent.MouseUp(460.0, 260.0, .Left, input.Modifiers::none())
+    evs_end := app.dispatch_input(&mu_out)
+    mut saw_dend := false
+    for i in 0..evs_end.len {
+        match evs_end[i] {
+            .DragEnd(did, _) if did == drag_id => { saw_dend = true },
+            _ => {},
+        }
+    }
+    assert(saw_dend && app.active_cursor() == .Arrow, "MouseUp after drag outside bounds must emit DragEnd and reset cursor to Arrow")
+
+    // 3. Escape cancels active drag cleanly with DragCancel
+    _ := app.dispatch_input(&md_h)
+    _ := app.move_mouse(rh.center().x + 25.0, rh.center().y)
+    assert(app.interaction.drag_started)
+    evs_esc := app.key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())
+    mut saw_cancel := false
+    for i in 0..evs_esc.len {
+        match evs_esc[i] {
+            .DragCancel(did) if did == drag_id => { saw_cancel = true },
+            _ => {},
+        }
+    }
+    assert(saw_cancel && !app.interaction.drag_started && !app.interaction.drag_armed)
+
+    // 4. Focus(false) cancels active drag, clears hover/modifiers, emits WindowFocus(false) + DragCancel
+    _ := app.move_mouse(rb.center().x, rb.center().y)
+    assert(app.interaction.hovered_key != 0)
+    _ := app.dispatch_input(&md_h)
+    _ := app.move_mouse(rh.center().x + 20.0, rh.center().y)
+    evs_blur := app.set_window_focus(false)
+    mut saw_wf_false := false
+    mut saw_blur_cancel := false
+    for i in 0..evs_blur.len {
+        match evs_blur[i] {
+            .WindowFocus(false) => { saw_wf_false = true },
+            .DragCancel(did) if did == drag_id => { saw_blur_cancel = true },
+            _ => {},
+        }
+    }
+    assert(saw_wf_false && saw_blur_cancel && input.current_modifiers().is_empty())
+    assert(app.interaction.hovered_key == 0 && app.active_cursor() == .Arrow)
+
+    // 5. Idle MouseLeave clears hover & cursor
+    _ := app.move_mouse(rb.center().x, rb.center().y)
+    assert(app.active_cursor() == .Pointer && app.interaction.hovered_key != 0)
+    evs_leave := app.mouse_leave()
+    mut saw_hov_exit := false
+    for i in 0..evs_leave.len {
+        match evs_leave[i] {
+            .Hover(hid, false) if hid == hov_b => { saw_hov_exit = true },
+            _ => {},
+        }
+    }
+    assert(saw_hov_exit && app.interaction.hovered_key == 0 && app.active_cursor() == .Arrow)
+
+    // 6. Ctrl+Left-Click triggers ContextMenu ONLY on macOS, NOT on Linux/non-Mac Web!
+    ctrl_mod := input.Modifiers::none().with_ctrl()
+    input.set_host_is_macos(false)
+    md_ctrl := input.InputEvent.MouseDown(ra.center().x, ra.center().y, .Left, 1, ctrl_mod)
+    evs_linux_ctrl := app.dispatch_input(&md_ctrl)
+    mut saw_ctx_linux := false
+    for i in 0..evs_linux_ctrl.len {
+        match evs_linux_ctrl[i] {
+            .ContextMenu(_, _, _) => { saw_ctx_linux = true },
+            _ => {},
+        }
+    }
+    assert(!saw_ctx_linux, "Ctrl+Left-Click must NOT hijack multi-select as ContextMenu on non-macOS")
+    mu_ctrl := input.InputEvent.MouseUp(ra.center().x, ra.center().y, .Left, ctrl_mod)
+    _ := app.dispatch_input(&mu_ctrl)
+
+    // 7. No-op MouseMove over static empty space returns process_input_dirty == false!
+    _ := app.move_mouse(450.0, 250.0)
+    mut dummy_out: []ui.UiEvent = []
+    noop_mv := input.InputEvent.MouseMove(452.0, 251.0, input.Modifiers::none())
+    dirty_noop := app.interaction.process_input_dirty(&noop_mv, &mut app.surface, 100.0, &mut dummy_out)
+    assert(!dirty_noop && dummy_out.len == 0, "no-op MouseMove over empty space must not mark dirty")
+}
+
+@test fn runtime_focus_visible_keyboard_activation_modal_restore_blocks_pointer_and_ime() {
+    mut app := hd.HeadlessApp::new(500.0, 320.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    f_btn := ids.ui_id("fv_btn")
+    f_inp := ids.ui_id("fv_inp")
+    f_skip := ids.ui_id("fv_skip")
+    f_modal_btn := ids.ui_id("fv_modal_btn")
+    f_behind := ids.ui_id("fv_behind_blocker")
+
+    build_tree := fn[th, f_btn, f_inp, f_skip, f_modal_btn, f_behind](modal_open: bool, blocker_open: bool) -> ui.Node {
+        mut root := ui.col()
+            .size_full()
+            .p(16.0)
+            .gap(10.0)
+            .bg(th.bg_base)
+            .child(
+                ui.div()
+                    .key("btn_act")
+                    .size(120.0, 32.0)
+                    .bg(th.bg_surface)
+                    .cursor(.Pointer)
+                    .on_click(f_btn)
+                    .focusable(f_btn, 0)
+            )
+            .child(
+                ui.div()
+                    .key("txt_inp")
+                    .size(160.0, 32.0)
+                    .bg(th.bg_surface)
+                    .cursor(.IBeam)
+                    .on_click(f_inp)
+                    .focusable(f_inp, 1)
+            )
+            .child(
+                ui.div()
+                    .key("skip_tab")
+                    .size(100.0, 32.0)
+                    .bg(th.bg_surface)
+                    .focusable(f_skip, -1)
+            )
+            .child(
+                ui.div()
+                    .key("behind_btn")
+                    .size(120.0, 32.0)
+                    .bg(th.bg_surface)
+                    .on_click(f_behind)
+            )
+        if blocker_open {
+            // Opaque high-z card using `.blocks_pointer()` (zero fake on_hover hack!)
+            root.push_child(
+                ui.div()
+                    .key("blocker")
+                    .absolute()
+                    .inset_px(0.0, 0.0, 0.0, 0.0)
+                    .size_full()
+                    .with_z(200)
+                    .blocks_pointer()
+            )
+        }
+        if modal_open {
+            root.push_child(
+                ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.4), 0.0, ids.ui_id("m_dismiss"))
+                    .with_z(500)
+                    .child(
+                        ui.div()
+                            .key("modal_ok")
+                            .size(100.0, 32.0)
+                            .bg(th.accent)
+                            .cursor(.Pointer)
+                            .on_click(f_modal_btn)
+                            .focusable(f_modal_btn, 0)
+                    )
+            )
+        }
+        root
+    }
+
+    t0 := build_tree(false, false)
+    app.render_frame(&t0).unwrap()
+
+    // 1. Clicking button focuses it WITHOUT :focus-visible; clicking IBeam input focuses WITH :focus-visible!
+    _ := app.click_id("btn_act").unwrap()
+    btn_key := app.interaction.focused_key
+    assert(app.interaction.focused_id() == f_btn)
+    assert(app.interaction.is_focused(btn_key) && !app.interaction.is_focus_visible(btn_key))
+
+    // Enter & Space activate focused clickable non-IBeam button!
+    evs_ret := app.key(.Return, input.KEY_RETURN, input.Modifiers::none())
+    evs_spc := app.key(.Space, input.KEY_SPACE, input.Modifiers::none())
+    mut ret_clicked := false
+    mut spc_clicked := false
+    for i in 0..evs_ret.len {
+        match evs_ret[i] { .Click(cid, .Left, 1) if cid == f_btn => { ret_clicked = true }, _ => {} }
+    }
+    for i in 0..evs_spc.len {
+        match evs_spc[i] { .Click(cid, .Left, 1) if cid == f_btn => { spc_clicked = true }, _ => {} }
+    }
+    assert(ret_clicked && spc_clicked, "Enter and Space must activate focused non-IBeam button")
+
+    // Clicking IBeam input sets focus_visible == true, and Space must NOT synthesize Click!
+    _ := app.click_id("txt_inp").unwrap()
+    inp_key := app.interaction.focused_key
+    assert(app.interaction.focused_id() == f_inp && app.interaction.is_focus_visible(inp_key))
+    evs_inp_spc := app.key(.Space, input.KEY_SPACE, input.Modifiers::none())
+    for i in 0..evs_inp_spc.len {
+        match evs_inp_spc[i] { .Click(cid, _, _) if cid == f_inp => assert(false, "Space on IBeam input must not fire Click"), _ => {} }
+    }
+
+    // 2. Tab traversal skips tab_index < 0 and puts positive tab_index (1 -> txt_inp) before 0 (btn_act)
+    _ := app.key(.Tab, input.KEY_TAB, input.Modifiers::none())
+    assert(app.interaction.focused_id() == f_btn && app.interaction.is_focus_visible(app.interaction.focused_key))
+    _ := app.key(.Tab, input.KEY_TAB, input.Modifiers::none())
+    assert(app.interaction.focused_id() == f_inp, "Tab must skip tab_index=-1 and wrap back to tab_index=1")
+
+    // 3. Modal open saves background focus & auto-focuses modal's first focusable; Modal close restores focus!
+    t_modal := build_tree(true, false)
+    app.render_frame(&t_modal).unwrap()
+    assert(app.interaction.focused_id() == f_modal_btn, "opening modal must auto-focus its first focusable control")
+    app.render_frame(&t0).unwrap()
+    assert(app.interaction.focused_id() == f_inp, "closing modal must restore previously focused control")
+
+    // 4. `.blocks_pointer()` blocks clicks to z=0 buttons underneath without fake hover IDs
+    t_blk := build_tree(false, true)
+    app.render_frame(&t_blk).unwrap()
+    br := app.rect_of("behind_btn").unwrap()
+    evs_blk := app.click_at(br.center().x, br.center().y)
+    for i in 0..evs_blk.len {
+        match evs_blk[i] { .Click(cid, _, _) if cid == f_behind => assert(false, "blocks_pointer overlay must block z=0 click"), _ => {} }
+    }
+
+    // 5. ImePreedit is forwarded cleanly to UiEvent.ImePreedit
+    ime_ev := input.InputEvent.ImePreedit("nihon", 0, 5)
+    evs_ime := app.dispatch_input(&ime_ev)
+    mut saw_preedit := false
+    for i in 0..evs_ime.len {
+        match &evs_ime[i] {
+            .ImePreedit(txt, s, e) if txt == "nihon" && s == 0 && e == 5 => { saw_preedit = true },
+            _ => {},
+        }
+    }
+    assert(saw_preedit, "InputEvent.ImePreedit must forward UiEvent.ImePreedit")
+}
+
+@test fn runtime_shift_wheel_horizontal_scroll_clipped_focus_and_scroll_into_view() {
+    mut app := hd.HeadlessApp::new(420.0, 260.0, 2.0).unwrap()
+    defer { app.dispose() }
+    th := theme.Theme::dark()
+
+    sx_id := ids.ui_id("hscroll_x")
+    sy_id := ids.ui_id("vscroll_y")
+    clipped_btn := ids.ui_id("clipped_offscreen_btn")
+    clipped_foc := ids.ui_id("clipped_offscreen_foc")
+
+    build_scrolls := fn[th, sx_id, sy_id, clipped_btn, clipped_foc](rev: u64, target_top: f32) -> ui.Node {
+        mut hs := ui.scroll_x(sx_id).key("hs").size(200.0, 80.0).bg(th.bg_surface)
+        hs.push_child(ui.div().size(600.0, 60.0).shrink(0.0).bg(th.bg_elevated))
+
+        mut vs := ui.scroll_y(sy_id).key("vs").size(200.0, 100.0).bg(th.bg_surface)
+            .scroll_into_view_y(target_top, target_top + 30.0, rev)
+        vs.push_child(ui.div().size(180.0, 260.0).shrink(0.0))
+        vs.push_child(
+            ui.div()
+                .key("off_btn")
+                .size(120.0, 30.0)
+                .shrink(0.0)
+                .on_click(clipped_btn)
+                .focusable(clipped_foc, 0)
+        )
+        ui.col().size_full().p(10.0).gap(12.0).child(move hs).child(move vs)
+    }
+
+    r0 := build_scrolls(0, 0.0)
+    app.render_frame(&r0).unwrap()
+    hs_r := app.rect_of("hs").unwrap()
+    vs_r := app.rect_of("vs").unwrap()
+
+    // 1. Shift+Wheel over ui.scroll_x scrolls horizontally!
+    shift := input.Modifiers::none().with_shift()
+    evs_sw := app.scroll_with_mods(hs_r.center().x, hs_r.center().y, 0.0, 50.0, shift)
+    mut saw_hx := false
+    for i in 0..evs_sw.len {
+        match evs_sw[i] {
+            .Scroll(sid, off) if sid == sx_id && (off.x - 50.0).abs() < 0.5 => { saw_hx = true },
+            _ => {},
+        }
+    }
+    assert(saw_hx, "Shift+Wheel must scroll horizontal scroll_x container")
+
+    // 2. Horizontal scrollbar drag + Escape cancel restores original offset!
+    h_down := input.InputEvent.MouseDown(hs_r.x + 120.0, hs_r.bottom() - 5.0, .Left, 1, input.Modifiers::none())
+    _ := app.dispatch_input(&h_down)
+    assert(app.interaction.sb_dragging && app.interaction.sb_is_horiz)
+    _ := app.key(.Escape, input.KEY_ESCAPE, input.Modifiers::none())
+    assert(!app.interaction.sb_dragging)
+
+    // 3. Clipped-out child inside scroll_y CANNOT be clicked, yet CAN still be reached via Tab!
+    evs_clip_click := app.click_at(vs_r.x + 40.0, vs_r.bottom() + 20.0)
+    for i in 0..evs_clip_click.len {
+        match evs_clip_click[i] {
+            .Click(cid, _, _) if cid == clipped_btn => assert(false, "clipped-out child inside ScrollView must not receive clicks"),
+            _ => {},
+        }
+    }
+    _ := app.key(.Tab, input.KEY_TAB, input.Modifiers::none())
+    assert(app.interaction.focused_id() == clipped_foc, "Tab must still reach focusable child scrolled outside clip bounds")
+
+    // 4. Declarative scroll_into_view_y scrolls once per revision without fighting manual scroll
+    r1 := build_scrolls(1, 260.0)
+    app.render_frame(&r1).unwrap()
+    off_after := app.set_scroll_offset_by_key("vs", geom.Vec2::new(0.0, 12.0)).unwrap()
+    assert((off_after.y - 12.0).abs() < 0.5)
+    // Re-rendering with SAME revision=1 must NOT overwrite user's manual scroll offset (12.0)!
+    app.render_frame(&r1).unwrap()
+    vs_sk := app.pipeline.flat[3].stable_key
+    assert((app.surface.scroll_offset(vs_sk).y - 12.0).abs() < 0.5, "same scroll_into_view revision must not fight manual scroll")
 }

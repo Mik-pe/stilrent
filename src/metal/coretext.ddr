@@ -860,10 +860,7 @@ impl FontSystem {
     // Rasterize a single glyph at physical pixel size (size_pt * scale) into an 8-bit grayscale bitmap
     pub fn rasterize_glyph(&mut self, family_id: u32, size_pt: f32, scale: f32, codepoint: u32) -> GlyphRaster {
         s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
-        px_size := size_pt * s
-        idx := self.ensure_face(family_id, px_size)
         if target_is("wasm32") {
-            _ := idx
             (w, h, bx, by, adv_pt, pixels) := wffi.font_rasterize_glyph(family_id, size_pt, s, codepoint)
             gid := u16(if codepoint <= 65535 { codepoint } else { 0xFFFD })
             return GlyphRaster {
@@ -876,21 +873,27 @@ impl FontSystem {
                 pixels: move pixels,
             }
         } else if target_is("linux") {
+            px_size := size_pt * s
+            idx := self.ensure_face(family_id, px_size)
             face := self.faces[idx].ft_face
-            (gid, w, h, bx, by, adv_pt, pixels) := self.linux_ft.rasterize_glyph(face, codepoint, s, size_pt)
+            (_lgid, logical_adv_pt) := self.lookup_glyph_and_advance(family_id, size_pt, codepoint)
+            (gid, w, h, bx, by, _adv_pt, pixels) := self.linux_ft.rasterize_glyph(face, codepoint, s, size_pt)
             return GlyphRaster {
                 glyph_id: gid,
                 width_px: w,
                 height_px: h,
                 bearing_x_px: bx,
                 bearing_y_px: by,
-                advance_pt: adv_pt,
+                advance_pt: logical_adv_pt,
                 pixels: move pixels,
             }
         } else if target_is("macos") {
+            // Use the logical `size_pt` CTFont with CGContextScaleCTM(s, s) so macOS San Francisco
+            // preserves its true optical master (SF Pro Text vs Display) on 2x/3x Retina displays
+            // AND `advance_pt` matches `measure_text` / `layout_glyphs` 1:1 with zero caret drift!
+            idx := self.ensure_face(family_id, size_pt)
             ct := self.faces[idx].ct_font
-            (gid, adv_px) := self.lookup_glyph_and_advance(family_id, px_size, codepoint)
-            adv_pt := adv_px / s
+            (gid, adv_pt) := self.lookup_glyph_and_advance(family_id, size_pt, codepoint)
             if ct.is_null() || gid == 0 {
                 return GlyphRaster {
                     glyph_id: gid,
@@ -912,7 +915,8 @@ impl FontSystem {
                     addr_of(&mut bbox),
                     1,
                 )
-                if bbox.size.width <= 0.01 || bbox.size.height <= 0.01 {
+                s64 := f64(s)
+                if bbox.size.width * s64 <= 0.01 || bbox.size.height * s64 <= 0.01 {
                     return GlyphRaster {
                         glyph_id: gid,
                         width_px: 0,
@@ -924,10 +928,10 @@ impl FontSystem {
                     }
                 }
                 pad: i32 = 2
-                min_x := i32(bbox.origin.x.floor()) - pad
-                min_y := i32(bbox.origin.y.floor()) - pad
-                max_x := i32((bbox.origin.x + bbox.size.width).ceil()) + pad
-                max_y := i32((bbox.origin.y + bbox.size.height).ceil()) + pad
+                min_x := i32((bbox.origin.x * s64).floor()) - pad
+                min_y := i32((bbox.origin.y * s64).floor()) - pad
+                max_x := i32(((bbox.origin.x + bbox.size.width) * s64).ceil()) + pad
+                max_y := i32(((bbox.origin.y + bbox.size.height) * s64).ceil()) + pad
                 w := max_x - min_x
                 h := max_y - min_y
                 if w <= 0 || h <= 0 || w > 512 || h > 512 {
@@ -986,8 +990,9 @@ impl FontSystem {
                 mffi.CGContextSetAllowsFontSmoothing(ctx, false)
                 mffi.CGContextSetShouldSmoothFonts(ctx, false)
                 mffi.CGContextSetGrayFillColor(ctx, 1.0, 1.0)
+                mffi.CGContextScaleCTM(ctx, s64, s64)
 
-                mut draw_pos: [objc.CGPoint; 1] = [objc.CGPoint { x: f64(-min_x), y: f64(-min_y) }]
+                mut draw_pos: [objc.CGPoint; 1] = [objc.CGPoint { x: f64(-min_x) / s64, y: f64(-min_y) / s64 }]
                 mffi.CTFontDrawGlyphs(ct, addr_of(&g_arr[0]), addr_of(&draw_pos[0]), 1, ctx)
 
                 return GlyphRaster {

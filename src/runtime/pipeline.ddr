@@ -950,6 +950,17 @@ impl FramePipeline {
                 self.flat[fi].scroll_x,
                 self.flat[fi].scroll_y,
             )
+            match &node.kind {
+                .Scroll(sp) if sp.scroll_to_y_rev != 0 => {
+                    _ := surface.apply_scroll_into_view_y_rev(
+                        stable_key,
+                        sp.scroll_to_y_top,
+                        sp.scroll_to_y_bottom,
+                        sp.scroll_to_y_rev,
+                    )
+                },
+                _ => {},
+            }
             scroll_off := surface.scroll_offset(stable_key)
             self.flat[fi].scroll_offset = scroll_off
             if scroll_off.x != 0.0 || scroll_off.y != 0.0 {
@@ -960,11 +971,11 @@ impl FramePipeline {
             surface.record_key_rect_vis(explicit_hash, rect, vis_r.w > 0.0 && vis_r.h > 0.0)
         }
 
-        // Register hitbox if interactive, scrollable, or modal backdrop (keep Hitbox at unscaled layout bounds!)
+        // Register hitbox if interactive, scrollable, or modal/pointer-blocking backdrop (keep Hitbox at unscaled layout bounds!)
         mut click_id := node.click_id
         mut eff_scroll_id := node.scroll_id
         mut show_sb := false
-        mut blocks := false
+        mut blocks := node.blocks_pointer
         match &node.kind {
             .Modal(mp) => {
                 blocks = true
@@ -972,7 +983,7 @@ impl FramePipeline {
             },
             .Scroll(sp) => {
                 if eff_scroll_id == 0 { eff_scroll_id = stable_key }
-                show_sb = sp.show_scrollbar && sp.scroll_y
+                show_sb = sp.show_scrollbar && (sp.scroll_y || sp.scroll_x)
             },
             _ => {},
         }
@@ -983,7 +994,9 @@ impl FramePipeline {
             node.hover_id != 0 || node.context_menu_id != 0 || node.focusable || node.cursor != .Arrow || blocks
         if is_interactive {
             vis := rect.intersect(let_clip)
-            if blocks || (vis.w > 0.0 && vis.h > 0.0) {
+            // Keep focusable controls registered even when scrolled outside clip_rect so keyboard Tab traversal
+            // and IME focus rects persist; half-open `Hitbox.contains` guarantees clipped-out rects never accept clicks!
+            if blocks || node.focusable || (vis.w > 0.0 && vis.h > 0.0) {
                 self.order_counter += 1
                 max_s := if self.flat[fi].is_scrollable {
                     surface.max_scroll_of(stable_key)
@@ -1153,7 +1166,7 @@ impl FramePipeline {
 
         is_hov := interaction.is_hovered(stable_key)
         is_act := interaction.is_active(stable_key)
-        is_foc := interaction.is_focused(stable_key)
+        is_foc := interaction.is_focus_visible(stable_key)
 
         if is_hov {
             match node.hover_style {
@@ -1388,36 +1401,64 @@ impl FramePipeline {
                         )
                     }
                 } else {
-                    mut opts := ts.ParagraphOptions::default(tp.font, txt_col)
-                        .with_align(tp.align)
-                        .with_wrap(tp.wrap)
-                        .with_overflow(tp.overflow)
-                        .with_line_height(tp.line_height_mult)
-                    if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
-                    if content_rect.w > 0.0 { opts = opts.with_max_width(content_rect.w) }
-                    para := setter.layout(tp.content.clone(), opts)
-                    fam := resolve_font_family(tp.font)
-                    for li in 0..para.lines.len {
-                        ln := &para.lines[li]
-                        for ri in ln.run_start..ln.run_end {
-                            pr := &para.runs[ri]
-                            run_txt := if pr.is_ellipsis { "…" }
-                                else if pr.end > pr.start { para.text[pr.start..pr.end] }
-                                else { "" }
-                            if run_txt.len > 0 {
-                                emit_text_baseline(
-                                    renderer,
-                                    gpu_scene,
-                                    &run_txt,
-                                    content_rect.x + pr.x,
-                                    content_rect.y + ln.baseline,
-                                    fam,
-                                    tp.font.size,
-                                    tp.font.letter_spacing,
-                                    tp.font.tabular_nums,
-                                    pr.color,
-                                    op,
-                                )
+                    // Single-line fast path for short `.Word` labels that fit cleanly within `content_rect.w`
+                    // (avoids allocating a full `Paragraph` on every paint for standard button/row labels).
+                    can_fast_word := tp.align == .Left && tp.overflow == .Clip && !tp.font.truncate_ellipsis &&
+                        tp.max_lines == 0 && !has_newline(&tp.content) && tp.content.len > 0
+                    mut emitted_fast := false
+                    if can_fast_word {
+                        tw := setter.measurer.measure(tp.content.as_str(), tp.font)
+                        if content_rect.w <= 0.0 || tw <= content_rect.w + 0.5 {
+                            fam := resolve_font_family(tp.font)
+                            fm := setter.measurer.metrics(tp.font)
+                            emit_text_baseline(
+                                renderer,
+                                gpu_scene,
+                                &tp.content,
+                                content_rect.x,
+                                content_rect.y + fm.ascent,
+                                fam,
+                                tp.font.size,
+                                tp.font.letter_spacing,
+                                tp.font.tabular_nums,
+                                txt_col,
+                                op,
+                            )
+                            emitted_fast = true
+                        }
+                    }
+                    if !emitted_fast {
+                        mut opts := ts.ParagraphOptions::default(tp.font, txt_col)
+                            .with_align(tp.align)
+                            .with_wrap(tp.wrap)
+                            .with_overflow(tp.overflow)
+                            .with_line_height(tp.line_height_mult)
+                        if tp.max_lines > 0 { opts = opts.with_max_lines(tp.max_lines) }
+                        if content_rect.w > 0.0 { opts = opts.with_max_width(content_rect.w) }
+                        para := setter.layout(tp.content.clone(), opts)
+                        fam := resolve_font_family(tp.font)
+                        for li in 0..para.lines.len {
+                            ln := &para.lines[li]
+                            for ri in ln.run_start..ln.run_end {
+                                pr := &para.runs[ri]
+                                run_txt := if pr.is_ellipsis { "…" }
+                                    else if pr.end > pr.start { para.text[pr.start..pr.end] }
+                                    else { "" }
+                                if run_txt.len > 0 {
+                                    emit_text_baseline(
+                                        renderer,
+                                        gpu_scene,
+                                        &run_txt,
+                                        content_rect.x + pr.x,
+                                        content_rect.y + ln.baseline,
+                                        fam,
+                                        tp.font.size,
+                                        tp.font.letter_spacing,
+                                        tp.font.tabular_nums,
+                                        pr.color,
+                                        op,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1724,12 +1765,24 @@ impl FramePipeline {
             self.paint_rec(&node.children[i], flat_cursor, op, now_ms, surface, interaction, setter, renderer, gpu_scene, hook)
         }
 
-        // Subtle overlay scrollbar thumb for Scroll nodes when content exceeds viewport
+        // Theme-adaptive overlay vertical & horizontal scrollbar thumbs when content exceeds viewport
         match &node.kind {
             .Scroll(sp) => {
-                if sp.show_scrollbar && sp.scroll_y {
+                if sp.show_scrollbar && (sp.scroll_y || sp.scroll_x) {
                     csz := self.layout_tree.content_size(lid)
-                    if csz.h > rect.h + 1.0 && rect.h > 20.0 {
+                    sb_act := interaction.is_scrollbar_active(stable_key)
+                    sb_hov := interaction.is_scrollbar_hovered(stable_key)
+                    sb_alpha: f32 = if sb_act { 0.56 } else if sb_hov { 0.44 } else { 0.30 }
+                    sb_thick: f32 = if sb_act { 6.5 } else if sb_hov { 6.0 } else { 5.0 }
+                    // Choose a neutral thumb tone visible on BOTH dark and light surfaces
+                    is_light_bg := bg.a > 0.1 && (bg.r * 0.299 + bg.g * 0.587 + bg.b * 0.114) > 0.55
+                    sb_col := if is_light_bg {
+                        color.Color::rgba(0.12, 0.15, 0.22, sb_alpha)
+                    } else {
+                        color.Color::rgba(0.68, 0.72, 0.78, sb_alpha)
+                    }
+                    ms := surface.max_scroll_of(stable_key)
+                    if sp.scroll_y && csz.h > rect.h + 1.0 && rect.h > 20.0 {
                         // Restore z_layer after child painting so child `.with_z()` never hijacks scrollbar z!
                         gpu_scene.set_layer(eff_z)
                         ratio := rect.h / csz.h
@@ -1737,15 +1790,34 @@ impl FramePipeline {
                         max_thumb := if rect.h > 6.0 { rect.h - 6.0 } else { rect.h }
                         mut thumb_h: f32 = if raw_thumb < 24.0 { 24.0 } else { raw_thumb }
                         if thumb_h > max_thumb { thumb_h = max_thumb }
-                        max_scroll := surface.max_scroll_of(stable_key).y
-                        frac := if max_scroll > 0.0 { clamp01(scroll_off.y / max_scroll) } else { 0.0 }
+                        frac := if ms.y > 0.0 { clamp01(scroll_off.y / ms.y) } else { 0.0 }
                         travel_raw := rect.h - thumb_h - 6.0
                         travel := if travel_raw > 0.0 { travel_raw } else { 0.0 }
                         thumb_y := rect.y + 3.0 + travel * frac
                         gpu_scene.push_rect(
-                            geom.Rect::new(rect.right() - 8.0, thumb_y, 5.0, thumb_h),
-                            geom.CornerRadii::all(2.5),
-                            color.Color::rgba(1.0, 1.0, 1.0, 0.28),
+                            geom.Rect::new(rect.right() - sb_thick - 3.0, thumb_y, sb_thick, thumb_h),
+                            geom.CornerRadii::all(sb_thick * 0.5),
+                            sb_col,
+                            0.0,
+                            color.Color::transparent(),
+                            op,
+                        )
+                    }
+                    if sp.scroll_x && csz.w > rect.w + 1.0 && rect.w > 20.0 {
+                        gpu_scene.set_layer(eff_z)
+                        ratio_x := rect.w / csz.w
+                        raw_thumb_w := rect.w * ratio_x
+                        max_thumb_w := if rect.w > 6.0 { rect.w - 6.0 } else { rect.w }
+                        mut thumb_w: f32 = if raw_thumb_w < 24.0 { 24.0 } else { raw_thumb_w }
+                        if thumb_w > max_thumb_w { thumb_w = max_thumb_w }
+                        frac_x := if ms.x > 0.0 { clamp01(scroll_off.x / ms.x) } else { 0.0 }
+                        travel_raw_x := rect.w - thumb_w - 6.0
+                        travel_x := if travel_raw_x > 0.0 { travel_raw_x } else { 0.0 }
+                        thumb_x := rect.x + 3.0 + travel_x * frac_x
+                        gpu_scene.push_rect(
+                            geom.Rect::new(thumb_x, rect.bottom() - sb_thick - 3.0, thumb_w, sb_thick),
+                            geom.CornerRadii::all(sb_thick * 0.5),
+                            sb_col,
                             0.0,
                             color.Color::transparent(),
                             op,
@@ -1800,7 +1872,7 @@ impl FramePipeline {
         }
     }
 
-    // Execute full 3-phase frame: Layout -> Prepaint -> Paint into GpuScene
+    // Execute full 3-phase frame: Layout -> Prepaint -> Paint into GpuScene (f32 seconds wrapper).
     pub fn run_frame(
         &mut self,
         root: &ui.Node,
@@ -1814,8 +1886,36 @@ impl FramePipeline {
         gpu_scene: &mut sc.GpuScene,
         hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
     ) {
+        self.run_frame_ms(
+            root,
+            viewport_w,
+            viewport_h,
+            scale,
+            f64(time_secs) * 1000.0,
+            surface,
+            interaction,
+            renderer,
+            gpu_scene,
+            hook,
+        )
+    }
+
+    // Execute full 3-phase frame with exact `f64` millisecond timestamp (eliminates f32 drift vs step_all_animations).
+    pub fn run_frame_ms(
+        &mut self,
+        root: &ui.Node,
+        viewport_w: f32,
+        viewport_h: f32,
+        scale: f32,
+        now_ms: f64,
+        surface: &mut rec.SurfaceTree,
+        interaction: &mut inter.InteractionState,
+        renderer: &mut mren.MetalRenderer,
+        gpu_scene: &mut sc.GpuScene,
+        hook: &mut FnMut(u64, geom.Rect, &mut sc.GpuScene),
+    ) {
         t0 := clock.monotonic_ns()
-        now_ms := f64(time_secs) * 1000.0
+        time_secs := f32(now_ms * 0.001)
         self.viewport = geom.Rect::new(0.0, 0.0, viewport_w, viewport_h)
         self.scale = if scale > 0.0 { scale } else { 1.0 }
         self.layout_tree.reset_keep_capacity()
@@ -1862,6 +1962,7 @@ impl FramePipeline {
             surface,
             interaction,
         )
+        interaction.post_prepaint_sync()
         surface.end_frame_prune()
         t2 := clock.monotonic_ns()
 

@@ -300,6 +300,27 @@ pub fn font_measure_cp(family_id: u32, size_pt: f32, codepoint: u32) -> f32 {
     size_pt * 0.55
 }
 
+static mut GLYPH_SCRATCH_ADDR: usize = 0
+static mut GLYPH_SCRATCH_CAP: i32 = 0
+
+unsafe fn ensure_glyph_scratch(cap: i32) -> *mut u8 {
+    if cap <= 0 { return ffi.null_mut<u8>() }
+    if GLYPH_SCRATCH_ADDR == 0 || GLYPH_SCRATCH_CAP < cap {
+        next_cap := if cap < 4096 { 4096 } else { cap }
+        p := sys.pool_alloc_try(usize(next_cap))
+        p_addr := usize(p)
+        if p_addr == 0 {
+            return ffi.null_mut<u8>()
+        }
+        if GLYPH_SCRATCH_ADDR != 0 {
+            sys.pool_free(ptr(GLYPH_SCRATCH_ADDR))
+        }
+        GLYPH_SCRATCH_ADDR = p_addr
+        GLYPH_SCRATCH_CAP = next_cap
+    }
+    ffi.from_addr_mut<u8>(GLYPH_SCRATCH_ADDR)
+}
+
 // Rasterizes a glyph at physical pixel size into an alpha8 bitmap.
 // Returns (width_px, height_px, bearing_x_px, bearing_y_px, advance_pt, pixels).
 pub fn font_rasterize_glyph(
@@ -309,39 +330,42 @@ pub fn font_rasterize_glyph(
     codepoint: u32,
 ) -> (i32, i32, f32, f32, f32, []u8) {
     if target_is("wasm32") {
-        // Estimate generous buffer capacity for crisp HiDPI glyphs up to 256x256
-        est := i32((size_pt * scale * 2.2).ceil()) + 16
-        dim := if est < 64 { 64 } else if est > 384 { 384 } else { est }
+        // Estimate generous buffer capacity for crisp HiDPI glyphs up to 384x384
+        // while reusing a persistent WASM scratch buffer (zero per-glyph 147KB zero-fill).
+        est := i32((size_pt * scale * 2.0).ceil()) + 16
+        dim := if est < 48 { 48 } else if est > 384 { 384 } else { est }
         cap := dim * dim
-        mut buf: []u8 = []
-        bytes.pad(&mut buf, cap)
         mut meta: [f32; 5] = [0.0, 0.0, 0.0, 0.0, size_pt * 0.55]
-        written := unsafe {
-            web_font_rasterize_glyph(
+        unsafe {
+            scratch := ensure_glyph_scratch(cap)
+            if scratch.is_null() {
+                return (0, 0, 0.0, 0.0, meta[4], [])
+            }
+            written := web_font_rasterize_glyph(
                 family_id,
                 size_pt,
                 scale,
                 codepoint,
                 addr_of(&mut meta[0]),
-                addr_of(&mut buf[0]),
+                scratch,
                 cap,
             )
+            w := i32(meta[0])
+            h := i32(meta[1])
+            bx := meta[2]
+            by := meta[3]
+            adv := meta[4]
+            if written <= 0 || w <= 0 || h <= 0 || w * h > cap {
+                return (0, 0, 0.0, 0.0, adv, [])
+            }
+            n := w * h
+            mut pixels: []u8 = []
+            bytes.pad(&mut pixels, n)
+            for i in 0..n {
+                pixels[i] = scratch.add(usize(i)).read()
+            }
+            return (w, h, bx, by, adv, move pixels)
         }
-        w := i32(meta[0])
-        h := i32(meta[1])
-        bx := meta[2]
-        by := meta[3]
-        adv := meta[4]
-        if written <= 0 || w <= 0 || h <= 0 || w * h > cap {
-            return (0, 0, 0.0, 0.0, adv, [])
-        }
-        mut pixels: []u8 = []
-        n := w * h
-        bytes.pad(&mut pixels, n)
-        for i in 0..n {
-            pixels[i] = buf[i]
-        }
-        return (w, h, bx, by, adv, move pixels)
     }
     (0, 0, 0.0, 0.0, size_pt * 0.55, [])
 }

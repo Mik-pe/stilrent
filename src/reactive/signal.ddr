@@ -189,6 +189,11 @@ pub struct ReactiveGraph {
     deps: [][]u32,   // source_id -> list of dependent node_ids
     dirty: []bool,
     dirty_queue: []u32,
+    visited_scratch: []bool,
+    queue_scratch: []u32,
+    in_deg_scratch: []i32,
+    emitted_scratch: []bool,
+    ready_scratch: []u32,
     epoch: u64,
     batch_depth: i32,
 }
@@ -199,6 +204,11 @@ impl ReactiveGraph {
             deps: [],
             dirty: [],
             dirty_queue: [],
+            visited_scratch: [],
+            queue_scratch: [],
+            in_deg_scratch: [],
+            emitted_scratch: [],
+            ready_scratch: [],
             epoch: 0,
             batch_depth: 0,
         }
@@ -250,21 +260,20 @@ impl ReactiveGraph {
         if !self.is_valid_node(source) { return }
         s := i32(source)
         self.epoch += 1
-        // FIFO BFS traversal with a per-call visited set:
+        // FIFO BFS traversal reusing scratch buffers (zero steady-state heap allocations):
         // - Safe against dependency cycles (each node visited at most once per call)
         // - Propagates across newly added outgoing edges even when source or an intermediate node is already dirty
         n_nodes := self.dirty.len
-        mut visited: []bool = []
-        visited.reserve(n_nodes)
+        self.visited_scratch.clear()
         for _ in 0..n_nodes {
-            visited.push(false)
+            self.visited_scratch.push(false)
         }
-        mut queue: []u32 = []
-        queue.push(source)
-        visited[s] = true
+        self.queue_scratch.clear()
+        self.queue_scratch.push(source)
+        self.visited_scratch[s] = true
         mut head: i32 = 0
-        while head < queue.len {
-            cur := queue[head]
+        while head < self.queue_scratch.len {
+            cur := self.queue_scratch[head]
             head += 1
             if !self.is_valid_node(cur) { continue }
             ci := i32(cur)
@@ -276,9 +285,9 @@ impl ReactiveGraph {
                 dep := self.deps[ci][i]
                 if self.is_valid_node(dep) {
                     di := i32(dep)
-                    if !visited[di] {
-                        visited[di] = true
-                        queue.push(dep)
+                    if !self.visited_scratch[di] {
+                        self.visited_scratch[di] = true
+                        self.queue_scratch.push(dep)
                     }
                 }
             }
@@ -310,13 +319,11 @@ impl ReactiveGraph {
         out.reserve(n_dirty)
 
         n_nodes := self.dirty.len
-        mut in_deg: []i32 = []
-        mut emitted: []bool = []
-        in_deg.reserve(n_nodes)
-        emitted.reserve(n_nodes)
+        self.in_deg_scratch.clear()
+        self.emitted_scratch.clear()
         for _ in 0..n_nodes {
-            in_deg.push(0)
-            emitted.push(false)
+            self.in_deg_scratch.push(0)
+            self.emitted_scratch.push(false)
         }
 
         // Compute in-degrees restricted to the currently dirty subgraph
@@ -329,7 +336,7 @@ impl ReactiveGraph {
                 if self.is_valid_node(vid) {
                     v := i32(vid)
                     if self.dirty[v] {
-                        in_deg[v] += 1
+                        self.in_deg_scratch[v] += 1
                     }
                 }
             }
@@ -337,32 +344,31 @@ impl ReactiveGraph {
 
         // Kahn's topological BFS seeded in discovery order: guarantees every upstream parent
         // precedes every downstream sink in symmetric/asymmetric diamonds and multi-source batches.
-        mut ready: []u32 = []
-        ready.reserve(n_dirty)
+        self.ready_scratch.clear()
         for i in 0..n_dirty {
             id := self.dirty_queue[i]
-            if self.is_valid_node(id) && in_deg[i32(id)] == 0 {
-                ready.push(id)
+            if self.is_valid_node(id) && self.in_deg_scratch[i32(id)] == 0 {
+                self.ready_scratch.push(id)
             }
         }
 
         mut head: i32 = 0
-        while head < ready.len {
-            cur := ready[head]
+        while head < self.ready_scratch.len {
+            cur := self.ready_scratch[head]
             head += 1
             if !self.is_valid_node(cur) { continue }
             ci := i32(cur)
-            if emitted[ci] { continue }
-            emitted[ci] = true
+            if self.emitted_scratch[ci] { continue }
+            self.emitted_scratch[ci] = true
             out.push(cur)
             for j in 0..self.deps[ci].len {
                 dep := self.deps[ci][j]
                 if self.is_valid_node(dep) {
                     di := i32(dep)
                     if self.dirty[di] {
-                        in_deg[di] -= 1
-                        if in_deg[di] == 0 {
-                            ready.push(dep)
+                        self.in_deg_scratch[di] -= 1
+                        if self.in_deg_scratch[di] == 0 {
+                            self.ready_scratch.push(dep)
                         }
                     }
                 }
@@ -375,8 +381,8 @@ impl ReactiveGraph {
                 id := self.dirty_queue[i]
                 if self.is_valid_node(id) {
                     idx := i32(id)
-                    if !emitted[idx] {
-                        emitted[idx] = true
+                    if !self.emitted_scratch[idx] {
+                        self.emitted_scratch[idx] = true
                         out.push(id)
                     }
                 }
