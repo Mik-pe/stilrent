@@ -93,6 +93,19 @@ fn clamp_dt_secs(now_ms: f64, last_ms: f64) -> f32 {
     if raw > 0.1 { f32(0.1) } else { raw }
 }
 
+fn resize_metrics_changed(
+    cur_w: f32,
+    cur_h: f32,
+    cur_s: f32,
+    next_w: f32,
+    next_h: f32,
+    next_s: f32,
+) -> (bool, bool) {
+    size_changed := (next_w - cur_w).abs() > 0.01 || (next_h - cur_h).abs() > 0.01
+    scale_changed := (next_s - cur_s).abs() > 0.005
+    (size_changed, scale_changed)
+}
+
 // Heap-leaks a value `T` onto the Dunder heap and returns its stable memory address.
 // Uses a 1-element `[]T` heap allocation and zeroes the stack slice pointer so `drop` skips freeing.
 unsafe fn heap_leak<T>(move value: T) -> usize {
@@ -125,6 +138,9 @@ pub struct WebSession {
     width: f32,
     height: f32,
     scale: f32,
+    last_queued_w: f32,
+    last_queued_h: f32,
+    last_queued_scale: f32,
     titlebar_height: f32,
     clear_color: color.Color,
     last_cursor: input.CursorKind,
@@ -132,6 +148,7 @@ pub struct WebSession {
     last_text_rect: geom.Rect,
     dark_pref: bool,
     reduced_motion: bool,
+    host_is_macos: bool,
 
     // Frame pacing & telemetry
     start_ms: f64,
@@ -144,6 +161,7 @@ pub struct WebSession {
 }
 
 static mut WEB_SESSION_ADDR: usize = 0
+static mut WEB_HOST_IS_MACOS: i32 = 0
 
 impl WebSession {
     fn sync_theme_bg(&mut self, c: color.Color) {
@@ -182,7 +200,6 @@ impl WebSession {
 
     fn push_raw_event(&mut self, move ev: input.InputEvent) {
         self.raw_events.push(move ev)
-        self.dirty = true
         wffi.request_frame()
     }
 
@@ -192,28 +209,51 @@ impl WebSession {
         self.last_frame_ms = elapsed_ms
 
         self.ui_events.clear()
+        mut saw_resize := false
         for i in 0..self.raw_events.len {
             ev := &self.raw_events[i]
-            self.dirty = true
+            mut chord_consumed := false
             match ev {
                 .Resize(w, h) => {
                     self.width = w
                     self.height = h
-                    self.ui_events.push(.Resize(geom.Size::new(w, h), self.scale))
+                    self.dirty = true
+                    saw_resize = true
+                    continue
                 },
                 .ScaleChange(s) => {
                     self.scale = s
-                    self.ui_events.push(.Resize(geom.Size::new(self.width, self.height), s))
+                    self.dirty = true
+                    saw_resize = true
+                    continue
                 },
                 .KeyDown(code, vk, _, mods, _) => {
-                    match self.keymap.dispatch(&self.contexts, code, vk, mods, elapsed_ms) {
-                        .Some(act) => self.ui_events.push(.Action(move act)),
+                    (act_opt, cc) := self.keymap.dispatch_with_chord_status(&self.contexts, code, vk, mods, elapsed_ms)
+                    chord_consumed = cc
+                    match act_opt {
+                        .Some(act) => {
+                            self.dirty = true
+                            self.ui_events.push(.Action(move act))
+                        },
                         .None => {},
+                    }
+                },
+                .Focus(focused) => {
+                    if !focused {
+                        self.keymap.cancel_chord()
                     }
                 },
                 _ => {},
             }
-            self.interaction.process_input(ev, &mut self.surface, elapsed_ms, &mut self.ui_events)
+            if chord_consumed {
+                continue
+            }
+            if self.interaction.process_input_dirty(ev, &mut self.surface, elapsed_ms, &mut self.ui_events) {
+                self.dirty = true
+            }
+        }
+        if saw_resize {
+            self.ui_events.push(.Resize(geom.Size::new(self.width, self.height), self.scale))
         }
         self.raw_events.clear()
 
@@ -276,12 +316,12 @@ impl WebSession {
                 }
                 dt_th := theme.Theme::dark()
                 wrapped := dt_ov.wrap_with_devtools(move app_tree, &self.devtools, &dt_th)
-                self.pipeline.run_frame(
+                self.pipeline.run_frame_ms(
                     &wrapped,
                     self.width,
                     self.height,
                     self.scale,
-                    f32(elapsed_ms * 0.001),
+                    elapsed_ms,
                     &mut self.surface,
                     &mut self.interaction,
                     &mut self.renderer,
@@ -289,12 +329,12 @@ impl WebSession {
                     noop_web_hook,
                 )
             } else {
-                self.pipeline.run_frame(
+                self.pipeline.run_frame_ms(
                     &app_tree,
                     self.width,
                     self.height,
                     self.scale,
-                    f32(elapsed_ms * 0.001),
+                    elapsed_ms,
                     &mut self.surface,
                     &mut self.interaction,
                     &mut self.renderer,
@@ -309,6 +349,9 @@ impl WebSession {
             }
             t2 := clock.monotonic_ns()
 
+            if self.renderer.needs_redraw_for_atlas() {
+                self.dirty = true
+            }
             self.frame_count += 1
             frame_us := f64(t1 - t0) / 1000.0
             gpu_us := f64(t2 - t1) / 1000.0
@@ -378,12 +421,13 @@ pub fn mount_pure_app<S>(
 
     unsafe {
         box_addr := heap_leak<WebPureBox<S>>(move pbox)
+        init_is_mac := WEB_HOST_IS_MACOS > 0
         mut sess := WebSession {
             renderer: move renderer,
             pipeline: pipe.FramePipeline::new(),
             surface: move surface,
             interaction: inter.InteractionState::new(),
-            keymap: km.Keymap::new(),
+            keymap: km.Keymap::with_defaults(),
             scene: sc.GpuScene::new(vw, vh, dpr),
             devtools: dt_insp.DevToolsState::new(),
             devtools_enabled: devtools_enabled,
@@ -397,6 +441,9 @@ pub fn mount_pure_app<S>(
             width: vw,
             height: vh,
             scale: dpr,
+            last_queued_w: vw,
+            last_queued_h: vh,
+            last_queued_scale: dpr,
             titlebar_height: titlebar_height,
             clear_color: init_bg,
             last_cursor: .Arrow,
@@ -404,6 +451,7 @@ pub fn mount_pure_app<S>(
             last_text_rect: geom.Rect::zero(),
             dark_pref: dark_pref,
             reduced_motion: reduced_motion,
+            host_is_macos: init_is_mac,
             start_ms: now,
             last_frame_ms: 0.0,
             frame_count: 0,
@@ -455,6 +503,22 @@ pub extern "C" fn stilrent_web_tick(now_ms: f64) -> i32 {
     }
 }
 
+@export("stilrent_web_set_host_is_macos")
+pub extern "C" fn stilrent_web_set_host_is_macos(is_mac: i32) {
+    mac := is_mac != 0
+    input.set_host_is_macos(mac)
+    unsafe {
+        WEB_HOST_IS_MACOS = if mac { 1 } else { 0 }
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => { sess.host_is_macos = mac },
+            .None => {},
+        }
+    }
+}
+
 @export("stilrent_web_resize")
 pub extern "C" fn stilrent_web_resize(w: f32, h: f32, scale: f32) {
     if w <= 1.0 || h <= 1.0 { return }
@@ -464,11 +528,27 @@ pub extern "C" fn stilrent_web_resize(w: f32, h: f32, scale: f32) {
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
             .Some(sess) => {
-                s := if scale > 0.0 { scale } else { sess.scale }
-                if (s - sess.scale).abs() > 0.01 {
+                s := if scale > 0.0 { scale } else { sess.last_queued_scale }
+                (size_changed, scale_changed) := resize_metrics_changed(
+                    sess.last_queued_w,
+                    sess.last_queued_h,
+                    sess.last_queued_scale,
+                    w,
+                    h,
+                    s,
+                )
+                if !size_changed && !scale_changed {
+                    return
+                }
+                if scale_changed {
+                    sess.last_queued_scale = s
                     sess.push_raw_event(.ScaleChange(s))
                 }
-                sess.push_raw_event(.Resize(w, h))
+                if size_changed {
+                    sess.last_queued_w = w
+                    sess.last_queued_h = h
+                    sess.push_raw_event(.Resize(w, h))
+                }
             },
             .None => {},
         }
@@ -537,7 +617,7 @@ pub extern "C" fn stilrent_web_mouse_leave() {
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => sess.push_raw_event(.MouseMove(-10000.0, -10000.0, input.Modifiers::none())),
+            .Some(sess) => sess.push_raw_event(.MouseLeave),
             .None => {},
         }
     }
@@ -770,4 +850,43 @@ fn test_heap_leak_preserves_owned_struct() {
             .None => assert(false),
         }
     }
+}
+
+@test
+fn test_web_runtime_helpers_and_keymap_defaults() {
+    // Resize deduplication thresholds
+    (sc0, dc0) := resize_metrics_changed(1280.0, 800.0, 2.0, 1280.0, 800.0, 2.0)
+    assert(!sc0 && !dc0)
+    (sc1, dc1) := resize_metrics_changed(1280.0, 800.0, 2.0, 1280.5, 800.0, 2.0)
+    assert(sc1 && !dc1)
+    (sc2, dc2) := resize_metrics_changed(1280.0, 800.0, 2.0, 1280.0, 800.0, 1.5)
+    assert(!sc2 && dc2)
+
+    // Mouse button & scroll phase codes
+    assert(mouse_btn_from_code(0) == .Left)
+    assert(mouse_btn_from_code(1) == .Middle)
+    assert(mouse_btn_from_code(2) == .Right)
+    assert(scroll_phase_from_code(0) == .None)
+    assert(scroll_phase_from_code(2) == .Changed)
+    assert(scroll_phase_from_code(4) == .Momentum)
+
+    // Host macOS flag export propagates to core.input.host_is_macos() & Keymap::with_defaults()!
+    stilrent_web_set_host_is_macos(1)
+    assert(input.host_is_macos())
+    mut kmap_mac := km.Keymap::with_defaults()
+    ctxs: []string = []
+    cmd := input.Modifiers::none().with_cmd()
+    ctrl := input.Modifiers::none().with_ctrl()
+    assert(kmap_mac.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, cmd, 10.0) == .Some("command_palette"))
+    assert(kmap_mac.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd, 20.0) == .Some("undo"))
+    assert(kmap_mac.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, cmd.with_shift(), 30.0) == .Some("redo"))
+
+    // Non-macOS browser (Windows/Linux): primary() switches to Ctrl + Ctrl+Y redo!
+    stilrent_web_set_host_is_macos(0)
+    assert(!input.host_is_macos())
+    mut kmap_win := km.Keymap::with_defaults()
+    assert(kmap_win.dispatch(&ctxs, .Char(input.KEY_K), input.KEY_K, ctrl, 40.0) == .Some("command_palette"))
+    assert(kmap_win.dispatch(&ctxs, .Char(input.KEY_Z), input.KEY_Z, ctrl, 50.0) == .Some("undo"))
+    assert(kmap_win.dispatch(&ctxs, .Char(input.KEY_Y), input.KEY_Y, ctrl, 60.0) == .Some("redo"))
+    input.reset_host_is_macos_default()
 }

@@ -11,6 +11,7 @@ import .vk as vk
 import std.bytes as bytes
 import std.dl as dl
 import std.ffi as ffi
+import sys
 
 const SDL_INIT_VIDEO: u32 = 0x00000020
 const SDL_WINDOW_HIDDEN: u64 = 0x0000000000000008
@@ -19,8 +20,10 @@ const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000000000002000
 const SDL_WINDOW_VULKAN: u64 = 0x0000000010000000
 
 const SDL_EVENT_QUIT: u32 = 0x100
+const SDL_EVENT_WINDOW_EXPOSED: u32 = 0x204
 const SDL_EVENT_WINDOW_RESIZED: u32 = 0x206
 const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207
+const SDL_EVENT_WINDOW_MOUSE_LEAVE: u32 = 0x20d
 const SDL_EVENT_WINDOW_FOCUS_GAINED: u32 = 0x20e
 const SDL_EVENT_WINDOW_FOCUS_LOST: u32 = 0x20f
 const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x210
@@ -36,6 +39,16 @@ const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403
 const SDL_EVENT_DROP_FILE: u32 = 0x1000
 const SDL_EVENT_USER: u32 = 0x8000
 
+const SDL_MOUSEWHEEL_FLIPPED: u32 = 1
+
+@repr(C)
+struct SdlRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
 const SDL_SYSTEM_THEME_DARK: i32 = 2
 
 type FnSdlInit = extern "C" fn(u32) -> bool
@@ -50,6 +63,8 @@ type FnSdlGetWindowSizeInPixels = extern "C" fn(*mut ffi.c_void, *mut i32, *mut 
 type FnSdlGetWindowDisplayScale = extern "C" fn(*mut ffi.c_void) -> f32
 type FnSdlShowWindow = extern "C" fn(*mut ffi.c_void) -> bool
 type FnSdlStartTextInput = extern "C" fn(*mut ffi.c_void) -> bool
+type FnSdlSetTextInputArea = extern "C" fn(*mut ffi.c_void, *const SdlRect, i32) -> bool
+type FnSdlCaptureMouse = extern "C" fn(bool) -> bool
 type FnSdlWaitEvent = extern "C" fn(*mut u8) -> bool
 type FnSdlWaitEventTimeout = extern "C" fn(*mut u8, i32) -> bool
 type FnSdlPollEvent = extern "C" fn(*mut u8) -> bool
@@ -82,6 +97,8 @@ struct SdlFns {
     get_window_scale: usize,
     show_window: usize,
     start_text_input: usize,
+    set_text_input_area: usize,
+    capture_mouse: usize,
     wait_event: usize,
     wait_event_timeout: usize,
     poll_event: usize,
@@ -103,8 +120,13 @@ static mut SDL_WAIT_TIMEOUT_FN: usize = 0
 static mut SDL_SHOW_OPEN_FILE_FN: usize = 0
 static mut SDL_SHOW_OPEN_FOLDER_FN: usize = 0
 static mut SDL_SHOW_SAVE_FILE_FN: usize = 0
+static mut SDL_GET_CLIPBOARD_FN: usize = 0
+static mut SDL_SET_CLIPBOARD_FN: usize = 0
+static mut SDL_FREE_FN: usize = 0
+static mut SDL_CREATE_CURSOR_FN: usize = 0
+static mut SDL_SET_CURSOR_FN: usize = 0
 
-static mut SDL_DIALOG_DONE: i32 = 0
+static mut SDL_DIALOG_DONE: i64 = 0
 static mut SDL_DIALOG_LEN: i32 = 0
 static mut SDL_DIALOG_BUF: [u8; 32768] = [0; 32768]
 
@@ -132,7 +154,7 @@ extern "C" fn sdl_file_dialog_cb(_userdata: *mut ffi.c_void, filelist: *const *c
             }
         }
         SDL_DIALOG_LEN = out_pos
-        SDL_DIALOG_DONE = 1
+        sys.atomic_store_i64(ptr(addr_of(&SDL_DIALOG_DONE).addr()), 1)
         wake_sdl_event_loop()
     }
 }
@@ -165,7 +187,7 @@ pub fn sdl_open_file_dialog(default_dir: string, directories: bool, allow_many: 
         if SDL_WAIT_TIMEOUT_FN == 0 { return [] }
         if directories && SDL_SHOW_OPEN_FOLDER_FN == 0 { return [] }
         if !directories && SDL_SHOW_OPEN_FILE_FN == 0 { return [] }
-        SDL_DIALOG_DONE = 0
+        sys.atomic_store_i64(ptr(addr_of(&SDL_DIALOG_DONE).addr()), 0)
         SDL_DIALOG_LEN = 0
         win := if SDL_ACTIVE_WINDOW != 0 { ffi.from_addr_mut<ffi.c_void>(SDL_ACTIVE_WINDOW) } else { ffi.null_mut<ffi.c_void>() }
         has_loc := default_dir.len > 0
@@ -184,7 +206,7 @@ pub fn sdl_open_file_dialog(default_dir: string, directories: bool, allow_many: 
         f_wt: FnSdlWaitEventTimeout = ffi_fn(SDL_WAIT_TIMEOUT_FN)
         mut ev: [u8; 128] = [0; 128]
         mut iters: i32 = 0
-        while SDL_DIALOG_DONE == 0 && iters < 6000 {
+        while sys.atomic_load_i64(ptr(addr_of(&SDL_DIALOG_DONE).addr())) == 0 && iters < 6000 {
             _ := f_wt(addr_of(&mut ev[0]), 50)
             iters += 1
         }
@@ -196,7 +218,7 @@ pub fn sdl_open_file_dialog(default_dir: string, directories: bool, allow_many: 
 pub fn sdl_save_file_dialog(default_dir: string, default_name: string) -> Option<string> {
     unsafe {
         if SDL_WAIT_TIMEOUT_FN == 0 || SDL_SHOW_SAVE_FILE_FN == 0 { return .None }
-        SDL_DIALOG_DONE = 0
+        sys.atomic_store_i64(ptr(addr_of(&SDL_DIALOG_DONE).addr()), 0)
         SDL_DIALOG_LEN = 0
         win := if SDL_ACTIVE_WINDOW != 0 { ffi.from_addr_mut<ffi.c_void>(SDL_ACTIVE_WINDOW) } else { ffi.null_mut<ffi.c_void>() }
         full_loc := if default_dir.len > 0 && default_name.len > 0 {
@@ -217,12 +239,53 @@ pub fn sdl_save_file_dialog(default_dir: string, default_name: string) -> Option
         f_wt: FnSdlWaitEventTimeout = ffi_fn(SDL_WAIT_TIMEOUT_FN)
         mut ev: [u8; 128] = [0; 128]
         mut iters: i32 = 0
-        while SDL_DIALOG_DONE == 0 && iters < 6000 {
+        while sys.atomic_load_i64(ptr(addr_of(&SDL_DIALOG_DONE).addr())) == 0 && iters < 6000 {
             _ := f_wt(addr_of(&mut ev[0]), 50)
             iters += 1
         }
         paths := unpack_dialog_paths()
         if paths.len > 0 { .Some(paths[0].clone()) } else { .None }
+    }
+}
+
+// Standalone Linux clipboard/cursor hooks for direct callers (`macos.clipboard` / `macos.cursor` cross-platform bridge).
+pub fn sdl_clipboard_read() -> Option<string> {
+    unsafe {
+        if SDL_GET_CLIPBOARD_FN == 0 || SDL_FREE_FN == 0 { return .None }
+        f_get: FnSdlGetClipboardText = ffi_fn(SDL_GET_CLIPBOARD_FN)
+        f_free: FnSdlFree = ffi_fn(SDL_FREE_FN)
+        p := f_get()
+        if p.is_null() { return .None }
+        s := cstr_to_string(p.cast_const())
+        f_free(p.cast<ffi.c_void>())
+        if s.len == 0 { .None } else { .Some(s) }
+    }
+}
+
+pub fn sdl_clipboard_write(text: string) -> bool {
+    unsafe {
+        if SDL_SET_CLIPBOARD_FN == 0 { return false }
+        match ffi.CString::new(text) {
+            .Ok(cs) => {
+                f: FnSdlSetClipboardText = ffi_fn(SDL_SET_CLIPBOARD_FN)
+                f(cs.as_c_ptr())
+            },
+            .Err(_) => false,
+        }
+    }
+}
+
+pub fn sdl_set_cursor(kind: input.CursorKind) {
+    unsafe {
+        if SDL_CREATE_CURSOR_FN == 0 || SDL_SET_CURSOR_FN == 0 { return }
+        cid := sdl_cursor_id_for_kind(kind)
+        if cid < 0 || cid >= 12 { return }
+        f_cc: FnSdlCreateSystemCursor = ffi_fn(SDL_CREATE_CURSOR_FN)
+        cur := f_cc(cid)
+        if !cur.is_null() {
+            f_sc: FnSdlSetCursor = ffi_fn(SDL_SET_CURSOR_FN)
+            _ := f_sc(cur)
+        }
     }
 }
 
@@ -238,10 +301,12 @@ pub fn wake_sdl_event_loop() {
 
 fn cstr_to_string(p: *const ffi.c_char) -> string {
     if p.is_null() { return "" }
+    // Support large clipboard pastes (up to 16 MB) without truncating mid-UTF-8 sequence.
+    max_cstr_bytes: i32 = 16_777_216
     mut out: []u8 = []
     mut i: i32 = 0
     unsafe {
-        while i < 65536 {
+        while i < max_cstr_bytes {
             b := p.add(usize(i)).read()
             if b == 0 { break }
             out.push(u8(b))
@@ -250,11 +315,54 @@ fn cstr_to_string(p: *const ffi.c_char) -> string {
     }
     match bytes.decode(&out) {
         .Ok(s) => s,
-        .Err(_) => "",
+        .Err(_) => {
+            match unsafe { ffi.from_cstr_ptr_lossy(p) } {
+                .Some(s) => s,
+                .None => "",
+            }
+        },
     }
 }
 
-fn mods_from_sdl(kmod: u16) -> input.Modifiers {
+// Converts a Unicode codepoint index (as reported by SDL_TextEditingEvent.start/length)
+// into a valid UTF-8 byte offset within `s`.
+pub fn utf8_cp_index_to_byte(s: &str, cp_idx: i32) -> i32 {
+    if cp_idx <= 0 || s.len == 0 { return 0 }
+    bs := s.as_bytes()
+    mut cps: i32 = 0
+    mut i: i32 = 0
+    while i < bs.len {
+        // Count UTF-8 lead bytes (non-continuation bytes: (b & 0xC0) != 0x80)
+        if bs[i].bit_and(u8(0xc0)) != u8(0x80) {
+            if cps == cp_idx { return i }
+            cps += 1
+        }
+        i += 1
+    }
+    bs.len
+}
+
+// Normalizes SDL3 mouse wheel deltas into Stilrent's sign convention (+dx right, +dy down),
+// honoring SDL_MOUSEWHEEL_FLIPPED and distinguishing Wayland precise touchpad scroll from
+// discrete mouse wheel notches (which use ScrollPhase.None to activate smooth glide).
+pub fn normalize_sdl_wheel(
+    wx: f32,
+    wy: f32,
+    direction: u32,
+    int_x: i32,
+    int_y: i32,
+) -> (f32, f32, bool, input.ScrollPhase) {
+    sign: f32 = if direction == SDL_MOUSEWHEEL_FLIPPED { -1.0 } else { 1.0 }
+    nx := wx * sign
+    ny := wy * sign
+    frac_x := (nx - nx.round_ties_even()).abs() >= 0.01
+    frac_y := (ny - ny.round_ties_even()).abs() >= 0.01
+    precise := frac_x || frac_y || (int_x == 0 && int_y == 0 && (nx != 0.0 || ny != 0.0))
+    phase := if precise { input.ScrollPhase.Changed } else { input.ScrollPhase.None }
+    (nx * 32.0, -ny * 32.0, precise, phase)
+}
+
+pub fn mods_from_sdl(kmod: u16) -> input.Modifiers {
     mut m := input.Modifiers::none()
     if kmod.bit_and(0x0003) != 0 { m = m.with_shift() }
     if kmod.bit_and(0x00c0) != 0 { m = m.with_ctrl() }
@@ -263,7 +371,49 @@ fn mods_from_sdl(kmod: u16) -> input.Modifiers {
     m
 }
 
-fn mac_vk_from_sdl_scancode(sc: u32, keycode: u32) -> u16 {
+// Layout-aware SDL3 key mapping: resolves navigation/function/keypad scancodes first,
+// then layout-translated ASCII SDL_Keycode (so AZERTY/QWERTZ/Swedish/Dvorak shortcuts work
+// identically to macOS), falling back to physical US scancode for non-Latin layouts.
+pub fn mac_vk_from_sdl_scancode(sc: u32, keycode: u32) -> u16 {
+    // Control / navigation / editing / function / keypad scancodes (layout-independent)
+    if sc == 40 || sc == 88 { return input.KEY_RETURN }
+    if sc == 41 { return input.KEY_ESCAPE }
+    if sc == 42 { return input.KEY_BACKSPACE }
+    if sc == 43 { return input.KEY_TAB }
+    if sc == 44 { return input.KEY_SPACE }
+    if sc == 58 { return input.KEY_F1 }
+    if sc == 59 { return input.KEY_F2 }
+    if sc == 60 { return input.KEY_F3 }
+    if sc == 61 { return input.KEY_F4 }
+    if sc == 62 { return input.KEY_F5 }
+    if sc == 63 { return input.KEY_F6 }
+    if sc == 64 { return input.KEY_F7 }
+    if sc == 65 { return input.KEY_F8 }
+    if sc == 66 { return input.KEY_F9 }
+    if sc == 67 { return input.KEY_F10 }
+    if sc == 68 { return input.KEY_F11 }
+    if sc == 69 { return input.KEY_F12 }
+    if sc == 74 { return input.KEY_HOME }
+    if sc == 75 { return input.KEY_PAGE_UP }
+    if sc == 76 { return input.KEY_FORWARD_DELETE }
+    if sc == 77 { return input.KEY_END }
+    if sc == 78 { return input.KEY_PAGE_DOWN }
+    if sc == 79 { return input.KEY_RIGHT }
+    if sc == 80 { return input.KEY_LEFT }
+    if sc == 81 { return input.KEY_DOWN }
+    if sc == 82 { return input.KEY_UP }
+    if sc == 86 { return input.KEY_KP_MINUS }
+    if sc == 87 { return input.KEY_KP_PLUS }
+    if sc == 98 { return input.KEY_KP_0 }
+
+    // Layout-aware ASCII SDL_Keycode FIRST so international layouts (AZERTY/QWERTZ/Swedish/Dvorak)
+    // map Ctrl+Z / Ctrl+Plus / Ctrl+Minus / Ctrl+K consistently with macOS!
+    if keycode >= 32 && keycode < 127 {
+        mapped := input.mac_vk_from_ascii(u8(keycode))
+        if mapped != u16(0xFFFF) { return mapped }
+    }
+
+    // Physical scancode fallback for non-Latin layouts (Cyrillic, Greek, etc.)
     // Letters A..Z (SDL_SCANCODE_A = 4 .. SDL_SCANCODE_Z = 29)
     if sc == 4 { return input.KEY_A }
     if sc == 5 { return input.KEY_B }
@@ -302,12 +452,6 @@ fn mac_vk_from_sdl_scancode(sc: u32, keycode: u32) -> u16 {
     if sc == 37 { return input.KEY_8 }
     if sc == 38 { return input.KEY_9 }
     if sc == 39 { return input.KEY_0 }
-    // Control / navigation / editing
-    if sc == 40 || sc == 88 { return input.KEY_RETURN }
-    if sc == 41 { return input.KEY_ESCAPE }
-    if sc == 42 { return input.KEY_BACKSPACE }
-    if sc == 43 { return input.KEY_TAB }
-    if sc == 44 { return input.KEY_SPACE }
     if sc == 45 { return input.KEY_MINUS }
     if sc == 46 { return input.KEY_EQUAL }
     if sc == 47 { return input.KEY_LBRACKET }
@@ -319,31 +463,6 @@ fn mac_vk_from_sdl_scancode(sc: u32, keycode: u32) -> u16 {
     if sc == 54 { return input.KEY_COMMA }
     if sc == 55 { return input.KEY_PERIOD }
     if sc == 56 { return input.KEY_SLASH }
-    if sc == 58 { return input.KEY_F1 }
-    if sc == 59 { return input.KEY_F2 }
-    if sc == 60 { return input.KEY_F3 }
-    if sc == 61 { return input.KEY_F4 }
-    if sc == 62 { return input.KEY_F5 }
-    if sc == 63 { return input.KEY_F6 }
-    if sc == 64 { return input.KEY_F7 }
-    if sc == 65 { return input.KEY_F8 }
-    if sc == 66 { return input.KEY_F9 }
-    if sc == 67 { return input.KEY_F10 }
-    if sc == 68 { return input.KEY_F11 }
-    if sc == 69 { return input.KEY_F12 }
-    if sc == 74 { return input.KEY_HOME }
-    if sc == 75 { return input.KEY_PAGE_UP }
-    if sc == 76 { return input.KEY_FORWARD_DELETE }
-    if sc == 77 { return input.KEY_END }
-    if sc == 78 { return input.KEY_PAGE_DOWN }
-    if sc == 79 { return input.KEY_RIGHT }
-    if sc == 80 { return input.KEY_LEFT }
-    if sc == 81 { return input.KEY_DOWN }
-    if sc == 82 { return input.KEY_UP }
-    if keycode >= 32 && keycode < 127 {
-        mapped := input.mac_vk_from_ascii(u8(keycode))
-        if mapped != u16(0xFFFF) { return mapped }
-    }
     u16(sc.bit_and(0xffff))
 }
 
@@ -374,6 +493,8 @@ pub struct LinuxWindowHost {
     pixel_h: i32,
     scale: f32,
     closed: bool,
+    mouse_buttons_held: u32,
+    mouse_left_pending: bool,
     last_cursor: input.CursorKind,
     cursors: [*mut ffi.c_void; 12],
 }
@@ -410,6 +531,8 @@ impl LinuxWindowHost {
                 get_window_scale: load_sdl_sym(&lib, "SDL_GetWindowDisplayScale")?,
                 show_window: load_sdl_sym(&lib, "SDL_ShowWindow")?,
                 start_text_input: load_sdl_sym(&lib, "SDL_StartTextInput")?,
+                set_text_input_area: match lib.try_symbol("SDL_SetTextInputArea") { .Some(p) => usize(p), .None => 0 },
+                capture_mouse: match lib.try_symbol("SDL_CaptureMouse") { .Some(p) => usize(p), .None => 0 },
                 wait_event: load_sdl_sym(&lib, "SDL_WaitEvent")?,
                 wait_event_timeout: load_sdl_sym(&lib, "SDL_WaitEventTimeout")?,
                 poll_event: load_sdl_sym(&lib, "SDL_PollEvent")?,
@@ -460,6 +583,11 @@ impl LinuxWindowHost {
 
             SDL_ACTIVE_WINDOW = win.addr()
             SDL_WAIT_TIMEOUT_FN = fns.wait_event_timeout
+            SDL_GET_CLIPBOARD_FN = fns.get_clipboard
+            SDL_SET_CLIPBOARD_FN = fns.set_clipboard
+            SDL_FREE_FN = fns.sdl_free
+            SDL_CREATE_CURSOR_FN = fns.create_sys_cursor
+            SDL_SET_CURSOR_FN = fns.set_cursor
             match lib.try_symbol("SDL_ShowOpenFileDialog") { .Some(p) => { SDL_SHOW_OPEN_FILE_FN = usize(p) }, .None => {} }
             match lib.try_symbol("SDL_ShowOpenFolderDialog") { .Some(p) => { SDL_SHOW_OPEN_FOLDER_FN = usize(p) }, .None => {} }
             match lib.try_symbol("SDL_ShowSaveFileDialog") { .Some(p) => { SDL_SHOW_SAVE_FILE_FN = usize(p) }, .None => {} }
@@ -514,6 +642,8 @@ impl LinuxWindowHost {
                 pixel_h: ph,
                 scale: scale,
                 closed: false,
+                mouse_buttons_held: 0,
+                mouse_left_pending: false,
                 last_cursor: .Arrow,
                 cursors: [nil; 12],
             })
@@ -531,15 +661,29 @@ impl LinuxWindowHost {
                 }
             }
             if !self.sdl_win.is_null() {
+                if SDL_ACTIVE_WINDOW == self.sdl_win.addr() {
+                    SDL_ACTIVE_WINDOW = 0
+                }
                 f_dw: FnSdlDestroyWindow = ffi_fn(self.fns.destroy_window)
                 f_dw(self.sdl_win)
                 self.sdl_win = ffi.null_mut<ffi.c_void>()
             }
+            SDL_PUSH_EVENT_FN = 0
+            SDL_WAIT_TIMEOUT_FN = 0
+            SDL_GET_CLIPBOARD_FN = 0
+            SDL_SET_CLIPBOARD_FN = 0
+            SDL_FREE_FN = 0
+            SDL_CREATE_CURSOR_FN = 0
+            SDL_SET_CURSOR_FN = 0
+            SDL_SHOW_OPEN_FILE_FN = 0
+            SDL_SHOW_OPEN_FOLDER_FN = 0
+            SDL_SHOW_SAVE_FILE_FN = 0
             if self.fns.quit != 0 {
                 f_q: FnSdlQuit = ffi_fn(self.fns.quit)
                 f_q()
             }
         }
+        self.mouse_buttons_held = 0
         self.closed = true
     }
 
@@ -610,6 +754,42 @@ impl LinuxWindowHost {
         }
     }
 
+    // Updates Wayland/X11 IME candidate window position via SDL_SetTextInputArea (logical window coords).
+    pub fn set_text_input_rect(&self, rect: Option<geom.Rect>) {
+        if self.sdl_win.is_null() || self.fns.set_text_input_area == 0 { return }
+        unsafe {
+            f_area: FnSdlSetTextInputArea = ffi_fn(self.fns.set_text_input_area)
+            match rect {
+                .Some(r) => {
+                    sr := SdlRect {
+                        x: i32(r.x.round_ties_even()),
+                        y: i32(r.y.round_ties_even()),
+                        w: if r.w > 1.0 { i32(r.w.round_ties_even()) } else { 1 },
+                        h: if r.h > 1.0 { i32(r.h.round_ties_even()) } else { 1 },
+                    }
+                    _ := f_area(self.sdl_win, addr_of(&sr), 0)
+                },
+                .None => {
+                    _ := f_area(self.sdl_win, ffi.null<SdlRect>(), 0)
+                },
+            }
+        }
+    }
+
+    fn set_mouse_capture(&self, captured: bool) {
+        if self.fns.capture_mouse == 0 { return }
+        unsafe {
+            f_cap: FnSdlCaptureMouse = ffi_fn(self.fns.capture_mouse)
+            _ := f_cap(captured)
+        }
+    }
+
+    pub fn consume_mouse_leave(&mut self) -> bool {
+        was := self.mouse_left_pending
+        self.mouse_left_pending = false
+        was
+    }
+
     fn refresh_metrics(&mut self) {
         if self.sdl_win.is_null() { return }
         unsafe {
@@ -649,6 +829,14 @@ impl LinuxWindowHost {
                 out.push(.Close)
                 return
             }
+            if etype == SDL_EVENT_USER {
+                out.push(.Wake)
+                return
+            }
+            if etype == SDL_EVENT_WINDOW_EXPOSED {
+                out.push(.Wake)
+                return
+            }
             if etype == SDL_EVENT_WINDOW_RESIZED || etype == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED {
                 self.refresh_metrics()
                 out.push(.Resize(self.logical_w, self.logical_h))
@@ -659,11 +847,20 @@ impl LinuxWindowHost {
                 out.push(.ScaleChange(self.scale))
                 return
             }
+            if etype == SDL_EVENT_WINDOW_MOUSE_LEAVE {
+                self.mouse_left_pending = true
+                out.push(.MouseLeave)
+                return
+            }
             if etype == SDL_EVENT_WINDOW_FOCUS_GAINED {
                 out.push(.Focus(true))
                 return
             }
             if etype == SDL_EVENT_WINDOW_FOCUS_LOST {
+                if self.mouse_buttons_held != 0 {
+                    self.mouse_buttons_held = 0
+                    self.set_mouse_capture(false)
+                }
                 out.push(.Focus(false))
                 return
             }
@@ -690,9 +887,18 @@ impl LinuxWindowHost {
                 }
                 f_gm: FnSdlGetModState = ffi_fn(self.fns.get_mod_state)
                 mods := mods_from_sdl(f_gm())
+                btn_bit: u32 = if btn_raw < 32 { u32(1).shl(u32(btn_raw)) } else { u32(1) }
                 if etype == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                    if self.mouse_buttons_held == 0 {
+                        self.set_mouse_capture(true)
+                    }
+                    self.mouse_buttons_held = self.mouse_buttons_held.bit_or(btn_bit)
                     out.push(.MouseDown(x, y, btn, if clicks > 0 { clicks } else { 1 }, mods))
                 } else {
+                    self.mouse_buttons_held = self.mouse_buttons_held.bit_and(btn_bit.bit_not())
+                    if self.mouse_buttons_held == 0 {
+                        self.set_mouse_capture(false)
+                    }
                     out.push(.MouseUp(x, y, btn, mods))
                 }
                 return
@@ -700,11 +906,14 @@ impl LinuxWindowHost {
             if etype == SDL_EVENT_MOUSE_WHEEL {
                 wx := base.add(24).cast<f32>().read()
                 wy := base.add(28).cast<f32>().read()
+                dir := base.add(32).cast<u32>().read()
                 mx := base.add(36).cast<f32>().read()
                 my := base.add(40).cast<f32>().read()
+                int_x := base.add(44).cast<i32>().read()
+                int_y := base.add(48).cast<i32>().read()
                 f_gm: FnSdlGetModState = ffi_fn(self.fns.get_mod_state)
-                // Standardized scroll convention: positive dy = scroll DOWN
-                out.push(.Scroll(mx, my, wx * 32.0, -wy * 32.0, false, .Changed, mods_from_sdl(f_gm())))
+                (dx, dy, precise, phase) := normalize_sdl_wheel(wx, wy, dir, int_x, int_y)
+                out.push(.Scroll(mx, my, dx, dy, precise, phase, mods_from_sdl(f_gm())))
                 return
             }
             if etype == SDL_EVENT_KEY_DOWN || etype == SDL_EVENT_KEY_UP {
@@ -727,9 +936,11 @@ impl LinuxWindowHost {
                 start := base.add(32).cast<i32>().read()
                 len := base.add(36).cast<i32>().read()
                 s := cstr_to_string(tptr)
-                c0 := if start >= 0 { start } else { 0 }
-                c1 := if len >= 0 { c0 + len } else { c0 }
-                out.push(.ImePreedit(s, c0, c1))
+                cp0 := if start >= 0 { start } else { 0 }
+                cp1 := if len >= 0 { cp0 + len } else { cp0 }
+                b0 := utf8_cp_index_to_byte(s.as_str(), cp0)
+                b1 := utf8_cp_index_to_byte(s.as_str(), cp1)
+                out.push(.ImePreedit(s, b0, b1))
                 return
             }
             if etype == SDL_EVENT_TEXT_INPUT {
@@ -778,4 +989,77 @@ impl LinuxWindowHost {
             }
         }
     }
+}
+
+@test
+fn test_sdl_wheel_key_ime_and_wake_translation() {
+    // 1. Discrete mouse wheel: positive dy = scroll DOWN, precise=false, phase=.None (enables smooth glide!)
+    (dx1, dy1, p1, ph1) := normalize_sdl_wheel(0.0, -1.0, 0, 0, -1)
+    assert(dx1.abs() < 0.001 && (dy1 - 32.0).abs() < 0.001 && !p1 && ph1 == .None)
+
+    // 2. SDL_MOUSEWHEEL_FLIPPED (direction == 1) negates raw deltas cleanly
+    (dx2, dy2, p2, ph2) := normalize_sdl_wheel(0.0, 1.0, SDL_MOUSEWHEEL_FLIPPED, 0, 1)
+    assert(dx2.abs() < 0.001 && (dy2 - 32.0).abs() < 0.001 && !p2 && ph2 == .None)
+
+    // 3. Wayland fractional touchpad scroll -> precise=true, phase=.Changed
+    (dx3, dy3, p3, ph3) := normalize_sdl_wheel(0.25, -0.5, 0, 0, 0)
+    assert((dx3 - 8.0).abs() < 0.01 && (dy3 - 16.0).abs() < 0.01 && p3 && ph3 == .Changed)
+
+    // 4. Layout-aware international keycode mapping BEFORE US physical scancode
+    // AZERTY 'Z' sits on physical W scancode (26) with SDL_Keycode 'z' (122)
+    assert(mac_vk_from_sdl_scancode(26, u32(b'z')) == input.KEY_Z)
+    // Swedish '+' sits on physical '-' scancode (45) with SDL_Keycode '+' (43)
+    assert(mac_vk_from_sdl_scancode(45, u32(b'+')) == input.KEY_EQUAL)
+    // Non-Latin layout (Cyrillic 'с' U+0441) falls back to physical scancode C (6)
+    assert(mac_vk_from_sdl_scancode(6, u32(0x0441)) == input.KEY_C)
+    // Keypad scancodes
+    assert(mac_vk_from_sdl_scancode(86, 0) == input.KEY_KP_MINUS)
+    assert(mac_vk_from_sdl_scancode(87, 0) == input.KEY_KP_PLUS)
+    assert(mac_vk_from_sdl_scancode(88, 0) == input.KEY_RETURN)
+    assert(mac_vk_from_sdl_scancode(98, 0) == input.KEY_KP_0)
+
+    // 5. UTF-8 codepoint -> byte offset conversion for SDL_TextEditingEvent
+    assert(utf8_cp_index_to_byte("abc", 0) == 0)
+    assert(utf8_cp_index_to_byte("abc", 2) == 2)
+    assert(utf8_cp_index_to_byte("åäö", 1) == 2)
+    assert(utf8_cp_index_to_byte("åäö", 3) == 6)
+    assert(utf8_cp_index_to_byte("日本語", 2) == 6)
+    assert(utf8_cp_index_to_byte("a🎉b", 2) == 5)
+
+    // 6. SDL_EVENT_USER emits .Wake and SDL_EVENT_WINDOW_MOUSE_LEAVE emits .MouseLeave + sets mouse_left_pending
+    nil := ffi.null_mut<ffi.c_void>()
+    mut host := LinuxWindowHost {
+        lib_handle: 0,
+        fns: unsafe { ffi.zeroed<SdlFns>() },
+        sdl_win: nil,
+        swapchain: vk.VkSwapchainState::empty(),
+        logical_w: 800.0,
+        logical_h: 600.0,
+        pixel_w: 800,
+        pixel_h: 600,
+        scale: 1.0,
+        closed: false,
+        mouse_buttons_held: 0,
+        mouse_left_pending: false,
+        last_cursor: .Arrow,
+        cursors: [nil; 12],
+    }
+    mut ev_buf: [u8; 128] = [0; 128]
+    mut out: []input.InputEvent = []
+    unsafe { addr_of(&mut ev_buf[0]).cast<u32>().write(SDL_EVENT_USER) }
+    host.translate_event(&ev_buf, &mut out)
+    assert(out.len == 1)
+    match &out[0] {
+        .Wake => {},
+        _ => assert(false, "expected SDL_EVENT_USER to emit InputEvent.Wake"),
+    }
+    unsafe { addr_of(&mut ev_buf[0]).cast<u32>().write(SDL_EVENT_WINDOW_MOUSE_LEAVE) }
+    host.translate_event(&ev_buf, &mut out)
+    assert(out.len == 2)
+    match &out[1] {
+        .MouseLeave => {},
+        _ => assert(false, "expected SDL_EVENT_WINDOW_MOUSE_LEAVE to emit InputEvent.MouseLeave"),
+    }
+    assert(host.consume_mouse_leave())
+    assert(!host.consume_mouse_leave())
 }

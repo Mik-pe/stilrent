@@ -383,10 +383,19 @@ vertex SdfVSOut sdf_vertex(
         pad_b = max(pad_b, rad + sh.y);
     }
 
-    float x0 = b.x - pad_l;
-    float y0 = b.y - pad_t;
-    float x1 = b.x + b.z + pad_r;
-    float y1 = b.y + b.w + pad_b;
+    float4 cr = inst.clip_rect;
+    float x0 = max(b.x - pad_l, cr.x - 2.0);
+    float y0 = max(b.y - pad_t, cr.y - 2.0);
+    float x1 = min(b.x + b.z + pad_r, cr.x + cr.z + 2.0);
+    float y1 = min(b.y + b.w + pad_b, cr.y + cr.w + 2.0);
+    if (cr.z <= 0.0 || cr.w <= 0.0 || x0 >= x1 || y0 >= y1) {
+        SdfVSOut culled;
+        culled.position = float4(0.0, 0.0, 0.0, 1.0);
+        culled.logical_pos = float2(0.0);
+        culled.local_uv = float2(0.0);
+        culled.inst_id = iid;
+        return culled;
+    }
 
     float2 corner = float2((vid & 1u) != 0u ? x1 : x0, (vid & 2u) != 0u ? y1 : y0);
     float2 ndc = float2(

@@ -38,7 +38,7 @@ const CURSOR_CSS = [
 // Map KeyboardEvent.code / KeyboardEvent.key to Stilrent canonical macOS virtual keycodes (src/core/input.ddr)
 const CODE_TO_MAC_VK = {
   KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyH: 4, KeyG: 5, KeyZ: 6, KeyX: 7,
-  KeyC: 8, KeyV: 9, KeyB: 11, KeyQ: 12, KeyW: 13, KeyE: 14, KeyR: 15,
+  KeyC: 8, KeyV: 9, IntlBackslash: 10, KeyB: 11, KeyQ: 12, KeyW: 13, KeyE: 14, KeyR: 15,
   KeyY: 16, KeyT: 17, Digit1: 18, Digit2: 19, Digit3: 20, Digit4: 21,
   Digit6: 22, Digit5: 23, Equal: 24, Digit9: 25, Digit7: 26, Minus: 27,
   Digit8: 28, Digit0: 29, BracketRight: 30, KeyO: 31, KeyU: 32, BracketLeft: 33,
@@ -46,6 +46,9 @@ const CODE_TO_MAC_VK = {
   Quote: 39, KeyK: 40, Semicolon: 41, Backslash: 42, Comma: 43, Slash: 44,
   KeyN: 45, KeyM: 46, Period: 47, Tab: 48, Space: 49, Backquote: 50,
   Backspace: 51, Escape: 53, NumpadAdd: 69, NumpadSubtract: 78, Numpad0: 82,
+  Numpad1: 18, Numpad2: 19, Numpad3: 20, Numpad4: 21, Numpad5: 23,
+  Numpad6: 22, Numpad7: 26, Numpad8: 28, Numpad9: 25,
+  NumpadDecimal: 47, NumpadDivide: 44, NumpadEqual: 24, NumpadMultiply: 28,
   Delete: 117, Home: 115, End: 119, PageUp: 116, PageDown: 121,
   ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
   F1: 122, F2: 120, F3: 99, F4: 118, F5: 96, F6: 97, F7: 98, F8: 100,
@@ -86,8 +89,124 @@ function eventModifiers(e) {
 }
 
 function isMacBrowser() {
+  if (typeof navigator === 'undefined') return false;
   const plat = navigator.userAgentData?.platform || navigator.platform || '';
   return /mac|iphone|ipad/i.test(plat);
+}
+
+function isBrowserReservedShortcut(e, mac) {
+  const primary = mac ? !!e.metaKey : !!e.ctrlKey;
+  if (!primary) return false;
+  const k = (e.key || '').toLowerCase();
+  // Preserve native browser tab/reload/address-bar/DevTools shortcuts
+  if (k === 'r' || k === 'w' || k === 't' || k === 'l' || k === 'n' || k === 'q') return true;
+  if ((mac && e.altKey && k === 'i') || (!mac && e.shiftKey && k === 'i')) return true;
+  return false;
+}
+
+function isPrintableKeyEvent(e) {
+  if (!e.key || e.key.length !== 1) return false;
+  const cp = e.key.codePointAt(0);
+  if (cp < 0x20 || cp === 0x7f) return false;
+  if (e.metaKey) return false;
+  // Allow macOS Option+char (@ [ ] { } \ | ~ €) and Windows/Linux AltGr+char,
+  // while excluding pure Ctrl+letter shortcuts.
+  const isAltGraph = typeof e.getModifierState === 'function' && e.getModifierState('AltGraph');
+  if (e.ctrlKey && !isAltGraph) return false;
+  return true;
+}
+
+function shouldPreventKeyDefault(e, mac, isTextFocused) {
+  const primary = mac ? !!e.metaKey : !!e.ctrlKey;
+  const k = (e.key || '').toLowerCase();
+  if (e.key === 'Tab' || e.key === 'Escape' || e.key === 'F12' || (e.key === 'F10' && e.shiftKey)) {
+    return true;
+  }
+  // Prevent Enter/navigation keys even when imeInput (<textarea>) is focused so Enter never
+  // inserts a literal '\n' into imeInput and fires a duplicate TextInput("\n").
+  if (
+    e.key === 'Enter' || e.key === 'Backspace' || e.key === 'Delete' ||
+    e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' ||
+    e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown'
+  ) {
+    return true;
+  }
+  if (!isTextFocused && (e.key === ' ' || e.key === 'Space')) {
+    return true;
+  }
+  if (primary && !isBrowserReservedShortcut(e, mac)) {
+    // Allow native copy/cut/paste events to run cleanly without preventDefault on keydown
+    if (k === 'c' || k === 'x' || k === 'v') return false;
+    if (
+      k === 'a' || k === 'k' || k === 'p' || k === 'f' || k === 's' || k === 'z' || k === 'y' ||
+      k === 'd' || k === 'b' || k === 'i' || k === 'u' || k === '=' || k === '+' || k === '-' ||
+      k === '_' || k === '0' || k === '[' || k === ']' || k === '\\' || k === '/' || k === '.'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeClipboardText(str) {
+  if (!str) return '';
+  return str.replace(/\r\n?/g, '\n');
+}
+
+function sanitizeDirectInputText(str) {
+  if (!str) return '';
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function classifyWheelEvent(e, viewportHeight) {
+  // Genuine browser trackpad pinch-to-zoom sends ctrlKey=true, deltaMode=0, and small/fractional deltaY.
+  // Discrete Windows/Linux Ctrl+Wheel sends deltaMode=1 or large integer pixel ticks (|deltaY| >= 50).
+  const isTrackpadPinch = !!e.ctrlKey && e.deltaMode === 0 &&
+    (!Number.isInteger(e.deltaY) || Math.abs(e.deltaY) < 50);
+  if (isTrackpadPinch) {
+    const mag = Math.max(-0.5, Math.min(0.5, -e.deltaY * 0.01));
+    return { kind: 'magnify', delta: mag };
+  }
+
+  let dx = e.deltaX || 0;
+  let dy = e.deltaY || 0;
+  let precise = 0;
+  let phase = 0; // 0 = ScrollPhase.None (activates smooth discrete wheel glide!), 2 = ScrollPhase.Changed
+  if (e.deltaMode === 1) {
+    // DOM_DELTA_LINE (discrete mouse wheel)
+    dx *= 24.0;
+    dy *= 24.0;
+    precise = 0;
+    phase = 0;
+  } else if (e.deltaMode === 2) {
+    // DOM_DELTA_PAGE
+    const h = Math.max(1, viewportHeight || 800);
+    dx *= h * 0.85;
+    dy *= h * 0.85;
+    precise = 0;
+    phase = 0;
+  } else {
+    // DOM_DELTA_PIXEL: trackpad sends fractional or smooth small pixel deltas; mouse wheel sends ~100/120px ticks
+    const isTrackpad = !Number.isInteger(dx) || !Number.isInteger(dy) ||
+      (dy !== 0 && Math.abs(dy) < 48) || (dx !== 0 && Math.abs(dx) < 48);
+    precise = isTrackpad ? 1 : 0;
+    phase = isTrackpad ? 2 : 0;
+  }
+
+  // Shift+Wheel horizontal axis swap (when browser didn't already remap deltaY -> deltaX)
+  if (e.shiftKey && dx === 0 && dy !== 0 && !e.ctrlKey && !e.metaKey) {
+    dx = dy;
+    dy = 0;
+  }
+
+  return { kind: 'scroll', dx, dy, precise, phase };
 }
 
 // Browser Canvas2D font metrics & crisp HiDPI alpha glyph rasterizer
@@ -103,13 +222,13 @@ class WebFontEngine {
   cssFont(familyId, sizePx) {
     const sz = `${sizePx}px`;
     switch (familyId) {
-      case 1: return `600 ${sz} -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif`;
-      case 2: return `italic 400 ${sz} -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif`;
-      case 3: return `italic 600 ${sz} -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif`;
+      case 1: return `600 ${sz} -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`;
+      case 2: return `italic 400 ${sz} -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`;
+      case 3: return `italic 600 ${sz} -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`;
       case 4: return `400 ${sz} ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace`;
       case 5: return `600 ${sz} ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace`;
       case 6: return `400 ${sz} Georgia, "New York", ui-serif, serif`;
-      default: return `400 ${sz} -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif`;
+      default: return `400 ${sz} -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`;
     }
   }
 
@@ -126,9 +245,11 @@ class WebFontEngine {
     const mH = this.ctx.measureText('Hg');
     const mx = this.ctx.measureText('x');
     const mCap = this.ctx.measureText('H');
-    const ascent = mH.fontBoundingBoxAscent || mH.actualBoundingBoxAscent || sizePt * 0.82;
-    const descent = mH.fontBoundingBoxDescent || mH.actualBoundingBoxDescent || sizePt * 0.22;
-    const leading = Math.max(0, sizePt * 0.08);
+    const hasFontBBox = mH.fontBoundingBoxAscent > 0 && mH.fontBoundingBoxDescent > 0;
+    const ascent = hasFontBBox ? mH.fontBoundingBoxAscent : (mH.actualBoundingBoxAscent || sizePt * 0.82);
+    const descent = hasFontBBox ? mH.fontBoundingBoxDescent : (mH.actualBoundingBoxDescent || sizePt * 0.22);
+    // CSS fontBoundingBoxAscent + fontBoundingBoxDescent already includes font line-gap (matches CoreText CTFontGetLeading == 0)
+    const leading = hasFontBBox ? 0 : Math.max(0, sizePt * 0.08);
     const xHeight = mx.actualBoundingBoxAscent || sizePt * 0.52;
     const capHeight = mCap.actualBoundingBoxAscent || sizePt * 0.72;
     return [ascent, descent, leading, xHeight, capHeight];
@@ -153,21 +274,35 @@ class WebFontEngine {
 
   rasterizeGlyph(familyId, sizePt, scale, cp, outMetaF32, outBufU8, bufCap) {
     const s = Math.max(1, Math.min(4, scale));
-    const pxSize = sizePt * s;
     const ch = String.fromCodePoint(cp);
-    this.setFont(familyId, pxSize);
+    // Measure at logical sizePt and rasterize via ctx.scale(s, s) so macOS Retina `-apple-system`
+    // keeps SF Pro Text optical sizing (matching asciiAdvances & macOS CoreText 1:1!).
+    this.setFont(familyId, sizePt);
     const tm = this.ctx.measureText(ch);
-    const advPt = tm.width / s;
+    const advPt = tm.width;
 
     if (cp === 32 || cp === 9 || cp === 10 || cp === 13 || cp === 0xa0) {
       outMetaF32[0] = 0; outMetaF32[1] = 0; outMetaF32[2] = 0; outMetaF32[3] = 0; outMetaF32[4] = advPt;
       return 0;
     }
 
-    const left = Math.ceil(tm.actualBoundingBoxLeft || pxSize * 0.25) + 4;
-    const right = Math.ceil(Math.max(tm.actualBoundingBoxRight || 0, tm.width)) + 4;
-    const asc = Math.ceil(tm.actualBoundingBoxAscent || tm.fontBoundingBoxAscent || pxSize * 0.95) + 4;
-    const desc = Math.ceil(tm.actualBoundingBoxDescent || tm.fontBoundingBoxDescent || pxSize * 0.35) + 4;
+    const bbLeft = (typeof tm.actualBoundingBoxLeft === 'number' && Number.isFinite(tm.actualBoundingBoxLeft))
+      ? Math.max(0, tm.actualBoundingBoxLeft)
+      : sizePt * 0.25;
+    const bbRight = (typeof tm.actualBoundingBoxRight === 'number' && Number.isFinite(tm.actualBoundingBoxRight))
+      ? Math.max(tm.actualBoundingBoxRight, tm.width)
+      : Math.max(tm.width, sizePt * 0.75);
+    const bbAsc = (typeof tm.actualBoundingBoxAscent === 'number' && Number.isFinite(tm.actualBoundingBoxAscent) && tm.actualBoundingBoxAscent > 0)
+      ? tm.actualBoundingBoxAscent
+      : (tm.fontBoundingBoxAscent || sizePt * 0.95);
+    const bbDesc = (typeof tm.actualBoundingBoxDescent === 'number' && Number.isFinite(tm.actualBoundingBoxDescent))
+      ? Math.max(0, tm.actualBoundingBoxDescent)
+      : (tm.fontBoundingBoxDescent || sizePt * 0.35);
+
+    const left = Math.ceil(bbLeft * s) + 4;
+    const right = Math.ceil(bbRight * s) + 4;
+    const asc = Math.ceil(bbAsc * s) + 4;
+    const desc = Math.ceil(bbDesc * s) + 4;
 
     const cw = Math.min(384, Math.max(8, left + right));
     const chH = Math.min(384, Math.max(8, asc + desc));
@@ -179,13 +314,16 @@ class WebFontEngine {
 
     const ctx = this.ctx;
     ctx.clearRect(0, 0, cw, chH);
-    this.setFont(familyId, pxSize);
+    const originX = left;
+    const baselineY = asc;
+    ctx.save();
+    ctx.scale(s, s);
+    this.setFont(familyId, sizePt);
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
     ctx.fillStyle = '#ffffff';
-    const originX = left;
-    const baselineY = asc;
-    ctx.fillText(ch, originX, baselineY);
+    ctx.fillText(ch, originX / s, baselineY / s);
+    ctx.restore();
 
     const img = ctx.getImageData(0, 0, cw, chH).data;
     let minX = cw, minY = chH, maxX = -1, maxY = -1;
@@ -242,6 +380,24 @@ function rectsOverlapStrict(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1) {
   return !(ax1 <= bx0 + 0.5 || ax0 >= bx1 - 0.5 || ay1 <= by0 + 0.5 || ay0 >= by1 - 0.5);
 }
 
+function instOverlapStrict(instF32, aIdx, bIdx) {
+  const ab = aIdx * 36;
+  const bb = bIdx * 36;
+  return rectsOverlapStrict(
+    instF32[ab], instF32[ab + 1], instF32[ab] + instF32[ab + 2], instF32[ab + 1] + instF32[ab + 3],
+    instF32[bb], instF32[bb + 1], instF32[bb] + instF32[bb + 2], instF32[bb + 1] + instF32[bb + 3],
+  );
+}
+
+function rectInsideInst(rx0, ry0, rx1, ry1, instF32, idx) {
+  const b = idx * 36;
+  const ix0 = instF32[b];
+  const iy0 = instF32[b + 1];
+  const ix1 = ix0 + instF32[b + 2];
+  const iy1 = iy0 + instF32[b + 3];
+  return rx0 >= ix0 - 1.0 && ry0 >= iy0 - 1.0 && rx1 <= ix1 + 1.0 && ry1 <= iy1 + 1.0;
+}
+
 class GlassDirtyTracker {
   constructor() {
     this.slots = [];
@@ -272,15 +428,27 @@ class GlassDirtyTracker {
     }
   }
 
-  isGlassDirty(instIdx) {
+  advanceTo(instIdx) {
     while (this.cursor < this.slots.length && this.slots[this.cursor].instIdx < instIdx) {
       if (!this.slots[this.cursor].dirty) this.undirtyCount--;
       this.cursor++;
     }
-    if (this.cursor < this.slots.length && this.slots[this.cursor].instIdx === instIdx) {
-      return this.slots[this.cursor].dirty;
+  }
+
+  isInstDirty(instIdx) {
+    let k = this.cursor;
+    while (k < this.slots.length) {
+      const s = this.slots[k];
+      if (s.instIdx === instIdx) return s.dirty;
+      if (s.instIdx > instIdx) break;
+      k++;
     }
     return true;
+  }
+
+  isGlassDirty(instIdx) {
+    this.advanceTo(instIdx);
+    return this.isInstDirty(instIdx);
   }
 
   markAllClean() {
@@ -302,16 +470,8 @@ class GlassDirtyTracker {
     this.ux0 = ux0; this.uy0 = uy0; this.ux1 = ux1; this.uy1 = uy1;
   }
 
-  markInst(instF32, i) {
-    if (this.undirtyCount <= 0) return;
-    const fBase = i * 36;
-    const bx = instF32[fBase + 0], by = instF32[fBase + 1];
-    const bw = instF32[fBase + 2], bh = instF32[fBase + 3];
-    const cx = instF32[fBase + 16], cy = instF32[fBase + 17];
-    const cw = instF32[fBase + 18], ch = instF32[fBase + 19];
-    const x0 = Math.max(bx, cx), y0 = Math.max(by, cy);
-    const x1 = Math.min(bx + bw, cx + cw), y1 = Math.min(by + bh, cy + ch);
-    if (x1 <= x0 || y1 <= y0) return;
+  markRect(x0, y0, x1, y1) {
+    if (this.undirtyCount <= 0 || x1 <= x0 || y1 <= y0) return;
     if (!rectsOverlapStrict(x0, y0, x1, y1, this.ux0, this.uy0, this.ux1, this.uy1)) return;
     for (let k = this.cursor; k < this.slots.length; k++) {
       const s = this.slots[k];
@@ -321,6 +481,18 @@ class GlassDirtyTracker {
         if (this.undirtyCount <= 0) return;
       }
     }
+  }
+
+  markInst(instF32, i) {
+    if (this.undirtyCount <= 0) return;
+    const fBase = i * 36;
+    const bx = instF32[fBase + 0], by = instF32[fBase + 1];
+    const bw = instF32[fBase + 2], bh = instF32[fBase + 3];
+    const cx = instF32[fBase + 16], cy = instF32[fBase + 17];
+    const cw = instF32[fBase + 18], ch = instF32[fBase + 19];
+    const x0 = Math.max(bx, cx), y0 = Math.max(by, cy);
+    const x1 = Math.min(bx + bw, cx + cw), y1 = Math.min(by + bh, cy + ch);
+    this.markRect(x0, y0, x1, y1);
   }
 }
 
@@ -353,6 +525,11 @@ class StilrentWebGpuRenderer {
     this.instBuf = null; this.instCap = 0;
     this.extraBuf = null; this.extraCap = 0;
     this.cellBuf = null; this.cellCap = 0;
+    this.bufGen = 0;
+    this.cellBufGen = 0;
+    this.cellUniGen = 0;
+    this.targetGen = 0;
+
     this.sceneUniBuf = device.createBuffer({
       size: 64,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -361,6 +538,9 @@ class StilrentWebGpuRenderer {
       size: 256 * 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.cellUniStaging = new ArrayBuffer(256 * 16);
+    this.cellUniStagingF32 = new Float32Array(this.cellUniStaging);
+    this.cellUniStagingU32 = new Uint32Array(this.cellUniStaging);
 
     // Offscreen canvas + 5-mip Dual-Kawase backdrop pyramid
     this.canvasTex = null; this.canvasView = null;
@@ -371,11 +551,22 @@ class StilrentWebGpuRenderer {
     this.mip2Polish = null; this.mip2PolishView = null;
     this.backdropW = 0; this.backdropH = 0;
 
+    // Persistent GPUBindGroup caches (zero per-frame GPUBindGroup churn!)
+    this.blurPassGroups = [];
+    this.presentBg = null;
+    this.sdfBgCache = new Map();
+    this.sdfBgKey = '';
+    this.cellBgCache = new Map();
+    this.cellBgKey = '';
+
+    // Cached WASM memory view & scratch arrays
+    this.cachedMemBuf = null;
+    this.cachedMemU8 = null;
+    this.gridOrderScratch = [];
+
     this.glassTracker = new GlassDirtyTracker();
     this.sceneUniformsF32 = new Float32Array(8);
     this.sceneUniformsU32 = new Uint32Array(this.sceneUniformsF32.buffer);
-    this.cellUniformsF32 = new Float32Array(16);
-    this.cellUniformsU32 = new Uint32Array(this.cellUniformsF32.buffer);
 
     // 1x1 dummy backdrop for non-glass scenes
     this.dummyBackdrop = device.createTexture({
@@ -525,10 +716,13 @@ class StilrentWebGpuRenderer {
     const w = Math.max(1, width | 0);
     const h = Math.max(1, height | 0);
     const format = fmtCode === 0 ? 'r8unorm' : (fmtCode === 2 ? 'bgra8unorm' : 'rgba8unorm');
+    const usage = fmtCode === 0
+      ? (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST)
+      : (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT);
     const tex = this.device.createTexture({
       size: [w, h],
       format,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage,
     });
     const handle = this.nextTexHandle++;
     this.textures.set(handle, { tex, view: tex.createView(), width: w, height: h, format });
@@ -555,7 +749,9 @@ class StilrentWebGpuRenderer {
 
   uploadTextureRegion(handle, x, y, w, h, dataU8, bytesPerRow) {
     const entry = this.textures.get(handle);
-    if (!entry || w <= 0 || h <= 0) return;
+    if (!entry || w <= 0 || h <= 0 || x < 0 || y < 0) return;
+    if (x + w > entry.width || y + h > entry.height) return;
+    if (bytesPerRow <= 0 || bytesPerRow * h > dataU8.byteLength) return;
     this.device.queue.writeTexture(
       { texture: entry.tex, origin: { x, y, z: 0 } },
       dataU8,
@@ -569,12 +765,14 @@ class StilrentWebGpuRenderer {
     if (!entry) return;
     entry.tex.destroy();
     this.textures.delete(handle);
+    this.sdfBgCache.delete(handle);
+    this.cellBgCache.clear();
   }
 
   ensureStorageBuffers(instBytes, extraBytes, cellBytes) {
     const grow = (curBuf, curCap, needed) => {
       const req = Math.max(256, needed);
-      if (curBuf && curCap >= req) return [curBuf, curCap];
+      if (curBuf && curCap >= req) return [curBuf, curCap, false];
       let next = curCap > 0 ? curCap : 65536;
       while (next < req) next *= 2;
       if (curBuf) curBuf.destroy();
@@ -582,11 +780,20 @@ class StilrentWebGpuRenderer {
         size: next,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
-      return [nb, next];
+      return [nb, next, true];
     };
-    [this.instBuf, this.instCap] = grow(this.instBuf, this.instCap, instBytes);
-    [this.extraBuf, this.extraCap] = grow(this.extraBuf, this.extraCap, extraBytes);
-    [this.cellBuf, this.cellCap] = grow(this.cellBuf, this.cellCap, cellBytes);
+    let instGrew = false, extraGrew = false, cellGrew = false;
+    [this.instBuf, this.instCap, instGrew] = grow(this.instBuf, this.instCap, instBytes);
+    [this.extraBuf, this.extraCap, extraGrew] = grow(this.extraBuf, this.extraCap, extraBytes);
+    [this.cellBuf, this.cellCap, cellGrew] = grow(this.cellBuf, this.cellCap, cellBytes);
+    if (instGrew || extraGrew) {
+      this.bufGen++;
+      this.sdfBgCache.clear();
+    }
+    if (cellGrew) {
+      this.cellBufGen++;
+      this.cellBgCache.clear();
+    }
   }
 
   ensureGlassTargets(pw, ph) {
@@ -594,7 +801,11 @@ class StilrentWebGpuRenderer {
     if (this.canvasTex) this.canvasTex.destroy();
     if (this.backdropTex) this.backdropTex.destroy();
     for (const m of this.mipTmp) m.tex.destroy();
-    if (this.mip2Polish) this.mip2Polish.destroy();
+    if (this.mip2Polish) {
+      this.mip2Polish.destroy();
+      this.mip2Polish = null;
+      this.mip2PolishView = null;
+    }
 
     this.canvasW = pw;
     this.canvasH = ph;
@@ -644,38 +855,68 @@ class StilrentWebGpuRenderer {
       mw = Math.max(1, mw >> 1);
       mh = Math.max(1, mh >> 1);
     }
+
+    // Pre-build persistent compute & present GPUBindGroups once per canvas resize!
+    this.blurPassGroups = [];
+    const makeBlurBg = (srcView, dstView) => this.device.createBindGroup({
+      layout: this.blurBgl,
+      entries: [
+        { binding: 0, resource: srcView },
+        { binding: 1, resource: dstView },
+        { binding: 2, resource: this.linearSampler },
+      ],
+    });
+    this.blurPassGroups.push({
+      pipe: this.reducePipe,
+      bg: makeBlurBg(this.canvasView, this.mipTmp[0].view),
+      wgX: Math.ceil(this.mipTmp[0].w / 16),
+      wgY: Math.ceil(this.mipTmp[0].h / 16),
+    });
+    for (let k = 1; k < mips; k++) {
+      const wgX = Math.ceil(this.mipTmp[k].w / 16);
+      const wgY = Math.ceil(this.mipTmp[k].h / 16);
+      this.blurPassGroups.push({
+        pipe: this.blurHPipe,
+        bg: makeBlurBg(this.mipTmp[k - 1].view, this.mipTmp[k].view),
+        wgX,
+        wgY,
+      });
+      if (k === 2 && this.mip2PolishView) {
+        this.blurPassGroups.push({
+          pipe: this.blurVPipe,
+          bg: makeBlurBg(this.mipTmp[2].view, this.mip2PolishView),
+          wgX,
+          wgY,
+        });
+        this.blurPassGroups.push({
+          pipe: this.blurVPipe,
+          bg: makeBlurBg(this.mip2PolishView, this.mipTmp[2].view),
+          wgX,
+          wgY,
+        });
+      }
+    }
+    this.presentBg = this.device.createBindGroup({
+      layout: this.presentBgl,
+      entries: [
+        { binding: 0, resource: this.canvasView },
+        { binding: 1, resource: this.nearestSampler },
+      ],
+    });
+    this.targetGen++;
+    this.sdfBgCache.clear();
   }
 
   encodeBackdropPyramid(encoder) {
-    const dev = this.device;
     const mips = this.backdropMipCount;
-    const dispatch = (pipe, srcView, dstView, w, h) => {
-      const bg = dev.createBindGroup({
-        layout: this.blurBgl,
-        entries: [
-          { binding: 0, resource: srcView },
-          { binding: 1, resource: dstView },
-          { binding: 2, resource: this.linearSampler },
-        ],
-      });
+    for (let i = 0; i < this.blurPassGroups.length; i++) {
+      const step = this.blurPassGroups[i];
       const cp = encoder.beginComputePass();
-      cp.setPipeline(pipe);
-      cp.setBindGroup(0, bg);
-      cp.dispatchWorkgroups(Math.ceil(w / 16), Math.ceil(h / 16), 1);
+      cp.setPipeline(step.pipe);
+      cp.setBindGroup(0, step.bg);
+      cp.dispatchWorkgroups(step.wgX, step.wgY, 1);
       cp.end();
-    };
-
-    // 1. Sharp 1:1 copy canvas -> mip 0
-    dispatch(this.reducePipe, this.canvasView, this.mipTmp[0].view, this.mipTmp[0].w, this.mipTmp[0].h);
-    // 2. 13-tap Dual-Kawase downsample pyramid (with 9-tap tent polish on mip 2!)
-    for (let k = 1; k < mips; k++) {
-      dispatch(this.blurHPipe, this.mipTmp[k - 1].view, this.mipTmp[k].view, this.mipTmp[k].w, this.mipTmp[k].h);
-      if (k === 2 && this.mip2PolishView) {
-        dispatch(this.blurVPipe, this.mipTmp[2].view, this.mip2PolishView, this.mipTmp[2].w, this.mipTmp[2].h);
-        dispatch(this.blurVPipe, this.mip2PolishView, this.mipTmp[2].view, this.mipTmp[2].w, this.mipTmp[2].h);
-      }
     }
-    // 3. Hardware copy mipTmp[0..mips-1] -> single hardware-mipmapped backdropTex
     for (let k = 0; k < mips; k++) {
       encoder.copyTextureToTexture(
         { texture: this.mipTmp[k].tex },
@@ -683,6 +924,28 @@ class StilrentWebGpuRenderer {
         [this.mipTmp[k].w, this.mipTmp[k].h, 1],
       );
     }
+  }
+
+  dispose() {
+    this.pipelinesReady = false;
+    this.sdfBgCache.clear();
+    this.cellBgCache.clear();
+    this.blurPassGroups.length = 0;
+    this.presentBg = null;
+    if (this.instBuf) { this.instBuf.destroy(); this.instBuf = null; }
+    if (this.extraBuf) { this.extraBuf.destroy(); this.extraBuf = null; }
+    if (this.cellBuf) { this.cellBuf.destroy(); this.cellBuf = null; }
+    if (this.sceneUniBuf) { this.sceneUniBuf.destroy(); this.sceneUniBuf = null; }
+    if (this.cellUniBuf) { this.cellUniBuf.destroy(); this.cellUniBuf = null; }
+    if (this.canvasTex) { this.canvasTex.destroy(); this.canvasTex = null; }
+    if (this.backdropTex) { this.backdropTex.destroy(); this.backdropTex = null; }
+    for (const m of this.mipTmp) m.tex.destroy();
+    this.mipTmp.length = 0;
+    if (this.mip2Polish) { this.mip2Polish.destroy(); this.mip2Polish = null; }
+    if (this.dummyBackdrop) { this.dummyBackdrop.destroy(); this.dummyBackdrop = null; }
+    for (const entry of this.textures.values()) entry.tex.destroy();
+    this.textures.clear();
+    try { this.ctx.unconfigure(); } catch (_) {}
   }
 
   submitScene(
@@ -714,7 +977,11 @@ class StilrentWebGpuRenderer {
     const cellBytes = cellCount * CELL_ENTRY_BYTES;
     this.ensureStorageBuffers(instBytes, extraBytes, cellBytes);
 
-    const memU8 = new Uint8Array(memBuf);
+    if (this.cachedMemBuf !== memBuf) {
+      this.cachedMemBuf = memBuf;
+      this.cachedMemU8 = new Uint8Array(memBuf);
+    }
+    const memU8 = this.cachedMemU8;
     if (instCount > 0 && instPtr > 0) {
       this.device.queue.writeBuffer(this.instBuf, 0, memU8, instPtr, instBytes);
     }
@@ -746,35 +1013,123 @@ class StilrentWebGpuRenderer {
     const backdropView = useOffscreen ? this.backdropView : this.dummyBackdropView;
     const texMap = (texMapPtr > 0 && texMapCount > 0) ? new Uint32Array(memBuf, texMapPtr, texMapCount) : null;
 
-    const resolveImgView = (imgId) => {
-      if (!imgId || !texMap || imgId >= texMap.length) return fallbackView;
+    const resolveImgHandle = (imgId) => {
+      if (!imgId || !texMap || imgId >= texMap.length) return fallbackHandle;
       const h = texMap[imgId];
-      return this.textures.get(h)?.view || fallbackView;
+      return this.textures.has(h) ? h : fallbackHandle;
     };
 
-    const targetView = useOffscreen ? this.canvasView : swapView;
-    const sdfPipe = useOffscreen ? this.sdfPipeCanvas : this.sdfPipeSwap;
-    const cellPipe = useOffscreen ? this.cellPipeCanvas : this.cellPipeSwap;
+    const sdfKey = `${this.bufGen}:${useOffscreen ? this.targetGen : 0}:${glyphHandle}:${useOffscreen ? 1 : 0}`;
+    if (this.sdfBgKey !== sdfKey) {
+      this.sdfBgCache.clear();
+      this.sdfBgKey = sdfKey;
+    }
 
-    const bgCache = new Map();
     const getSdfBindGroup = (imgId) => {
-      let bg = bgCache.get(imgId);
+      const h = resolveImgHandle(imgId);
+      let bg = this.sdfBgCache.get(h);
       if (bg) return bg;
+      const imgView = this.textures.get(h)?.view || fallbackView;
       bg = this.device.createBindGroup({
         layout: this.sdfBgl,
         entries: [
           { binding: 0, resource: { buffer: this.instBuf } },
           { binding: 1, resource: { buffer: this.extraBuf } },
           { binding: 2, resource: glyphView },
-          { binding: 3, resource: resolveImgView(imgId) },
+          { binding: 3, resource: imgView },
           { binding: 4, resource: backdropView },
           { binding: 5, resource: this.linearSampler },
           { binding: 15, resource: { buffer: this.sceneUniBuf, size: 32 } },
         ],
       });
-      bgCache.set(imgId, bg);
+      this.sdfBgCache.set(h, bg);
       return bg;
     };
+
+    // Prepare z-sorted GPU CellGrid descriptors & batched uniform upload (1:1 Metal parity!)
+    const hasGrids = gridCount > 0 && gridPtr > 0 && cellCount > 0;
+    let gridF32 = null;
+    let gridU32 = null;
+    let gridI32 = null;
+    const gridOrder = this.gridOrderScratch;
+    gridOrder.length = 0;
+    if (hasGrids) {
+      gridF32 = new Float32Array(memBuf, gridPtr, gridCount * 16);
+      gridU32 = new Uint32Array(memBuf, gridPtr, gridCount * 16);
+      gridI32 = new Int32Array(memBuf, gridPtr, gridCount * 16);
+      for (let gi = 0; gi < gridCount; gi++) gridOrder.push(gi);
+      for (let gi = 1; gi < gridCount; gi++) {
+        const curIdx = gridOrder[gi];
+        const curZ = gridI32[curIdx * 16 + 12];
+        let j = gi - 1;
+        while (j >= 0 && gridI32[gridOrder[j] * 16 + 12] > curZ) {
+          gridOrder[j + 1] = gridOrder[j];
+          j--;
+        }
+        gridOrder[j + 1] = curIdx;
+      }
+
+      const neededCellUni = Math.max(256, gridCount * 256);
+      if (this.cellUniBuf.size < neededCellUni) {
+        this.cellUniBuf.destroy();
+        this.cellUniBuf = this.device.createBuffer({
+          size: neededCellUni,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        this.cellUniGen++;
+        this.cellBgCache.clear();
+      }
+      if (this.cellUniStaging.byteLength < neededCellUni) {
+        this.cellUniStaging = new ArrayBuffer(neededCellUni);
+        this.cellUniStagingF32 = new Float32Array(this.cellUniStaging);
+        this.cellUniStagingU32 = new Uint32Array(this.cellUniStaging);
+      }
+      for (let oi = 0; oi < gridCount; oi++) {
+        const gi = gridOrder[oi];
+        const gb = gi * 16;
+        const ub = oi * 64; // 256 bytes / 4
+        this.cellUniStagingF32[ub + 0] = gridF32[gb + 0];
+        this.cellUniStagingF32[ub + 1] = gridF32[gb + 1];
+        this.cellUniStagingF32[ub + 2] = gridF32[gb + 2];
+        this.cellUniStagingF32[ub + 3] = gridF32[gb + 3];
+        this.cellUniStagingF32[ub + 4] = gridF32[gb + 4];
+        this.cellUniStagingF32[ub + 5] = gridF32[gb + 5];
+        this.cellUniStagingF32[ub + 6] = gridF32[gb + 6];
+        this.cellUniStagingF32[ub + 7] = gridF32[gb + 7];
+        this.cellUniStagingU32[ub + 8] = gridU32[gb + 8];
+        this.cellUniStagingU32[ub + 9] = gridU32[gb + 9];
+        this.cellUniStagingF32[ub + 10] = vw;
+        this.cellUniStagingF32[ub + 11] = -vh; // negative viewport_h signals WebGPU Y-up NDC in CELL_VERT_PRISMA!
+        this.cellUniStagingU32[ub + 12] = gridU32[gb + 10];
+      }
+      this.device.queue.writeBuffer(this.cellUniBuf, 0, this.cellUniStaging, 0, gridCount * 256);
+
+      const cellKey = `${this.cellBufGen}:${this.cellUniGen}:${glyphHandle}`;
+      if (this.cellBgKey !== cellKey) {
+        this.cellBgCache.clear();
+        this.cellBgKey = cellKey;
+      }
+    }
+
+    const getCellBindGroup = (oi) => {
+      let bg = this.cellBgCache.get(oi);
+      if (bg) return bg;
+      bg = this.device.createBindGroup({
+        layout: this.cellBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.cellBuf } },
+          { binding: 1, resource: glyphView },
+          { binding: 2, resource: this.linearSampler },
+          { binding: 15, resource: { buffer: this.cellUniBuf, offset: oi * 256, size: 64 } },
+        ],
+      });
+      this.cellBgCache.set(oi, bg);
+      return bg;
+    };
+
+    const targetView = useOffscreen ? this.canvasView : swapView;
+    const sdfPipe = useOffscreen ? this.sdfPipeCanvas : this.sdfPipeSwap;
+    const cellPipe = useOffscreen ? this.cellPipeCanvas : this.cellPipeSwap;
 
     const encoder = this.device.createCommandEncoder();
     const clearValue = { r: clearR, g: clearG, b: clearB, a: clearA };
@@ -789,10 +1144,51 @@ class StilrentWebGpuRenderer {
     });
     pass.setPipeline(sdfPipe);
 
+    let gridCursor = 0;
+    const emitCellGridRange = (maxZ, bounded) => {
+      if (!hasGrids || gridCursor >= gridCount) return false;
+      let emitted = false;
+      while (gridCursor < gridCount) {
+        const gi = gridOrder[gridCursor];
+        const gb = gi * 16;
+        const gz = gridI32[gb + 12];
+        if (bounded && gz > maxZ) break;
+        const count = gridU32[gb + 11];
+        if (count > 0) {
+          if (!emitted) {
+            pass.setPipeline(cellPipe);
+            emitted = true;
+          }
+          pass.setBindGroup(0, getCellBindGroup(gridCursor));
+          pass.draw(4, count, 0, 0);
+          if (useOffscreen && this.glassTracker.undirtyCount > 0) {
+            const gx0 = gridF32[gb + 0];
+            const gy0 = gridF32[gb + 1];
+            const gx1 = gx0 + gridU32[gb + 8] * gridF32[gb + 2];
+            const gy1 = gy0 + gridU32[gb + 9] * gridF32[gb + 3];
+            const cx0 = gridF32[gb + 4];
+            const cy0 = gridF32[gb + 5];
+            const cx1 = cx0 + gridF32[gb + 6];
+            const cy1 = cy0 + gridF32[gb + 7];
+            this.glassTracker.markRect(
+              Math.max(gx0, cx0), Math.max(gy0, cy0),
+              Math.min(gx1, cx1), Math.min(gy1, cy1),
+            );
+          }
+        }
+        gridCursor++;
+      }
+      if (emitted) {
+        pass.setPipeline(sdfPipe);
+      }
+      return emitted;
+    };
+
     let blurPasses = 0;
     if (instCount > 0 && instPtr > 0) {
       const instF32 = new Float32Array(memBuf, instPtr, instCount * 36);
       const instU32 = new Uint32Array(memBuf, instPtr, instCount * 36);
+      const instI32 = new Int32Array(memBuf, instPtr, instCount * 36);
       if (useOffscreen) {
         this.glassTracker.prepare(instF32, instU32, instCount);
       }
@@ -801,12 +1197,33 @@ class StilrentWebGpuRenderer {
       let i = 0;
       while (i < instCount) {
         const fBase = i * 36;
+        const instZ = instI32[fBase + 33];
+        if (hasGrids && gridCursor < gridCount && emitCellGridRange(instZ - 1, true)) {
+          curTexId = -1;
+        }
+
         const kind = instU32[fBase + 28];
         const flags = instU32[fBase + 29];
         const isGlass = kind === SDF_KIND_GLASS_RECT || (flags & SDF_FLAG_GLASS) !== 0;
 
         if (isGlass && useOffscreen) {
-          if (this.glassTracker.isGlassDirty(i)) {
+          this.glassTracker.advanceTo(i);
+          // Flush same-z CellGrids not nested inside this glass panel (1:1 Metal parity!)
+          if (hasGrids && gridCursor < gridCount) {
+            const gi = gridOrder[gridCursor];
+            const gb = gi * 16;
+            if (gridI32[gb + 12] === instZ) {
+              const gx0 = gridF32[gb + 0];
+              const gy0 = gridF32[gb + 1];
+              const gx1 = gx0 + gridU32[gb + 8] * gridF32[gb + 2];
+              const gy1 = gy0 + gridU32[gb + 9] * gridF32[gb + 3];
+              if (!rectInsideInst(gx0, gy0, gx1, gy1, instF32, i)) {
+                if (emitCellGridRange(instZ, true)) curTexId = -1;
+              }
+            }
+          }
+
+          if (this.glassTracker.isInstDirty(i)) {
             pass.end();
             this.encodeBackdropPyramid(encoder);
             blurPasses++;
@@ -817,19 +1234,45 @@ class StilrentWebGpuRenderer {
             pass.setPipeline(sdfPipe);
             curTexId = -1;
           }
+
+          // Batch consecutive clean non-overlapping glass rects at this z_layer (1:1 Metal parity!)
+          let gEnd = i + 1;
+          while (gEnd < instCount) {
+            const gb = gEnd * 36;
+            const gk = instU32[gb + 28];
+            const gf = instU32[gb + 29];
+            if (!(gk === SDF_KIND_GLASS_RECT || (gf & SDF_FLAG_GLASS) !== 0)) break;
+            if (instI32[gb + 33] !== instZ) break;
+            if (this.glassTracker.isInstDirty(gEnd)) break;
+            let overlapsPrev = false;
+            for (let prev = i; prev < gEnd; prev++) {
+              if (instOverlapStrict(instF32, prev, gEnd)) {
+                overlapsPrev = true;
+                break;
+              }
+            }
+            if (overlapsPrev) break;
+            gEnd++;
+          }
+
           if (curTexId !== 0) {
             pass.setBindGroup(0, getSdfBindGroup(0));
             curTexId = 0;
           }
-          pass.draw(4, 1, 0, i);
-          this.glassTracker.markInst(instF32, i);
-          i++;
+          pass.draw(4, gEnd - i, 0, i);
+          this.glassTracker.advanceTo(gEnd);
+          for (let k = i; k < gEnd; k++) {
+            this.glassTracker.markInst(instF32, k);
+          }
+          i = gEnd;
           continue;
         }
 
         const texId = (kind === SDF_KIND_IMAGE_QUAD || kind === SDF_KIND_TEXTURE_TARGET)
           ? instU32[fBase + 32]
           : 0;
+        const hasPendingGrids = hasGrids && gridCursor < gridCount;
+        const nextGridZ = hasPendingGrids ? gridI32[gridOrder[gridCursor] * 16 + 12] : 0x7fffffff;
         let j = i + 1;
         while (j < instCount) {
           const jb = j * 36;
@@ -838,6 +1281,7 @@ class StilrentWebGpuRenderer {
           if (useOffscreen && (jk === SDF_KIND_GLASS_RECT || (jf & SDF_FLAG_GLASS) !== 0)) break;
           const jt = (jk === SDF_KIND_IMAGE_QUAD || jk === SDF_KIND_TEXTURE_TARGET) ? instU32[jb + 32] : 0;
           if (jt !== texId) break;
+          if (hasPendingGrids && instI32[jb + 33] > nextGridZ) break;
           j++;
         }
 
@@ -847,74 +1291,29 @@ class StilrentWebGpuRenderer {
         }
         pass.draw(4, j - i, 0, i);
 
-        if (useOffscreen) {
-          for (let k = i; k < j; k++) this.glassTracker.markInst(instF32, k);
+        if (useOffscreen && this.glassTracker.undirtyCount > 0) {
+          for (let k = i; k < j; k++) {
+            this.glassTracker.markInst(instF32, k);
+            if (this.glassTracker.undirtyCount <= 0) break;
+          }
         }
         i = j;
       }
     }
 
-    // Optional GPU CellGrid draws (terminals / hex grids)
-    if (gridCount > 0 && gridPtr > 0 && cellCount > 0) {
-      const gridF32 = new Float32Array(memBuf, gridPtr, gridCount * 16);
-      const gridU32 = new Uint32Array(memBuf, gridPtr, gridCount * 16);
-      const neededCellUni = Math.max(256, gridCount * 256);
-      if (this.cellUniBuf.size < neededCellUni) {
-        this.cellUniBuf.destroy();
-        this.cellUniBuf = this.device.createBuffer({
-          size: neededCellUni,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-      }
-      pass.setPipeline(cellPipe);
-      for (let gi = 0; gi < gridCount; gi++) {
-        const gb = gi * 16;
-        const count = gridU32[gb + 11];
-        if (count === 0) continue;
-        this.cellUniformsF32[0] = gridF32[gb + 0];
-        this.cellUniformsF32[1] = gridF32[gb + 1];
-        this.cellUniformsF32[2] = gridF32[gb + 2];
-        this.cellUniformsF32[3] = gridF32[gb + 3];
-        this.cellUniformsF32[4] = gridF32[gb + 4];
-        this.cellUniformsF32[5] = gridF32[gb + 5];
-        this.cellUniformsF32[6] = gridF32[gb + 6];
-        this.cellUniformsF32[7] = gridF32[gb + 7];
-        this.cellUniformsU32[8] = gridU32[gb + 8];
-        this.cellUniformsU32[9] = gridU32[gb + 9];
-        this.cellUniformsF32[10] = vw;
-        this.cellUniformsF32[11] = -vh; // negative viewport_h signals WebGPU Y-up NDC in CELL_VERT_PRISMA!
-        this.cellUniformsU32[12] = gridU32[gb + 10];
-        const uniOffset = gi * 256;
-        this.device.queue.writeBuffer(this.cellUniBuf, uniOffset, this.cellUniformsF32, 0, 16);
-        const cellBg = this.device.createBindGroup({
-          layout: this.cellBgl,
-          entries: [
-            { binding: 0, resource: { buffer: this.cellBuf } },
-            { binding: 1, resource: glyphView },
-            { binding: 2, resource: this.linearSampler },
-            { binding: 15, resource: { buffer: this.cellUniBuf, offset: uniOffset, size: 64 } },
-          ],
-        });
-        pass.setBindGroup(0, cellBg);
-        pass.draw(4, count, 0, 0);
-      }
+    // Emit any remaining GPU CellGrids (z_layer >= last SDF instance)
+    if (hasGrids && gridCursor < gridCount) {
+      emitCellGridRange(0, false);
     }
 
     pass.end();
 
-    if (useOffscreen) {
-      const presentBg = this.device.createBindGroup({
-        layout: this.presentBgl,
-        entries: [
-          { binding: 0, resource: this.canvasView },
-          { binding: 1, resource: this.nearestSampler },
-        ],
-      });
+    if (useOffscreen && this.presentBg) {
       const ppass = encoder.beginRenderPass({
         colorAttachments: [{ view: swapView, loadOp: 'clear', storeOp: 'store', clearValue }],
       });
       ppass.setPipeline(this.presentPipe);
-      ppass.setBindGroup(0, presentBg);
+      ppass.setBindGroup(0, this.presentBg);
       ppass.draw(3, 1, 0, 0);
       ppass.end();
     }
@@ -922,6 +1321,31 @@ class StilrentWebGpuRenderer {
     this.device.queue.submit([encoder.finish()]);
     return blurPasses;
   }
+}
+
+function computeCanvasBacking(rectW, rectH, dprIn, devicePixelSize, maxTexDim, allowFallback, fallbackW, fallbackH) {
+  const dpr = Math.max(1, Math.min(4, dprIn || 1));
+  const limit = Math.max(256, maxTexDim || 8192);
+  let pw = 0;
+  let ph = 0;
+  if (devicePixelSize && devicePixelSize.inlineSize > 0 && devicePixelSize.blockSize > 0) {
+    pw = Math.round(devicePixelSize.inlineSize);
+    ph = Math.round(devicePixelSize.blockSize);
+  } else {
+    const cssW = rectW > 0 ? rectW : (allowFallback ? (fallbackW || 1280) : 0);
+    const cssH = rectH > 0 ? rectH : (allowFallback ? (fallbackH || 800) : 0);
+    if (cssW <= 0 || cssH <= 0) {
+      return { valid: false, pw: 0, ph: 0, w: 0, h: 0, dpr };
+    }
+    pw = Math.max(1, Math.round(cssW * dpr));
+    ph = Math.max(1, Math.round(cssH * dpr));
+  }
+  pw = Math.max(1, Math.min(limit, pw));
+  ph = Math.max(1, Math.min(limit, ph));
+  // Derive logical size directly from exact physical backing size so w * dpr === pw (zero fractional-DPR blur!)
+  const w = pw / dpr;
+  const h = ph / dpr;
+  return { valid: true, pw, ph, w, h, dpr };
 }
 
 /**
@@ -934,6 +1358,7 @@ class StilrentWebGpuRenderer {
 export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   const assetBaseUrl = (options.assetBaseUrl ?? 'assets/').replace(/\/?$/, '/');
   const onStatus = options.onStatus || (() => {});
+  const onError = options.onError || (() => {});
 
   if (!navigator.gpu) {
     throw new Error('WebGPU is not available in this browser. Please use Chrome/Edge 113+ or Safari 26+ with WebGPU enabled.');
@@ -946,29 +1371,63 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   }
   const device = await adapter.requestDevice();
   const swapFormat = navigator.gpu.getPreferredCanvasFormat();
+  const maxTexDim = device.limits?.maxTextureDimension2D || 8192;
+
+  let instance = null;
+  let rafId = 0;
+  let destroyed = false;
+
   device.lost.then((info) => {
-    console.error('[Stilrent WebGPU] Device lost:', info.message);
+    const msg = `[Stilrent WebGPU] Device lost (${info.reason || 'unknown'}): ${info.message || ''}`;
+    console.error(msg);
+    if (!destroyed) {
+      destroyed = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      onError(new Error(msg));
+    }
   });
 
-  // Initial canvas HiDPI sizing
-  const getLogicalSize = () => {
+  // HiDPI canvas sizing (prefers ResizeObserver devicePixelContentBoxSize for exact fractional-DPR crispness)
+  let lastDevicePixelSize = null;
+  let lastLogicalW = 1280;
+  let lastLogicalH = 800;
+  let lastDpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
+
+  const getLogicalSize = (allowFallback = true) => {
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width || window.innerWidth));
-    const h = Math.max(1, Math.round(rect.height || window.innerHeight));
     const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-    return { w, h, dpr };
-  };
-  const syncCanvasBacking = () => {
-    const { w, h, dpr } = getLogicalSize();
-    const pw = Math.max(1, Math.round(w * dpr));
-    const ph = Math.max(1, Math.round(h * dpr));
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
+    const res = computeCanvasBacking(
+      rect.width,
+      rect.height,
+      dpr,
+      lastDevicePixelSize,
+      maxTexDim,
+      allowFallback,
+      window.innerWidth,
+      window.innerHeight,
+    );
+    if (!res.valid) {
+      return { valid: false, w: lastLogicalW, h: lastLogicalH, dpr: lastDpr, pw: canvas.width, ph: canvas.height };
     }
-    return { w, h, dpr };
+    return res;
   };
-  syncCanvasBacking();
+
+  const syncCanvasBacking = (allowFallback = true) => {
+    const res = getLogicalSize(allowFallback);
+    if (!res.valid) return res;
+    if (canvas.width !== res.pw || canvas.height !== res.ph) {
+      canvas.width = res.pw;
+      canvas.height = res.ph;
+    }
+    lastLogicalW = res.w;
+    lastLogicalH = res.h;
+    lastDpr = res.dpr;
+    return res;
+  };
+  syncCanvasBacking(true);
 
   const gpu = new StilrentWebGpuRenderer(canvas, device, swapFormat);
   const fonts = new WebFontEngine();
@@ -1000,25 +1459,32 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   });
   document.body.appendChild(a11yLive);
 
-  // Accessibility & native focus setup on canvas
+  // Accessibility, native focus & overscroll bounce prevention on canvas
   if (!canvas.hasAttribute('tabindex')) canvas.setAttribute('tabindex', '0');
   if (!canvas.hasAttribute('role')) canvas.setAttribute('role', 'application');
   canvas.style.outline = 'none';
   canvas.style.cursor = 'default';
   canvas.style.touchAction = 'none';
+  canvas.style.overscrollBehavior = 'none';
   canvas.style.userSelect = 'none';
   canvas.style.webkitUserSelect = 'none';
+  const prevDocOverscroll = document.documentElement.style.overscrollBehavior;
+  document.documentElement.style.overscrollBehavior = 'none';
 
   const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
   const motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const mac = isMacBrowser();
 
-  let instance = null;
-  let rafId = 0;
-  let destroyed = false;
   let isTextFocused = false;
   let isComposing = false;
   let activePointerId = -1;
+  let activePointerBtn = 0;
+  let pressedButtons = 0;
   let syncedClipboard = '';
+  let lastClipboardWriteTs = 0;
+  let lastSentW = lastLogicalW;
+  let lastSentH = lastLogicalH;
+  let lastSentDpr = lastDpr;
   const imageStates = new Map(); // path -> { status: 0|1|-1, handle, w, h }
 
   const getMem = () => instance.exports.memory.buffer;
@@ -1042,7 +1508,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     if (destroyed || document.hidden || rafId !== 0 || !instance) return;
     rafId = requestAnimationFrame((ts) => {
       rafId = 0;
-      if (destroyed || !instance) return;
+      if (destroyed || document.hidden || !instance) return;
       const keepGoing = instance.exports.stilrent_web_tick(ts);
       if (keepGoing) scheduleFrame();
     });
@@ -1059,7 +1525,8 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     web_now_ms: () => performance.now(),
     web_log: (ptr, len) => console.log('[Stilrent]', readUtf8(ptr, len)),
     web_get_viewport: (outPtr) => {
-      const { w, h, dpr } = syncCanvasBacking();
+      const { w, h, dpr } = syncCanvasBacking(true);
+      lastSentW = w; lastSentH = h; lastSentDpr = dpr;
       const f32 = new Float32Array(getMem(), outPtr, 3);
       f32[0] = w; f32[1] = h; f32[2] = dpr;
     },
@@ -1139,7 +1606,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
         .catch((err) => {
           console.warn('[Stilrent] Failed to load image asset:', path, err);
           entry.status = -1;
-          if (instance) {
+          if (instance && !destroyed) {
             instance.exports.stilrent_web_notify_asset_ready();
           }
         });
@@ -1201,11 +1668,18 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
         imeInput.style.top = `${Math.round(rect.top + y)}px`;
         imeInput.style.width = `${Math.max(2, Math.round(w))}px`;
         imeInput.style.height = `${Math.max(16, Math.round(h))}px`;
-        imeInput.value = '';
+        // Never wipe imeInput.value while an IME composition session is active!
+        if (!isComposing) {
+          imeInput.value = '';
+        }
         if (document.activeElement !== imeInput) {
           imeInput.focus({ preventScroll: true });
         }
       } else {
+        if (isComposing) {
+          isComposing = false;
+          if (instance) instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
+        }
         imeInput.style.left = '-9999px';
         imeInput.value = '';
         if (document.activeElement === imeInput) {
@@ -1216,6 +1690,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     web_clipboard_write: (ptr, len) => {
       const text = readUtf8(ptr, len);
       syncedClipboard = text;
+      lastClipboardWriteTs = performance.now();
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).catch(() => {});
       }
@@ -1281,6 +1756,11 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   onStatus('Initializing Stilrent + Prisma WGSL pipelines…');
   instance = await WebAssembly.instantiate(wasmMod, importObj);
 
+  // Inform WASM runtime of host OS convention (macOS Cmd vs Windows/Linux Ctrl) BEFORE main()
+  if (typeof instance.exports.stilrent_web_set_host_is_macos === 'function') {
+    instance.exports.stilrent_web_set_host_is_macos(mac ? 1 : 0);
+  }
+
   // Run Dunder `main()` -> AppRunner::run_pure mounts WebSession, compiles all 9 Prisma shaders -> WGSL, renders Frame 1!
   const rc = instance.exports.main();
   if (rc !== 0) {
@@ -1309,7 +1789,9 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   let clickCount = 1;
 
   listen(canvas, 'pointerdown', (e) => {
-    if (e.button === 2) e.preventDefault();
+    // Ignore secondary touch fingers while a primary pointer interaction is active
+    if (e.isPrimary === false && activePointerId !== -1) return;
+    if (e.button === 2 && !e.shiftKey) e.preventDefault();
     const [x, y] = toCanvasLocal(e);
     const now = performance.now();
     if (e.button === lastDownBtn && now - lastDownTs < 420 && Math.hypot(x - lastDownX, y - lastDownY) < 6) {
@@ -1319,10 +1801,14 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     }
     lastDownTs = now; lastDownX = x; lastDownY = y; lastDownBtn = e.button;
 
-    if (e.button === 0) {
+    if (e.button >= 0 && e.button < 16) {
+      pressedButtons |= (1 << e.button);
+    }
+    if (activePointerId === -1 && (e.button === 0 || e.button === 1 || e.button === 2)) {
       try {
         canvas.setPointerCapture(e.pointerId);
         activePointerId = e.pointerId;
+        activePointerBtn = e.button;
         document.documentElement.style.cursor = canvas.style.cursor || 'default';
       } catch (_) {}
     }
@@ -1330,20 +1816,37 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       canvas.focus({ preventScroll: true });
     }
     instance.exports.stilrent_web_mouse_down(x, y, e.button, clickCount, eventModifiers(e));
-    // Tick synchronously on pointerdown for ultra-low-latency response & immediate IME focus!
+    // Tick synchronously on pointerdown for ultra-low-latency response & immediate IME focus inside user gesture!
     const keep = instance.exports.stilrent_web_tick(performance.now());
     if (keep) scheduleFrame();
   });
 
   listen(canvas, 'pointermove', (e) => {
+    if (e.isPrimary === false && activePointerId !== -1) return;
     const mods = eventModifiers(e);
+    if (activePointerId === e.pointerId && typeof e.getCoalescedEvents === 'function') {
+      const coalesced = e.getCoalescedEvents();
+      if (coalesced && coalesced.length > 0) {
+        const rect = canvas.getBoundingClientRect();
+        for (let i = 0; i < coalesced.length; i++) {
+          const ce = coalesced[i];
+          instance.exports.stilrent_web_mouse_move(ce.clientX - rect.left, ce.clientY - rect.top, mods);
+        }
+        scheduleFrame();
+        return;
+      }
+    }
     const [x, y] = toCanvasLocal(e);
     instance.exports.stilrent_web_mouse_move(x, y, mods);
     scheduleFrame();
   });
 
   const handlePointerEnd = (e) => {
-    if (activePointerId === e.pointerId) {
+    if (e.isPrimary === false && activePointerId !== -1 && e.pointerId !== activePointerId) return;
+    if (e.button >= 0 && e.button < 16) {
+      pressedButtons &= ~(1 << e.button);
+    }
+    if (activePointerId === e.pointerId && pressedButtons === 0) {
       try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
       activePointerId = -1;
       document.documentElement.style.cursor = '';
@@ -1354,99 +1857,81 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     if (keep) scheduleFrame();
   };
   listen(canvas, 'pointerup', handlePointerEnd);
-  listen(canvas, 'pointercancel', handlePointerEnd);
+  listen(canvas, 'pointercancel', (e) => {
+    pressedButtons = 0;
+    handlePointerEnd(e);
+  });
+
+  // Guard against browser-revoked pointer capture (Alt-Tab, OS dialogs, Escape)
+  listen(canvas, 'lostpointercapture', (e) => {
+    if (activePointerId === e.pointerId) {
+      const btn = activePointerBtn;
+      activePointerId = -1;
+      document.documentElement.style.cursor = '';
+      if (pressedButtons !== 0) {
+        pressedButtons = 0;
+        const [x, y] = toCanvasLocal(e);
+        instance.exports.stilrent_web_mouse_up(x, y, btn, 0);
+        scheduleFrame();
+      }
+    }
+  });
 
   listen(canvas, 'pointerleave', () => {
-    if (activePointerId === -1) {
+    if (activePointerId === -1 && pressedButtons === 0) {
       instance.exports.stilrent_web_mouse_leave();
       scheduleFrame();
     }
   });
 
-  // Prevent browser right-click context menu so Stilrent's native context_menu_pro owns right-click
+  // Prevent browser right-click context menu so Stilrent owns right-click (Shift+RightClick keeps DevTools access)
   listen(canvas, 'contextmenu', (e) => {
-    e.preventDefault();
+    if (!e.shiftKey) e.preventDefault();
   });
 
-  // Native smooth trackpad scroll, mouse wheel & pinch-to-zoom
+  // Native smooth trackpad scroll, mouse wheel (with discrete glide), Shift+Wheel & pinch-to-zoom
   listen(canvas, 'wheel', (e) => {
     e.preventDefault();
     const [x, y] = toCanvasLocal(e);
     const mods = eventModifiers(e);
-    if (e.ctrlKey && e.deltaMode === 0) {
-      // Browser trackpad pinch-to-zoom gesture
-      instance.exports.stilrent_web_magnify(x, y, -e.deltaY * 0.01, mods);
-      scheduleFrame();
-      return;
-    }
-    let dx = e.deltaX;
-    let dy = e.deltaY;
-    let precise = 0;
-    if (e.deltaMode === 1) {
-      // DOM_DELTA_LINE (discrete mouse wheel)
-      dx *= 20.0;
-      dy *= 20.0;
-      precise = 0;
-    } else if (e.deltaMode === 2) {
-      // DOM_DELTA_PAGE
-      const { h } = getLogicalSize();
-      dx *= h * 0.85;
-      dy *= h * 0.85;
-      precise = 0;
+    const res = classifyWheelEvent(e, lastLogicalH);
+    if (res.kind === 'magnify') {
+      instance.exports.stilrent_web_magnify(x, y, res.delta, mods);
     } else {
-      // DOM_DELTA_PIXEL: trackpad sends fractional or smooth pixel deltas; mouse wheel sends ~100/120px ticks
-      const isTrackpad = !Number.isInteger(dx) || !Number.isInteger(dy) ||
-        Math.abs(dy) < 48 || (dx !== 0 && Math.abs(dx) < 48);
-      precise = isTrackpad ? 1 : 0;
+      instance.exports.stilrent_web_wheel(x, y, res.dx, res.dy, res.precise, res.phase, mods);
     }
-    instance.exports.stilrent_web_wheel(x, y, dx, dy, precise, 2, mods);
     scheduleFrame();
   }, { passive: false });
 
   // Keyboard routing (shared between canvas and hidden IME textarea)
-  const mac = isMacBrowser();
-  const isBrowserReservedShortcut = (e) => {
-    const primary = mac ? e.metaKey : e.ctrlKey;
-    if (!primary) return false;
-    const k = (e.key || '').toLowerCase();
-    // Preserve native browser tab/reload/address-bar/DevTools shortcuts
-    if (k === 'r' || k === 'w' || k === 't' || k === 'l' || k === 'n' || k === 'q') return true;
-    if ((mac && e.altKey && k === 'i') || (!mac && e.shiftKey && k === 'i')) return true;
-    return false;
-  };
-
   const handleKeyDown = (e) => {
     if (isComposing || e.isComposing || e.keyCode === 229) return;
-    if (isBrowserReservedShortcut(e)) return;
+    if (isBrowserReservedShortcut(e, mac)) return;
 
     const vk = eventToMacVk(e);
-    let mods = eventModifiers(e);
-    // On Windows/Linux browsers, normalize Ctrl+<cmd-shortcut> cleanly while preserving Ctrl on macOS
+    const mods = eventModifiers(e);
     const primary = mac ? e.metaKey : e.ctrlKey;
-    if (!mac && e.ctrlKey && ['k', 'a', 'c', 'v', 'x', 'z', 'y', 'f', 's', 'p'].includes((e.key || '').toLowerCase())) {
-      mods |= 8; // MOD_CMD for cross-platform Stilrent shortcuts
+    const k = (e.key || '').toLowerCase();
+
+    if (shouldPreventKeyDefault(e, mac, isTextFocused)) {
+      e.preventDefault();
     }
 
-    // Intercept Tab, Escape, F12, Shift+F10, Cmd+K, Arrow navigation, Backspace outside IME
-    const k = (e.key || '').toLowerCase();
-    const shouldPrevent =
-      e.key === 'Tab' || e.key === 'Escape' || e.key === 'F12' ||
-      (e.key === 'F10' && e.shiftKey) ||
-      (primary && (k === 'k' || k === 'p' || k === 'f' || k === 's' || k === 'z')) ||
-      (!isTextFocused && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', ' ', 'Home', 'End', 'PageUp', 'PageDown', 'Backspace'].includes(e.key));
-    if (shouldPrevent) e.preventDefault();
-
-    // If a text input is focused, let native copy/paste/cut events handle clipboard and input events handle text!
-    const printable = e.key && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey;
-    if (isTextFocused && primary && (k === 'v' || k === 'c' || k === 'x')) {
-      // Allow browser copy/paste/cut event to fire on imeInput, AND also notify Stilrent for Cmd+C/X
-      if (k !== 'v') {
-        instance.exports.stilrent_web_key_down(vk, mods, e.repeat ? 1 : 0, 0, 0);
-        scheduleFrame();
+    // Native clipboard handling:
+    // - Primary+V: let browser fire unified `paste` event (avoids double-paste & needs zero async read permission!)
+    // - Primary+C / Primary+X: tick synchronously inside the keydown user gesture so navigator.clipboard.writeText
+    //   succeeds in Safari/Firefox/Chrome AND `copy`/`cut` listeners can populate e.clipboardData!
+    if (primary && !e.altKey && (k === 'v' || k === 'c' || k === 'x')) {
+      if (k === 'v') {
+        return;
       }
+      instance.exports.stilrent_web_key_down(vk, mods, e.repeat ? 1 : 0, 0, 0);
+      const keep = instance.exports.stilrent_web_tick(performance.now());
+      if (keep) scheduleFrame();
       return;
     }
 
+    const printable = isPrintableKeyEvent(e);
     let txtBuf = { ptr: 0, len: 0 };
     if (printable && !isTextFocused) {
       txtBuf = writeUtf8Scratch(e.key);
@@ -1464,6 +1949,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   };
 
   const handleKeyUp = (e) => {
+    if (isComposing || e.isComposing || e.keyCode === 229) return;
     const vk = eventToMacVk(e);
     instance.exports.stilrent_web_key_up(vk, eventModifiers(e));
     scheduleFrame();
@@ -1474,7 +1960,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   listen(imeInput, 'keydown', handleKeyDown);
   listen(imeInput, 'keyup', handleKeyUp);
 
-  // Native IME composition + text input + clipboard paste/copy on hidden <textarea>
+  // Native IME composition + text input + clipboard copy/cut/paste bridge
   listen(imeInput, 'compositionstart', () => { isComposing = true; });
   listen(imeInput, 'compositionupdate', (e) => {
     const data = e.data || '';
@@ -1491,13 +1977,23 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       const tb = writeUtf8Scratch(data);
       instance.exports.stilrent_web_ime_commit(tb.ptr, tb.len);
       freeScratch(tb.ptr);
-      scheduleFrame();
+    } else {
+      instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
     }
+    scheduleFrame();
+  });
+  listen(imeInput, 'compositioncancel', () => {
+    if (!isComposing) return;
+    isComposing = false;
+    imeInput.value = '';
+    instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
+    scheduleFrame();
   });
   listen(imeInput, 'input', () => {
     if (isComposing) return;
-    const val = imeInput.value;
+    const raw = imeInput.value;
     imeInput.value = '';
+    const val = sanitizeDirectInputText(raw);
     if (val.length > 0) {
       const tb = writeUtf8Scratch(val);
       instance.exports.stilrent_web_text_input(tb.ptr, tb.len);
@@ -1505,41 +2001,74 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       scheduleFrame();
     }
   });
-  listen(imeInput, 'paste', (e) => {
-    e.preventDefault();
-    const text = e.clipboardData?.getData('text/plain') || '';
-    syncedClipboard = text;
-    if (text.length > 0) {
-      const tb = writeUtf8Scratch(text);
-      instance.exports.stilrent_web_text_input(tb.ptr, tb.len);
-      freeScratch(tb.ptr);
-      scheduleFrame();
-    }
-  });
-  listen(window, 'paste', (e) => {
-    if (document.activeElement === imeInput) return;
-    const text = e.clipboardData?.getData('text/plain') || '';
-    syncedClipboard = text;
-    if (text.length > 0) {
-      const tb = writeUtf8Scratch(text);
-      instance.exports.stilrent_web_text_input(tb.ptr, tb.len);
-      freeScratch(tb.ptr);
-      scheduleFrame();
-    }
-  });
 
-  // Live HiDPI ResizeObserver + DPR watcher (zero-flicker synchronous redraw!)
-  const handleResize = () => {
+  const handleClipboardCopyOrCut = (e) => {
+    if (performance.now() - lastClipboardWriteTs < 250 && syncedClipboard.length > 0 && e.clipboardData) {
+      e.preventDefault();
+      e.clipboardData.setData('text/plain', syncedClipboard);
+    }
+  };
+  listen(imeInput, 'copy', handleClipboardCopyOrCut);
+  listen(imeInput, 'cut', handleClipboardCopyOrCut);
+  listen(window, 'copy', handleClipboardCopyOrCut);
+  listen(window, 'cut', handleClipboardCopyOrCut);
+
+  const handlePaste = (e) => {
+    if (e.target === imeInput && e.currentTarget === window) return;
+    const active = document.activeElement;
+    if (e.currentTarget === window && active !== canvas && active !== imeInput && active !== document.body) {
+      return;
+    }
+    e.preventDefault();
+    const text = normalizeClipboardText(e.clipboardData?.getData('text/plain') || '');
+    syncedClipboard = text;
+    if (text.length > 0) {
+      const tb = writeUtf8Scratch(text);
+      instance.exports.stilrent_web_text_input(tb.ptr, tb.len);
+      freeScratch(tb.ptr);
+      scheduleFrame();
+    }
+  };
+  listen(imeInput, 'paste', handlePaste);
+  listen(window, 'paste', handlePaste);
+
+  // Live HiDPI ResizeObserver + DPR watcher (deduplicated zero-flicker synchronous redraw!)
+  const handleResize = (entries) => {
     if (destroyed || !instance) return;
-    const { w, h, dpr } = syncCanvasBacking();
-    instance.exports.stilrent_web_resize(w, h, dpr);
+    if (Array.isArray(entries) && entries.length > 0) {
+      const dp = entries[0]?.devicePixelContentBoxSize;
+      if (dp && dp.length > 0 && dp[0].inlineSize > 0 && dp[0].blockSize > 0) {
+        lastDevicePixelSize = dp[0];
+      } else {
+        lastDevicePixelSize = null;
+      }
+    } else {
+      lastDevicePixelSize = null;
+    }
+    const res = syncCanvasBacking(false);
+    if (!res.valid) return;
+    if (
+      Math.abs(res.w - lastSentW) <= 0.01 &&
+      Math.abs(res.h - lastSentH) <= 0.01 &&
+      Math.abs(res.dpr - lastSentDpr) <= 0.005
+    ) {
+      return;
+    }
+    lastSentW = res.w;
+    lastSentH = res.h;
+    lastSentDpr = res.dpr;
+    instance.exports.stilrent_web_resize(res.w, res.h, res.dpr);
     const keep = instance.exports.stilrent_web_tick(performance.now());
     if (keep) scheduleFrame();
   };
   const ro = new ResizeObserver(handleResize);
-  ro.observe(canvas);
+  try {
+    ro.observe(canvas, { box: 'device-pixel-content-box' });
+  } catch (_) {
+    ro.observe(canvas);
+  }
   cleanups.push(() => ro.disconnect());
-  listen(window, 'resize', handleResize);
+  listen(window, 'resize', () => handleResize());
 
   // Watch devicePixelRatio changes (moving window between Retina & standard displays)
   let dprMq = null;
@@ -1560,11 +2089,50 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   listen(darkMq, 'change', pushPrefs);
   listen(motionMq, 'change', pushPrefs);
 
-  // Focus/blur & tab visibility (0% background CPU!)
-  listen(window, 'focus', () => { instance.exports.stilrent_web_focus(1); scheduleFrame(); });
-  listen(window, 'blur', () => { instance.exports.stilrent_web_focus(0); scheduleFrame(); });
-  listen(document, 'visibilitychange', () => {
+  // Focus/blur, embedded canvas focusout & tab visibility (0% background CPU + zero stuck modifiers/drags/IME!)
+  const handleAppBlur = () => {
+    if (destroyed || !instance) return;
+    if (isComposing) {
+      isComposing = false;
+      imeInput.value = '';
+      instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
+    }
+    if (activePointerId !== -1) {
+      try { canvas.releasePointerCapture(activePointerId); } catch (_) {}
+      activePointerId = -1;
+      document.documentElement.style.cursor = '';
+    }
+    pressedButtons = 0;
+    instance.exports.stilrent_web_mouse_leave();
+    instance.exports.stilrent_web_focus(0);
     if (!document.hidden) scheduleFrame();
+  };
+
+  listen(window, 'focus', () => {
+    if (destroyed || !instance) return;
+    instance.exports.stilrent_web_focus(1);
+    scheduleFrame();
+  });
+  listen(window, 'blur', handleAppBlur);
+
+  const handleFocusOut = (e) => {
+    const next = e.relatedTarget;
+    if (next === canvas || next === imeInput) return;
+    handleAppBlur();
+  };
+  listen(canvas, 'focusout', handleFocusOut);
+  listen(imeInput, 'focusout', handleFocusOut);
+
+  listen(document, 'visibilitychange', () => {
+    if (document.hidden) {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      handleAppBlur();
+    } else if (!destroyed && instance) {
+      scheduleFrame();
+    }
   });
 
   // Focus canvas cleanly on mount
@@ -1573,7 +2141,9 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   // Return clean library controller handle
   return {
     getStats() {
+      if (destroyed || !instance) return null;
       const ptr = instance.exports.stilrent_web_alloc(64);
+      if (!ptr) return null;
       instance.exports.stilrent_web_get_stats(ptr);
       const dv = new DataView(getMem());
       const arr = [];
@@ -1591,7 +2161,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
         cursor: canvas.style.cursor || 'default',
         textFocused: isTextFocused,
         dpr: window.devicePixelRatio || 1,
-        viewport: getLogicalSize(),
+        viewport: { w: lastLogicalW, h: lastLogicalH, dpr: lastDpr },
         shaderCount: gpu.shaderModules.filter(Boolean).length,
         shaderErrors: [...gpu.shaderErrors],
       };
@@ -1600,12 +2170,34 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       return gpu.shaderSources[slot] || '';
     },
     destroy() {
+      if (destroyed) return;
       destroyed = true;
       document.documentElement.style.cursor = '';
-      if (rafId) cancelAnimationFrame(rafId);
+      document.documentElement.style.overscrollBehavior = prevDocOverscroll;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       for (const fn of cleanups) fn();
+      gpu.dispose();
       imeInput.remove();
       a11yLive.remove();
     },
   };
 }
+
+export const _stilrentWebInternals = {
+  CODE_TO_MAC_VK,
+  eventToMacVk,
+  eventModifiers,
+  isBrowserReservedShortcut,
+  isPrintableKeyEvent,
+  shouldPreventKeyDefault,
+  normalizeClipboardText,
+  sanitizeDirectInputText,
+  classifyWheelEvent,
+  computeCanvasBacking,
+  GlassDirtyTracker,
+  StilrentWebGpuRenderer,
+  WebFontEngine,
+};

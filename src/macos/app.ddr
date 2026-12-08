@@ -322,6 +322,17 @@ impl MacApp {
         dialogs.save_file_dialog(opts)
     }
 
+    // Returns true for event types that may legitimately arrive with `ev.window == nil`
+    // (keyboard shortcuts, custom wake events) and should route to the focused window.
+    // Pointer events (MouseMove/MouseDown/MouseUp) with nil window belong to the menu bar
+    // or other windows and must NOT inject bogus coordinates into Stilrent!
+    pub fn should_route_nil_window_event(ev_type: u64) -> bool {
+        ev_type == events.NSEVENT_KEY_DOWN ||
+            ev_type == events.NSEVENT_KEY_UP ||
+            ev_type == events.NSEVENT_FLAGS_CHANGED ||
+            ev_type == events.NSEVENT_APP_DEFINED
+    }
+
     // Internal helper: dispatch one dequeued NSEvent against the multi-window slice.
     unsafe fn dispatch_ns_event(
         &self,
@@ -337,16 +348,19 @@ impl MacApp {
                 break
             }
         }
-        // On macOS, keyboard/scroll/magnify events occasionally arrive with ev.window == nil
-        // (e.g. CLI-launched apps); route those to the focused window (or windows[0]) instead of dropping!
+        // Only keyboard & custom app-defined events fall back when ev.window == nil
+        // (e.g. CLI-launched apps); nil-window mouse events (menu bar/desktop) are never routed!
         if target_idx < 0 && ev_win.is_null() && windows.len > 0 {
-            for i in 0..windows.len {
-                if windows[i].is_focused() {
-                    target_idx = i
-                    break
+            ev_kind := objc.msg_get_u64(ev, objc.sel(c"type"))
+            if Self::should_route_nil_window_event(ev_kind) {
+                for i in 0..windows.len {
+                    if windows[i].is_focused() {
+                        target_idx = i
+                        break
+                    }
                 }
+                if target_idx < 0 { target_idx = 0 }
             }
-            if target_idx < 0 { target_idx = 0 }
         }
 
         mut raw_events: []input.InputEvent = []
@@ -403,7 +417,6 @@ impl MacApp {
                 self.dispatch_ns_event(ev, windows, out)
                 self.drain_all_delegates(windows, out)
             }
-            self.wake.clear_pending()
             objc.msg_void(self.application, objc.sel(c"updateWindows"))
         }
     }
@@ -462,9 +475,31 @@ impl MacApp {
             } else {
                 self.drain_all_delegates(windows, out)
             }
-            self.wake.clear_pending()
             objc.msg_void(self.application, objc.sel(c"updateWindows"))
         }
+    }
+
+    unsafe fn dispatch_single_window_event(
+        &self,
+        ev: objc.Id,
+        window: &mut win.MacWindow,
+        out: &mut []input.InputEvent,
+    ) {
+        ev_win := objc.msg_ptr(ev, objc.sel(c"window"))
+        route_to_win := if !ev_win.is_null() {
+            ev_win == window.ns_window()
+        } else {
+            Self::should_route_nil_window_event(objc.msg_get_u64(ev, objc.sel(c"type")))
+        }
+        forward := if route_to_win {
+            events.translate_ns_event(ev, window.ns_view(), f64(window.height()), out)
+        } else {
+            events.translate_ns_event(ev, ffi.null_mut<ffi.c_void>(), 0.0, out)
+        }
+        if forward {
+            objc.msg_set_ptr(self.application, objc.sel(c"sendEvent:"), ev)
+        }
+        window.drain_delegate_events(out)
     }
 
     // Convenience single-window non-blocking event poll.
@@ -486,18 +521,8 @@ impl MacApp {
                     1,
                 )
                 if ev.is_null() { break }
-                ev_win := objc.msg_ptr(ev, objc.sel(c"window"))
-                forward := if ev_win.is_null() || ev_win == window.ns_window() {
-                    events.translate_ns_event(ev, window.ns_view(), f64(window.height()), out)
-                } else {
-                    events.translate_ns_event(ev, ffi.null_mut<ffi.c_void>(), 0.0, out)
-                }
-                if forward {
-                    objc.msg_set_ptr(self.application, objc.sel(c"sendEvent:"), ev)
-                }
-                window.drain_delegate_events(out)
+                self.dispatch_single_window_event(ev, window, out)
             }
-            self.wake.clear_pending()
             objc.msg_void(self.application, objc.sel(c"updateWindows"))
         }
     }
@@ -511,7 +536,20 @@ impl MacApp {
 
             window.drain_delegate_events(out)
             if out.len > 0 {
-                self.poll_window_events(window, out)
+                distant_past := objc.msg_ptr(objc.cls(c"NSDate"), objc.sel(c"distantPast"))
+                for _ in 0..256 {
+                    ev := objc.msg_next_event(
+                        self.application,
+                        objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                        NSEVENT_MASK_ANY,
+                        distant_past,
+                        objc.NSDefaultRunLoopMode,
+                        1,
+                    )
+                    if ev.is_null() { break }
+                    self.dispatch_single_window_event(ev, window, out)
+                }
+                objc.msg_void(self.application, objc.sel(c"updateWindows"))
                 return
             }
 
@@ -533,22 +571,24 @@ impl MacApp {
                 1,
             )
             if !first.is_null() {
-                ev_win := objc.msg_ptr(first, objc.sel(c"window"))
-                forward := if ev_win.is_null() || ev_win == window.ns_window() {
-                    events.translate_ns_event(first, window.ns_view(), f64(window.height()), out)
-                } else {
-                    events.translate_ns_event(first, ffi.null_mut<ffi.c_void>(), 0.0, out)
+                self.dispatch_single_window_event(first, window, out)
+                distant_past := objc.msg_ptr(date_cls, objc.sel(c"distantPast"))
+                for _ in 0..255 {
+                    ev := objc.msg_next_event(
+                        self.application,
+                        objc.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                        NSEVENT_MASK_ANY,
+                        distant_past,
+                        objc.NSDefaultRunLoopMode,
+                        1,
+                    )
+                    if ev.is_null() { break }
+                    self.dispatch_single_window_event(ev, window, out)
                 }
-                if forward {
-                    objc.msg_set_ptr(self.application, objc.sel(c"sendEvent:"), first)
-                }
-                window.drain_delegate_events(out)
-                self.poll_window_events(window, out)
             } else {
                 window.drain_delegate_events(out)
-                self.wake.clear_pending()
-                objc.msg_void(self.application, objc.sel(c"updateWindows"))
             }
+            objc.msg_void(self.application, objc.sel(c"updateWindows"))
         }
     }
 
