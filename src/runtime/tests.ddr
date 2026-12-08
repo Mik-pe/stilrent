@@ -6,6 +6,7 @@ capability filesystem
 import ..core.clock as clock
 import ..core.color as color
 import ..core.geom as geom
+import ..core.id as cid
 import ..core.input as input
 import ..core.png as png
 import ..kit.inputs as kin
@@ -21,6 +22,7 @@ import ..scene.scene as sc
 import ..style.style as st
 import ..style.theme as theme
 import ..vector.path as vpath
+import .agent_qa as qa
 import .app as app_rt
 import .headless as hd
 import .ids as ids
@@ -30,6 +32,7 @@ import .node as ui
 import .overlay_host as ov_host
 import .timer as rtimer
 import .windowed as win
+import std.json as json
 import std.sys as sys
 import std.text as text
 
@@ -2594,4 +2597,376 @@ fn pure_app_clear(_st: &PureAppState) -> color.Color { theme.Theme::dark().bg_ba
     res := app_rt.AssetResolver::new()
     assert(res.resolve("bok.jpg").is_some(), "AssetResolver must resolve concept-art basename 'bok.jpg'")
     assert(res.resolve("docs/concept-art/bok.jpg").is_some(), "AssetResolver must resolve 'docs/concept-art/bok.jpg'")
+}
+
+// --- Agent QA Harness Unit & End-to-End Tests ---
+
+@test fn runtime_agent_qa_cli_parsing_and_script_parser() {
+    // 1. AppCliArgs parses --qa-tree, --qa-script, --qa-out, --qa-smoke and marks is_headless()
+    args_tree: []string = ["--qa-tree", "/tmp/qa_t.json", "--size", "1024x768"]
+    pt := app_rt.AppCliArgs::parse_slice(&args_tree, 1440.0, 900.0)
+    assert(pt.is_qa() && pt.is_headless())
+    assert(pt.qa_tree_path == "/tmp/qa_t.json")
+    ot := pt.qa_options(true)
+    assert(ot.mode == .Tree && ot.tree_path == "/tmp/qa_t.json" && (ot.width - 1024.0).abs() < 0.5)
+
+    args_script: []string = ["--qa-script", "motion on; click_text Go", "--qa-out", "/tmp/qa_s"]
+    ps := app_rt.AppCliArgs::parse_slice(&args_script, 1440.0, 900.0)
+    assert(ps.is_qa() && ps.is_headless())
+    os := ps.qa_options(false)
+    assert(os.mode == .Script && os.out_dir == "/tmp/qa_s")
+
+    args_smoke: []string = ["--qa-smoke", "/tmp/qa_smoke_dir"]
+    pm := app_rt.AppCliArgs::parse_slice(&args_smoke, 1440.0, 900.0)
+    assert(pm.is_qa() && pm.is_headless())
+    om := pm.qa_options(true)
+    assert(om.mode == .Smoke && om.smoke_dir == "/tmp/qa_smoke_dir")
+
+    // 2. Key chord parsing (navigation, modifiers, Primary+<char>, function keys)
+    (c_tab, vk_tab, m_tab, _) := qa.parse_key_chord("Tab").unwrap()
+    assert(c_tab == .Tab && vk_tab == input.KEY_TAB && m_tab.is_empty())
+
+    (c_stab, _, m_stab, _) := qa.parse_key_chord("Shift+Tab").unwrap()
+    assert(c_stab == .Tab && m_stab.shift())
+
+    (c_pk, vk_pk, m_pk, _) := qa.parse_key_chord("Primary+k").unwrap()
+    assert(c_pk == .Char(input.KEY_K) && vk_pk == input.KEY_K && m_pk.primary())
+
+    (c_up, _, _, _) := qa.parse_key_chord("ArrowUp").unwrap()
+    assert(c_up == .Up)
+    (c_ent, _, _, _) := qa.parse_key_chord("Enter").unwrap()
+    assert(c_ent == .Return)
+    (c_esc, _, _, _) := qa.parse_key_chord("Escape").unwrap()
+    assert(c_esc == .Escape)
+    (c_sp, _, _, _) := qa.parse_key_chord("Space").unwrap()
+    assert(c_sp == .Space)
+    assert(qa.parse_key_chord("BogusMod+x").is_err())
+    assert(qa.parse_key_chord("").is_err())
+
+    // 3. Script parser covering comments, semicolons, quotes, and every command
+    script := "# header comment\nsize 1200 800\nmotion on; snapshot a.png; tree a.json\nclick 10 20\nclick_text \"Run Build\"\nclick_key btn_1\nclick_id 101\ndblclick 12 14\nrclick 16 18\nhover 20 22\nhover_text Overview\ndrag 10 20 80 20 5\nwheel 100 100 0 60\ntype \"hello world\"\nkey Primary+k\ntick 32\nsettle 1200\nassert_safe_zone\nassert_text Ready\nassert_settled\nassert_changed\n"
+    cmds := qa.parse_script(script).unwrap()
+    assert(cmds.len == 22, f"expected 22 parsed commands, got {cmds.len}")
+    assert(qa.parse_script("unknown_cmd 1 2").is_err())
+    assert(qa.parse_script("click 10").is_err())
+}
+
+@test fn runtime_agent_qa_tree_json_and_invariant_warnings() {
+    mut app := hd.HeadlessApp::new(400.0, 300.0, 2.0).unwrap()
+    defer { app.dispose() }
+    app.set_titlebar_metrics(84.0, 52.0, true)
+    th := theme.Theme::dark()
+
+    // Deliberately construct all invariant violations + a valid nested clickable (must NOT false-positive overlap)
+    bad_root := ui.div()
+        .size(400.0, 300.0)
+        .bg(th.bg_base)
+        // 1. Traffic-light safe-zone collision at (8, 8)
+        .child(
+            ui.div().key("safe_viol").absolute().left(8.0).top(8.0).size(40.0, 24.0)
+                .bg(th.accent).on_click(u64(11))
+                .child(ui.text("Logo").font_size(12.0).no_wrap())
+        )
+        // 2. Zero-size interactive node
+        .child(
+            ui.div().key("zero_btn").absolute().left(120.0).top(60.0).size(0.0, 0.0)
+                .on_click(u64(12))
+        )
+        // 3. Offscreen interactive node (x=420 > 400)
+        .child(
+            ui.div().key("off_btn").absolute().left(420.0).top(60.0).size(80.0, 28.0)
+                .bg(th.bg_elevated).on_click(u64(13))
+                .child(ui.text("Offscreen").font_size(12.0).no_wrap())
+        )
+        // 4. Clipped interactive node inside small non-scroll clip container
+        .child(
+            ui.div().key("clip_box").absolute().left(100.0).top(120.0).size(30.0, 28.0).clip_content()
+                .child(
+                    ui.div().key("clipped_btn").size(120.0, 28.0).bg(th.bg_elevated).on_click(u64(14))
+                        .child(ui.text("Wide Button").font_size(12.0).no_wrap())
+                )
+        )
+        // 5. Two overlapping sibling clickables at (180, 180)
+        .child(
+            ui.div().key("ov_a").absolute().left(180.0).top(180.0).size(80.0, 32.0)
+                .bg(th.bg_surface).on_click(u64(15))
+                .child(ui.text("Alpha").font_size(12.0).no_wrap())
+        )
+        .child(
+            ui.div().key("ov_b").absolute().left(190.0).top(185.0).size(80.0, 32.0)
+                .bg(th.bg_surface).on_click(u64(16))
+                .child(ui.text("Beta").font_size(12.0).no_wrap())
+        )
+        // 6. Nested clickable inside parent card (intentional nesting, MUST NOT count as overlap)
+        .child(
+            ui.div().key("parent_card").absolute().left(20.0).top(200.0).size(120.0, 50.0).p(6.0)
+                .bg(th.bg_surface).on_click(u64(17))
+                .child(
+                    ui.div().key("nested_btn").size(48.0, 24.0).bg(th.accent).on_click(u64(18))
+                        .child(ui.text("Pin").font_size(11.0).no_wrap())
+                )
+        )
+
+    app.render_frame(&bad_root).unwrap()
+    bad_snap := qa.capture_tree(&app, &bad_root)
+    assert(!bad_snap.invariants.safe_zone_ok, "expected safe_zone_ok=false for button at (8,8)")
+    assert(bad_snap.invariants.zero_size_interactive_count == 1, f"expected 1 zero-size, got {bad_snap.invariants.zero_size_interactive_count}")
+    assert(bad_snap.invariants.offscreen_interactive_count >= 1, "expected offscreen interactive count >= 1")
+    assert(bad_snap.invariants.clipped_interactive_count >= 1, "expected clipped interactive count >= 1")
+    assert(bad_snap.invariants.overlapping_clickables_count == 1, f"expected exactly 1 sibling overlap (nested card excluded), got {bad_snap.invariants.overlapping_clickables_count}")
+    assert(bad_snap.warnings.len >= 4, f"expected >= 4 warnings, got {bad_snap.warnings.len}")
+
+    // JSON output must be strictly valid RFC 8259 JSON
+    bad_json := bad_snap.to_json()
+    assert(json.Doc::parse(bad_json).is_ok(), "QaTreeSnapshot JSON must parse cleanly")
+
+    // Clean layout must report zero warnings and safe_zone_ok=true
+    clean_root := ui.col().size(400.0, 300.0).bg(th.bg_base)
+        .child(
+            tb_kit.unified_titlebar(
+                &th,
+                84.0,
+                52.0,
+                tb_kit.titlebar_title(&th, "CleanApp", "QA"),
+                tb_kit.titlebar_slot(),
+                ui.div().key("clean_btn").px_py(10.0, 5.0).rounded(6.0).bg(th.accent).on_click(u64(21))
+                    .child(ui.text("Action").font_size(12.0).no_wrap()),
+            )
+        )
+    app.render_frame(&clean_root).unwrap()
+    clean_snap := qa.capture_tree(&app, &clean_root)
+    assert(clean_snap.invariants.safe_zone_ok, "clean unified_titlebar must pass safe_zone_ok")
+    assert(clean_snap.invariants.zero_size_interactive_count == 0)
+    assert(clean_snap.invariants.offscreen_interactive_count == 0)
+    assert(clean_snap.invariants.overlapping_clickables_count == 0)
+    assert(clean_snap.invariants.clipped_interactive_count == 0)
+    assert(clean_snap.warnings.len == 0, f"expected 0 warnings on clean layout, got {clean_snap.warnings.len}")
+    assert(json.Doc::parse(clean_snap.to_json()).is_ok())
+}
+
+struct QaMiniAppState {
+    active_tab: i32,
+    typed: string,
+    cmd_k_hits: i32,
+    drag_total: f32,
+    scroll_y_seen: f32,
+    ctx_hits: i32,
+    dbl_hits: i32,
+    last_w: f32,
+    last_h: f32,
+}
+
+fn qa_mini_on_event(st: &mut QaMiniAppState, ev: &ui.UiEvent) -> bool {
+    match ev {
+        .Click(cid, _, clicks) => {
+            if cid == u64(9001) { st.active_tab = 0; return true }
+            if cid == u64(9002) { st.active_tab = 1; return true }
+            if cid == u64(9005) && clicks >= 2 { st.dbl_hits += 1; return true }
+            false
+        },
+        .Text(txt) => {
+            st.typed = st.typed.clone() + txt.clone()
+            true
+        },
+        .Key(code, _, mods) => {
+            if code == .Char(input.KEY_K) && mods.primary() {
+                st.cmd_k_hits += 1
+                return true
+            }
+            false
+        },
+        .DragMove(did, _, delta) if did == u64(9003) => {
+            st.drag_total += delta.x
+            true
+        },
+        .Scroll(sid, off) if sid == u64(9004) => {
+            st.scroll_y_seen = off.y
+            true
+        },
+        .ContextMenu(cmid, _, _) if cmid == u64(9006) => {
+            st.ctx_hits += 1
+            true
+        },
+        .Resize(sz, _) => {
+            st.last_w = sz.w
+            st.last_h = sz.h
+            true
+        },
+        _ => false,
+    }
+}
+
+fn qa_mini_build_tree(st: &mut QaMiniAppState, _app: &mut hd.HeadlessApp, w: f32, h: f32) -> ui.Node {
+    th := theme.Theme::dark()
+    pill_mid := cid.hash_string("qa_mini_tab_pill")
+    mut t0 := ui.div().key("tab_overview").px_py(12.0, 6.0).rounded(6.0).cursor(.Pointer).on_click(u64(9001)).focusable(u64(9101), 1)
+    mut t1 := ui.div().key("tab_inspector").px_py(12.0, 6.0).rounded(6.0).cursor(.Pointer).on_click(u64(9002)).focusable(u64(9102), 2)
+    pill := ui.div().key("tab_pill").absolute().inset_px(0.0, 0.0, 0.0, 0.0).rounded(6.0).bg(th.accent).morph_id(pill_mid)
+    if st.active_tab == 0 {
+        t0.push_child(move pill)
+    } else {
+        t1.push_child(move pill)
+    }
+    t0.push_child(ui.text("Overview").font_size(12.5).bold().text_color(color.Color::white()).no_wrap())
+    t1.push_child(ui.text("Inspector").font_size(12.5).bold().text_color(color.Color::white()).no_wrap())
+
+    status_lbl := if st.active_tab == 1 { "Inspector Active" } else { "Overview Active" }
+    cmdk_lbl := if st.cmd_k_hits > 0 { "CMDK_OK" } else { "CMDK_IDLE" }
+
+    mut sc_list := ui.scroll_y(u64(9004)).key("qa_scroll").w(260.0).h(140.0).bg(th.bg_surface).rounded(8.0).p(8.0).gap(6.0)
+    for i in 0..14 {
+        sc_list.push_child(
+            ui.div().h(28.0).px_py(8.0, 4.0).rounded(4.0).bg(th.bg_elevated)
+                .child(ui.text(f"Row {i + 1}").font_size(12.0).text_color(th.text_secondary).no_wrap())
+        )
+    }
+
+    ui.col().size(w, h).bg(th.bg_base)
+        .child(
+            tb_kit.unified_titlebar(
+                &th,
+                84.0,
+                52.0,
+                tb_kit.titlebar_title(&th, "QaMini", "E2E"),
+                ui.row().gap(8.0).items(.Center).child(move t0).child(move t1),
+                ui.text(status_lbl).font_size(12.0).text_color(th.text_secondary).no_wrap(),
+            )
+        )
+        .child(
+            ui.col().flex_1().p(16.0).gap(12.0)
+                .child(
+                    ui.row().gap(12.0).items(.Center)
+                        .child(
+                            ui.div().key("qa_input").w(200.0).h(32.0).px_py(10.0, 6.0).rounded(6.0)
+                                .bg(th.bg_surface).border(1.0, th.border_default)
+                                .focusable(u64(9103), 3).cursor(.IBeam)
+                                .child(ui.text(if st.typed.len > 0 { st.typed.clone() } else { "Type here" }).font_size(12.5).no_wrap())
+                        )
+                        .child(ui.text(cmdk_lbl).font_size(12.0).text_color(th.accent).no_wrap())
+                        .child(
+                            ui.div().key("qa_drag").w(180.0).h(32.0).px_py(10.0, 6.0).rounded(6.0)
+                                .bg(th.bg_elevated).on_drag(u64(9003)).cursor(.Grab)
+                                .child(ui.text(f"Drag:{i32(st.drag_total)}").font_size(12.0).no_wrap())
+                        )
+                )
+                .child(
+                    ui.row().gap(12.0)
+                        .child(move sc_list)
+                        .child(
+                            ui.div().key("qa_ctx").w(160.0).h(60.0).p(10.0).rounded(8.0)
+                                .bg(th.bg_surface).on_click(u64(9005)).on_context_menu(u64(9006))
+                                .child(ui.text(f"Ctx:{st.ctx_hits} Dbl:{st.dbl_hits}").font_size(12.0).no_wrap())
+                        )
+                )
+        )
+}
+
+fn qa_mini_clear(st: &QaMiniAppState) -> color.Color {
+    _ := st
+    theme.Theme::dark().bg_base
+}
+
+@test fn runtime_agent_qa_script_and_smoke_e2e() {
+    // 1. End-to-end --qa-script execution covering click_text, click_key, type, key, drag, wheel, settle, assertions
+    mut app := hd.HeadlessApp::new(960.0, 600.0, 2.0).unwrap()
+    defer { app.dispose() }
+    app.set_titlebar_metrics(84.0, 52.0, true)
+
+    mut st := QaMiniAppState {
+        active_tab: 0,
+        typed: "",
+        cmd_k_hits: 0,
+        drag_total: 0.0,
+        scroll_y_seen: 0.0,
+        ctx_hits: 0,
+        dbl_hits: 0,
+        last_w: 960.0,
+        last_h: 600.0,
+    }
+
+    // Pre-render once to locate drag/scroll/ctx rects cleanly for script coordinates
+    r0 := qa_mini_build_tree(&mut st, &mut app, 960.0, 600.0)
+    app.render_frame(&r0).unwrap()
+    dr := app.rect_of("qa_drag").unwrap()
+    sr := app.rect_of("qa_scroll").unwrap()
+    cr := app.rect_of("qa_ctx").unwrap()
+
+    script := f"motion on\nassert_safe_zone\nsnapshot 00_init.png\ntree 00_init.json\nhover_text Overview\nclick_text Inspector\nsettle 1500\nassert_settled\nassert_text Inspector Active\nassert_changed\nclick_key qa_input\ntype hello\nkey Primary+k\nassert_text hello\nassert_text CMDK_OK\ndrag {i32(dr.x + 12.0)} {i32(dr.center().y)} {i32(dr.x + 92.0)} {i32(dr.center().y)} 6\nwheel {i32(sr.center().x)} {i32(sr.center().y)} 0 80\ndblclick {i32(cr.center().x)} {i32(cr.center().y)}\nrclick {i32(cr.center().x)} {i32(cr.center().y)}\nkey Tab\nsnapshot 01_final.png\n"
+
+    out_script_dir := "/tmp/stilrent_qa_e2e_script_test"
+    rep := qa.run_script_on_app(
+        &mut app,
+        "QaMini",
+        script,
+        out_script_dir.clone(),
+        &mut st,
+        qa_mini_on_event,
+        qa_mini_build_tree,
+        qa_mini_clear,
+    ).unwrap()
+
+    assert(rep.passed, f"expected QA script to pass, summary: {rep.summary()}")
+    assert(rep.total_motion_frames > 0, "morph pill tab switch must animate motion frames")
+    assert(rep.settled_cleanly, "animations must settle cleanly")
+    assert(st.active_tab == 1, "click_text Inspector must activate tab 1")
+    assert(st.typed == "hello", f"expected typed 'hello', got '{st.typed}'")
+    assert(st.cmd_k_hits == 1, "Primary+k must trigger key handler")
+    assert(st.drag_total > 40.0, f"drag must accumulate delta.x > 40, got {st.drag_total}")
+    assert(st.scroll_y_seen > 10.0, f"wheel must scroll container, got {st.scroll_y_seen}")
+    assert(st.dbl_hits >= 1, "dblclick must trigger click_count >= 2")
+    assert(st.ctx_hits >= 1, "rclick must trigger ContextMenu")
+    assert(rep.files.len == 3, f"expected 3 output files, got {rep.files.len}")
+    assert(sys.metadata(out_script_dir.clone() + "/report.json").ok)
+    assert(json.Doc::parse(rep.to_json()).is_ok(), "script report.json must be valid JSON")
+
+    // Verify negative assert_changed catches no-op interaction (already hovered at empty corner)
+    _ := app.move_mouse(2.0, 2.0)
+    neg_rep := qa.run_script_on_app(
+        &mut app,
+        "QaMiniNeg",
+        "hover 2 2; assert_changed",
+        "",
+        &mut st,
+        qa_mini_on_event,
+        qa_mini_build_tree,
+        qa_mini_clear,
+    ).unwrap()
+    assert(!neg_rep.passed, "assert_changed must fail when UI did not change")
+
+    // 2. End-to-end --qa-smoke verifying desktop + live interaction pixel/tree diff + compact reflow
+    mut app2 := hd.HeadlessApp::new(1440.0, 900.0, 2.0).unwrap()
+    defer { app2.dispose() }
+    app2.set_titlebar_metrics(84.0, 52.0, true)
+    mut st2 := QaMiniAppState {
+        active_tab: 0,
+        typed: "",
+        cmd_k_hits: 0,
+        drag_total: 0.0,
+        scroll_y_seen: 0.0,
+        ctx_hits: 0,
+        dbl_hits: 0,
+        last_w: 1440.0,
+        last_h: 900.0,
+    }
+    out_smoke_dir := "/tmp/stilrent_qa_e2e_smoke_test"
+    smoke := qa.run_smoke_on_app(
+        &mut app2,
+        "QaMini",
+        out_smoke_dir.clone(),
+        &mut st2,
+        qa_mini_on_event,
+        qa_mini_build_tree,
+        qa_mini_clear,
+    ).unwrap()
+
+    assert(smoke.passed, f"expected QA smoke to pass, summary: {smoke.summary()}")
+    assert(smoke.responsive, "QaMini must be detected as responsive")
+    assert(smoke.pixel_diff_pct > 0.0, f"expected pixel_diff_pct > 0, got {smoke.pixel_diff_pct}")
+    assert(smoke.tree_diff.changed, "expected UI tree diff after live clicks/Tab/wheel")
+    assert(smoke.settled_cleanly, "smoke animations must settle cleanly")
+    assert(smoke.desktop_invariants.safe_zone_ok && smoke.compact_invariants.safe_zone_ok)
+    assert((st2.last_w - 820.0).abs() < 0.5 && (st2.last_h - 720.0).abs() < 0.5, "compact resize must dispatch Resize(820x720)")
+    assert(smoke.files.len == 6, f"expected 6 smoke artifacts (3 png + 3 json), got {smoke.files.len}")
+    assert(sys.metadata(out_smoke_dir.clone() + "/report.json").ok)
+    assert(json.Doc::parse(smoke.to_json()).is_ok(), "smoke report.json must be valid JSON")
 }

@@ -1,0 +1,2402 @@
+// Stilrent Agent QA, Visual Inspection & Interactive Verification Harness.
+// 100% pure Dunder (zero shims, zero unsafe), cross-target (arm64-macos, x86_64-linux, wasm32).
+// Reuses HeadlessApp, InteractionState hitboxes, A11yRole, FramePipeline inspect/safe-zone checks,
+// VirtualClock, MotionBank, and pure-Dunder PNG export to drive and verify any Stilrent app.
+
+capability filesystem
+
+import std.bytes as bytes
+import std.json as json
+import std.map as map
+import std.sys as sys
+import ..a11y.a11y as a11y
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import .headless as hd
+import .node as ui
+import .pipeline as pipe
+
+const MAX_SCRIPT_BYTES: i32 = 1_048_576
+const MAX_WARNINGS_PER_CAT: i32 = 16
+const SAFE_ZONE_W: f32 = 76.0
+const SAFE_ZONE_H: f32 = 38.0
+const COMPACT_W: f32 = 820.0
+const COMPACT_H: f32 = 720.0
+
+// --- CLI Mode & Options ---
+
+@derive(Eq, Hash, Display)
+pub enum QaMode {
+    None,
+    Tree,
+    Script,
+    Smoke,
+}
+
+pub struct QaCliOptions {
+    mode: QaMode,
+    tree_path: string,
+    script_spec: string,
+    out_dir: string,
+    smoke_dir: string,
+    width: f32,
+    height: f32,
+    has_size: bool,
+    scale: f32,
+    quiet: bool,
+}
+
+impl QaCliOptions {
+    pub fn none(default_w: f32, default_h: f32) -> Self {
+        Self {
+            mode: .None,
+            tree_path: "",
+            script_spec: "",
+            out_dir: "",
+            smoke_dir: "",
+            width: if default_w > 0.0 { default_w } else { 1440.0 },
+            height: if default_h > 0.0 { default_h } else { 900.0 },
+            has_size: false,
+            scale: 2.0,
+            quiet: false,
+        }
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.mode != .None
+    }
+
+    pub fn parse_slice(args: &[]string, default_w: f32, default_h: f32) -> Self {
+        mut out := Self::none(default_w, default_h)
+        mut i: i32 = 0
+        while i < args.len {
+            arg := &args[i]
+            if arg == "--qa-tree" && i + 1 < args.len {
+                out.mode = .Tree
+                out.tree_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--qa-script" && i + 1 < args.len {
+                out.mode = .Script
+                out.script_spec = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--qa-out" && i + 1 < args.len {
+                out.out_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--qa-smoke" && i + 1 < args.len {
+                out.mode = .Smoke
+                out.smoke_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--size" && i + 1 < args.len {
+                (pw, ph, ok) := parse_wh_str(&args[i + 1], out.width, out.height)
+                if ok {
+                    out.width = pw
+                    out.height = ph
+                    out.has_size = true
+                }
+                i += 2
+                continue
+            }
+            if arg == "--scale" && i + 1 < args.len {
+                match parse_f32_str(&args[i + 1]) {
+                    .Some(s) if s >= 1.0 && s <= 4.0 => { out.scale = s },
+                    _ => {},
+                }
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        out
+    }
+
+    pub fn parse_process_args(default_w: f32, default_h: f32) -> Self {
+        if target_is("wasm32") {
+            return Self::none(default_w, default_h)
+        }
+        argc := sys.arg_count()
+        mut raw: []string = []
+        for i in 1..argc {
+            raw.push(sys.arg(i))
+        }
+        Self::parse_slice(&raw, default_w, default_h)
+    }
+}
+
+// --- Structured QA Tree & Invariant Models ---
+
+pub struct QaWindowInfo {
+    width: f32,
+    height: f32,
+    scale: f32,
+}
+
+pub struct QaInvariants {
+    safe_zone_ok: bool,
+    zero_size_interactive_count: i32,
+    offscreen_interactive_count: i32,
+    overlapping_clickables_count: i32,
+    clipped_interactive_count: i32,
+    active_motions: i32,
+    settled_cleanly: bool,
+}
+
+impl QaInvariants {
+    pub fn zero() -> Self {
+        Self {
+            safe_zone_ok: true,
+            zero_size_interactive_count: 0,
+            offscreen_interactive_count: 0,
+            overlapping_clickables_count: 0,
+            clipped_interactive_count: 0,
+            active_motions: 0,
+            settled_cleanly: true,
+        }
+    }
+}
+
+pub struct QaNode {
+    index: i32,
+    parent: i32,
+    stable_key: u64,
+    key_name: string,
+    role: string,
+    label: string,
+    rect: geom.Rect,
+    clip_rect: geom.Rect,
+    click_id: u64,
+    drag_id: u64,
+    scroll_id: u64,
+    focus_id: u64,
+    context_menu_id: u64,
+    focusable: bool,
+    cursor: string,
+    z_layer: i32,
+    hovered: bool,
+    focused: bool,
+    clipped: bool,
+}
+
+impl QaNode {
+    pub fn visible_rect(&self) -> geom.Rect {
+        self.rect.intersect(self.clip_rect)
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.click_id != 0 || self.drag_id != 0 || self.focus_id != 0 || self.focusable || self.context_menu_id != 0
+    }
+}
+
+pub struct QaTreeDiff {
+    added: i32,
+    removed: i32,
+    moved: i32,
+    label_changed: i32,
+    changed: bool,
+}
+
+impl QaTreeDiff {
+    pub fn empty() -> Self {
+        Self { added: 0, removed: 0, moved: 0, label_changed: 0, changed: false }
+    }
+}
+
+pub struct QaTreeSnapshot {
+    window: QaWindowInfo,
+    invariants: QaInvariants,
+    nodes: []QaNode,
+    warnings: []string,
+}
+
+// --- Script Command & Report Models ---
+
+pub enum QaCommandKind {
+    Size(f32, f32),
+    Motion(bool),
+    Snapshot(string),
+    Tree(string),
+    Click(f32, f32),
+    ClickText(string),
+    ClickKey(string),
+    ClickId(u64),
+    DblClick(f32, f32),
+    RClick(f32, f32),
+    Hover(f32, f32),
+    HoverText(string),
+    Drag(f32, f32, f32, f32, i32),
+    Wheel(f32, f32, f32, f32),
+    TypeText(string),
+    Key(string),
+    Tick(f64),
+    Settle(f64),
+    AssertSafeZone,
+    AssertText(string),
+    AssertSettled,
+    AssertChanged,
+}
+
+pub struct QaCommand {
+    line_num: i32,
+    raw: string,
+    kind: QaCommandKind,
+}
+
+pub struct QaStepResult {
+    index: i32,
+    command: string,
+    passed: bool,
+    detail: string,
+    file_path: string,
+    pixel_diff_pct: f64,
+    motion_frames: i32,
+    settled_cleanly: bool,
+    events_handled: i32,
+}
+
+pub struct QaScriptReport {
+    app: string,
+    passed: bool,
+    out_dir: string,
+    steps: []QaStepResult,
+    files: []string,
+    total_motion_frames: i32,
+    settled_cleanly: bool,
+    warnings: []string,
+}
+
+pub struct QaSmokeReport {
+    app: string,
+    passed: bool,
+    responsive: bool,
+    out_dir: string,
+    desktop_snapshot: string,
+    desktop_tree: string,
+    desktop_window: QaWindowInfo,
+    desktop_invariants: QaInvariants,
+    desktop_warnings: []string,
+    interacted_snapshot: string,
+    interacted_tree: string,
+    interacted_invariants: QaInvariants,
+    interacted_warnings: []string,
+    actions_dispatched: i32,
+    events_handled: i32,
+    motion_frames: i32,
+    settled_cleanly: bool,
+    pixel_diff_pct: f64,
+    tree_diff: QaTreeDiff,
+    compact_snapshot: string,
+    compact_tree: string,
+    compact_window: QaWindowInfo,
+    compact_invariants: QaInvariants,
+    compact_warnings: []string,
+    files: []string,
+    warnings: []string,
+}
+
+// --- Pure String / Number / Path Helpers ---
+
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= u8(65) && b <= u8(90) { b + u8(32) } else { b }
+}
+
+fn eq_ci(a: &string, b: &string) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) { return false }
+    }
+    true
+}
+
+fn contains_ci(hay: &string, needle: &string) -> bool {
+    if needle.len == 0 { return true }
+    if needle.len > hay.len { return false }
+    limit := hay.len - needle.len + 1
+    for i in 0..limit {
+        mut ok := true
+        for j in 0..needle.len {
+            if to_lower_ascii(hay[i + j]) != to_lower_ascii(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn trim_ascii(s: &string) -> string {
+    mut start := 0
+    while start < s.len && (s[start] == u8(32) || s[start] == u8(9) || s[start] == u8(13) || s[start] == u8(10)) {
+        start += 1
+    }
+    mut end := s.len
+    while end > start && (s[end - 1] == u8(32) || s[end - 1] == u8(9) || s[end - 1] == u8(13) || s[end - 1] == u8(10)) {
+        end -= 1
+    }
+    if start >= end { return "" }
+    s.as_str()[start..end].to_string()
+}
+
+fn parse_i32_str(s: &string) -> Option<i32> {
+    t := trim_ascii(s)
+    if t.len == 0 { return .None }
+    mut start := 0
+    mut neg := false
+    if t[0] == u8(45) {
+        neg = true
+        start = 1
+    } else if t[0] == u8(43) {
+        start = 1
+    }
+    if start >= t.len { return .None }
+    mut val: i64 = 0
+    for i in start..t.len {
+        b := t[i]
+        if b < u8(48) || b > u8(57) { return .None }
+        val = val * 10 + i64(b - u8(48))
+        if val > i64(2_147_483_647) { return .None }
+    }
+    if neg { .Some(i32(-val)) } else { .Some(i32(val)) }
+}
+
+fn parse_u64_str(s: &string) -> Option<u64> {
+    t := trim_ascii(s)
+    if t.len == 0 { return .None }
+    // Support 0x hex or decimal
+    if t.len > 2 && t[0] == u8(48) && (t[1] == u8(120) || t[1] == u8(88)) {
+        mut val: u64 = 0
+        for i in 2..t.len {
+            b := t[i]
+            mut d: u64 = 0
+            if b >= u8(48) && b <= u8(57) {
+                d = u64(b - u8(48))
+            } else if b >= u8(97) && b <= u8(102) {
+                d = u64(b - u8(97) + u8(10))
+            } else if b >= u8(65) && b <= u8(70) {
+                d = u64(b - u8(65) + u8(10))
+            } else {
+                return .None
+            }
+            val = val * u64(16) + d
+        }
+        return .Some(val)
+    }
+    mut val: u64 = 0
+    for i in 0..t.len {
+        b := t[i]
+        if b < u8(48) || b > u8(57) { return .None }
+        val = val * u64(10) + u64(b - u8(48))
+    }
+    .Some(val)
+}
+
+fn parse_f64_str(s: &string) -> Option<f64> {
+    t := trim_ascii(s)
+    if t.len == 0 { return .None }
+    mut start := 0
+    mut neg := false
+    if t[0] == u8(45) {
+        neg = true
+        start = 1
+    } else if t[0] == u8(43) {
+        start = 1
+    }
+    if start >= t.len { return .None }
+    mut int_part: f64 = 0.0
+    mut frac_part: f64 = 0.0
+    mut frac_div: f64 = 1.0
+    mut seen_dot := false
+    mut saw_digit := false
+    for i in start..t.len {
+        b := t[i]
+        if b == u8(46) && !seen_dot {
+            seen_dot = true
+            continue
+        }
+        if b < u8(48) || b > u8(57) { return .None }
+        saw_digit = true
+        d := f64(b - u8(48))
+        if seen_dot {
+            frac_div = frac_div * 10.0
+            frac_part = frac_part + d / frac_div
+        } else {
+            int_part = int_part * 10.0 + d
+        }
+    }
+    if !saw_digit { return .None }
+    v := int_part + frac_part
+    .Some(if neg { -v } else { v })
+}
+
+fn parse_f32_str(s: &string) -> Option<f32> {
+    match parse_f64_str(s) {
+        .Some(v) => .Some(f32(v)),
+        .None => .None,
+    }
+}
+
+fn parse_wh_str(s: &string, fallback_w: f32, fallback_h: f32) -> (f32, f32, bool) {
+    mut sep: i32 = -1
+    for i in 0..s.len {
+        if s[i] == u8(120) || s[i] == u8(88) {
+            sep = i
+            break
+        }
+    }
+    if sep <= 0 || sep + 1 >= s.len {
+        return (fallback_w, fallback_h, false)
+    }
+    w_s := s.as_str()[0..sep].to_string()
+    h_s := s.as_str()[(sep + 1)..s.len].to_string()
+    match parse_i32_str(&w_s) {
+        .Some(w) => match parse_i32_str(&h_s) {
+            .Some(h) if w >= 320 && h >= 240 && w <= 4096 && h <= 4096 => return (f32(w), f32(h), true),
+            _ => {},
+        },
+        .None => {},
+    }
+    (fallback_w, fallback_h, false)
+}
+
+fn parent_dir_of(path: &string) -> string {
+    mut i := path.len - 1
+    while i >= 0 {
+        if path[i] == u8(47) {
+            if i == 0 { return "/" }
+            return path.as_str()[0..i].to_string()
+        }
+        i -= 1
+    }
+    ""
+}
+
+fn join_path(dir: &string, name: &string) -> string {
+    if name.len > 0 && name[0] == u8(47) {
+        return name.clone()
+    }
+    if dir.len == 0 {
+        return name.clone()
+    }
+    if dir[dir.len - 1] == u8(47) {
+        return dir.clone() + name.clone()
+    }
+    dir.clone() + "/" + name.clone()
+}
+
+@requires(filesystem)
+fn ensure_dir_exists(dir: &string) {
+    if dir.len == 0 || target_is("wasm32") { return }
+    m := sys.metadata(dir.clone())
+    if m.ok && m.is_dir { return }
+    mut pos := 0
+    if dir[0] == u8(47) { pos = 1 }
+    while pos <= dir.len {
+        if pos == dir.len || dir[pos] == u8(47) {
+            if pos > 0 {
+                prefix := dir.as_str()[0..pos].to_string()
+                pm := sys.metadata(prefix.clone())
+                if !pm.ok {
+                    _ := sys.mkdir(prefix)
+                }
+            }
+        }
+        pos += 1
+    }
+}
+
+@requires(filesystem)
+fn ensure_parent_dir(path: &string) {
+    dir := parent_dir_of(path)
+    if dir.len > 0 {
+        ensure_dir_exists(&dir)
+    }
+}
+
+@requires(filesystem)
+fn write_text_file(path: string, content: string) -> Result<(), string> {
+    if target_is("wasm32") {
+        return .Err("filesystem writes unsupported on wasm32")
+    }
+    ensure_parent_dir(&path)
+    match sys.write(path.clone(), content) {
+        .Ok(_) => .Ok,
+        .Err(_) => .Err(f"failed to write file: {path}"),
+    }
+}
+
+fn safe_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn round2(v: f64) -> f64 {
+    if !v.is_finite() { return 0.0 }
+    (v * 100.0).round() / 100.0
+}
+
+fn rect_str(r: geom.Rect) -> string {
+    f"[{i32(r.x.round())},{i32(r.y.round())},{i32(r.w.round())},{i32(r.h.round())}]"
+}
+
+fn cursor_name(c: input.CursorKind) -> string {
+    match c {
+        .Arrow => "Arrow",
+        .IBeam => "IBeam",
+        .Pointer => "Pointer",
+        .ResizeEW => "ResizeEW",
+        .ResizeNS => "ResizeNS",
+        .ResizeNWSE => "ResizeNWSE",
+        .ResizeNESW => "ResizeNESW",
+        .Grab => "Grab",
+        .Grabbing => "Grabbing",
+        .Crosshair => "Crosshair",
+        .NotAllowed => "NotAllowed",
+    }
+}
+
+fn role_name(r: a11y.A11yRole) -> string {
+    match r {
+        .None => "None",
+        .Generic => "Generic",
+        .Region => "Region",
+        .Main => "Main",
+        .Navigation => "Navigation",
+        .Banner => "Banner",
+        .Toolbar => "Toolbar",
+        .Heading => "Heading",
+        .Text => "Text",
+        .Button => "Button",
+        .Toggle => "Toggle",
+        .Checkbox => "Checkbox",
+        .Radio => "Radio",
+        .Slider => "Slider",
+        .TextInput => "TextInput",
+        .SearchBox => "SearchBox",
+        .Tab => "Tab",
+        .TabList => "TabList",
+        .List => "List",
+        .ListItem => "ListItem",
+        .Menu => "Menu",
+        .MenuItem => "MenuItem",
+        .Dialog => "Dialog",
+        .Alert => "Alert",
+        .Status => "Status",
+        .ProgressBar => "ProgressBar",
+        .Image => "Image",
+        .Canvas => "Canvas",
+        .Link => "Link",
+        .Tooltip => "Tooltip",
+    }
+}
+
+// --- JSON Serialization Helpers ---
+
+fn write_invariants_json(out: &mut []u8, inv: &QaInvariants) {
+    bytes.append_utf8(out, "{\"safe_zone_ok\":")
+    json.write_bool(out, inv.safe_zone_ok)
+    bytes.append_utf8(out, ",\"zero_size_interactive_count\":")
+    json.write_i64(out, i64(inv.zero_size_interactive_count))
+    bytes.append_utf8(out, ",\"offscreen_interactive_count\":")
+    json.write_i64(out, i64(inv.offscreen_interactive_count))
+    bytes.append_utf8(out, ",\"overlapping_clickables_count\":")
+    json.write_i64(out, i64(inv.overlapping_clickables_count))
+    bytes.append_utf8(out, ",\"clipped_interactive_count\":")
+    json.write_i64(out, i64(inv.clipped_interactive_count))
+    bytes.append_utf8(out, ",\"active_motions\":")
+    json.write_i64(out, i64(inv.active_motions))
+    bytes.append_utf8(out, ",\"settled_cleanly\":")
+    json.write_bool(out, inv.settled_cleanly)
+    out.push(b'}')
+}
+
+fn write_window_json(out: &mut []u8, win: &QaWindowInfo) {
+    bytes.append_utf8(out, "{\"width\":")
+    _ := json.write_f64(out, round2(f64(win.width)))
+    bytes.append_utf8(out, ",\"height\":")
+    _ := json.write_f64(out, round2(f64(win.height)))
+    bytes.append_utf8(out, ",\"scale\":")
+    _ := json.write_f64(out, round2(f64(win.scale)))
+    out.push(b'}')
+}
+
+fn write_string_array_json(out: &mut []u8, items: &[]string) {
+    out.push(b'[')
+    for i in 0..items.len {
+        if i > 0 { out.push(b',') }
+        json.write_str(out, items[i].clone())
+    }
+    out.push(b']')
+}
+
+fn write_tree_diff_json(out: &mut []u8, d: &QaTreeDiff) {
+    bytes.append_utf8(out, "{\"added\":")
+    json.write_i64(out, i64(d.added))
+    bytes.append_utf8(out, ",\"removed\":")
+    json.write_i64(out, i64(d.removed))
+    bytes.append_utf8(out, ",\"moved\":")
+    json.write_i64(out, i64(d.moved))
+    bytes.append_utf8(out, ",\"label_changed\":")
+    json.write_i64(out, i64(d.label_changed))
+    bytes.append_utf8(out, ",\"changed\":")
+    json.write_bool(out, d.changed)
+    out.push(b'}')
+}
+
+impl QaTreeSnapshot {
+    pub fn to_json(&self) -> string {
+        mut out: []u8 = []
+        bytes.append_utf8(&mut out, "{\"window\":")
+        write_window_json(&mut out, &self.window)
+        bytes.append_utf8(&mut out, ",\"invariants\":")
+        write_invariants_json(&mut out, &self.invariants)
+        bytes.append_utf8(&mut out, ",\"nodes\":[")
+        for i in 0..self.nodes.len {
+            if i > 0 { out.push(b',') }
+            n := &self.nodes[i]
+            bytes.append_utf8(&mut out, "{\"stable_key\":")
+            json.write_u64(&mut out, n.stable_key)
+            bytes.append_utf8(&mut out, ",\"key_name\":")
+            json.write_str(&mut out, n.key_name.clone())
+            bytes.append_utf8(&mut out, ",\"role\":")
+            json.write_str(&mut out, n.role.clone())
+            bytes.append_utf8(&mut out, ",\"label\":")
+            json.write_str(&mut out, n.label.clone())
+            bytes.append_utf8(&mut out, ",\"rect\":[")
+            _ := json.write_f64(&mut out, round2(f64(n.rect.x)))
+            out.push(b',')
+            _ := json.write_f64(&mut out, round2(f64(n.rect.y)))
+            out.push(b',')
+            _ := json.write_f64(&mut out, round2(f64(n.rect.w)))
+            out.push(b',')
+            _ := json.write_f64(&mut out, round2(f64(n.rect.h)))
+            bytes.append_utf8(&mut out, "],\"click_id\":")
+            json.write_u64(&mut out, n.click_id)
+            bytes.append_utf8(&mut out, ",\"drag_id\":")
+            json.write_u64(&mut out, n.drag_id)
+            bytes.append_utf8(&mut out, ",\"scroll_id\":")
+            json.write_u64(&mut out, n.scroll_id)
+            bytes.append_utf8(&mut out, ",\"focus_id\":")
+            json.write_u64(&mut out, n.focus_id)
+            bytes.append_utf8(&mut out, ",\"cursor\":")
+            json.write_str(&mut out, n.cursor.clone())
+            bytes.append_utf8(&mut out, ",\"z_layer\":")
+            json.write_i64(&mut out, i64(n.z_layer))
+            bytes.append_utf8(&mut out, ",\"hovered\":")
+            json.write_bool(&mut out, n.hovered)
+            bytes.append_utf8(&mut out, ",\"focused\":")
+            json.write_bool(&mut out, n.focused)
+            bytes.append_utf8(&mut out, ",\"clipped\":")
+            json.write_bool(&mut out, n.clipped)
+            out.push(b'}')
+        }
+        bytes.append_utf8(&mut out, "],\"warnings\":")
+        write_string_array_json(&mut out, &self.warnings)
+        out.push(b'}')
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    pub fn has_text(&self, query: &string) -> bool {
+        if query.len == 0 { return true }
+        for i in 0..self.nodes.len {
+            n := &self.nodes[i]
+            vis := n.visible_rect()
+            if vis.w > 0.5 && vis.h > 0.5 && n.label.len > 0 && contains_ci(&n.label, query) {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn find_by_text(&self, query: &string, prefer_interactive: bool) -> Option<i32> {
+        if query.len == 0 { return .None }
+        // Pass 1: exact case-insensitive match on interactive node (highest z_layer)
+        mut best := -1
+        mut best_score := -1
+        for i in 0..self.nodes.len {
+            n := &self.nodes[i]
+            vis := n.visible_rect()
+            if vis.w <= 0.5 || vis.h <= 0.5 || n.label.len == 0 { continue }
+            is_exact := eq_ci(&n.label, query)
+            is_sub := is_exact || contains_ci(&n.label, query)
+            if !is_sub { continue }
+            mut score := 10
+            if is_exact { score += 100 }
+            if prefer_interactive && n.is_interactive() { score += 50 }
+            if prefer_interactive && n.click_id != 0 { score += 25 }
+            score += n.z_layer
+            // Prefer shorter label on substring match (more specific)
+            if !is_exact && n.label.len < 64 {
+                score += (64 - n.label.len) / 8
+            }
+            if score > best_score {
+                best_score = score
+                best = i
+            }
+        }
+        if best >= 0 { .Some(best) } else { .None }
+    }
+
+    pub fn find_by_key(&self, key: &string) -> Option<i32> {
+        if key.len == 0 { return .None }
+        mut best := -1
+        mut best_z := -2_000_000_000
+        for i in 0..self.nodes.len {
+            n := &self.nodes[i]
+            if n.key_name == key && n.z_layer >= best_z {
+                best = i
+                best_z = n.z_layer
+            }
+        }
+        if best >= 0 { .Some(best) } else { .None }
+    }
+
+    pub fn find_by_click_id(&self, cid: u64) -> Option<i32> {
+        if cid == 0 { return .None }
+        mut best := -1
+        mut best_z := -2_000_000_000
+        for i in 0..self.nodes.len {
+            n := &self.nodes[i]
+            vis := n.visible_rect()
+            if n.click_id == cid && vis.w > 0.5 && vis.h > 0.5 && n.z_layer >= best_z {
+                best = i
+                best_z = n.z_layer
+            }
+        }
+        if best >= 0 { .Some(best) } else { .None }
+    }
+
+    pub fn diff_from(&self, before: &QaTreeSnapshot) -> QaTreeDiff {
+        mut before_map := map.Map<u64, i32>::new()
+        for i in 0..before.nodes.len {
+            before_map.put(before.nodes[i].stable_key, i)
+        }
+        mut after_map := map.Map<u64, i32>::new()
+        mut added := 0
+        mut moved := 0
+        mut label_changed := 0
+        for i in 0..self.nodes.len {
+            n := &self.nodes[i]
+            after_map.put(n.stable_key, i)
+            match before_map.get(n.stable_key) {
+                .None => { added += 1 },
+                .Some(bi) => {
+                    bn := &before.nodes[bi]
+                    if (n.rect.x - bn.rect.x).abs() > 1.0 ||
+                        (n.rect.y - bn.rect.y).abs() > 1.0 ||
+                        (n.rect.w - bn.rect.w).abs() > 1.0 ||
+                        (n.rect.h - bn.rect.h).abs() > 1.0 {
+                        moved += 1
+                    }
+                    if n.label != bn.label || n.focused != bn.focused || n.hovered != bn.hovered {
+                        label_changed += 1
+                    }
+                },
+            }
+        }
+        mut removed := 0
+        for i in 0..before.nodes.len {
+            if !after_map.contains(before.nodes[i].stable_key) {
+                removed += 1
+            }
+        }
+        QaTreeDiff {
+            added: added,
+            removed: removed,
+            moved: moved,
+            label_changed: label_changed,
+            changed: added > 0 || removed > 0 || moved > 0 || label_changed > 0,
+        }
+    }
+}
+
+impl QaScriptReport {
+    pub fn to_json(&self) -> string {
+        mut out: []u8 = []
+        bytes.append_utf8(&mut out, "{\"app\":")
+        json.write_str(&mut out, self.app.clone())
+        bytes.append_utf8(&mut out, ",\"mode\":\"script\",\"passed\":")
+        json.write_bool(&mut out, self.passed)
+        bytes.append_utf8(&mut out, ",\"out_dir\":")
+        json.write_str(&mut out, self.out_dir.clone())
+        bytes.append_utf8(&mut out, ",\"total_motion_frames\":")
+        json.write_i64(&mut out, i64(self.total_motion_frames))
+        bytes.append_utf8(&mut out, ",\"settled_cleanly\":")
+        json.write_bool(&mut out, self.settled_cleanly)
+        bytes.append_utf8(&mut out, ",\"steps\":[")
+        for i in 0..self.steps.len {
+            if i > 0 { out.push(b',') }
+            s := &self.steps[i]
+            bytes.append_utf8(&mut out, "{\"index\":")
+            json.write_i64(&mut out, i64(s.index))
+            bytes.append_utf8(&mut out, ",\"command\":")
+            json.write_str(&mut out, s.command.clone())
+            bytes.append_utf8(&mut out, ",\"passed\":")
+            json.write_bool(&mut out, s.passed)
+            bytes.append_utf8(&mut out, ",\"detail\":")
+            json.write_str(&mut out, s.detail.clone())
+            bytes.append_utf8(&mut out, ",\"file\":")
+            json.write_str(&mut out, s.file_path.clone())
+            bytes.append_utf8(&mut out, ",\"pixel_diff_pct\":")
+            _ := json.write_f64(&mut out, round2(s.pixel_diff_pct))
+            bytes.append_utf8(&mut out, ",\"motion_frames\":")
+            json.write_i64(&mut out, i64(s.motion_frames))
+            bytes.append_utf8(&mut out, ",\"settled_cleanly\":")
+            json.write_bool(&mut out, s.settled_cleanly)
+            bytes.append_utf8(&mut out, ",\"events_handled\":")
+            json.write_i64(&mut out, i64(s.events_handled))
+            out.push(b'}')
+        }
+        bytes.append_utf8(&mut out, "],\"files\":")
+        write_string_array_json(&mut out, &self.files)
+        bytes.append_utf8(&mut out, ",\"warnings\":")
+        write_string_array_json(&mut out, &self.warnings)
+        out.push(b'}')
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    pub fn summary(&self) -> string {
+        mut ok_n := 0
+        for i in 0..self.steps.len {
+            if self.steps[i].passed { ok_n += 1 }
+        }
+        st := if self.passed { "PASS" } else { "FAIL" }
+        rep_path := if self.out_dir.len > 0 { join_path(&self.out_dir, &"report.json") } else { "(memory)" }
+        f"QA SCRIPT {st} | {self.app} | steps={ok_n}/{self.steps.len} | motions={self.total_motion_frames}f settled={self.settled_cleanly} | files={self.files.len} | report={rep_path}"
+    }
+}
+
+impl QaSmokeReport {
+    pub fn to_json(&self) -> string {
+        mut out: []u8 = []
+        bytes.append_utf8(&mut out, "{\"app\":")
+        json.write_str(&mut out, self.app.clone())
+        bytes.append_utf8(&mut out, ",\"mode\":\"smoke\",\"passed\":")
+        json.write_bool(&mut out, self.passed)
+        bytes.append_utf8(&mut out, ",\"responsive\":")
+        json.write_bool(&mut out, self.responsive)
+        bytes.append_utf8(&mut out, ",\"out_dir\":")
+        json.write_str(&mut out, self.out_dir.clone())
+        bytes.append_utf8(&mut out, ",\"desktop\":{\"snapshot\":")
+        json.write_str(&mut out, self.desktop_snapshot.clone())
+        bytes.append_utf8(&mut out, ",\"tree\":")
+        json.write_str(&mut out, self.desktop_tree.clone())
+        bytes.append_utf8(&mut out, ",\"window\":")
+        write_window_json(&mut out, &self.desktop_window)
+        bytes.append_utf8(&mut out, ",\"invariants\":")
+        write_invariants_json(&mut out, &self.desktop_invariants)
+        bytes.append_utf8(&mut out, ",\"warnings\":")
+        write_string_array_json(&mut out, &self.desktop_warnings)
+        bytes.append_utf8(&mut out, "},\"interacted\":{\"snapshot\":")
+        json.write_str(&mut out, self.interacted_snapshot.clone())
+        bytes.append_utf8(&mut out, ",\"tree\":")
+        json.write_str(&mut out, self.interacted_tree.clone())
+        bytes.append_utf8(&mut out, ",\"actions_dispatched\":")
+        json.write_i64(&mut out, i64(self.actions_dispatched))
+        bytes.append_utf8(&mut out, ",\"events_handled\":")
+        json.write_i64(&mut out, i64(self.events_handled))
+        bytes.append_utf8(&mut out, ",\"motion_frames\":")
+        json.write_i64(&mut out, i64(self.motion_frames))
+        bytes.append_utf8(&mut out, ",\"settled_cleanly\":")
+        json.write_bool(&mut out, self.settled_cleanly)
+        bytes.append_utf8(&mut out, ",\"pixel_diff_pct\":")
+        _ := json.write_f64(&mut out, round2(self.pixel_diff_pct))
+        bytes.append_utf8(&mut out, ",\"tree_diff\":")
+        write_tree_diff_json(&mut out, &self.tree_diff)
+        bytes.append_utf8(&mut out, ",\"invariants\":")
+        write_invariants_json(&mut out, &self.interacted_invariants)
+        bytes.append_utf8(&mut out, ",\"warnings\":")
+        write_string_array_json(&mut out, &self.interacted_warnings)
+        bytes.append_utf8(&mut out, "},\"compact\":{\"snapshot\":")
+        json.write_str(&mut out, self.compact_snapshot.clone())
+        bytes.append_utf8(&mut out, ",\"tree\":")
+        json.write_str(&mut out, self.compact_tree.clone())
+        bytes.append_utf8(&mut out, ",\"window\":")
+        write_window_json(&mut out, &self.compact_window)
+        bytes.append_utf8(&mut out, ",\"invariants\":")
+        write_invariants_json(&mut out, &self.compact_invariants)
+        bytes.append_utf8(&mut out, ",\"warnings\":")
+        write_string_array_json(&mut out, &self.compact_warnings)
+        bytes.append_utf8(&mut out, "},\"files\":")
+        write_string_array_json(&mut out, &self.files)
+        bytes.append_utf8(&mut out, ",\"warnings\":")
+        write_string_array_json(&mut out, &self.warnings)
+        out.push(b'}')
+        bytes.decode(&out).unwrap_or_default()
+    }
+
+    pub fn summary(&self) -> string {
+        st := if self.passed { "PASS" } else { "FAIL" }
+        sz_ok := self.desktop_invariants.safe_zone_ok && self.compact_invariants.safe_zone_ok
+        sz_str := if sz_ok { "ok" } else { "FAIL" }
+        resp_str := if self.responsive { "yes" } else { "STATIC" }
+        rep_path := if self.out_dir.len > 0 { join_path(&self.out_dir, &"report.json") } else { "(memory)" }
+        f"QA SMOKE {st} | {self.app} | responsive={resp_str} diff={round2(self.pixel_diff_pct):.2f}% tree=+{self.tree_diff.added}/-{self.tree_diff.removed}/~{self.tree_diff.moved} | actions={self.actions_dispatched} motions={self.motion_frames}f settled={self.settled_cleanly} | safe_zone={sz_str} | warnings={self.warnings.len} | report={rep_path}"
+    }
+}
+
+// --- Pixel Diff Computation ---
+
+pub fn compute_pixel_diff_pct(a: &[]u8, b: &[]u8) -> f64 {
+    if a.len == 0 || b.len == 0 { return 0.0 }
+    if a.len != b.len { return 100.0 }
+    total_px := a.len / 4
+    if total_px <= 0 { return 0.0 }
+    mut diff_px: i64 = 0
+    mut i := 0
+    while i + 3 < a.len {
+        dr := i32(a[i]) - i32(b[i])
+        dg := i32(a[i + 1]) - i32(b[i + 1])
+        db := i32(a[i + 2]) - i32(b[i + 2])
+        da := i32(a[i + 3]) - i32(b[i + 3])
+        if dr.abs() > 2 || dg.abs() > 2 || db.abs() > 2 || da.abs() > 2 {
+            diff_px += 1
+        }
+        i += 4
+    }
+    (f64(diff_px) * 100.0) / f64(total_px)
+}
+
+fn clone_bytes(src: &[]u8) -> []u8 {
+    mut out: []u8 = []
+    if src.len == 0 { return out }
+    out.reserve(src.len)
+    bytes.extend(&mut out, src)
+    out
+}
+
+fn clone_strings(src: &[]string) -> []string {
+    mut out: []string = []
+    out.reserve(src.len)
+    for i in 0..src.len {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+// --- Tree Capture & Layout Invariant Auditing ---
+
+fn collect_descendant_text(node: &ui.Node, depth: i32) -> string {
+    if depth > 4 { return "" }
+    match &node.a11y {
+        .Some(m) => if m.label.len > 0 { return m.label.clone() },
+        .None => {},
+    }
+    match &node.kind {
+        .Text(tp) => if tp.content.len > 0 { return tp.content.clone() },
+        .RichText(rp) => if rp.content.len > 0 { return rp.content.clone() },
+        _ => {},
+    }
+    for i in 0..node.children.len {
+        c := &node.children[i]
+        // Do not steal text from nested clickable controls when labeling an outer container
+        if depth > 0 && c.click_id != 0 { continue }
+        t := collect_descendant_text(c, depth + 1)
+        if t.len > 0 { return t }
+    }
+    ""
+}
+
+struct RawWalkNode {
+    inspect_idx: i32,
+    parent_inspect_idx: i32,
+    stable_key: u64,
+    key_name: string,
+    role: string,
+    label: string,
+    rect: geom.Rect,
+    clip_rect: geom.Rect,
+    click_id: u64,
+    drag_id: u64,
+    scroll_id: u64,
+    focus_id: u64,
+    context_menu_id: u64,
+    focusable: bool,
+    cursor: string,
+    z_layer: i32,
+    hovered: bool,
+    focused: bool,
+    clipped: bool,
+    inside_scroll: bool,
+    display_none: bool,
+}
+
+fn walk_tree_rec(
+    node: &ui.Node,
+    inspect: &[]pipe.InspectNodeData,
+    app: &hd.HeadlessApp,
+    cursor: &mut i32,
+    parent_key: u64,
+    sibling_idx: i32,
+    inside_scroll: bool,
+    parent_hidden: bool,
+    out: &mut []RawWalkNode,
+) {
+    if cursor >= inspect.len { return }
+    idx := cursor
+    cursor += 1
+    ins := &inspect[idx]
+    stable_key := app.surface().compute_key(parent_key, sibling_idx, node.key_hash)
+    is_disp_none := parent_hidden || node.style.display == .None
+    is_scroll_here := ins.is_scrollable || node.scroll_id != 0
+
+    mut lbl := ins.label.clone()
+    if lbl.len == 0 && (node.click_id != 0 || node.drag_id != 0 || node.focus_id != 0 || node.focusable) {
+        lbl = collect_descendant_text(node, 0)
+    }
+
+    vis := ins.rect.intersect(ins.clip_rect)
+    is_clipped := ins.rect.w > 0.5 && ins.rect.h > 0.5 &&
+        (vis.w < ins.rect.w - 1.0 || vis.h < ins.rect.h - 1.0)
+
+    inter_st := app.interaction()
+    out.push(RawWalkNode {
+        inspect_idx: idx,
+        parent_inspect_idx: ins.parent,
+        stable_key: stable_key,
+        key_name: ins.key_name.clone(),
+        role: role_name(ins.role),
+        label: move lbl,
+        rect: ins.rect,
+        clip_rect: ins.clip_rect,
+        click_id: node.click_id,
+        drag_id: node.drag_id,
+        scroll_id: node.scroll_id,
+        focus_id: node.focus_id,
+        context_menu_id: node.context_menu_id,
+        focusable: node.focusable,
+        cursor: cursor_name(node.cursor),
+        z_layer: ins.z_layer,
+        hovered: inter_st.is_hovered(stable_key),
+        focused: inter_st.is_focused(stable_key),
+        clipped: is_clipped,
+        inside_scroll: inside_scroll,
+        display_none: is_disp_none,
+    })
+
+    next_in_scroll := inside_scroll || is_scroll_here
+    for i in 0..node.children.len {
+        walk_tree_rec(
+            &node.children[i],
+            inspect,
+            app,
+            cursor,
+            stable_key,
+            i,
+            next_in_scroll,
+            is_disp_none,
+            out,
+        )
+    }
+}
+
+fn is_ancestor_inspect(raw: &[]RawWalkNode, maybe_anc: i32, desc: i32) -> bool {
+    mut cur := desc
+    mut guard := 0
+    while cur >= 0 && cur < raw.len && guard < 128 {
+        if cur == maybe_anc { return true }
+        cur = raw[cur].parent_inspect_idx
+        guard += 1
+    }
+    false
+}
+
+pub fn capture_tree(app: &hd.HeadlessApp, root: &ui.Node) -> QaTreeSnapshot {
+    sz := app.viewport_size()
+    win := QaWindowInfo { width: sz.w, height: sz.h, scale: app.scale() }
+    inspect := app.capture_inspect(root)
+    mut raw: []RawWalkNode = []
+    raw.reserve(inspect.len)
+    mut cur := 0
+    walk_tree_rec(root, &inspect, app, &mut cur, u64(0x517cc1b727220a95), 0, false, false, &mut raw)
+
+    mut warnings: []string = []
+    mut safe_zone_ok := true
+    if app.is_unified_titlebar() {
+        match app.assert_traffic_light_safe_zone(SAFE_ZONE_W, SAFE_ZONE_H) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                safe_zone_ok = false
+                warnings.push(move msg)
+            },
+        }
+    }
+
+    mut zero_size_n := 0
+    mut offscreen_n := 0
+    mut clipped_n := 0
+    mut overlap_n := 0
+
+    mut zero_warned := 0
+    mut offscreen_warned := 0
+    mut clipped_warned := 0
+    mut overlap_warned := 0
+
+    // Indices of visible clickable nodes for O(k^2) overlap check (k = visible clickables)
+    mut vis_clickables: []i32 = []
+    mut nodes: []QaNode = []
+
+    for i in 0..raw.len {
+        r := &raw[i]
+        if r.display_none { continue }
+        interactive := r.click_id != 0 || r.drag_id != 0 || r.focus_id != 0 || r.focusable || r.context_menu_id != 0
+        vis := r.rect.intersect(r.clip_rect)
+
+        if interactive {
+            if r.rect.w <= 0.5 || r.rect.h <= 0.5 {
+                zero_size_n += 1
+                if zero_warned < MAX_WARNINGS_PER_CAT {
+                    warnings.push(f"zero-size interactive node key='{r.key_name}' label='{r.label}' click_id={r.click_id} rect={rect_str(r.rect)}")
+                    zero_warned += 1
+                }
+            } else {
+                // Offscreen check for non-scrolled interactive nodes
+                if !r.inside_scroll {
+                    is_off := r.rect.right() <= 0.5 || r.rect.bottom() <= 0.5 ||
+                        r.rect.x >= sz.w - 0.5 || r.rect.y >= sz.h - 0.5 ||
+                        r.rect.right() > sz.w + 4.0 || r.rect.bottom() > sz.h + 4.0
+                    if is_off {
+                        offscreen_n += 1
+                        if offscreen_warned < MAX_WARNINGS_PER_CAT {
+                            warnings.push(f"offscreen interactive node key='{r.key_name}' label='{r.label}' rect={rect_str(r.rect)} viewport=({i32(sz.w)}x{i32(sz.h)})")
+                            offscreen_warned += 1
+                        }
+                    }
+                }
+                // Clipped check:
+                // - Outside a scroll container: any clipping > 2px is flagged
+                // - Inside a scroll container: completely scrolled-out items are expected; flag only severe horizontal/partial clipping
+                if r.clipped {
+                    mut flag_clip := false
+                    if !r.inside_scroll {
+                        if vis.w < r.rect.w - 2.0 || vis.h < r.rect.h - 2.0 {
+                            flag_clip = true
+                        }
+                    } else if vis.w > 0.5 && vis.h > 0.5 && vis.w < r.rect.w * 0.75 {
+                        flag_clip = true
+                    }
+                    if flag_clip {
+                        clipped_n += 1
+                        if clipped_warned < MAX_WARNINGS_PER_CAT {
+                            warnings.push(f"clipped interactive node key='{r.key_name}' label='{r.label}' rect={rect_str(r.rect)} visible={rect_str(vis)}")
+                            clipped_warned += 1
+                        }
+                    }
+                }
+            }
+            if r.click_id != 0 && vis.w > 1.0 && vis.h > 1.0 {
+                vis_clickables.push(i)
+            }
+        }
+
+        // Keep visible/semantic/interactive nodes in output JSON
+        keep := interactive || r.scroll_id != 0 ||
+            ((r.role != "Generic" || r.label.len > 0 || r.key_name.len > 0) && r.rect.w > 0.5 && r.rect.h > 0.5)
+        if keep {
+            nodes.push(QaNode {
+                index: r.inspect_idx,
+                parent: r.parent_inspect_idx,
+                stable_key: r.stable_key,
+                key_name: r.key_name.clone(),
+                role: r.role.clone(),
+                label: r.label.clone(),
+                rect: r.rect,
+                clip_rect: r.clip_rect,
+                click_id: r.click_id,
+                drag_id: r.drag_id,
+                scroll_id: r.scroll_id,
+                focus_id: r.focus_id,
+                context_menu_id: r.context_menu_id,
+                focusable: r.focusable,
+                cursor: r.cursor.clone(),
+                z_layer: r.z_layer,
+                hovered: r.hovered,
+                focused: r.focused,
+                clipped: r.clipped,
+            })
+        }
+    }
+
+    // Overlapping sibling clickables check (same z_layer, different click_id, neither is ancestor of the other)
+    for a in 0..vis_clickables.len {
+        ia := vis_clickables[a]
+        ra := &raw[ia]
+        va := ra.rect.intersect(ra.clip_rect)
+        area_a := va.w * va.h
+        for b in (a + 1)..vis_clickables.len {
+            ib := vis_clickables[b]
+            rb := &raw[ib]
+            if ra.z_layer != rb.z_layer || ra.click_id == rb.click_id { continue }
+            vb := rb.rect.intersect(rb.clip_rect)
+            if !va.intersects(vb) { continue }
+            ov := va.intersect(vb)
+            if ov.w <= 2.0 || ov.h <= 2.0 { continue }
+            area_b := vb.w * vb.h
+            min_area := if area_a < area_b { area_a } else { area_b }
+            if min_area <= 0.0 || (ov.w * ov.h) <= min_area * 0.15 { continue }
+            if is_ancestor_inspect(&raw, ia, ib) || is_ancestor_inspect(&raw, ib, ia) { continue }
+            overlap_n += 1
+            if overlap_warned < MAX_WARNINGS_PER_CAT {
+                warnings.push(f"overlapping clickables: key='{ra.key_name}' ('{ra.label}', id={ra.click_id}) {rect_str(va)} overlaps key='{rb.key_name}' ('{rb.label}', id={rb.click_id}) {rect_str(vb)}")
+                overlap_warned += 1
+            }
+        }
+    }
+
+    active_m := app.active_motion_count()
+    settled := !app.is_animating() && active_m == 0
+
+    QaTreeSnapshot {
+        window: win,
+        invariants: QaInvariants {
+            safe_zone_ok: safe_zone_ok,
+            zero_size_interactive_count: zero_size_n,
+            offscreen_interactive_count: offscreen_n,
+            overlapping_clickables_count: overlap_n,
+            clipped_interactive_count: clipped_n,
+            active_motions: active_m,
+            settled_cleanly: settled,
+        },
+        nodes: move nodes,
+        warnings: move warnings,
+    }
+}
+
+// --- Key Chord Parser ---
+
+pub fn parse_key_chord(chord: string) -> Result<(input.KeyCode, u16, input.Modifiers, string), string> {
+    trimmed := trim_ascii(&chord)
+    if trimmed.len == 0 {
+        return .Err("empty key chord")
+    }
+    // Split on '+' (preserving trailing '+' if key itself is '+')
+    mut parts: []string = []
+    mut start := 0
+    for i in 0..trimmed.len {
+        if trimmed[i] == u8(43) && i > start {
+            parts.push(trimmed.as_str()[start..i].to_string())
+            start = i + 1
+        }
+    }
+    if start < trimmed.len {
+        parts.push(trimmed.as_str()[start..trimmed.len].to_string())
+    }
+    if parts.len == 0 {
+        return .Err(f"invalid key chord: {chord}")
+    }
+
+    mut mods := input.Modifiers::none()
+    for i in 0..(parts.len - 1) {
+        p := trim_ascii(&parts[i])
+        if eq_ci(&p, &"Shift") {
+            mods = mods.with_shift()
+        } else if eq_ci(&p, &"Ctrl") || eq_ci(&p, &"Control") {
+            mods = mods.with_ctrl()
+        } else if eq_ci(&p, &"Alt") || eq_ci(&p, &"Option") || eq_ci(&p, &"Opt") {
+            mods = mods.with_alt()
+        } else if eq_ci(&p, &"Cmd") || eq_ci(&p, &"Meta") || eq_ci(&p, &"Super") || eq_ci(&p, &"Command") {
+            mods = mods.with_cmd()
+        } else if eq_ci(&p, &"Primary") || eq_ci(&p, &"Mod") {
+            mods = mods.with_primary()
+        } else {
+            return .Err(f"unknown key modifier '{p}' in '{chord}'")
+        }
+    }
+
+    key_tok := trim_ascii(&parts[parts.len - 1])
+    if eq_ci(&key_tok, &"Tab") { return .Ok((.Tab, input.KEY_TAB, mods, "")) }
+    if eq_ci(&key_tok, &"Enter") || eq_ci(&key_tok, &"Return") { return .Ok((.Return, input.KEY_RETURN, mods, "")) }
+    if eq_ci(&key_tok, &"Escape") || eq_ci(&key_tok, &"Esc") { return .Ok((.Escape, input.KEY_ESCAPE, mods, "")) }
+    if eq_ci(&key_tok, &"Space") { return .Ok((.Space, input.KEY_SPACE, mods, if mods.is_empty() { " " } else { "" })) }
+    if eq_ci(&key_tok, &"Backspace") { return .Ok((.Backspace, input.KEY_BACKSPACE, mods, "")) }
+    if eq_ci(&key_tok, &"Delete") || eq_ci(&key_tok, &"Del") { return .Ok((.Delete, input.KEY_FORWARD_DELETE, mods, "")) }
+    if eq_ci(&key_tok, &"ArrowUp") || eq_ci(&key_tok, &"Up") { return .Ok((.Up, input.KEY_UP, mods, "")) }
+    if eq_ci(&key_tok, &"ArrowDown") || eq_ci(&key_tok, &"Down") { return .Ok((.Down, input.KEY_DOWN, mods, "")) }
+    if eq_ci(&key_tok, &"ArrowLeft") || eq_ci(&key_tok, &"Left") { return .Ok((.Left, input.KEY_LEFT, mods, "")) }
+    if eq_ci(&key_tok, &"ArrowRight") || eq_ci(&key_tok, &"Right") { return .Ok((.Right, input.KEY_RIGHT, mods, "")) }
+    if eq_ci(&key_tok, &"Home") { return .Ok((.Home, input.KEY_HOME, mods, "")) }
+    if eq_ci(&key_tok, &"End") { return .Ok((.End, input.KEY_END, mods, "")) }
+    if eq_ci(&key_tok, &"PageUp") { return .Ok((.PageUp, input.KEY_PAGE_UP, mods, "")) }
+    if eq_ci(&key_tok, &"PageDown") { return .Ok((.PageDown, input.KEY_PAGE_DOWN, mods, "")) }
+    if eq_ci(&key_tok, &"F1") { return .Ok((.F(1), input.KEY_F1, mods, "")) }
+    if eq_ci(&key_tok, &"F2") { return .Ok((.F(2), input.KEY_F2, mods, "")) }
+    if eq_ci(&key_tok, &"F3") { return .Ok((.F(3), input.KEY_F3, mods, "")) }
+    if eq_ci(&key_tok, &"F4") { return .Ok((.F(4), input.KEY_F4, mods, "")) }
+    if eq_ci(&key_tok, &"F5") { return .Ok((.F(5), input.KEY_F5, mods, "")) }
+    if eq_ci(&key_tok, &"F6") { return .Ok((.F(6), input.KEY_F6, mods, "")) }
+    if eq_ci(&key_tok, &"F7") { return .Ok((.F(7), input.KEY_F7, mods, "")) }
+    if eq_ci(&key_tok, &"F8") { return .Ok((.F(8), input.KEY_F8, mods, "")) }
+    if eq_ci(&key_tok, &"F9") { return .Ok((.F(9), input.KEY_F9, mods, "")) }
+    if eq_ci(&key_tok, &"F10") { return .Ok((.F(10), input.KEY_F10, mods, "")) }
+    if eq_ci(&key_tok, &"F11") { return .Ok((.F(11), input.KEY_F11, mods, "")) }
+    if eq_ci(&key_tok, &"F12") { return .Ok((.F(12), input.KEY_F12, mods, "")) }
+
+    if key_tok.len == 1 {
+        ch := key_tok[0]
+        vk := input.mac_vk_from_ascii(ch)
+        if vk != u16(0xFFFF) {
+            txt := if mods.cmd() || mods.ctrl() || mods.alt() { "" } else { key_tok.clone() }
+            return .Ok((.Char(vk), vk, mods, txt))
+        }
+    }
+    .Err(f"unknown key '{key_tok}' in chord '{chord}'")
+}
+
+// --- Script Tokenizer & Parser ---
+
+fn split_script_statements(src: &string) -> [](i32, string) {
+    mut out: [](i32, string) = []
+    mut cur: []u8 = []
+    mut in_quote: u8 = u8(0)
+    mut escaped := false
+    mut line_num := 1
+    mut stmt_line := 1
+
+    for i in 0..src.len {
+        b := src[i]
+        if escaped {
+            cur.push(b)
+            escaped = false
+            continue
+        }
+        if in_quote != u8(0) {
+            if b == u8(92) {
+                cur.push(b)
+                escaped = true
+            } else if b == in_quote {
+                cur.push(b)
+                in_quote = u8(0)
+            } else {
+                cur.push(b)
+            }
+            if b == u8(10) { line_num += 1 }
+            continue
+        }
+        if b == u8(34) || b == u8(39) {
+            if cur.len == 0 { stmt_line = line_num }
+            in_quote = b
+            cur.push(b)
+            continue
+        }
+        if b == u8(10) || b == u8(59) {
+            s := trim_ascii(&bytes.decode(&cur).unwrap_or_default())
+            if s.len > 0 && s[0] != u8(35) {
+                out.push((stmt_line, s))
+            }
+            cur.clear()
+            if b == u8(10) { line_num += 1 }
+            stmt_line = line_num
+            continue
+        }
+        if cur.len == 0 && b != u8(32) && b != u8(9) && b != u8(13) {
+            stmt_line = line_num
+        }
+        cur.push(b)
+    }
+    if cur.len > 0 {
+        s := trim_ascii(&bytes.decode(&cur).unwrap_or_default())
+        if s.len > 0 && s[0] != u8(35) {
+            out.push((stmt_line, s))
+        }
+    }
+    move out
+}
+
+fn tokenize_command(line: &string) -> []string {
+    mut toks: []string = []
+    mut cur: []u8 = []
+    mut in_quote: u8 = u8(0)
+    mut has_tok := false
+    mut i := 0
+    while i < line.len {
+        b := line[i]
+        if in_quote != u8(0) {
+            if b == u8(92) && i + 1 < line.len {
+                nxt := line[i + 1]
+                if nxt == u8(110) { cur.push(u8(10)) }
+                else if nxt == u8(116) { cur.push(u8(9)) }
+                else { cur.push(nxt) }
+                i += 2
+                continue
+            }
+            if b == in_quote {
+                in_quote = u8(0)
+                i += 1
+                continue
+            }
+            cur.push(b)
+            i += 1
+            continue
+        }
+        if b == u8(34) || b == u8(39) {
+            in_quote = b
+            has_tok = true
+            i += 1
+            continue
+        }
+        if b == u8(32) || b == u8(9) || b == u8(13) {
+            if has_tok {
+                toks.push(bytes.decode(&cur).unwrap_or_default())
+                cur.clear()
+                has_tok = false
+            }
+            i += 1
+            continue
+        }
+        has_tok = true
+        cur.push(b)
+        i += 1
+    }
+    if has_tok {
+        toks.push(bytes.decode(&cur).unwrap_or_default())
+    }
+    move toks
+}
+
+fn rest_arg(toks: &[]string, from_idx: i32) -> string {
+    if from_idx >= toks.len { return "" }
+    mut s := toks[from_idx].clone()
+    for i in (from_idx + 1)..toks.len {
+        s = s + " " + toks[i].clone()
+    }
+    s
+}
+
+pub fn parse_script(src: string) -> Result<[]QaCommand, string> {
+    stmts := split_script_statements(&src)
+    mut cmds: []QaCommand = []
+    for si in 0..stmts.len {
+        (line_num, raw) := (stmts[si].0, stmts[si].1.clone())
+        toks := tokenize_command(&raw)
+        if toks.len == 0 { continue }
+        op := &toks[0]
+
+        if eq_ci(op, &"size") {
+            if toks.len < 3 { return .Err(f"line {line_num}: size expects <w> <h>") }
+            w := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid width '{toks[1]}'") }
+            h := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid height '{toks[2]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Size(w, h) })
+            continue
+        }
+        if eq_ci(op, &"motion") {
+            if toks.len < 2 { return .Err(f"line {line_num}: motion expects on|off") }
+            if eq_ci(&toks[1], &"on") || eq_ci(&toks[1], &"true") || toks[1] == "1" {
+                cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Motion(true) })
+            } else if eq_ci(&toks[1], &"off") || eq_ci(&toks[1], &"false") || toks[1] == "0" {
+                cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Motion(false) })
+            } else {
+                return .Err(f"line {line_num}: motion expects on|off, got '{toks[1]}'")
+            }
+            continue
+        }
+        if eq_ci(op, &"snapshot") {
+            if toks.len < 2 { return .Err(f"line {line_num}: snapshot expects <name.png>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Snapshot(toks[1].clone()) })
+            continue
+        }
+        if eq_ci(op, &"tree") {
+            if toks.len < 2 { return .Err(f"line {line_num}: tree expects <name.json>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Tree(toks[1].clone()) })
+            continue
+        }
+        if eq_ci(op, &"click") {
+            if toks.len < 3 { return .Err(f"line {line_num}: click expects <x> <y>") }
+            x := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x '{toks[1]}'") }
+            y := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y '{toks[2]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Click(x, y) })
+            continue
+        }
+        if eq_ci(op, &"click_text") {
+            if toks.len < 2 { return .Err(f"line {line_num}: click_text expects <substr>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .ClickText(rest_arg(&toks, 1)) })
+            continue
+        }
+        if eq_ci(op, &"click_key") {
+            if toks.len < 2 { return .Err(f"line {line_num}: click_key expects <key>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .ClickKey(toks[1].clone()) })
+            continue
+        }
+        if eq_ci(op, &"click_id") {
+            if toks.len < 2 { return .Err(f"line {line_num}: click_id expects <u64>") }
+            cid := match parse_u64_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid u64 '{toks[1]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .ClickId(cid) })
+            continue
+        }
+        if eq_ci(op, &"dblclick") {
+            if toks.len < 3 { return .Err(f"line {line_num}: dblclick expects <x> <y>") }
+            x := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x '{toks[1]}'") }
+            y := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y '{toks[2]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .DblClick(x, y) })
+            continue
+        }
+        if eq_ci(op, &"rclick") {
+            if toks.len < 3 { return .Err(f"line {line_num}: rclick expects <x> <y>") }
+            x := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x '{toks[1]}'") }
+            y := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y '{toks[2]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .RClick(x, y) })
+            continue
+        }
+        if eq_ci(op, &"hover") {
+            if toks.len < 3 { return .Err(f"line {line_num}: hover expects <x> <y>") }
+            x := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x '{toks[1]}'") }
+            y := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y '{toks[2]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Hover(x, y) })
+            continue
+        }
+        if eq_ci(op, &"hover_text") {
+            if toks.len < 2 { return .Err(f"line {line_num}: hover_text expects <substr>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .HoverText(rest_arg(&toks, 1)) })
+            continue
+        }
+        if eq_ci(op, &"drag") {
+            if toks.len < 5 { return .Err(f"line {line_num}: drag expects <x1> <y1> <x2> <y2> [steps]") }
+            x1 := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x1 '{toks[1]}'") }
+            y1 := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y1 '{toks[2]}'") }
+            x2 := match parse_f32_str(&toks[3]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x2 '{toks[3]}'") }
+            y2 := match parse_f32_str(&toks[4]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y2 '{toks[4]}'") }
+            mut steps := 6
+            if toks.len >= 6 {
+                steps = match parse_i32_str(&toks[5]) {
+                    .Some(s) if s > 0 => s,
+                    _ => return .Err(f"line {line_num}: invalid drag steps '{toks[5]}'"),
+                }
+            }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Drag(x1, y1, x2, y2, steps) })
+            continue
+        }
+        if eq_ci(op, &"wheel") {
+            if toks.len < 5 { return .Err(f"line {line_num}: wheel expects <x> <y> <dx> <dy>") }
+            x := match parse_f32_str(&toks[1]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid x '{toks[1]}'") }
+            y := match parse_f32_str(&toks[2]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid y '{toks[2]}'") }
+            dx := match parse_f32_str(&toks[3]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid dx '{toks[3]}'") }
+            dy := match parse_f32_str(&toks[4]) { .Some(v) => v, .None => return .Err(f"line {line_num}: invalid dy '{toks[4]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Wheel(x, y, dx, dy) })
+            continue
+        }
+        if eq_ci(op, &"type") {
+            if toks.len < 2 { return .Err(f"line {line_num}: type expects <text>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .TypeText(rest_arg(&toks, 1)) })
+            continue
+        }
+        if eq_ci(op, &"key") {
+            if toks.len < 2 { return .Err(f"line {line_num}: key expects <chord>") }
+            // Validate chord syntax at parse time
+            _ := parse_key_chord(toks[1].clone())?
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Key(toks[1].clone()) })
+            continue
+        }
+        if eq_ci(op, &"tick") {
+            if toks.len < 2 { return .Err(f"line {line_num}: tick expects <ms>") }
+            ms := match parse_f64_str(&toks[1]) { .Some(v) if v >= 0.0 => v, _ => return .Err(f"line {line_num}: invalid tick ms '{toks[1]}'") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Tick(ms) })
+            continue
+        }
+        if eq_ci(op, &"settle") {
+            mut max_ms: f64 = 2500.0
+            if toks.len >= 2 {
+                max_ms = match parse_f64_str(&toks[1]) {
+                    .Some(v) if v > 0.0 => v,
+                    _ => return .Err(f"line {line_num}: invalid settle max_ms '{toks[1]}'"),
+                }
+            }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .Settle(max_ms) })
+            continue
+        }
+        if eq_ci(op, &"assert_safe_zone") {
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .AssertSafeZone })
+            continue
+        }
+        if eq_ci(op, &"assert_text") {
+            if toks.len < 2 { return .Err(f"line {line_num}: assert_text expects <substr>") }
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .AssertText(rest_arg(&toks, 1)) })
+            continue
+        }
+        if eq_ci(op, &"assert_settled") {
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .AssertSettled })
+            continue
+        }
+        if eq_ci(op, &"assert_changed") {
+            cmds.push(QaCommand { line_num: line_num, raw: raw, kind: .AssertChanged })
+            continue
+        }
+        return .Err(f"line {line_num}: unknown QA command '{op}'")
+    }
+    .Ok(move cmds)
+}
+
+@requires(filesystem)
+fn load_script_source(spec: &string) -> Result<string, string> {
+    if !target_is("wasm32") {
+        meta := sys.metadata(spec.clone())
+        if meta.ok && meta.is_file {
+            return match sys.read_limit(spec.clone(), i64(MAX_SCRIPT_BYTES)) {
+                .Ok(s) => .Ok(s),
+                .Err(_) => .Err(f"failed to read QA script file: {spec}"),
+            }
+        }
+    }
+    .Ok(spec.clone())
+}
+
+// --- Execution Helpers ---
+
+fn render_current<S>(
+    app: &mut hd.HeadlessApp,
+    state: &mut S,
+    build_tree: fn(&mut S, &mut hd.HeadlessApp, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<ui.Node, string> {
+    sz := app.viewport_size()
+    app.set_clear_color(clear_color_of(&state))
+    root := build_tree(&mut state, &mut app, sz.w, sz.h)
+    app.render_frame(&root)?
+    .Ok(move root)
+}
+
+fn dispatch_ui_events<S>(
+    events: &[]ui.UiEvent,
+    state: &mut S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+) -> i32 {
+    mut handled := 0
+    for i in 0..events.len {
+        if on_event(&mut state, &events[i]) {
+            handled += 1
+        }
+    }
+    handled
+}
+
+fn settle_loop<S>(
+    app: &mut hd.HeadlessApp,
+    state: &mut S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut hd.HeadlessApp, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+    max_ms: f64,
+) -> Result<(ui.Node, i32, bool), string> {
+    mut elapsed: f64 = 0.0
+    mut frames := 0
+    mut last_root := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    while (app.is_animating() || app.active_motion_count() > 0) && elapsed < max_ms {
+        step_ms: f64 = if max_ms - elapsed < 16.0 { max_ms - elapsed } else { 16.0 }
+        if step_ms <= 0.0 { break }
+        res := app.advance_animations_detailed(step_ms)
+        elapsed += step_ms
+        tick_ev := ui.UiEvent.Tick(app.now_ms())
+        _ := on_event(&mut state, &tick_ev)
+        last_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+        frames += 1
+        if !res.still_active && !app.is_animating() && app.active_motion_count() == 0 {
+            break
+        }
+    }
+    settled := !app.is_animating() && app.active_motion_count() == 0
+    .Ok((move last_root, frames, settled))
+}
+
+// --- Public QA Runners (HeadlessApp-level & Standalone) ---
+
+@requires(filesystem)
+pub fn run_script_on_app<S>(
+    app: &mut hd.HeadlessApp,
+    app_title: string,
+    script_src: string,
+    out_dir: string,
+    state: &mut S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut hd.HeadlessApp, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<QaScriptReport, string> {
+    cmds := parse_script(script_src)?
+    if out_dir.len > 0 {
+        ensure_dir_exists(&out_dir)
+    }
+
+    // Warmup + initial frame
+    _ := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    mut cur_root := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    mut cur_tree := capture_tree(&app, &cur_root)
+
+    mut base_rgba := clone_bytes(app.last_rgba())
+    mut base_tree := capture_tree(&app, &cur_root)
+    mut last_snap_rgba := clone_bytes(app.last_rgba())
+    mut has_snap := false
+
+    mut steps: []QaStepResult = []
+    mut files: []string = []
+    mut all_passed := true
+    mut total_motion_frames := 0
+
+    for ci in 0..cmds.len {
+        cmd := &cmds[ci]
+        mut passed := true
+        mut detail := "ok"
+        mut file_path := ""
+        mut px_diff: f64 = 0.0
+        mut mframes := 0
+        mut ev_handled := 0
+
+        match &cmd.kind {
+            .Size(w, h) => {
+                app.resize(w, h)
+                rev := ui.UiEvent.Resize(geom.Size::new(w, h), app.scale())
+                if on_event(&mut state, &rev) { ev_handled += 1 }
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"resized to {i32(w)}x{i32(h)}"
+            },
+            .Motion(on) => {
+                app.set_motion_enabled(on)
+                detail = if on { "motion enabled" } else { "motion disabled" }
+            },
+            .Snapshot(name) => {
+                target := join_path(&out_dir, name)
+                ensure_parent_dir(&target)
+                (pw, ph) := app.snapshot_png(target.clone())?
+                if has_snap {
+                    px_diff = compute_pixel_diff_pct(&last_snap_rgba, app.last_rgba())
+                }
+                last_snap_rgba = clone_bytes(app.last_rgba())
+                has_snap = true
+                file_path = target.clone()
+                files.push(move target)
+                detail = f"saved {pw}x{ph} png"
+            },
+            .Tree(name) => {
+                cur_tree = capture_tree(&app, &cur_root)
+                target := join_path(&out_dir, name)
+                write_text_file(target.clone(), cur_tree.to_json())?
+                file_path = target.clone()
+                files.push(move target)
+                detail = f"wrote {cur_tree.nodes.len} nodes, {cur_tree.warnings.len} warnings"
+            },
+            .Click(x, y) => {
+                evs := app.click_at(x, y)
+                ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"click ({i32(x)},{i32(y)}) handled={ev_handled}"
+            },
+            .ClickText(substr) => {
+                cur_tree = capture_tree(&app, &cur_root)
+                match cur_tree.find_by_text(substr, true) {
+                    .Some(ni) => {
+                        c := cur_tree.nodes[ni].visible_rect().center()
+                        evs := app.click_at(c.x, c.y)
+                        ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                        cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                        cur_tree = capture_tree(&app, &cur_root)
+                        detail = f"clicked text '{substr}' at ({i32(c.x)},{i32(c.y)}) handled={ev_handled}"
+                    },
+                    .None => {
+                        passed = false
+                        detail = f"click_text: no visible node matching '{substr}'"
+                    },
+                }
+            },
+            .ClickKey(key) => {
+                cur_tree = capture_tree(&app, &cur_root)
+                mut pt_opt: Option<geom.Vec2> = .None
+                match cur_tree.find_by_key(key) {
+                    .Some(ni) => {
+                        vis := cur_tree.nodes[ni].visible_rect()
+                        if vis.w > 0.5 && vis.h > 0.5 {
+                            pt_opt = .Some(vis.center())
+                        }
+                    },
+                    .None => {},
+                }
+                if pt_opt.is_none() {
+                    match app.rect_of(key.clone()) {
+                        .Some(r) if r.w > 0.5 && r.h > 0.5 => { pt_opt = .Some(r.center()) },
+                        _ => {},
+                    }
+                }
+                match pt_opt {
+                    .Some(c) => {
+                        evs := app.click_at(c.x, c.y)
+                        ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                        cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                        cur_tree = capture_tree(&app, &cur_root)
+                        detail = f"clicked key '{key}' at ({i32(c.x)},{i32(c.y)}) handled={ev_handled}"
+                    },
+                    .None => {
+                        passed = false
+                        detail = f"click_key: key '{key}' not found or hidden"
+                    },
+                }
+            },
+            .ClickId(cid) => {
+                cur_tree = capture_tree(&app, &cur_root)
+                match cur_tree.find_by_click_id(cid) {
+                    .Some(ni) => {
+                        c := cur_tree.nodes[ni].visible_rect().center()
+                        evs := app.click_at(c.x, c.y)
+                        ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                        cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                        cur_tree = capture_tree(&app, &cur_root)
+                        detail = f"clicked id {cid} at ({i32(c.x)},{i32(c.y)}) handled={ev_handled}"
+                    },
+                    .None => {
+                        passed = false
+                        detail = f"click_id: visible node with click_id={cid} not found"
+                    },
+                }
+            },
+            .DblClick(x, y) => {
+                evs := app.dblclick_at(x, y)
+                ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"dblclick ({i32(x)},{i32(y)}) handled={ev_handled}"
+            },
+            .RClick(x, y) => {
+                evs := app.rclick_at(x, y)
+                ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"rclick ({i32(x)},{i32(y)}) handled={ev_handled}"
+            },
+            .Hover(x, y) => {
+                evs := app.move_mouse(x, y)
+                ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"hover ({i32(x)},{i32(y)}) cursor={cursor_name(app.active_cursor())}"
+            },
+            .HoverText(substr) => {
+                cur_tree = capture_tree(&app, &cur_root)
+                match cur_tree.find_by_text(substr, true) {
+                    .Some(ni) => {
+                        c := cur_tree.nodes[ni].visible_rect().center()
+                        evs := app.move_mouse(c.x, c.y)
+                        ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                        cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                        cur_tree = capture_tree(&app, &cur_root)
+                        detail = f"hovered text '{substr}' at ({i32(c.x)},{i32(c.y)})"
+                    },
+                    .None => {
+                        passed = false
+                        detail = f"hover_text: no visible node matching '{substr}'"
+                    },
+                }
+            },
+            .Drag(x1, y1, x2, y2, step_n) => {
+                from := geom.Vec2::new(x1, y1)
+                to := geom.Vec2::new(x2, y2)
+                n := if step_n > 0 { step_n } else { 6 }
+                md := input.InputEvent.MouseDown(from.x, from.y, .Left, 1, input.Modifiers::none())
+                ev_handled += dispatch_ui_events(&app.dispatch_input(&md), &mut state, on_event)
+                for si in 1..=n {
+                    p := from.lerp(to, f32(si) / f32(n))
+                    mv := input.InputEvent.MouseMove(p.x, p.y, input.Modifiers::none())
+                    ev_handled += dispatch_ui_events(&app.dispatch_input(&mv), &mut state, on_event)
+                    cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                }
+                mu := input.InputEvent.MouseUp(to.x, to.y, .Left, input.Modifiers::none())
+                ev_handled += dispatch_ui_events(&app.dispatch_input(&mu), &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"drag ({i32(x1)},{i32(y1)})->({i32(x2)},{i32(y2)}) steps={n} handled={ev_handled}"
+            },
+            .Wheel(x, y, dx, dy) => {
+                evs := app.scroll_at(x, y, dx, dy)
+                ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"wheel ({i32(x)},{i32(y)}) d=({i32(dx)},{i32(dy)}) handled={ev_handled}"
+            },
+            .TypeText(txt) => {
+                evs := app.type_text(txt.clone())
+                ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"typed '{txt}' handled={ev_handled}"
+            },
+            .Key(chord) => {
+                match parse_key_chord(chord.clone()) {
+                    .Ok((code, vk, mods, txt)) => {
+                        evs := app.key_with_text(code, vk, mods, txt)
+                        ev_handled = dispatch_ui_events(&evs, &mut state, on_event)
+                        cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                        cur_tree = capture_tree(&app, &cur_root)
+                        detail = f"key {chord} handled={ev_handled}"
+                    },
+                    .Err(e) => {
+                        passed = false
+                        detail = e
+                    },
+                }
+            },
+            .Tick(ms) => {
+                mut rem := ms
+                if rem <= 0.0 {
+                    tick_ev := ui.UiEvent.Tick(app.now_ms())
+                    if on_event(&mut state, &tick_ev) { ev_handled += 1 }
+                    cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                } else {
+                    while rem > 0.0 {
+                        dt := if rem > 16.0 { 16.0 } else { rem }
+                        was_anim := app.is_animating() || app.active_motion_count() > 0
+                        res := app.advance_animations_detailed(dt)
+                        if was_anim || res.changed { mframes += 1 }
+                        tick_ev := ui.UiEvent.Tick(app.now_ms())
+                        if on_event(&mut state, &tick_ev) { ev_handled += 1 }
+                        cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+                        rem -= dt
+                    }
+                }
+                cur_tree = capture_tree(&app, &cur_root)
+                detail = f"ticked {i32(ms)}ms motion_frames={mframes}"
+            },
+            .Settle(max_ms) => {
+                (r2, mf, settled) := settle_loop(&mut app, &mut state, on_event, build_tree, clear_color_of, max_ms)?
+                cur_root = move r2
+                cur_tree = capture_tree(&app, &cur_root)
+                mframes = mf
+                detail = if settled {
+                    f"settled in {mf} frames"
+                } else {
+                    f"still animating after {i32(max_ms)}ms ({app.active_motion_count()} active)"
+                }
+            },
+            .AssertSafeZone => {
+                match app.assert_traffic_light_safe_zone(SAFE_ZONE_W, SAFE_ZONE_H) {
+                    .Ok(_) => { detail = "safe zone clear (76x38)" },
+                    .Err(msg) => {
+                        passed = false
+                        detail = msg
+                    },
+                }
+            },
+            .AssertText(substr) => {
+                cur_tree = capture_tree(&app, &cur_root)
+                if cur_tree.has_text(substr) {
+                    detail = f"found text '{substr}'"
+                } else {
+                    passed = false
+                    detail = f"assert_text failed: '{substr}' not found in {cur_tree.nodes.len} nodes"
+                }
+            },
+            .AssertSettled => {
+                active_m := app.active_motion_count()
+                if !app.is_animating() && active_m == 0 {
+                    detail = "all animations settled"
+                } else {
+                    passed = false
+                    detail = f"assert_settled failed: {active_m} active motion(s)"
+                }
+            },
+            .AssertChanged => {
+                cur_tree = capture_tree(&app, &cur_root)
+                px_diff = compute_pixel_diff_pct(&base_rgba, app.last_rgba())
+                tdiff := cur_tree.diff_from(&base_tree)
+                if px_diff > 0.0 || tdiff.changed {
+                    detail = f"changed: pixel_diff={round2(px_diff):.2f}% tree=+{tdiff.added}/-{tdiff.removed}/~{tdiff.moved}/lbl={tdiff.label_changed}"
+                } else {
+                    passed = false
+                    detail = "assert_changed failed: 0% pixel diff and identical UI tree since last baseline"
+                }
+                base_rgba = clone_bytes(app.last_rgba())
+                base_tree = capture_tree(&app, &cur_root)
+            },
+        }
+
+        total_motion_frames += mframes
+        if !passed { all_passed = false }
+        steps.push(QaStepResult {
+            index: ci,
+            command: cmd.raw.clone(),
+            passed: passed,
+            detail: detail,
+            file_path: file_path,
+            pixel_diff_pct: px_diff,
+            motion_frames: mframes,
+            settled_cleanly: !app.is_animating() && app.active_motion_count() == 0,
+            events_handled: ev_handled,
+        })
+    }
+
+    final_tree := capture_tree(&app, &cur_root)
+    report := QaScriptReport {
+        app: app_title.clone(),
+        passed: all_passed,
+        out_dir: out_dir.clone(),
+        steps: move steps,
+        files: move files,
+        total_motion_frames: total_motion_frames,
+        settled_cleanly: final_tree.invariants.settled_cleanly,
+        warnings: clone_strings(&final_tree.warnings),
+    }
+
+    if out_dir.len > 0 {
+        rep_path := join_path(&out_dir, &"report.json")
+        write_text_file(rep_path, report.to_json())?
+    }
+    .Ok(move report)
+}
+
+fn is_unsafe_smoke_label(lbl: &string) -> bool {
+    if lbl.len == 0 { return false }
+    eq_ci(lbl, &"Quit") || eq_ci(lbl, &"Exit") || eq_ci(lbl, &"Close Window") || eq_ci(lbl, &"Delete All")
+}
+
+fn pick_smoke_targets(app: &hd.HeadlessApp, tree: &QaTreeSnapshot, max_targets: i32) -> []geom.Vec2 {
+    mut targets: []geom.Vec2 = []
+    mut used_ids: []u64 = []
+    inter_st := app.interaction()
+
+    // Two passes: pass 0 prioritizes labeled Tabs/Buttons/Toggles/Inputs; pass 1 fills any remaining clickable
+    for pass in 0..2 {
+        for i in 0..tree.nodes.len {
+            if targets.len >= max_targets { break }
+            n := &tree.nodes[i]
+            if n.click_id == 0 || n.clipped { continue }
+            vis := n.visible_rect()
+            if vis.w < 12.0 || vis.h < 12.0 { continue }
+            if is_unsafe_smoke_label(&n.label) { continue }
+            if pass == 0 {
+                good_role := n.role == "Tab" || n.role == "Button" || n.role == "Toggle" ||
+                    n.role == "Checkbox" || n.role == "TextInput" || n.role == "SearchBox"
+                if !good_role || n.label.len == 0 { continue }
+            }
+            // Deduplicate click_id
+            mut dup := false
+            for u in 0..used_ids.len {
+                if used_ids[u] == n.click_id { dup = true; break }
+            }
+            if dup { continue }
+
+            c := vis.center()
+            // Verify point is not occluded by another control
+            hit := inter_st.hit_test_index(c)
+            if hit < 0 || inter_st.hitboxes[hit].click_id != n.click_id { continue }
+
+            // Avoid clicking two controls right on top of each other
+            mut too_close := false
+            for t in 0..targets.len {
+                if targets[t].dist(c) < 18.0 { too_close = true; break }
+            }
+            if too_close { continue }
+
+            used_ids.push(n.click_id)
+            targets.push(c)
+        }
+    }
+    move targets
+}
+
+fn pick_smoke_scroll_point(tree: &QaTreeSnapshot, vw: f32, vh: f32) -> geom.Vec2 {
+    mut best := geom.Vec2::new(vw * 0.5, vh * 0.5)
+    mut best_area: f32 = 0.0
+    for i in 0..tree.nodes.len {
+        n := &tree.nodes[i]
+        if n.scroll_id == 0 { continue }
+        vis := n.visible_rect()
+        area := vis.w * vis.h
+        if vis.w > 40.0 && vis.h > 40.0 && area > best_area {
+            best_area = area
+            best = vis.center()
+        }
+    }
+    best
+}
+
+@requires(filesystem)
+pub fn run_smoke_on_app<S>(
+    app: &mut hd.HeadlessApp,
+    app_title: string,
+    out_dir: string,
+    state: &mut S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut hd.HeadlessApp, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<QaSmokeReport, string> {
+    if out_dir.len > 0 {
+        ensure_dir_exists(&out_dir)
+    }
+    mut files: []string = []
+    mut all_warnings: []string = []
+    mut passed := true
+
+    // --- Step 1: Desktop (1440x900) capture & invariant check ---
+    app.set_motion_enabled(false)
+    app.resize(1440.0, 900.0)
+    r_init := ui.UiEvent.Resize(geom.Size::new(1440.0, 900.0), app.scale())
+    _ := on_event(&mut state, &r_init)
+    _ := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    desktop_root := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    match app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => {
+            passed = false
+            all_warnings.push(f"desktop layout invariant error: {e}")
+        },
+    }
+    desktop_tree := capture_tree(&app, &desktop_root)
+    desktop_rgba := clone_bytes(app.last_rgba())
+    if !desktop_tree.invariants.safe_zone_ok {
+        passed = false
+    }
+    for i in 0..desktop_tree.warnings.len {
+        all_warnings.push("desktop: " + desktop_tree.warnings[i].clone())
+    }
+
+    mut desktop_snap_path := ""
+    mut desktop_tree_path := ""
+    if out_dir.len > 0 {
+        desktop_snap_path = join_path(&out_dir, &"01_desktop.png")
+        _ := app.snapshot_png(desktop_snap_path.clone())?
+        files.push(desktop_snap_path.clone())
+
+        desktop_tree_path = join_path(&out_dir, &"tree_desktop.json")
+        write_text_file(desktop_tree_path.clone(), desktop_tree.to_json())?
+        files.push(desktop_tree_path.clone())
+    }
+
+    // --- Step 2: Live Interaction + Motion Exploration ---
+    app.set_motion_enabled(true)
+    targets := pick_smoke_targets(&app, &desktop_tree, 4)
+    mut actions_dispatched := 0
+    mut events_handled := 0
+    mut motion_frames := 0
+    mut cur_root := move desktop_root
+
+    for ti in 0..targets.len {
+        pt := targets[ti]
+        evs := app.click_at(pt.x, pt.y)
+        events_handled += dispatch_ui_events(&evs, &mut state, on_event)
+        actions_dispatched += 1
+        (r_step, mf, _) := settle_loop(&mut app, &mut state, on_event, build_tree, clear_color_of, 600.0)?
+        cur_root = move r_step
+        motion_frames += mf
+    }
+
+    // Tab focus cycle
+    tab_evs := app.key(.Tab, input.KEY_TAB, input.Modifiers::none())
+    events_handled += dispatch_ui_events(&tab_evs, &mut state, on_event)
+    actions_dispatched += 1
+    cur_root = render_current(&mut app, &mut state, build_tree, clear_color_of)?
+
+    // Wheel scroll
+    scroll_pt := pick_smoke_scroll_point(&desktop_tree, 1440.0, 900.0)
+    wheel_evs := app.scroll_at(scroll_pt.x, scroll_pt.y, 0.0, 120.0)
+    events_handled += dispatch_ui_events(&wheel_evs, &mut state, on_event)
+    actions_dispatched += 1
+
+    // Final settle
+    (settled_root, final_mf, settled_ok) := settle_loop(&mut app, &mut state, on_event, build_tree, clear_color_of, 2000.0)?
+    cur_root = move settled_root
+    motion_frames += final_mf
+    if !settled_ok {
+        passed = false
+        all_warnings.push(f"interacted: animations did not settle within 2000ms ({app.active_motion_count()} active)")
+    }
+
+    interacted_tree := capture_tree(&app, &cur_root)
+    pixel_diff_pct := compute_pixel_diff_pct(&desktop_rgba, app.last_rgba())
+    tree_diff := interacted_tree.diff_from(&desktop_tree)
+    responsive := pixel_diff_pct > 0.0 || tree_diff.changed || events_handled > 0
+    for i in 0..interacted_tree.warnings.len {
+        all_warnings.push("interacted: " + interacted_tree.warnings[i].clone())
+    }
+
+    mut interacted_snap_path := ""
+    mut interacted_tree_path := ""
+    if out_dir.len > 0 {
+        interacted_snap_path = join_path(&out_dir, &"02_interacted.png")
+        _ := app.snapshot_png(interacted_snap_path.clone())?
+        files.push(interacted_snap_path.clone())
+
+        interacted_tree_path = join_path(&out_dir, &"tree_interacted.json")
+        write_text_file(interacted_tree_path.clone(), interacted_tree.to_json())?
+        files.push(interacted_tree_path.clone())
+    }
+
+    // --- Step 3: Compact (820x720) Responsive Reflow & Safe Zone ---
+    app.set_motion_enabled(false)
+    app.resize(COMPACT_W, COMPACT_H)
+    r_compact := ui.UiEvent.Resize(geom.Size::new(COMPACT_W, COMPACT_H), app.scale())
+    _ := on_event(&mut state, &r_compact)
+    _ := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    compact_root := render_current(&mut app, &mut state, build_tree, clear_color_of)?
+    match app.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => {
+            passed = false
+            all_warnings.push(f"compact layout invariant error: {e}")
+        },
+    }
+    compact_tree := capture_tree(&app, &compact_root)
+    if !compact_tree.invariants.safe_zone_ok {
+        passed = false
+    }
+    for i in 0..compact_tree.warnings.len {
+        all_warnings.push("compact: " + compact_tree.warnings[i].clone())
+    }
+
+    mut compact_snap_path := ""
+    mut compact_tree_path := ""
+    if out_dir.len > 0 {
+        compact_snap_path = join_path(&out_dir, &"03_compact.png")
+        _ := app.snapshot_png(compact_snap_path.clone())?
+        files.push(compact_snap_path.clone())
+
+        compact_tree_path = join_path(&out_dir, &"tree_compact.json")
+        write_text_file(compact_tree_path.clone(), compact_tree.to_json())?
+        files.push(compact_tree_path.clone())
+    }
+
+    report := QaSmokeReport {
+        app: app_title.clone(),
+        passed: passed,
+        responsive: responsive,
+        out_dir: out_dir.clone(),
+        desktop_snapshot: desktop_snap_path,
+        desktop_tree: desktop_tree_path,
+        desktop_window: desktop_tree.window,
+        desktop_invariants: desktop_tree.invariants,
+        desktop_warnings: clone_strings(&desktop_tree.warnings),
+        interacted_snapshot: interacted_snap_path,
+        interacted_tree: interacted_tree_path,
+        interacted_invariants: interacted_tree.invariants,
+        interacted_warnings: clone_strings(&interacted_tree.warnings),
+        actions_dispatched: actions_dispatched,
+        events_handled: events_handled,
+        motion_frames: motion_frames,
+        settled_cleanly: settled_ok,
+        pixel_diff_pct: pixel_diff_pct,
+        tree_diff: tree_diff,
+        compact_snapshot: compact_snap_path,
+        compact_tree: compact_tree_path,
+        compact_window: compact_tree.window,
+        compact_invariants: compact_tree.invariants,
+        compact_warnings: clone_strings(&compact_tree.warnings),
+        files: move files,
+        warnings: move all_warnings,
+    }
+
+    if out_dir.len > 0 {
+        rep_path := join_path(&out_dir, &"report.json")
+        write_text_file(rep_path, report.to_json())?
+    }
+    .Ok(move report)
+}
+
+// --- Unified CLI Executor (used by AppRunner::run_pure, AppRunner::run_with, and WindowedApp apps) ---
+
+@requires(filesystem)
+pub fn execute_cli<S>(
+    title: string,
+    opts: &QaCliOptions,
+    traffic_light_inset: f32,
+    titlebar_height: f32,
+    unified_titlebar: bool,
+    state: &mut S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut hd.HeadlessApp, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> i32 {
+    if !opts.is_requested() { return 0 }
+    if target_is("wasm32") {
+        return 1
+    }
+    mut app := match hd.HeadlessApp::new(opts.width, opts.height, opts.scale) {
+        .Ok(a) => a,
+        .Err(e) => {
+            print(f"{title} QA init failed: {e}\n")
+            return 1
+        },
+    }
+    defer { app.dispose() }
+    app.set_titlebar_metrics(traffic_light_inset, titlebar_height, unified_titlebar)
+
+    match opts.mode {
+        .Tree => {
+            _ := match render_current(&mut app, &mut state, build_tree, clear_color_of) {
+                .Ok(r) => r,
+                .Err(e) => { print(f"{title} QA tree render failed: {e}\n"); return 1 },
+            }
+            root := match render_current(&mut app, &mut state, build_tree, clear_color_of) {
+                .Ok(r) => r,
+                .Err(e) => { print(f"{title} QA tree render failed: {e}\n"); return 1 },
+            }
+            tree := capture_tree(&app, &root)
+            match write_text_file(opts.tree_path.clone(), tree.to_json()) {
+                .Ok(_) => {},
+                .Err(e) => { print(f"{title} QA tree write failed: {e}\n"); return 1 },
+            }
+            if !opts.quiet {
+                sz_s := if tree.invariants.safe_zone_ok { "ok" } else { "FAIL" }
+                print(f"QA TREE OK | {title} | nodes={tree.nodes.len} safe_zone={sz_s} warnings={tree.warnings.len} | out={opts.tree_path}\n")
+            }
+            if tree.invariants.safe_zone_ok { 0 } else { 1 }
+        },
+        .Script => {
+            src := match load_script_source(&opts.script_spec) {
+                .Ok(s) => s,
+                .Err(e) => { print(f"{title} QA script load failed: {e}\n"); return 1 },
+            }
+            out_dir := if opts.out_dir.len > 0 { opts.out_dir.clone() } else { "/tmp/stilrent_qa_script" }
+            match run_script_on_app(&mut app, title.clone(), src, out_dir, &mut state, on_event, build_tree, clear_color_of) {
+                .Ok(rep) => {
+                    if !opts.quiet {
+                        print(rep.summary() + "\n")
+                    }
+                    if rep.passed { 0 } else { 1 }
+                },
+                .Err(e) => {
+                    print(f"{title} QA script failed: {e}\n")
+                    1
+                },
+            }
+        },
+        .Smoke => {
+            match run_smoke_on_app(&mut app, title.clone(), opts.smoke_dir.clone(), &mut state, on_event, build_tree, clear_color_of) {
+                .Ok(rep) => {
+                    if !opts.quiet {
+                        print(rep.summary() + "\n")
+                    }
+                    if rep.passed { 0 } else { 1 }
+                },
+                .Err(e) => {
+                    print(f"{title} QA smoke failed: {e}\n")
+                    1
+                },
+            }
+        },
+        .None => 0,
+    }
+}
+
+// 1-call helper for manual `WindowedApp` apps: checks CLI args for `--qa-tree`, `--qa-script`,
+// or `--qa-smoke` and executes headlessly if requested, returning `.Some(exit_code)`.
+@requires(filesystem)
+pub fn run_cli_if_requested<S>(
+    title: string,
+    default_w: f32,
+    default_h: f32,
+    state: &mut S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut hd.HeadlessApp, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Option<i32> {
+    if target_is("wasm32") {
+        return .None
+    }
+    opts := QaCliOptions::parse_process_args(default_w, default_h)
+    if !opts.is_requested() {
+        return .None
+    }
+    unified := target_is("macos")
+    inset := if unified { f32(84.0) } else { f32(0.0) }
+    tb_h := if unified { f32(52.0) } else { f32(0.0) }
+    .Some(execute_cli(title, &opts, inset, tb_h, unified, &mut state, on_event, build_tree, clear_color_of))
+}
