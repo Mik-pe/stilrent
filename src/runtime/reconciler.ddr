@@ -9,6 +9,9 @@ import ..reactive.spring as spring
 import ..scene.scene as sc
 import ..style.style as st
 import std.map as map
+import std.math as math
+
+const MAX_SCROLL_GLIDE_VEL: f32 = 2800.0
 
 pub struct RetainedState {
     stable_key: u64,
@@ -20,6 +23,7 @@ pub struct RetainedState {
     viewport_size: geom.Size, // inner border-box viewport size for exact max_scroll
     scroll_x: bool,
     scroll_y: bool,
+    last_scroll_to_y_rev: u64,
     generation: u64,
 }
 
@@ -84,12 +88,15 @@ pub struct SurfaceTree {
     prev_key_rects: map.Map<u64, geom.Rect>,
     key_visible: map.Map<u64, bool>,
     prev_key_visible: map.Map<u64, bool>,
+    use_alt_key_buf: bool,
     morphs: map.Map<u64, MorphRecord>,
     ghosts: []GhostEntry,
     ghost_key_to_idx: map.Map<u64, i32>,
     ghost_free: []i32,
     active_exiting_ghosts: i32,
     motion: spring.MotionBank,
+    gliding_keys: []u64,
+    touched_this_frame: i32,
     generation: u64,
     has_active_glides: bool,
     transitions_enabled: bool,
@@ -105,12 +112,15 @@ impl SurfaceTree {
             prev_key_rects: map.Map<u64, geom.Rect>::new(),
             key_visible: map.Map<u64, bool>::new(),
             prev_key_visible: map.Map<u64, bool>::new(),
+            use_alt_key_buf: false,
             morphs: map.Map<u64, MorphRecord>::new(),
             ghosts: [],
             ghost_key_to_idx: map.Map<u64, i32>::new(),
             ghost_free: [],
             active_exiting_ghosts: 0,
             motion: spring.MotionBank::new(),
+            gliding_keys: [],
+            touched_this_frame: 0,
             generation: 0,
             has_active_glides: false,
             transitions_enabled: true,
@@ -142,48 +152,34 @@ impl SurfaceTree {
     pub fn has_entry(&self, stable_key: u64) -> bool { self.entries.len() > 0 && self.entries.contains(stable_key) }
 
     pub fn record_key_rect(&mut self, explicit_key_hash: u64, rect: geom.Rect) {
-        if explicit_key_hash != 0 {
-            self.key_rects.put(explicit_key_hash, rect)
-            self.key_visible.put(explicit_key_hash, true)
-        }
+        self.record_key_rect_vis(explicit_key_hash, rect, true)
     }
 
     pub fn record_key_rect_vis(&mut self, explicit_key_hash: u64, rect: geom.Rect, visible: bool) {
         if explicit_key_hash != 0 {
-            self.key_rects.put(explicit_key_hash, rect)
-            self.key_visible.put(explicit_key_hash, visible)
+            if self.use_alt_key_buf {
+                self.prev_key_rects.put(explicit_key_hash, rect)
+                self.prev_key_visible.put(explicit_key_hash, visible)
+            } else {
+                self.key_rects.put(explicit_key_hash, rect)
+                self.key_visible.put(explicit_key_hash, visible)
+            }
         }
     }
 
     pub fn begin_frame(&mut self) {
         self.generation += 1
+        self.touched_this_frame = 0
         self.motion.begin_frame(self.generation)
 
-        // Preserve previous frame's key rects/visibility so pre-order Anchored overlays
-        // appearing before their anchor resolve cleanly instead of falling back to (0,0).
-        self.prev_key_rects.clear()
-        if self.key_rects.len() > 0 {
-            keys := self.key_rects.keys()
-            for i in 0..keys.len {
-                k := keys[i]
-                match self.key_rects.get(k) {
-                    .Some(r) => { self.prev_key_rects.put(k, r) },
-                    .None => {},
-                }
-            }
-            self.key_rects.clear()
-        }
-        self.prev_key_visible.clear()
-        if self.key_visible.len() > 0 {
-            vkeys := self.key_visible.keys()
-            for i in 0..vkeys.len {
-                k := vkeys[i]
-                match self.key_visible.get(k) {
-                    .Some(v) => { self.prev_key_visible.put(k, v) },
-                    .None => {},
-                }
-            }
-            self.key_visible.clear()
+        // O(1) double-buffer flip: preserves previous frame's key rects/visibility with zero copying!
+        self.use_alt_key_buf = !self.use_alt_key_buf
+        if self.use_alt_key_buf {
+            if self.prev_key_rects.len() > 0 { self.prev_key_rects.clear() }
+            if self.prev_key_visible.len() > 0 { self.prev_key_visible.clear() }
+        } else {
+            if self.key_rects.len() > 0 { self.key_rects.clear() }
+            if self.key_visible.len() > 0 { self.key_visible.clear() }
         }
     }
 
@@ -198,10 +194,14 @@ impl SurfaceTree {
     pub fn touch(&mut self, stable_key: u64, key_name: string) {
         if self.entries.contains(stable_key) {
             mut rs := self.entries.get(stable_key).unwrap()
+            if rs.generation != self.generation {
+                self.touched_this_frame += 1
+            }
             rs.generation = self.generation
             if key_name.len > 0 { rs.key_name = key_name.clone() }
             self.entries.put(stable_key, move rs)
         } else {
+            self.touched_this_frame += 1
             self.entries.put(stable_key, RetainedState {
                 stable_key: stable_key,
                 key_name: key_name.clone(),
@@ -212,6 +212,7 @@ impl SurfaceTree {
                 viewport_size: geom.Size::zero(),
                 scroll_x: true,
                 scroll_y: true,
+                last_scroll_to_y_rev: 0,
                 generation: self.generation,
             })
         }
@@ -229,8 +230,7 @@ impl SurfaceTree {
         scroll_y: bool,
     ) {
         if explicit_key_hash != 0 {
-            self.key_rects.put(explicit_key_hash, rect)
-            self.key_visible.put(explicit_key_hash, true)
+            self.record_key_rect_vis(explicit_key_hash, rect, true)
         }
         if self.entries.contains(stable_key) {
             mut rs := self.entries.get(stable_key).unwrap()
@@ -279,6 +279,17 @@ impl SurfaceTree {
         }
     }
 
+    fn track_gliding_key(&mut self, stable_key: u64) {
+        for i in 0..self.gliding_keys.len {
+            if self.gliding_keys[i] == stable_key {
+                self.has_active_glides = true
+                return
+            }
+        }
+        self.gliding_keys.push(stable_key)
+        self.has_active_glides = true
+    }
+
     pub fn set_scroll_offset(&mut self, stable_key: u64, offset: geom.Vec2) -> geom.Vec2 {
         match self.entries.get(stable_key) {
             .Some(mut rs) => {
@@ -288,12 +299,90 @@ impl SurfaceTree {
                 if nx < 0.0 { nx = 0.0 } else if nx > max_s.x { nx = max_s.x }
                 if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
                 rs.scroll_offset = geom.Vec2::new(nx, ny)
+                // Direct positioning (scrollbar drag or programmatic scroll) cancels any lingering glide momentum.
+                rs.scroll_velocity = geom.Vec2::zero()
                 res := rs.scroll_offset
                 self.entries.put(stable_key, move rs)
                 res
             },
             .None => geom.Vec2::zero(),
         }
+    }
+
+    // Scrolls vertically by the minimum amount required to bring `[item_top, item_bottom]` into view.
+    pub fn scroll_into_view_y(&mut self, stable_key: u64, item_top: f32, item_bottom: f32) -> geom.Vec2 {
+        match self.entries.get(stable_key) {
+            .Some(mut rs) => {
+                if !rs.scroll_y {
+                    return rs.scroll_offset
+                }
+                vh := if rs.viewport_size.h > 0.0 { rs.viewport_size.h } else { rs.last_rect.h }
+                max_s := compute_max_scroll(&rs)
+                mut ny := rs.scroll_offset.y
+                if item_top < ny {
+                    ny = item_top
+                } else if vh > 0.0 && item_bottom > ny + vh {
+                    ny = item_bottom - vh
+                }
+                if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
+                if (ny - rs.scroll_offset.y).abs() > 0.01 {
+                    rs.scroll_offset.y = ny
+                    rs.scroll_velocity.y = 0.0
+                }
+                res := rs.scroll_offset
+                self.entries.put(stable_key, move rs)
+                res
+            },
+            .None => geom.Vec2::zero(),
+        }
+    }
+
+    // Revision-gated scroll-into-view called by FramePipeline for declarative `.scroll_into_view_y(...)`.
+    pub fn apply_scroll_into_view_y_rev(&mut self, stable_key: u64, item_top: f32, item_bottom: f32, rev: u64) -> geom.Vec2 {
+        if rev == 0 {
+            return self.scroll_offset(stable_key)
+        }
+        match self.entries.get(stable_key) {
+            .Some(mut rs) => {
+                if rs.last_scroll_to_y_rev == rev {
+                    return rs.scroll_offset
+                }
+                rs.last_scroll_to_y_rev = rev
+                if rs.scroll_y {
+                    vh := if rs.viewport_size.h > 0.0 { rs.viewport_size.h } else { rs.last_rect.h }
+                    max_s := compute_max_scroll(&rs)
+                    mut ny := rs.scroll_offset.y
+                    if item_top < ny {
+                        ny = item_top
+                    } else if vh > 0.0 && item_bottom > ny + vh {
+                        ny = item_bottom - vh
+                    }
+                    if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
+                    rs.scroll_offset.y = ny
+                    rs.scroll_velocity.y = 0.0
+                }
+                res := rs.scroll_offset
+                self.entries.put(stable_key, move rs)
+                res
+            },
+            .None => geom.Vec2::zero(),
+        }
+    }
+
+    // Programmatic scroll offset setter by explicit `.key("...")` name.
+    pub fn set_scroll_offset_by_key(&mut self, key: string, offset: geom.Vec2) -> Option<geom.Vec2> {
+        if key.len == 0 || self.entries.len() == 0 { return .None }
+        keys := self.entries.keys()
+        for i in 0..keys.len {
+            k := keys[i]
+            match self.entries.get(k) {
+                .Some(rs) if rs.key_name == key => {
+                    return .Some(self.set_scroll_offset(k, offset))
+                },
+                _ => {},
+            }
+        }
+        .None
     }
 
     pub fn max_scroll_of(&self, stable_key: u64) -> geom.Vec2 {
@@ -316,34 +405,56 @@ impl SurfaceTree {
                 if nx < 0.0 { nx = 0.0 } else if nx > max_s.x { nx = max_s.x }
                 if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
                 rs.scroll_offset = geom.Vec2::new(nx, ny)
+                mut track_glide := false
                 if set_vel {
-                    rs.scroll_velocity = geom.Vec2::new(eff_dx * 12.0, eff_dy * 12.0)
-                    if rs.scroll_velocity.len_sq() > 4.0 {
-                        self.has_active_glides = true
+                    imp_x := eff_dx * 10.0
+                    imp_y := eff_dy * 10.0
+                    mut vx := if eff_dx.abs() > 1e-4 {
+                        if rs.scroll_velocity.x * imp_x > 0.0 { rs.scroll_velocity.x + imp_x } else { imp_x }
+                    } else {
+                        rs.scroll_velocity.x
                     }
+                    mut vy := if eff_dy.abs() > 1e-4 {
+                        if rs.scroll_velocity.y * imp_y > 0.0 { rs.scroll_velocity.y + imp_y } else { imp_y }
+                    } else {
+                        rs.scroll_velocity.y
+                    }
+                    if vx > MAX_SCROLL_GLIDE_VEL { vx = MAX_SCROLL_GLIDE_VEL } else if vx < -MAX_SCROLL_GLIDE_VEL { vx = -MAX_SCROLL_GLIDE_VEL }
+                    if vy > MAX_SCROLL_GLIDE_VEL { vy = MAX_SCROLL_GLIDE_VEL } else if vy < -MAX_SCROLL_GLIDE_VEL { vy = -MAX_SCROLL_GLIDE_VEL }
+                    if !rs.scroll_x || (nx <= 0.0 && vx < 0.0) || (nx >= max_s.x && vx > 0.0) { vx = 0.0 }
+                    if !rs.scroll_y || (ny <= 0.0 && vy < 0.0) || (ny >= max_s.y && vy > 0.0) { vy = 0.0 }
+                    rs.scroll_velocity = geom.Vec2::new(vx, vy)
+                    if rs.scroll_velocity.len_sq() > 4.0 {
+                        track_glide = true
+                    }
+                } else {
+                    // Precise trackpad scroll immediately clears any prior discrete-wheel glide velocity
+                    rs.scroll_velocity = geom.Vec2::zero()
                 }
                 res := rs.scroll_offset
                 self.entries.put(stable_key, move rs)
+                if track_glide {
+                    self.track_gliding_key(stable_key)
+                }
                 res
             },
             .None => geom.Vec2::zero(),
         }
     }
 
-    // Advances scroll-glide momentum decay; reports `changed=true` on the final settling frame
-    // so the final snapped scroll position is ALWAYS rendered (#15 Bug #15).
+    // Advances scroll-glide momentum with frame-rate-independent exponential decay (`exp(-8*dt)`),
+    // iterating only tracked gliding keys (zero per-frame allocations) and flagging the exact settling frame.
     pub fn step_scroll_glide_detailed(&mut self, dt_secs: f32) -> spring.StepResult {
-        if !self.has_active_glides || dt_secs <= 0.0 || self.entries.len() == 0 {
+        if !self.has_active_glides || dt_secs <= 0.0 || self.gliding_keys.len == 0 {
+            if self.gliding_keys.len == 0 { self.has_active_glides = false }
             return spring.StepResult::idle()
         }
         dt := if dt_secs > 0.1 { f32(0.1) } else { dt_secs }
-        keys := self.entries.keys()
+        decay := f32(math.exp(-8.0 * f64(dt)))
         mut changed := false
-        mut still_active := false
-        d_raw := dt * 8.0
-        decay: f32 = 1.0 - (if d_raw > 0.9 { f32(0.9) } else { d_raw })
-        for i in 0..keys.len {
-            k := keys[i]
+        mut write: i32 = 0
+        for read in 0..self.gliding_keys.len {
+            k := self.gliding_keys[read]
             match self.entries.get(k) {
                 .Some(mut rs) => {
                     if rs.scroll_velocity.len_sq() > 4.0 {
@@ -359,17 +470,26 @@ impl SurfaceTree {
                         if ny < 0.0 { ny = 0.0 } else if ny > max_s.y { ny = max_s.y }
                         rs.scroll_offset = geom.Vec2::new(nx, ny)
                         rs.scroll_velocity = rs.scroll_velocity.scale(decay)
+                        mut keep := false
                         if rs.scroll_velocity.len_sq() <= 4.0 {
                             rs.scroll_velocity = geom.Vec2::zero()
                         } else {
-                            still_active = true
+                            keep = true
                         }
                         self.entries.put(k, move rs)
+                        if keep {
+                            self.gliding_keys[write] = k
+                            write += 1
+                        }
                     }
                 },
                 .None => {},
             }
         }
+        while self.gliding_keys.len > write {
+            _ := self.gliding_keys.pop()
+        }
+        still_active := self.gliding_keys.len > 0
         self.has_active_glides = still_active
         spring.StepResult { changed: changed, still_active: still_active }
     }
@@ -379,6 +499,16 @@ impl SurfaceTree {
         self.step_scroll_glide_detailed(dt_secs).still_active
     }
 
+    // Returns the layout rect of `key` in the CURRENT frame only (never stale previous-frame rects).
+    pub fn current_rect_of_key(&self, key: string) -> Option<geom.Rect> {
+        h := id.hash_string(key)
+        if self.use_alt_key_buf {
+            self.prev_key_rects.get(h)
+        } else {
+            self.key_rects.get(h)
+        }
+    }
+
     // Resolves current-frame rect first, falling back to previous frame's rect for pre-order Anchored overlays.
     pub fn rect_of_key(&self, key: string) -> Option<geom.Rect> {
         h := id.hash_string(key)
@@ -386,9 +516,16 @@ impl SurfaceTree {
     }
 
     pub fn rect_of_key_hash(&self, key_hash: u64) -> Option<geom.Rect> {
-        match self.key_rects.get(key_hash) {
-            .Some(r) => .Some(r),
-            .None => self.prev_key_rects.get(key_hash),
+        if self.use_alt_key_buf {
+            match self.prev_key_rects.get(key_hash) {
+                .Some(r) => .Some(r),
+                .None => self.key_rects.get(key_hash),
+            }
+        } else {
+            match self.key_rects.get(key_hash) {
+                .Some(r) => .Some(r),
+                .None => self.prev_key_rects.get(key_hash),
+            }
         }
     }
 
@@ -397,12 +534,22 @@ impl SurfaceTree {
     }
 
     pub fn is_key_hash_visible(&self, key_hash: u64) -> bool {
-        match self.key_visible.get(key_hash) {
-            .Some(v) => v,
-            .None => match self.prev_key_visible.get(key_hash) {
+        if self.use_alt_key_buf {
+            match self.prev_key_visible.get(key_hash) {
                 .Some(v) => v,
-                .None => true,
-            },
+                .None => match self.key_visible.get(key_hash) {
+                    .Some(v) => v,
+                    .None => true,
+                },
+            }
+        } else {
+            match self.key_visible.get(key_hash) {
+                .Some(v) => v,
+                .None => match self.prev_key_visible.get(key_hash) {
+                    .Some(v) => v,
+                    .None => true,
+                },
+            }
         }
     }
 
@@ -584,7 +731,8 @@ impl SurfaceTree {
     }
 
     pub fn end_frame_prune(&mut self) {
-        if self.entries.len() > 0 {
+        // Skip O(N) keys() allocation & scan on steady-state frames where every retained entry was touched!
+        if self.entries.len() > 0 && self.touched_this_frame < self.entries.len() {
             keys := self.entries.keys()
             for i in 0..keys.len {
                 k := keys[i]

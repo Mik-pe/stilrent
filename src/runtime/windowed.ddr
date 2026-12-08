@@ -181,6 +181,8 @@ pub struct WindowedApp {
     continuous_redraw: bool,
     running: bool,
     dirty: bool,
+    last_cursor: Option<input.CursorKind>,
+    wake_timeout_ms: Option<f64>,
     unified_titlebar: bool,
     titlebar_height: f32,
 }
@@ -267,6 +269,8 @@ impl WindowedApp {
                 continuous_redraw: false,
                 running: true,
                 dirty: true,
+                last_cursor: .None,
+                wake_timeout_ms: .None,
                 unified_titlebar: false,
                 titlebar_height: 0.0,
             })
@@ -331,6 +335,8 @@ impl WindowedApp {
                 continuous_redraw: false,
                 running: true,
                 dirty: true,
+                last_cursor: .None,
+                wake_timeout_ms: .None,
                 unified_titlebar: win_unified,
                 titlebar_height: win_tb_h,
             })
@@ -599,6 +605,17 @@ impl WindowedApp {
         self.interaction.local_pos_for_id(target_id, window_pos)
     }
 
+    pub fn set_scroll_offset_by_key(&mut self, key: string, offset: geom.Vec2) -> Option<geom.Vec2> {
+        res := self.surface.set_scroll_offset_by_key(key, offset)
+        if res.is_some() { self.dirty = true }
+        res
+    }
+
+    // Configures an optional maximum sleep timeout (ms) when idle (e.g. `TimerScheduler::next_timeout_ms`).
+    pub fn set_wake_timeout_ms(&mut self, timeout_ms: Option<f64>) {
+        self.wake_timeout_ms = timeout_ms
+    }
+
     @requires(filesystem)
     pub fn load_image_file(&mut self, path: string) -> Result<(id.TextureId, i32, i32), string> {
         self.renderer.load_image_file(path)
@@ -686,6 +703,11 @@ impl WindowedApp {
     }
 
     fn set_host_cursor(&mut self, kind: input.CursorKind) {
+        match self.last_cursor {
+            .Some(prev) if prev == kind => return,
+            _ => {},
+        }
+        self.last_cursor = .Some(kind)
         if target_is("linux") {
             match &mut self.linux_host {
                 .Some(h) => h.set_cursor(kind),
@@ -696,6 +718,24 @@ impl WindowedApp {
                 .Some(w) => w.set_cursor(kind),
                 .None => {},
             }
+        }
+    }
+
+    fn compute_wait_timeout(&self, animating: bool) -> f64 {
+        // Already dirty -> drain pending events immediately (0ms wait) and render without adding an 8ms stall!
+        if self.dirty {
+            return 0.0
+        }
+        if animating {
+            // On macOS, CVDisplayLink drives exact 60/120Hz vsync wakes; use a 33ms fallback so 60Hz displays don't double-wake.
+            if target_is("macos") && self.display_link.is_some() {
+                return 0.033
+            }
+            return 0.008
+        }
+        match self.wake_timeout_ms {
+            .Some(ms) => if ms <= 0.0 { 0.0 } else { ms * 0.001 },
+            .None => -1.0,
         }
     }
 
@@ -761,9 +801,9 @@ impl WindowedApp {
 
         self.raw_events_scratch.clear()
         has_gpu_anim := self.scene.has_gpu_animations()
-        animating := self.continuous_redraw || self.dirty || self.surface.has_active_animations() || has_gpu_anim
+        animating := self.continuous_redraw || self.surface.has_active_animations() || has_gpu_anim
         self.sync_display_link(animating)
-        timeout := if animating { 0.008 } else { -1.0 }
+        timeout := self.compute_wait_timeout(animating)
         self.wait_host_events(timeout)
         if self.continuous_redraw || has_gpu_anim { self.dirty = true }
 
@@ -773,25 +813,35 @@ impl WindowedApp {
 
         for i in 0..self.raw_events_scratch.len {
             ev := &self.raw_events_scratch[i]
-            self.dirty = true
+            mut chord_consumed := false
             match ev {
                 .Close => {
                     self.running = false
                     return .Ok(false)
                 },
                 .Resize(w, h) => {
+                    self.dirty = true
                     out.push(.Resize(geom.Size::new(w, h), self.host_scale()))
                 },
                 .ScaleChange(s) => {
+                    self.dirty = true
                     out.push(.Resize(self.window_size(), s))
                 },
+                .Focus(focused) => {
+                    if !focused {
+                        self.keymap.cancel_chord()
+                    }
+                },
                 .KeyDown(code, vk, _, mods, _) => {
-                    match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
+                    (act_opt, cc) := self.keymap.dispatch_with_chord_status(&self.contexts, code, vk, mods, now_ms)
+                    chord_consumed = cc
+                    match act_opt {
                         .Some(act) => {
                             if act == "quit" {
                                 self.running = false
                                 return .Ok(false)
                             }
+                            self.dirty = true
                             out.push(.Action(move act))
                         },
                         .None => {},
@@ -799,12 +849,20 @@ impl WindowedApp {
                 },
                 _ => {},
             }
+            if chord_consumed {
+                continue
+            }
             if self.try_handle_titlebar_mouse_down(ev) {
                 continue
             }
-            self.interaction.process_input(ev, &mut self.surface, now_ms, out)
+            if self.interaction.process_input_dirty(ev, &mut self.surface, now_ms, out) {
+                self.dirty = true
+            }
         }
 
+        if self.interaction.validate_modal_trap(out) {
+            self.dirty = true
+        }
         had_glide := self.surface.has_active_scroll_glide()
         anim_res := self.surface.step_all_animations(now_ms, dt_secs)
         if anim_res.changed { self.dirty = true }
@@ -857,12 +915,12 @@ impl WindowedApp {
         self.dirty = false
         t0 := clock.monotonic_ns()
         self.pipeline.set_live_resize(true)
-        self.pipeline.run_frame(
+        self.pipeline.run_frame_ms(
             root,
             w,
             h,
             eff_scale,
-            f32(now_ms * 0.001),
+            now_ms,
             &mut self.surface,
             &mut self.interaction,
             &mut self.renderer,
@@ -998,12 +1056,12 @@ impl WindowedApp {
         now_ms := self.elapsed_ms()
         self.last_frame_ms = now_ms
         t0 := clock.monotonic_ns()
-        self.pipeline.run_frame(
+        self.pipeline.run_frame_ms(
             root,
             self.host_width(),
             self.host_height(),
             self.host_scale(),
-            f32(now_ms * 0.001),
+            now_ms,
             &mut self.surface,
             &mut self.interaction,
             &mut self.renderer,
@@ -1013,6 +1071,7 @@ impl WindowedApp {
         t1 := clock.monotonic_ns()
         self.present_scene(0, 0)?
         t2 := clock.monotonic_ns()
+        self.set_host_cursor(self.interaction.active_cursor())
         self.sync_display_link(self.continuous_redraw || self.dirty || self.surface.has_active_animations() || self.scene.has_gpu_animations())
         self.frame_count += 1
         frame_us := f64(t1 - t0) / 1000.0
@@ -1061,9 +1120,9 @@ impl WindowedApp {
         self.raw_events_scratch.clear()
         self.ui_events_scratch.clear()
         has_gpu_anim := self.scene.has_gpu_animations()
-        animating := self.continuous_redraw || self.dirty || self.surface.has_active_animations() || has_gpu_anim
+        animating := self.continuous_redraw || self.surface.has_active_animations() || has_gpu_anim
         self.sync_display_link(animating)
-        timeout := if animating { 0.008 } else { -1.0 }
+        timeout := self.compute_wait_timeout(animating)
         self.wait_host_events(timeout)
         if self.continuous_redraw || has_gpu_anim { self.dirty = true }
 
@@ -1073,25 +1132,35 @@ impl WindowedApp {
 
         for i in 0..self.raw_events_scratch.len {
             ev := &self.raw_events_scratch[i]
-            self.dirty = true
+            mut chord_consumed := false
             match ev {
                 .Close => {
                     self.running = false
                     return .Ok(false)
                 },
                 .Resize(w, h) => {
+                    self.dirty = true
                     self.ui_events_scratch.push(.Resize(geom.Size::new(w, h), self.host_scale()))
                 },
                 .ScaleChange(s) => {
+                    self.dirty = true
                     self.ui_events_scratch.push(.Resize(self.window_size(), s))
                 },
+                .Focus(focused) => {
+                    if !focused {
+                        self.keymap.cancel_chord()
+                    }
+                },
                 .KeyDown(code, vk, _, mods, _) => {
-                    match self.keymap.dispatch(&self.contexts, code, vk, mods, now_ms) {
+                    (act_opt, cc) := self.keymap.dispatch_with_chord_status(&self.contexts, code, vk, mods, now_ms)
+                    chord_consumed = cc
+                    match act_opt {
                         .Some(act) => {
                             if act == "quit" {
                                 self.running = false
                                 return .Ok(false)
                             }
+                            self.dirty = true
                             self.ui_events_scratch.push(.Action(move act))
                         },
                         .None => {},
@@ -1099,12 +1168,22 @@ impl WindowedApp {
                 },
                 _ => {},
             }
+            if chord_consumed {
+                continue
+            }
             if self.try_handle_titlebar_mouse_down(ev) {
                 continue
             }
-            self.interaction.process_input(ev, &mut self.surface, now_ms, &mut self.ui_events_scratch)
+            prev_len := self.ui_events_scratch.len
+            if self.interaction.process_input_dirty(ev, &mut self.surface, now_ms, &mut self.ui_events_scratch) ||
+                self.ui_events_scratch.len > prev_len {
+                self.dirty = true
+            }
         }
 
+        if self.interaction.validate_modal_trap(&mut self.ui_events_scratch) {
+            self.dirty = true
+        }
         had_glide := self.surface.has_active_scroll_glide()
         anim_res := self.surface.step_all_animations(now_ms, dt_secs)
         if anim_res.changed { self.dirty = true }
@@ -1123,12 +1202,12 @@ impl WindowedApp {
             self.dirty = false
             root := build_tree(now_ms)
             t0 := clock.monotonic_ns()
-            self.pipeline.run_frame(
+            self.pipeline.run_frame_ms(
                 &root,
                 self.host_width(),
                 self.host_height(),
                 self.host_scale(),
-                f32(now_ms * 0.001),
+                now_ms,
                 &mut self.surface,
                 &mut self.interaction,
                 &mut self.renderer,
@@ -1138,6 +1217,7 @@ impl WindowedApp {
             t1 := clock.monotonic_ns()
             self.present_scene(0, 0)?
             t2 := clock.monotonic_ns()
+            self.set_host_cursor(self.interaction.active_cursor())
             self.frame_count += 1
             frame_us := f64(t1 - t0) / 1000.0
             gpu_us := f64(t2 - t1) / 1000.0
