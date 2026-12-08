@@ -1,0 +1,733 @@
+// Kamera UI (`examples/kamera/src/app.ddr`) — 100% Pure-View Stilrent v3 RAW Photo Lab.
+// Features:
+//   - Unified titlebar with macOS traffic-light safe zone, Undo/Redo, Before/After toggle, theme toggle
+//   - Left Filmstrip photo selector (6 bundled high-res assets) + interactive 5-star EXIF metadata card
+//   - Center Preview Stage with live Before/After split comparison wipe, optical grade preview,
+//     draggable split slider, and LiquidGlass HUD badges
+//   - Right Color Grading Inspector with live RGB HistogramPro (Luma / R / G / B), LUT film presets,
+//     Exposure & Contrast dial_pro knobs, and Highlights / Shadows / Temp / Tint / Grain / Vignette sliders
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as kit_data
+import stilrent.kit.titlebar as kit_tb
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .model as model
+
+fn amber_accent(light: bool) -> color.Color {
+    if light { color.Color::hex(0xB86214) } else { color.Color::hex(0xF0A352) }
+}
+
+fn cyan_accent(light: bool) -> color.Color {
+    if light { color.Color::hex(0x167A8C) } else { color.Color::hex(0x4FC3D8) }
+}
+
+fn icon_btn(
+    th: &theme.Theme,
+    icon_name: string,
+    active: bool,
+    disabled: bool,
+    click_id: u64,
+    label: string,
+) -> ui.Node {
+    tint := if disabled {
+        th.text_muted.with_alpha(0.45)
+    } else if active {
+        th.accent
+    } else {
+        th.text_secondary
+    }
+    mut btn := ui.row()
+        .size(30.0, 30.0)
+        .shrink(0.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(8.0)
+        .bg(if active { th.accent_muted } else { th.bg_surface })
+        .border(1.0, if active { th.accent.with_alpha(0.55) } else { th.border_subtle })
+        .role(.Button)
+        .aria_label(label)
+        .child(ui.icon(icon_name, 15.0, tint))
+    if !disabled {
+        btn = btn.hover_bg(th.bg_hover).active_bg(th.bg_active).cursor(.Pointer).on_click(click_id)
+    }
+    btn
+}
+
+fn view_titlebar(
+    state: &model.KameraState,
+    th: &theme.Theme,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    compact: bool,
+) -> ui.Node {
+    amber := amber_accent(state.light_mode)
+    p := state.active_photo()
+
+    left_slot := ui.row()
+        .gap(9.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(ui.icon("aperture", 18.0, amber))
+        .child(ui.text("Kamera").font_size(17.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+
+    center_pill := ui.row()
+        .key("kam_status_pill")
+        .px_py(12.0, 5.5)
+        .gap(8.0)
+        .items(.Center)
+        .rounded(999.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(ui.div().size(7.0, 7.0).shrink(0.0).rounded(4.0).bg(amber))
+        .child(
+            ui.text(if compact { p.filename.clone() } else { f"{p.filename}  ·  {model.KameraState::lut_name(p.grade.lut_idx)}" })
+                .font_size(12.0)
+                .mono()
+                .text_color(th.text_primary)
+                .no_wrap()
+        )
+
+    mut right_slot := ui.row().gap(6.0).items(.Center).shrink(0.0)
+    right_slot.push_child(
+        ctrl.pill_toggle(th, if compact { "Split" } else { "Before / After" }, state.split_enabled, state.ids.btn_split_toggle)
+            .key("kam_split_toggle")
+    )
+    right_slot.push_child(
+        icon_btn(th, "arrow-left", false, !state.undo_stack.can_undo(), state.ids.btn_undo, "Undo grade").key("kam_undo_btn")
+    )
+    right_slot.push_child(
+        icon_btn(th, "arrow-right", false, !state.undo_stack.can_redo(), state.ids.btn_redo, "Redo grade").key("kam_redo_btn")
+    )
+    right_slot.push_child(
+        icon_btn(th, "refresh", false, false, state.ids.btn_reset, "Reset grade").key("kam_reset_btn")
+    )
+    right_slot.push_child(
+        icon_btn(th, if state.light_mode { "moon" } else { "sun" }, false, false, state.ids.btn_theme, "Toggle theme").key("kam_theme_btn")
+    )
+    if !compact {
+        right_slot.push_child(
+            icon_btn(th, "sliders", state.show_inspector, false, state.ids.btn_inspector, "Toggle grading inspector")
+        )
+    }
+
+    eff_h := if titlebar_h > 0.0 { titlebar_h } else { kit_tb.TITLEBAR_HEIGHT_DEFAULT }
+    kit_tb.unified_titlebar(th, traffic_inset, eff_h, move left_slot, move center_pill, move right_slot)
+        .bg(th.bg_subtle)
+}
+
+fn view_exif_card(state: &model.KameraState, th: &theme.Theme) -> ui.Node {
+    p := state.active_photo()
+    amber := amber_accent(state.light_mode)
+
+    mut stars := ui.row().gap(4.0).items(.Center)
+    for i in 0..5 {
+        filled := i < p.rating
+        stars.push_child(
+            ui.row()
+                .key(f"kam_star_{i}")
+                .size(22.0, 22.0)
+                .items(.Center)
+                .justify(.Center)
+                .rounded(5.0)
+                .bg(if filled { amber.with_alpha(0.18) } else { th.bg_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.stars.at(i))
+                .child(ui.text("★").font_size(12.0).text_color(if filled { amber } else { th.text_muted }).no_wrap())
+        )
+    }
+
+    ui.col()
+        .key("kam_exif_card")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(8.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text("EXIF METADATA").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(ctrl.badge(th, p.raw_size.clone(), .Neutral))
+        )
+        .child(ui.text(p.camera.clone()).font_size(13.0).bold().text_color(th.text_primary))
+        .child(ui.text(p.lens.clone()).font_size(11.5).text_color(th.text_secondary))
+        .child(
+            ui.row().w_pct(100.0).gap(6.0).wrap()
+                .child(ctrl.badge(th, p.focal_mm.clone(), .Info))
+                .child(ctrl.badge(th, p.aperture.clone(), .Neutral))
+                .child(ctrl.badge(th, p.shutter.clone(), .Neutral))
+                .child(ctrl.badge(th, p.iso.clone(), .Warning))
+        )
+        .child(ui.text(p.resolution.clone()).font_size(11.0).mono().text_color(th.text_muted))
+        .child(ui.text(p.location.clone()).font_size(11.0).text_color(th.text_secondary))
+        .child(
+            ui.row().w_pct(100.0).pt(4.0).items(.Center).justify(.SpaceBetween).border_t(1.0, th.border_subtle)
+                .child(ui.text("Rating").font_size(11.0).text_color(th.text_muted).no_wrap())
+                .child(move stars)
+        )
+}
+
+fn view_filmstrip_rail(state: &model.KameraState, th: &theme.Theme) -> ui.Node {
+    amber := amber_accent(state.light_mode)
+
+    mut list := ui.col().w_pct(100.0).gap(8.0)
+    for i in 0..state.photos.len {
+        ph := &state.photos[i]
+        sel := i == state.selected_photo
+        mut item := ui.row()
+            .key(f"kam_film_{i}")
+            .w_pct(100.0)
+            .p(7.0)
+            .gap(10.0)
+            .items(.Center)
+            .rounded(10.0)
+            .squircle(th.squircle_exp)
+            .bg(if sel { th.bg_selected } else { th.bg_surface })
+            .hover_bg(th.bg_hover)
+            .border(1.0, if sel { amber.with_alpha(0.75) } else { th.border_subtle })
+            .cursor(.Pointer)
+            .on_click(state.ids.photos.at(i))
+            .child(
+                ui.div()
+                    .size(54.0, 40.0)
+                    .shrink(0.0)
+                    .clip_rounded(7.0)
+                    .bg(color.Color::hex(0x1E222B))
+                    .child(ui.image_file_cover(ph.asset_file.clone()).size_full())
+            )
+            .child(
+                ui.col().flex_1().min_w(0.0).gap(2.0)
+                    .child(ui.text(ph.title.clone()).font_size(12.5).bold().text_color(th.text_primary).ellipsis())
+                    .child(ui.text(ph.filename.clone()).font_size(10.5).mono().text_color(th.text_muted).ellipsis())
+                    .child(ui.text(model.KameraState::lut_name(ph.grade.lut_idx)).font_size(10.0).text_color(if sel { amber } else { th.text_secondary }).ellipsis())
+            )
+        list.push_child(move item)
+    }
+
+    ui.col()
+        .key("kam_left_rail")
+        .w(244.0)
+        .shrink(0.0)
+        .h_pct(100.0)
+        .bg(th.bg_subtle)
+        .border_r(1.0, th.border_subtle)
+        .child(
+            ui.row().w_pct(100.0).px_py(12.0, 10.0).items(.Center).justify(.SpaceBetween).border_b(1.0, th.border_subtle)
+                .child(ui.text("FILMSTRIP").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(ui.text(f"{state.selected_photo + 1} / {state.photos.len}").font_size(11.0).mono().tabular_nums().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.scroll_y(state.ids.scroll_filmstrip)
+                .flex_1()
+                .min_h(0.0)
+                .w_pct(100.0)
+                .p(10.0)
+                .child(
+                    ui.col().w_pct(100.0).gap(12.0)
+                        .child(move list)
+                        .child(view_exif_card(state, th))
+                )
+        )
+}
+
+fn view_preview_stage(state: &model.KameraState, th: &theme.Theme, stage_w: f32, compact: bool) -> ui.Node {
+    p := state.active_photo()
+    g := &p.grade
+    amber := amber_accent(state.light_mode)
+    cyan := cyan_accent(state.light_mode)
+
+    img_h: f32 = if compact { 250.0 } else { 440.0 }
+    canvas_w: f32 = if stage_w > 260.0 { stage_w - 24.0 } else { 260.0 }
+    split_x := canvas_w * state.split_pos
+
+    // Optical grade overlay (After region right of split_x, or full frame when split off)
+    mut ops: []ui.CanvasOp = []
+    after_x: f32 = if state.split_enabled { split_x } else { 0.0 }
+    after_w := canvas_w - after_x
+
+    // Color grade tint wash on After region
+    wash := state.grade_wash_color()
+    if after_w > 1.0 {
+        ops.push(.FillRect(geom.Rect::new(after_x, 0.0, after_w, img_h), wash))
+    }
+
+    // Exposure brightness / darkening veil on After region
+    if g.exposure > 0.05 && after_w > 1.0 {
+        a := model.clamp_f32(g.exposure * 0.14, 0.0, 0.42)
+        ops.push(.FillRect(geom.Rect::new(after_x, 0.0, after_w, img_h), color.Color::rgba(1.0, 0.99, 0.96, a)))
+    } else if g.exposure < -0.05 && after_w > 1.0 {
+        a := model.clamp_f32(-g.exposure * 0.20, 0.0, 0.58)
+        ops.push(.FillRect(geom.Rect::new(after_x, 0.0, after_w, img_h), color.Color::rgba(0.02, 0.03, 0.05, a)))
+    }
+
+    // Vignette radial shadow corners on After region
+    if g.vignette > 5.0 && after_w > 1.0 {
+        va := model.clamp_f32(g.vignette * 0.0045, 0.0, 0.48)
+        band: f32 = img_h * 0.22
+        ops.push(.LinearGradient(
+            geom.Rect::new(after_x, 0.0, after_w, band),
+            geom.CornerRadii::zero(),
+            180.0,
+            color.Color::rgba(0.0, 0.0, 0.0, va),
+            color.Color::transparent(),
+        ))
+        ops.push(.LinearGradient(
+            geom.Rect::new(after_x, img_h - band, after_w, band),
+            geom.CornerRadii::zero(),
+            0.0,
+            color.Color::rgba(0.0, 0.0, 0.0, va),
+            color.Color::transparent(),
+        ))
+    }
+
+    // Split comparison wipe divider & handle
+    if state.split_enabled {
+        ops.push(.Line(
+            geom.Vec2::new(split_x, 0.0),
+            geom.Vec2::new(split_x, img_h),
+            2.0,
+            color.Color::rgba(1.0, 1.0, 1.0, 0.92),
+        ))
+        cy := img_h * 0.5
+        ops.push(.RadialGlow(geom.Vec2::new(split_x, cy), 28.0, amber.with_alpha(0.32)))
+        ops.push(.FillCircle(geom.Vec2::new(split_x, cy), 14.0, color.Color::rgba(0.09, 0.10, 0.13, 0.90)))
+        ops.push(.StrokeCircle(geom.Vec2::new(split_x, cy), 14.0, 1.5, amber))
+        ops.push(.Text(geom.Vec2::new(split_x - 8.0, cy - 6.0), "◀▶", 10.0, u32(1), color.Color::white()))
+    }
+
+    // Subtle film framing corner ticks
+    tick: f32 = 14.0
+    tc := color.Color::rgba(1.0, 1.0, 1.0, 0.38)
+    ops.push(.Line(geom.Vec2::new(14.0, 14.0), geom.Vec2::new(14.0 + tick, 14.0), 1.0, tc))
+    ops.push(.Line(geom.Vec2::new(14.0, 14.0), geom.Vec2::new(14.0, 14.0 + tick), 1.0, tc))
+    ops.push(.Line(geom.Vec2::new(canvas_w - 14.0 - tick, 14.0), geom.Vec2::new(canvas_w - 14.0, 14.0), 1.0, tc))
+    ops.push(.Line(geom.Vec2::new(canvas_w - 14.0, 14.0), geom.Vec2::new(canvas_w - 14.0, 14.0 + tick), 1.0, tc))
+
+    before_badge := ui.row()
+        .absolute().top(14.0).left(16.0)
+        .px_py(9.0, 4.0)
+        .rounded(999.0)
+        .liquid_glass_ex(th, 10.0, 0.28, 0.14)
+        .border(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.25))
+        .child(ui.text("BEFORE · RAW").font_size(10.5).bold().mono().text_color(color.Color::white()).no_wrap())
+
+    after_badge := ui.row()
+        .absolute().top(14.0).right(16.0)
+        .px_py(9.0, 4.0)
+        .rounded(999.0)
+        .liquid_glass_ex(th, 10.0, 0.28, 0.14)
+        .border(1.0, amber.with_alpha(0.65))
+        .child(ui.text(f"AFTER · {model.KameraState::lut_name(g.lut_idx)}").font_size(10.5).bold().mono().text_color(color.Color::white()).no_wrap())
+
+    mut viewport_box := ui.div()
+        .key("kam_preview_viewport")
+        .w_pct(100.0)
+        .h(img_h)
+        .clip_rounded(14.0)
+        .squircle(th.squircle_exp)
+        .bg(color.Color::hex(0x13161C))
+        .border(1.0, th.border_default)
+        .child(ui.image_file_cover(p.asset_file.clone()).size_full())
+        .child(
+            ui.canvas(move ops)
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .canvas_viewbox(canvas_w, img_h)
+                .cursor(.EwResize)
+                .on_drag(state.ids.slider_split)
+        )
+        .child(move after_badge)
+
+    if state.split_enabled {
+        viewport_box.push_child(move before_badge)
+    }
+
+    split_pct := i32(state.split_pos * 100.0 + 0.5)
+    split_slider_w: f32 = if compact { 160.0 } else { 220.0 }
+
+    // Bottom stage control bar: Split position slider + Copy/Paste grade + live EV readout
+    stage_bar := ui.row()
+        .key("kam_stage_bar")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(12.0)
+        .wrap()
+        .items(.Center)
+        .justify(.SpaceBetween)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ctrl.slider_pro(
+                th,
+                (state.split_pos - 0.05) / 0.90,
+                split_slider_w,
+                "Before / After Wipe",
+                f"{split_pct}%",
+                amber,
+                state.ids.slider_split,
+            )
+        )
+        .child(
+            ui.row().gap(8.0).items(.Center).wrap()
+                .child(ctrl.button_sized(th, "Copy Grade", .Secondary, .Sm, state.ids.btn_copy_grade))
+                .child(ctrl.button_sized(th, "Paste Grade", .Secondary, .Sm, state.ids.btn_paste_grade))
+                .child(ctrl.badge(th, f"EV {model.fmt_signed_2(g.exposure)}", .Info))
+                .child(ctrl.badge(th, f"{model.fmt_int(g.temp)}K", .Warning))
+        )
+
+    // LUT Film Preset Strip
+    mut lut_row := ui.row().w_pct(100.0).gap(8.0).wrap().items(.Center)
+    for i in 0..5 {
+        act := g.lut_idx == i
+        lut_c := if i == 1 { cyan } else if i == 2 { amber } else if i == 3 { th.text_primary } else if i == 4 { color.Color::hex(0x6C9BF2) } else { th.text_secondary }
+        lut_row.push_child(
+            ui.row()
+                .key(f"kam_lut_{i}")
+                .px_py(11.0, 7.0)
+                .gap(7.0)
+                .items(.Center)
+                .rounded(9.0)
+                .bg(if act { lut_c.with_alpha(0.18) } else { th.bg_surface })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if act { lut_c.with_alpha(0.75) } else { th.border_default })
+                .cursor(.Pointer)
+                .on_click(state.ids.luts.at(i))
+                .child(ui.div().size(8.0, 8.0).rounded(4.0).bg(lut_c))
+                .child(ui.text(model.KameraState::lut_name(i)).font_size(12.0).bold().text_color(if act { th.text_primary } else { th.text_secondary }).no_wrap())
+        )
+    }
+
+    lut_card := ui.col()
+        .key("kam_lut_card")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(8.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text("FILM LUT RECIPES").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(ui.text(state.status_toast.clone()).font_size(11.0).text_color(th.text_muted).ellipsis())
+        )
+        .child(move lut_row)
+
+    ui.col()
+        .key("kam_stage_col")
+        .w_pct(100.0)
+        .gap(12.0)
+        .child(move viewport_box)
+        .child(move stage_bar)
+        .child(move lut_card)
+}
+
+fn view_inspector(state: &model.KameraState, th: &theme.Theme, panel_w: f32) -> ui.Node {
+    g := state.active_grade()
+    amber := amber_accent(state.light_mode)
+    cyan := cyan_accent(state.light_mode)
+
+    // Dynamic RGB HistogramPro
+    bins := state.compute_histogram_bins(state.hist_channel)
+    ch_color := if state.hist_channel == 1 {
+        color.Color::hex(0xE85D5D)
+    } else if state.hist_channel == 2 {
+        color.Color::hex(0x4EC97B)
+    } else if state.hist_channel == 3 {
+        color.Color::hex(0x529CF5)
+    } else {
+        amber
+    }
+    ch_name := if state.hist_channel == 1 { "Red Channel" } else if state.hist_channel == 2 { "Green Channel" } else if state.hist_channel == 3 { "Blue Channel" } else { "Luminance RGB" }
+
+    mut hist := charts.HistogramPro::new(f"Histogram · {ch_name}", move bins, 0.0, 255.0, ch_color)
+    hist.x_format = .Integer
+    hist.subtitle = f"EV {model.fmt_signed_2(g.exposure)} · Contrast {model.fmt_signed_0(g.contrast)} · {model.fmt_int(g.temp)}K"
+    p50_x := model.clamp_f32(128.0 + g.exposure * 30.0, 18.0, 238.0)
+    hist.add_marker(charts.PercentileMarker::new("Mid", f64(p50_x), cyan))
+    hist.add_marker(charts.PercentileMarker::new("Hi", f64(model.clamp_f32(p50_x + 56.0 + g.highlights * 0.25, 40.0, 250.0)), amber))
+
+    ch_labels: []string = ["Luma", "R", "G", "B"]
+    ch_seg := ctrl.segmented_control(th, &ch_labels, state.hist_channel, state.ids.hist_channels.base())
+
+    hist_w: f32 = if panel_w > 220.0 { panel_w - 24.0 } else { 220.0 }
+    sl_w: f32 = if panel_w > 220.0 { panel_w - 48.0 } else { 196.0 }
+
+    // Tactile Exposure & Contrast DialPro pair
+    exp_01 := (g.exposure + 3.0) / 6.0
+    con_01 := (g.contrast + 100.0) / 200.0
+
+    dials_card := ui.col()
+        .key("kam_dials_card")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(10.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text("TONE MASTER DIALS").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(
+                    ui.row().gap(4.0)
+                        .child(ctrl.button_sized(th, "-0.25", .Ghost, .Sm, state.ids.btn_exp_dec))
+                        .child(ctrl.button_sized(th, "+0.25", .Ghost, .Sm, state.ids.btn_exp_inc))
+                )
+        )
+        .child(
+            ui.row().w_pct(100.0).justify(.SpaceAround).items(.Center).gap(8.0)
+                .child(
+                    ctrl.dial_pro(
+                        th,
+                        exp_01,
+                        108.0,
+                        amber,
+                        model.fmt_signed_2(g.exposure),
+                        "EXPOSURE EV",
+                        state.ids.dial_exposure,
+                    )
+                )
+                .child(
+                    ctrl.dial_pro(
+                        th,
+                        con_01,
+                        108.0,
+                        cyan,
+                        model.fmt_signed_0(g.contrast),
+                        "CONTRAST",
+                        state.ids.dial_contrast,
+                    )
+                )
+        )
+
+    // Non-destructive grading sliders
+    sliders_card := ui.col()
+        .key("kam_sliders_card")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(12.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(ui.text("COLOR & OPTICAL GRADE").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+        .child(
+            ctrl.slider_pro(
+                th,
+                (g.highlights + 100.0) / 200.0,
+                sl_w,
+                "Highlights",
+                model.fmt_signed_0(g.highlights),
+                amber,
+                state.ids.slider_highlights,
+            )
+        )
+        .child(
+            ctrl.slider_pro(
+                th,
+                (g.shadows + 100.0) / 200.0,
+                sl_w,
+                "Shadows",
+                model.fmt_signed_0(g.shadows),
+                cyan,
+                state.ids.slider_shadows,
+            )
+        )
+        .child(
+            ctrl.slider_pro_tinted(
+                th,
+                (g.temp - 2500.0) / 6000.0,
+                sl_w,
+                "Temp (WB)",
+                f"{model.fmt_int(g.temp)} K",
+                color.Color::hex(0x4EA3F5),
+                color.Color::hex(0xF5A84E),
+                state.ids.slider_temp,
+            )
+        )
+        .child(
+            ctrl.slider_pro_tinted(
+                th,
+                (g.tint + 50.0) / 100.0,
+                sl_w,
+                "Tint",
+                model.fmt_signed_0(g.tint),
+                color.Color::hex(0x45C97B),
+                color.Color::hex(0xDC5AC9),
+                state.ids.slider_tint,
+            )
+        )
+        .child(
+            ctrl.slider_pro(
+                th,
+                g.grain / 100.0,
+                sl_w,
+                "Film Grain",
+                f"{model.fmt_int(g.grain)}%",
+                th.text_secondary,
+                state.ids.slider_grain,
+            )
+        )
+        .child(
+            ctrl.slider_pro(
+                th,
+                g.vignette / 100.0,
+                sl_w,
+                "Lens Vignette",
+                f"{model.fmt_int(g.vignette)}%",
+                th.text_secondary,
+                state.ids.slider_vignette,
+            )
+        )
+
+    ui.col()
+        .key("kam_inspector_inner")
+        .w_pct(100.0)
+        .gap(12.0)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text("RGB HISTOGRAM").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(move ch_seg)
+        )
+        .child(kit_data.histogram_pro_node(th, &hist, hist_w, 172.0).key("kam_histogram_pro"))
+        .child(move dials_card)
+        .child(move sliders_card)
+}
+
+fn view_kamera_layout(state: &model.KameraState, vw: f32, traffic_inset: f32, titlebar_h: f32) -> ui.Node {
+    th := state.current_theme()
+    compact := vw < 780.0
+    show_left := vw >= 1020.0
+    show_right := state.show_inspector && vw >= 780.0
+
+    header := view_titlebar(state, &th, traffic_inset, titlebar_h, compact)
+
+    mut root := ui.col()
+        .key("kam_root")
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(move header)
+
+    if compact {
+        mut tabs: []ctrl.TabItem = []
+        tabs.push(ctrl.TabItem::new("Preview", state.ids.compact_tabs.at(0)))
+        tabs.push(ctrl.TabItem::new("Grade", state.ids.compact_tabs.at(1)))
+        tabs.push(ctrl.TabItem::new("Film & EXIF", state.ids.compact_tabs.at(2)))
+        root.push_child(
+            ui.row().w_pct(100.0).px_py(12.0, 8.0).justify(.Center).bg(th.bg_subtle).border_b(1.0, th.border_subtle)
+                .child(ctrl.tab_group(&th, &tabs, state.compact_tab, state.ids.compact_tab_group, .Segmented))
+        )
+        mut compact_body := ui.col().w_pct(100.0).gap(12.0)
+        if state.compact_tab == 0 {
+            compact_body.push_child(view_preview_stage(state, &th, vw - 24.0, true))
+        } else if state.compact_tab == 1 {
+            compact_body.push_child(view_inspector(state, &th, vw - 24.0))
+        } else {
+            // Compact filmstrip + EXIF
+            for i in 0..state.photos.len {
+                ph := &state.photos[i]
+                sel := i == state.selected_photo
+                compact_body.push_child(
+                    ui.row()
+                        .w_pct(100.0)
+                        .p(8.0)
+                        .gap(10.0)
+                        .items(.Center)
+                        .rounded(10.0)
+                        .bg(if sel { th.bg_selected } else { th.bg_surface })
+                        .border(1.0, if sel { th.accent } else { th.border_subtle })
+                        .cursor(.Pointer)
+                        .on_click(state.ids.photos.at(i))
+                        .child(ui.div().size(48.0, 36.0).clip_rounded(6.0).child(ui.image_file_cover(ph.asset_file.clone()).size_full()))
+                        .child(ui.text(f"{ph.title} · {ph.filename}").font_size(12.5).bold().text_color(th.text_primary))
+                )
+            }
+            compact_body.push_child(view_exif_card(state, &th))
+        }
+        root.push_child(
+            ui.scroll_y(state.ids.scroll_stage).flex_1().min_h(0.0).w_pct(100.0).p(12.0).child(move compact_body)
+        )
+        return root
+    }
+
+    left_w: f32 = if show_left { 244.0 } else { 0.0 }
+    right_w: f32 = if show_right { 316.0 } else { 0.0 }
+    stage_w := vw - left_w - right_w - 28.0
+
+    mut center_col := ui.col().w_pct(100.0).gap(12.0)
+        .child(view_preview_stage(state, &th, stage_w, false))
+
+    if !show_left {
+        // Medium viewport (e.g. 900x700): horizontal filmstrip thumbnails + EXIF below stage
+        mut strip := ui.row().w_pct(100.0).gap(8.0).wrap()
+        for i in 0..state.photos.len {
+            ph := &state.photos[i]
+            sel := i == state.selected_photo
+            strip.push_child(
+                ui.row()
+                    .px_py(8.0, 6.0)
+                    .gap(8.0)
+                    .items(.Center)
+                    .rounded(9.0)
+                    .bg(if sel { th.bg_selected } else { th.bg_surface })
+                    .border(1.0, if sel { th.accent } else { th.border_subtle })
+                    .cursor(.Pointer)
+                    .on_click(state.ids.photos.at(i))
+                    .child(ui.div().size(38.0, 28.0).clip_rounded(5.0).child(ui.image_file_cover(ph.asset_file.clone()).size_full()))
+                    .child(ui.text(ph.title.clone()).font_size(11.5).text_color(th.text_primary).no_wrap())
+            )
+        }
+        center_col.push_child(move strip)
+        center_col.push_child(view_exif_card(state, &th))
+    }
+
+    mut body := ui.row().w_pct(100.0).flex_1().min_w(0.0).min_h(0.0)
+    if show_left {
+        body.push_child(view_filmstrip_rail(state, &th))
+    }
+    body.push_child(
+        ui.scroll_y(state.ids.scroll_stage)
+            .key("kam_center_scroll")
+            .flex_1()
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_pct(100.0)
+            .p(14.0)
+            .child(move center_col)
+    )
+    if show_right {
+        body.push_child(
+            ui.scroll_y(state.ids.scroll_inspector)
+                .key("kam_right_inspector")
+                .w(right_w)
+                .shrink(0.0)
+                .h_pct(100.0)
+                .bg(th.bg_subtle)
+                .border_l(1.0, th.border_subtle)
+                .p(12.0)
+                .child(view_inspector(state, &th, right_w))
+        )
+    }
+
+    root.push_child(move body)
+    root
+}
+
+pub fn view_kamera(state: &model.KameraState) -> ui.Node {
+    view_kamera_layout(state, state.viewport_w, state.traffic_inset, state.titlebar_height)
+}
+
+pub fn view_kamera_with_metrics(state: &model.KameraState, metrics: app_rt.WindowMetrics) -> ui.Node {
+    view_kamera_layout(state, metrics.width, metrics.traffic_light_inset, metrics.titlebar_height)
+}

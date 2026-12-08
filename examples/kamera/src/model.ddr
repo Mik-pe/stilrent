@@ -1,0 +1,794 @@
+// Kamera Domain Model (`examples/kamera/src/model.ddr`)
+// Non-destructive RAW color grading engine with UndoStack<GradeParams>,
+// LUT film recipes, dynamic RGB HistogramPro bin computation, EXIF metadata,
+// before/after split comparison, and DragTrackState scrub controllers.
+
+import stilrent.core.color as color
+import stilrent.core.input as input
+import stilrent.core.undo as undo
+import stilrent.kit.controls as ctrl
+import stilrent.runtime.ids as ids
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+
+pub struct GradeParams {
+    exposure: f32,    // -3.0 .. +3.0 EV
+    contrast: f32,    // -100.0 .. +100.0
+    highlights: f32,  // -100.0 .. +100.0
+    shadows: f32,     // -100.0 .. +100.0
+    temp: f32,        // 2500.0 .. 8500.0 K (neutral 5500.0)
+    tint: f32,        // -50.0 .. +50.0 (green .. magenta)
+    grain: f32,       // 0.0 .. 100.0
+    vignette: f32,    // 0.0 .. 100.0
+    lut_idx: i32,     // 0=Original, 1=Nordic Chrome, 2=Kodak Warm, 3=B&W Tri-X, 4=Arctic Slate
+}
+
+impl GradeParams {
+    pub fn neutral() -> Self {
+        Self {
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            temp: 5500.0,
+            tint: 0.0,
+            grain: 8.0,
+            vignette: 12.0,
+            lut_idx: 0,
+        }
+    }
+
+    pub fn from_lut(idx: i32) -> Self {
+        if idx == 1 {
+            // Nordic Chrome: cool crisp highlights, lifted slate shadows
+            Self {
+                exposure: 0.15,
+                contrast: 24.0,
+                highlights: -18.0,
+                shadows: 14.0,
+                temp: 4650.0,
+                tint: -4.0,
+                grain: 14.0,
+                vignette: 22.0,
+                lut_idx: 1,
+            }
+        } else if idx == 2 {
+            // Kodak Warm: golden warmth, soft highlight rolloff, subtle film grain
+            Self {
+                exposure: 0.25,
+                contrast: 16.0,
+                highlights: -26.0,
+                shadows: 22.0,
+                temp: 6600.0,
+                tint: 8.0,
+                grain: 28.0,
+                vignette: 18.0,
+                lut_idx: 2,
+            }
+        } else if idx == 3 {
+            // B&W Tri-X: high contrast monochrome silver halide grain
+            Self {
+                exposure: 0.10,
+                contrast: 48.0,
+                highlights: 12.0,
+                shadows: -24.0,
+                temp: 5500.0,
+                tint: 0.0,
+                grain: 52.0,
+                vignette: 34.0,
+                lut_idx: 3,
+            }
+        } else if idx == 4 {
+            // Arctic Slate: moody sub-arctic blues, low exposure, deep blacks
+            Self {
+                exposure: -0.35,
+                contrast: 32.0,
+                highlights: -30.0,
+                shadows: -12.0,
+                temp: 4100.0,
+                tint: -10.0,
+                grain: 18.0,
+                vignette: 38.0,
+                lut_idx: 4,
+            }
+        } else {
+            Self::neutral()
+        }
+    }
+}
+
+pub struct PhotoAsset {
+    title: string,
+    filename: string,
+    asset_file: string,
+    camera: string,
+    lens: string,
+    aperture: string,
+    shutter: string,
+    iso: string,
+    focal_mm: string,
+    resolution: string,
+    raw_size: string,
+    location: string,
+    base_luma: f32,   // 0.25 .. 0.75 tonal center
+    base_spread: f32, // 0.14 .. 0.30 tonal spread
+    base_warmth: f32, // -0.2 .. +0.2
+    rating: i32,      // 1..5
+    grade: GradeParams,
+}
+
+pub struct KameraIds {
+    photos: ids.IdRange,
+    luts: ids.IdRange,
+    hist_channels: ids.IdRange,
+    stars: ids.IdRange,
+    compact_tabs: ids.IdRange,
+    compact_tab_group: u64,
+
+    dial_exposure: u64,
+    dial_contrast: u64,
+    slider_highlights: u64,
+    slider_shadows: u64,
+    slider_temp: u64,
+    slider_tint: u64,
+    slider_grain: u64,
+    slider_vignette: u64,
+    slider_split: u64,
+
+    btn_split_toggle: u64,
+    btn_undo: u64,
+    btn_redo: u64,
+    btn_reset: u64,
+    btn_copy_grade: u64,
+    btn_paste_grade: u64,
+    btn_theme: u64,
+    btn_inspector: u64,
+    btn_exp_dec: u64,
+    btn_exp_inc: u64,
+
+    scroll_filmstrip: u64,
+    scroll_inspector: u64,
+    scroll_stage: u64,
+}
+
+impl KameraIds {
+    pub fn new() -> Self {
+        Self {
+            photos: ids.IdRange::new("kam_photo", 6),
+            luts: ids.IdRange::new("kam_lut", 5),
+            hist_channels: ids.IdRange::new("kam_hist_ch", 4),
+            stars: ids.IdRange::new("kam_star", 5),
+            compact_tabs: ids.IdRange::new("kam_ctab", 3),
+            compact_tab_group: ids.ui_id("kam_ctab_grp"),
+
+            dial_exposure: ids.ui_id("kam_dial_exposure"),
+            dial_contrast: ids.ui_id("kam_dial_contrast"),
+            slider_highlights: ids.ui_id("kam_sl_highlights"),
+            slider_shadows: ids.ui_id("kam_sl_shadows"),
+            slider_temp: ids.ui_id("kam_sl_temp"),
+            slider_tint: ids.ui_id("kam_sl_tint"),
+            slider_grain: ids.ui_id("kam_sl_grain"),
+            slider_vignette: ids.ui_id("kam_sl_vignette"),
+            slider_split: ids.ui_id("kam_sl_split"),
+
+            btn_split_toggle: ids.ui_id("kam_btn_split"),
+            btn_undo: ids.ui_id("kam_btn_undo"),
+            btn_redo: ids.ui_id("kam_btn_redo"),
+            btn_reset: ids.ui_id("kam_btn_reset"),
+            btn_copy_grade: ids.ui_id("kam_btn_copy"),
+            btn_paste_grade: ids.ui_id("kam_btn_paste"),
+            btn_theme: ids.ui_id("kam_btn_theme"),
+            btn_inspector: ids.ui_id("kam_btn_inspector"),
+            btn_exp_dec: ids.ui_id("kam_btn_exp_dec"),
+            btn_exp_inc: ids.ui_id("kam_btn_exp_inc"),
+
+            scroll_filmstrip: ids.ui_id("kam_scroll_filmstrip"),
+            scroll_inspector: ids.ui_id("kam_scroll_inspector"),
+            scroll_stage: ids.ui_id("kam_scroll_stage"),
+        }
+    }
+}
+
+pub struct KameraState {
+    ids: KameraIds,
+    photos: []PhotoAsset,
+    selected_photo: i32,
+    split_enabled: bool,
+    split_pos: f32,        // 0.05 .. 0.95
+    hist_channel: i32,     // 0=RGB/Luma, 1=Red, 2=Green, 3=Blue
+    compact_tab: i32,      // 0=Stage, 1=Grade, 2=EXIF & Film
+    show_inspector: bool,
+    light_mode: bool,
+    status_toast: string,
+
+    undo_stack: undo.UndoStack<GradeParams>,
+    clipboard_grade: Option<GradeParams>,
+    drag: ctrl.DragTrackState,
+    edit_tick: i64,
+
+    viewport_w: f32,
+    viewport_h: f32,
+    traffic_inset: f32,
+    titlebar_height: f32,
+}
+
+impl KameraState {
+    pub fn new() -> Self {
+        mut photos: []PhotoAsset = []
+        photos.push(PhotoAsset {
+            title: "Lysefjord Dawn",
+            filename: "DSC04812.ARW",
+            asset_file: "nordic_fjord.jpg",
+            camera: "Hasselblad X2D 100C",
+            lens: "XCD 38mm f/2.5V",
+            aperture: "f/4.0",
+            shutter: "1/500s",
+            iso: "ISO 64",
+            focal_mm: "38 mm",
+            resolution: "11656 × 8742 · 16-bit RAW",
+            raw_size: "206.4 MB",
+            location: "Rogaland, Norway · 59.0° N",
+            base_luma: 0.44,
+            base_spread: 0.21,
+            base_warmth: -0.06,
+            rating: 5,
+            grade: GradeParams::from_lut(1),
+        })
+        photos.push(PhotoAsset {
+            title: "Vardagsrum Timber",
+            filename: "L1002941.DNG",
+            asset_file: "hem_living.jpg",
+            camera: "Leica Q3",
+            lens: "Summilux 28mm f/1.7 ASPH",
+            aperture: "f/2.8",
+            shutter: "1/125s",
+            iso: "ISO 200",
+            focal_mm: "28 mm",
+            resolution: "9520 × 6336 · 14-bit DNG",
+            raw_size: "74.2 MB",
+            location: "Södermalm, Stockholm",
+            base_luma: 0.52,
+            base_spread: 0.23,
+            base_warmth: 0.08,
+            rating: 4,
+            grade: GradeParams::from_lut(2),
+        })
+        photos.push(PhotoAsset {
+            title: "Nordic Kitchen Light",
+            filename: "GFX09112.RAF",
+            asset_file: "hem_kitchen.jpg",
+            camera: "Fujifilm GFX 100 II",
+            lens: "GF 55mm f/1.7 R WR",
+            aperture: "f/2.2",
+            shutter: "1/250s",
+            iso: "ISO 160",
+            focal_mm: "55 mm",
+            resolution: "11648 × 8736 · 16-bit RAF",
+            raw_size: "194.8 MB",
+            location: "Östermalm, Stockholm",
+            base_luma: 0.58,
+            base_spread: 0.19,
+            base_warmth: 0.05,
+            rating: 4,
+            grade: GradeParams::neutral(),
+        })
+        photos.push(PhotoAsset {
+            title: "Morning Linen Suite",
+            filename: "L1002977.DNG",
+            asset_file: "hem_bedroom.jpg",
+            camera: "Leica SL3",
+            lens: "APO-Summicron 50mm f/2",
+            aperture: "f/2.0",
+            shutter: "1/320s",
+            iso: "ISO 100",
+            focal_mm: "50 mm",
+            resolution: "9520 × 6336 · 14-bit DNG",
+            raw_size: "71.9 MB",
+            location: "Nacka, Stockholm",
+            base_luma: 0.61,
+            base_spread: 0.17,
+            base_warmth: 0.03,
+            rating: 5,
+            grade: GradeParams::neutral(),
+        })
+        photos.push(PhotoAsset {
+            title: "Altan Dusk Cedar",
+            filename: "DSC04889.ARW",
+            asset_file: "hem_patio.jpg",
+            camera: "Hasselblad X2D 100C",
+            lens: "XCD 25mm f/2.5V",
+            aperture: "f/5.6",
+            shutter: "1/80s",
+            iso: "ISO 400",
+            focal_mm: "25 mm",
+            resolution: "11656 × 8742 · 16-bit RAW",
+            raw_size: "212.1 MB",
+            location: "Lidingö, Stockholm",
+            base_luma: 0.38,
+            base_spread: 0.24,
+            base_warmth: 0.11,
+            rating: 4,
+            grade: GradeParams::from_lut(4),
+        })
+        photos.push(PhotoAsset {
+            title: "Prism Optical Study",
+            filename: "GFX09204.RAF",
+            asset_file: "liquid_glass_art.jpg",
+            camera: "Fujifilm GFX 100 II",
+            lens: "GF 80mm f/1.7 R WR",
+            aperture: "f/2.8",
+            shutter: "1/1000s",
+            iso: "ISO 80",
+            focal_mm: "80 mm",
+            resolution: "11648 × 8736 · 16-bit RAF",
+            raw_size: "188.0 MB",
+            location: "Studio Nord, Göteborg",
+            base_luma: 0.49,
+            base_spread: 0.27,
+            base_warmth: -0.02,
+            rating: 5,
+            grade: GradeParams::from_lut(3),
+        })
+
+        Self {
+            ids: KameraIds::new(),
+            photos: move photos,
+            selected_photo: 0,
+            split_enabled: true,
+            split_pos: 0.52,
+            hist_channel: 0,
+            compact_tab: 0,
+            show_inspector: true,
+            light_mode: false,
+            status_toast: "16-bit Linear RAW Pipeline · Non-Destructive",
+            undo_stack: undo.UndoStack<GradeParams>::new(64),
+            clipboard_grade: .None,
+            drag: ctrl.DragTrackState::new(),
+            edit_tick: 1,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            traffic_inset: 0.0,
+            titlebar_height: 44.0,
+        }
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        if w > 0.0 { self.viewport_w = w }
+        if h > 0.0 { self.viewport_h = h }
+    }
+
+    pub fn set_traffic_inset(&mut self, inset: f32) {
+        self.traffic_inset = inset
+    }
+
+    pub fn set_titlebar_height(&mut self, h: f32) {
+        if h > 0.0 { self.titlebar_height = h }
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.viewport_w < 780.0
+    }
+
+    pub fn current_theme(&self) -> theme.Theme {
+        if self.light_mode {
+            theme.Theme::warm_paper()
+        } else {
+            theme.Theme::obsidian_ink()
+        }
+    }
+
+    pub fn active_photo(&self) -> &PhotoAsset {
+        &self.photos[self.selected_photo]
+    }
+
+    pub fn active_grade(&self) -> &GradeParams {
+        &self.photos[self.selected_photo].grade
+    }
+
+    pub fn lut_name(idx: i32) -> string {
+        if idx == 1 { "Nordic Chrome" }
+        else if idx == 2 { "Kodak Warm" }
+        else if idx == 3 { "B&W Tri-X" }
+        else if idx == 4 { "Arctic Slate" }
+        else { "Original" }
+    }
+
+    pub fn apply_lut_name(&mut self, name: string) {
+        if name == "chrome" || name == "nordic" { self.apply_lut(1) }
+        else if name == "kodak" || name == "warm" { self.apply_lut(2) }
+        else if name == "bw" || name == "trix" { self.apply_lut(3) }
+        else if name == "arctic" || name == "slate" { self.apply_lut(4) }
+    }
+
+    fn push_undo_snapshot(&mut self, group_id: u64) {
+        prev := self.photos[self.selected_photo].grade.clone()
+        self.edit_tick += 100
+        if group_id != 0 {
+            self.undo_stack.push_coalesced(move prev, group_id, self.edit_tick, 250)
+        } else {
+            self.undo_stack.push(move prev)
+        }
+    }
+
+    pub fn select_photo(&mut self, idx: i32) {
+        if idx >= 0 && idx < self.photos.len && idx != self.selected_photo {
+            self.selected_photo = idx
+            self.undo_stack.clear()
+            self.status_toast = f"Loaded {self.photos[idx].filename}"
+        }
+    }
+
+    pub fn apply_lut(&mut self, lut_idx: i32) {
+        if lut_idx < 0 || lut_idx > 4 { return }
+        self.push_undo_snapshot(0)
+        self.photos[self.selected_photo].grade = GradeParams::from_lut(lut_idx)
+        self.status_toast = f"Applied LUT: {KameraState::lut_name(lut_idx)}"
+    }
+
+    pub fn reset_grade(&mut self) {
+        self.push_undo_snapshot(0)
+        self.photos[self.selected_photo].grade = GradeParams::neutral()
+        self.status_toast = "Reset color grade to Linear Neutral"
+    }
+
+    pub fn perform_undo(&mut self) -> bool {
+        cur := self.photos[self.selected_photo].grade.clone()
+        match self.undo_stack.undo(move cur) {
+            .Some(prev) => {
+                self.photos[self.selected_photo].grade = move prev
+                self.status_toast = f"Undo ({self.undo_stack.undo_len()} remaining)"
+                true
+            }
+            .None => false,
+        }
+    }
+
+    pub fn perform_redo(&mut self) -> bool {
+        cur := self.photos[self.selected_photo].grade.clone()
+        match self.undo_stack.redo(move cur) {
+            .Some(nxt) => {
+                self.photos[self.selected_photo].grade = move nxt
+                self.status_toast = f"Redo ({self.undo_stack.redo_len()} remaining)"
+                true
+            }
+            .None => false,
+        }
+    }
+
+    // Dynamically computes 32-bin histogram reacting to Exposure, Contrast, Highlights, Shadows, Temp & Tint.
+    pub fn compute_histogram_bins(&self, channel: i32) -> []f32 {
+        p := &self.photos[self.selected_photo]
+        g := &p.grade
+        mut bins: []f32 = []
+
+        // Channel temperature/tint bias
+        warm_norm := (g.temp - 5500.0) / 3000.0 // -1.0 .. +1.0
+        tint_norm := g.tint / 50.0              // -1.0 .. +1.0
+        mut ch_shift: f32 = 0.0
+        if g.lut_idx == 3 {
+            // B&W Tri-X unifies RGB into monochrome luminance
+            ch_shift = 0.0
+        } else if channel == 1 {
+            ch_shift = (p.base_warmth + warm_norm * 0.14 + tint_norm * 0.05)
+        } else if channel == 2 {
+            ch_shift = (-tint_norm * 0.11 + warm_norm * 0.02)
+        } else if channel == 3 {
+            ch_shift = (-p.base_warmth - warm_norm * 0.16 + tint_norm * 0.04)
+        }
+
+        center := clamp_f32(p.base_luma + g.exposure * 0.12 + ch_shift, 0.08, 0.92)
+        spread := clamp_f32(p.base_spread * (1.0 + g.contrast * 0.0048), 0.08, 0.42)
+        hi_push := g.highlights * 0.0022
+        sh_push := g.shadows * 0.0022
+
+        for i in 0..32 {
+            x := (f32(i) + 0.5) / 32.0
+            // Shadow/highlight zone warping
+            warped_x := x - (1.0 - x) * (1.0 - x) * sh_push - x * x * hi_push
+            d1 := (warped_x - center) / spread
+            d2 := (warped_x - clamp_f32(center * 0.58, 0.06, 0.85)) / (spread * 0.72)
+            d3 := (warped_x - clamp_f32(center * 1.38, 0.15, 0.94)) / (spread * 0.68)
+
+            // Smooth bell-curve approximation 1 / (1 + d^2)^2
+            g1 := 1.0 / ((1.0 + d1 * d1) * (1.0 + d1 * d1))
+            g2 := 0.48 / ((1.0 + d2 * d2) * (1.0 + d2 * d2))
+            g3 := 0.42 / ((1.0 + d3 * d3) * (1.0 + d3 * d3))
+
+            mut val := (g1 + g2 + g3) * 100.0
+            // Subtle grain texture ripple
+            if g.grain > 5.0 {
+                ripple := if (i % 2) == 0 { 1.0 + g.grain * 0.0012 } else { 1.0 - g.grain * 0.0010 }
+                val = val * ripple
+            }
+            // Shadow/highlight clipping spike when pushed far
+            if i == 0 && g.exposure < -1.2 { val = val + (-g.exposure - 1.2) * 35.0 }
+            if i == 31 && g.exposure > 1.2 { val = val + (g.exposure - 1.2) * 35.0 }
+            bins.push(if val < 1.0 { 1.0 } else { val })
+        }
+        bins
+    }
+
+    // Computes optical color-grading wash for the After preview stage.
+    pub fn grade_wash_color(&self) -> color.Color {
+        g := self.active_grade()
+        if g.lut_idx == 3 {
+            // B&W Tri-X silver-toned desaturation veil
+            a := clamp_f32(0.42 + g.contrast * 0.002, 0.25, 0.65)
+            return color.Color::rgba(0.14, 0.14, 0.15, a)
+        }
+        warm := (g.temp - 5500.0) / 3000.0
+        tint := g.tint / 50.0
+        mut r: f32 = 0.5
+        mut gr: f32 = 0.5
+        mut b: f32 = 0.5
+        if warm > 0.0 {
+            r = clamp_f32(0.65 + warm * 0.35, 0.0, 1.0)
+            gr = clamp_f32(0.48 + warm * 0.18, 0.0, 1.0)
+            b = clamp_f32(0.28 - warm * 0.20, 0.0, 1.0)
+        } else {
+            cool := -warm
+            r = clamp_f32(0.24 - cool * 0.14, 0.0, 1.0)
+            gr = clamp_f32(0.44 + cool * 0.10, 0.0, 1.0)
+            b = clamp_f32(0.66 + cool * 0.34, 0.0, 1.0)
+        }
+        gr = clamp_f32(gr - tint * 0.18, 0.0, 1.0)
+        r = clamp_f32(r + tint * 0.12, 0.0, 1.0)
+        strength := clamp_f32(abs_f32(warm) * 0.24 + abs_f32(tint) * 0.14 + 0.05, 0.03, 0.34)
+        color.Color::rgba(r, gr, b, strength)
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) -> bool {
+        // 1. Drag-to-scrub & scroll-wheel controllers
+        pidx := self.selected_photo
+
+        match self.drag.handle_drag_step(
+            ev,
+            self.ids.dial_exposure,
+            self.photos[pidx].grade.exposure,
+            -3.0,
+            3.0,
+            150.0,
+            0.05,
+        ) {
+            .Some(v) => {
+                if abs_f32(v - self.photos[pidx].grade.exposure) > 0.005 {
+                    self.push_undo_snapshot(self.ids.dial_exposure)
+                    self.photos[pidx].grade.exposure = v
+                    self.status_toast = f"Exposure {fmt_signed_2(v)} EV"
+                    return true
+                }
+                return false
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_step(
+            ev,
+            self.ids.dial_contrast,
+            self.photos[pidx].grade.contrast,
+            -100.0,
+            100.0,
+            150.0,
+            1.0,
+        ) {
+            .Some(v) => {
+                if abs_f32(v - self.photos[pidx].grade.contrast) >= 0.5 {
+                    self.push_undo_snapshot(self.ids.dial_contrast)
+                    self.photos[pidx].grade.contrast = v
+                    self.status_toast = f"Contrast {fmt_signed_0(v)}"
+                    return true
+                }
+                return false
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_highlights, self.photos[pidx].grade.highlights, -100.0, 100.0, 210.0) {
+            .Some(v) => {
+                self.push_undo_snapshot(self.ids.slider_highlights)
+                self.photos[pidx].grade.highlights = v
+                return true
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_shadows, self.photos[pidx].grade.shadows, -100.0, 100.0, 210.0) {
+            .Some(v) => {
+                self.push_undo_snapshot(self.ids.slider_shadows)
+                self.photos[pidx].grade.shadows = v
+                return true
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_temp, self.photos[pidx].grade.temp, 2500.0, 8500.0, 210.0) {
+            .Some(v) => {
+                self.push_undo_snapshot(self.ids.slider_temp)
+                self.photos[pidx].grade.temp = v
+                return true
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_tint, self.photos[pidx].grade.tint, -50.0, 50.0, 210.0) {
+            .Some(v) => {
+                self.push_undo_snapshot(self.ids.slider_tint)
+                self.photos[pidx].grade.tint = v
+                return true
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_grain, self.photos[pidx].grade.grain, 0.0, 100.0, 210.0) {
+            .Some(v) => {
+                self.push_undo_snapshot(self.ids.slider_grain)
+                self.photos[pidx].grade.grain = v
+                return true
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_vignette, self.photos[pidx].grade.vignette, 0.0, 100.0, 210.0) {
+            .Some(v) => {
+                self.push_undo_snapshot(self.ids.slider_vignette)
+                self.photos[pidx].grade.vignette = v
+                return true
+            }
+            .None => {}
+        }
+
+        match self.drag.handle_drag_x(ev, self.ids.slider_split, self.split_pos, 0.05, 0.95, 220.0) {
+            .Some(v) => {
+                self.split_pos = v
+                self.split_enabled = true
+                return true
+            }
+            .None => {}
+        }
+
+        // 2. Clicks & Keyboard shortcuts
+        match ev {
+            .Click(cid, .Left, _) => {
+                match self.ids.photos.index_of(cid) {
+                    .Some(i) => { self.select_photo(i); return true }
+                    .None => {}
+                }
+                match self.ids.luts.index_of(cid) {
+                    .Some(i) => { self.apply_lut(i); return true }
+                    .None => {}
+                }
+                match self.ids.hist_channels.index_of(cid) {
+                    .Some(i) => { self.hist_channel = i; return true }
+                    .None => {}
+                }
+                match self.ids.stars.index_of(cid) {
+                    .Some(i) => {
+                        self.photos[pidx].rating = i + 1
+                        self.status_toast = f"Rated {self.photos[pidx].title} {i + 1}/5 stars"
+                        return true
+                    }
+                    .None => {}
+                }
+                match self.ids.compact_tabs.index_of(cid) {
+                    .Some(i) => { self.compact_tab = i; return true }
+                    .None => {}
+                }
+                if cid == self.ids.btn_split_toggle {
+                    self.split_enabled = !self.split_enabled
+                    return true
+                }
+                if cid == self.ids.btn_undo {
+                    return self.perform_undo()
+                }
+                if cid == self.ids.btn_redo {
+                    return self.perform_redo()
+                }
+                if cid == self.ids.btn_reset {
+                    self.reset_grade()
+                    return true
+                }
+                if cid == self.ids.btn_copy_grade {
+                    self.clipboard_grade = .Some(self.photos[pidx].grade.clone())
+                    self.status_toast = "Copied grade recipe to clipboard"
+                    return true
+                }
+                if cid == self.ids.btn_paste_grade {
+                    match &self.clipboard_grade {
+                        .Some(g) => {
+                            self.push_undo_snapshot(0)
+                            self.photos[pidx].grade = g.clone()
+                            self.status_toast = "Pasted grade recipe"
+                            return true
+                        }
+                        .None => return false,
+                    }
+                }
+                if cid == self.ids.btn_theme {
+                    self.light_mode = !self.light_mode
+                    return true
+                }
+                if cid == self.ids.btn_inspector {
+                    self.show_inspector = !self.show_inspector
+                    return true
+                }
+                if cid == self.ids.btn_exp_dec {
+                    self.push_undo_snapshot(0)
+                    self.photos[pidx].grade.exposure = clamp_f32(self.photos[pidx].grade.exposure - 0.25, -3.0, 3.0)
+                    return true
+                }
+                if cid == self.ids.btn_exp_inc {
+                    self.push_undo_snapshot(0)
+                    self.photos[pidx].grade.exposure = clamp_f32(self.photos[pidx].grade.exposure + 0.25, -3.0, 3.0)
+                    return true
+                }
+                false
+            }
+            .Key(code, _, mods) => {
+                if (mods.cmd() || mods.ctrl()) && code == .Char(u16(122)) { // z
+                    if mods.shift() {
+                        return self.perform_redo()
+                    }
+                    return self.perform_undo()
+                }
+                match code {
+                    .Left => {
+                        if self.selected_photo > 0 {
+                            self.select_photo(self.selected_photo - 1)
+                            return true
+                        }
+                        false
+                    }
+                    .Right => {
+                        if self.selected_photo + 1 < self.photos.len {
+                            self.select_photo(self.selected_photo + 1)
+                            return true
+                        }
+                        false
+                    }
+                    .Char(ch) => {
+                        if ch == u16(92) || ch == u16(98) { // '\' or 'b' toggle split
+                            self.split_enabled = !self.split_enabled
+                            return true
+                        }
+                        if ch == u16(114) { // 'r' reset
+                            self.reset_grade()
+                            return true
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+pub fn fmt_signed_2(v: f32) -> string {
+    neg := v < 0.0
+    av := if neg { -v } else { v }
+    hundredths := i32(av * 100.0 + 0.5)
+    whole := hundredths / 100
+    frac := hundredths % 100
+    fstr := if frac < 10 { f"0{frac}" } else { f"{frac}" }
+    sign := if neg { "-" } else { "+" }
+    f"{sign}{whole}.{fstr}"
+}
+
+pub fn fmt_signed_0(v: f32) -> string {
+    iv := if v < 0.0 { -i32(-v + 0.5) } else { i32(v + 0.5) }
+    if iv > 0 { f"+{iv}" } else { f"{iv}" }
+}
+
+pub fn fmt_int(v: f32) -> string {
+    iv := if v < 0.0 { -i32(-v + 0.5) } else { i32(v + 0.5) }
+    f"{iv}"
+}

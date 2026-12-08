@@ -1,0 +1,124 @@
+// Headless verification suite for Kassa (`examples/kassa/`).
+
+capability filesystem
+
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.app as kapp
+import ..src.model as model
+
+fn render_ok(h: &mut hd.HeadlessApp, state: &model.KassaState) {
+    h.set_clear_color(state.current_theme().bg_base)
+    tree := kapp.view_kassa(state)
+    match h.render_frame(&tree) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "render_frame failed: " + e)
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "layout invariants failed: " + e)
+    }
+}
+
+fn render_safe(h: &mut hd.HeadlessApp, state: &model.KassaState) {
+    render_ok(h, state)
+    match h.assert_traffic_light_safe_zone(76.0, 38.0) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "traffic-light safe-zone failed: " + e)
+    }
+}
+
+@test
+fn test_kassa_render_safe_zone_and_responsive_breakpoints() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := model.KassaState::new()
+    state.set_traffic_inset(84.0)
+    render_safe(&mut h, &state)
+
+    assert(h.rect_of("kas_cart_panel").is_some(), "cart sidebar must render at 1440px")
+    assert(h.rect_of("kas_checkout_btn").is_some(), "checkout button must render")
+
+    // Medium breakpoint: 900x700
+    h.resize(900.0, 700.0)
+    state.set_viewport(900.0, 700.0)
+    render_safe(&mut h, &state)
+
+    // Compact breakpoint: 620x700 + cart drawer toggle
+    h.resize(620.0, 700.0)
+    state.set_viewport(620.0, 700.0)
+    assert(state.is_compact())
+    render_safe(&mut h, &state)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_toggle_cart, .Left, 1)))
+    assert(state.compact_show_cart)
+    render_safe(&mut h, &state)
+}
+
+@test
+fn test_kassa_cart_search_vat_checkout_and_sales_tabs() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := model.KassaState::new()
+    state.set_traffic_inset(84.0)
+    render_safe(&mut h, &state)
+
+    // Filter by category Bakverk (index 2) -> 3 items
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.categories.at(2), .Left, 1)))
+    assert(state.filtered_product_indices().len == 3)
+
+    // Reset to Alla (0) and filter via instant search TextInput
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.categories.at(0), .Left, 1)))
+    state.search.set_value("Lax")
+    assert(state.filtered_product_indices().len == 1, "instant search 'Lax' must match Laxsmörgås")
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.search_clear, .Left, 1)))
+    assert(state.search.value.len == 0)
+
+    // Add product #6 (Laxsmörgås, 135 kr), increment cart line, toggle discount & tip 15%
+    tot0 := state.compute_totals()
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.products.at(6), .Left, 1)))
+    tot1 := state.compute_totals()
+    assert(tot1.subtotal_ore == tot0.subtotal_ore + 13500)
+    assert(tot1.vat12_ore > 0 && tot1.vat25_ore > 0, "split 12% and 25% VAT must be computed")
+
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.discount_toggle, .Left, 1)))
+    assert(state.discount_on)
+    tot_disc := state.compute_totals()
+    assert(tot_disc.discount_ore > 0 && tot_disc.total_ore < tot1.total_ore)
+
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.tip_opts.at(3), .Left, 1)))
+    assert(state.tip_percent() == 15)
+
+    // Open Checkout modal, select Swish, confirm payment -> adds order, decrements stock, clears cart
+    orders_before := state.orders.len
+    lax_stock_before := state.products[6].stock
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_checkout, .Left, 1)))
+    assert(state.checkout_open)
+    render_safe(&mut h, &state)
+
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.pay_methods.at(1), .Left, 1)))
+    assert(state.pay_method == .Swish)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_confirm_pay, .Left, 1)))
+    assert(!state.checkout_open && state.cart.len == 0)
+    assert(state.orders.len == orders_before + 1)
+    assert(state.products[6].stock == lax_stock_before - 1)
+
+    // Verify Sales tab (BarChartPro + DonutChart + Order History)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.tabs.at(1), .Left, 1)))
+    render_safe(&mut h, &state)
+    assert(h.rect_of("kas_sales_bar").is_some(), "daily sales BarChartPro must render")
+
+    // Verify Inventory tab (VirtualTable + restock +10)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.tabs.at(2), .Left, 1)))
+    render_safe(&mut h, &state)
+    st0 := state.products[0].stock
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.restock_btns.at(0), .Left, 1)))
+    assert(state.products[0].stock == st0 + 10)
+}

@@ -1,0 +1,694 @@
+// Kassa UI (`examples/kassa/src/app.ddr`) — Modern Nordic POS & Inventory Terminal.
+// 100% Pure-View Stilrent v3 Showcase:
+//   - Unified titlebar with safe zone, POS/Sales/Inventory tabs, and Warm Paper / Nordic Studio theme toggle
+//   - Tactile product grid with category pills + live TextInput instant search
+//   - Order cart sidebar with +/- controls, removal, Tip segmented_control (0/5/10/15%),
+//     Stamkund -10% toggle_switch, live Swedish 12%/25% VAT & Total breakdown
+//   - Checkout Modal (`ov_kit.modal`) with Kort / Swish / Kontant selection
+//   - Daily Sales `BarChartPro` + Category `DonutChart` + live Order History + Inventory `VirtualTable`
+
+import stilrent.core.color as color
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as kit_data
+import stilrent.kit.inputs as kit_in
+import stilrent.kit.overlays as ov_kit
+import stilrent.kit.responsive as resp
+import stilrent.kit.titlebar as kit_tb
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .model as model
+
+fn emerald_c(light: bool) -> color.Color {
+    if light { color.Color::hex(0x1D7A52) } else { color.Color::hex(0x47C98D) }
+}
+
+fn amber_c(light: bool) -> color.Color {
+    if light { color.Color::hex(0xB35E14) } else { color.Color::hex(0xF0A352) }
+}
+
+fn view_titlebar(
+    state: &model.KassaState,
+    th: &theme.Theme,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    compact: bool,
+) -> ui.Node {
+    em := emerald_c(state.light_mode)
+    tot := state.compute_totals()
+
+    left_slot := ui.row()
+        .gap(9.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(ui.icon("shopping-bag", 18.0, em))
+        .child(ui.text("Kassa").font_size(17.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+
+    mut tabs: []ctrl.TabItem = []
+    tabs.push(ctrl.TabItem::new("Kassa", state.ids.tabs.at(0)))
+    tabs.push(ctrl.TabItem::new(if compact { "Historik" } else { "Försäljning" }, state.ids.tabs.at(1)))
+    tabs.push(ctrl.TabItem::new("Lager", state.ids.tabs.at(2)))
+    center_slot := if compact {
+        ui.row()
+            .px_py(10.0, 5.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(999.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_default)
+            .child(ui.div().size(7.0, 7.0).rounded(4.0).bg(em))
+            .child(ui.text(model.fmt_sek(tot.total_ore)).font_size(12.0).bold().tabular_nums().text_color(th.text_primary).no_wrap())
+    } else {
+        ui.div().key("kas_nav_tabs").child(ctrl.tab_group(th, &tabs, state.tab_index(), state.ids.tab_group, .Segmented))
+    }
+
+    mut right_slot := ui.row().gap(8.0).items(.Center).shrink(0.0)
+    if compact && state.active_tab == .Pos {
+        right_slot.push_child(
+            ctrl.pill_toggle(th, f"Korg ({tot.item_count})", state.compact_show_cart, state.ids.btn_toggle_cart)
+        )
+    } else if !compact {
+        right_slot.push_child(
+            ctrl.badge(th, state.last_notice.clone(), .Neutral)
+        )
+    }
+
+    right_slot.push_child(
+        ui.row()
+            .key("kas_theme_btn")
+            .size(30.0, 30.0)
+            .shrink(0.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(8.0)
+            .bg(th.bg_surface)
+            .hover_bg(th.bg_hover)
+            .border(1.0, th.border_subtle)
+            .cursor(.Pointer)
+            .on_click(state.ids.btn_theme)
+            .child(ui.icon(if state.light_mode { "moon" } else { "sun" }, 15.0, th.text_secondary))
+    )
+
+    eff_h := if titlebar_h > 0.0 { titlebar_h } else { kit_tb.TITLEBAR_HEIGHT_DEFAULT }
+    kit_tb.unified_titlebar(th, traffic_inset, eff_h, move left_slot, move center_slot, move right_slot)
+        .bg(th.bg_subtle)
+}
+
+fn view_cart_panel(state: &model.KassaState, th: &theme.Theme, panel_w: f32) -> ui.Node {
+    em := emerald_c(state.light_mode)
+    tot := state.compute_totals()
+
+    mut lines_col := ui.col().w_pct(100.0).gap(8.0)
+    if state.cart.len == 0 {
+        lines_col.push_child(
+            ui.col()
+                .w_pct(100.0)
+                .p(24.0)
+                .gap(6.0)
+                .items(.Center)
+                .rounded(12.0)
+                .bg(th.bg_surface)
+                .border(1.0, th.border_subtle)
+                .child(ui.icon("shopping-bag", 24.0, th.text_muted))
+                .child(ui.text("Varukorgen är tom").font_size(13.0).bold().text_color(th.text_secondary))
+                .child(ui.text("Klicka på produkter till vänster").font_size(11.5).text_color(th.text_muted))
+        )
+    } else {
+        for i in 0..state.cart.len {
+            line := &state.cart[i]
+            p := &state.products[line.product_idx]
+            line_tot := p.price_ore * line.qty
+
+            row := ui.row()
+                .key(f"kas_cart_line_{i}")
+                .w_pct(100.0)
+                .p(10.0)
+                .gap(8.0)
+                .items(.Center)
+                .rounded(10.0)
+                .squircle(th.squircle_exp)
+                .bg(th.bg_surface)
+                .border(1.0, th.border_default)
+                .child(
+                    ui.col().flex_1().min_w(0.0).gap(2.0)
+                        .child(ui.text(p.name.clone()).font_size(13.0).bold().text_color(th.text_primary).ellipsis())
+                        .child(ui.text(f"{model.fmt_sek(p.price_ore)} · {p.vat_pct}% moms").font_size(10.5).text_color(th.text_muted).no_wrap())
+                )
+                .child(
+                    ui.row().gap(4.0).items(.Center).shrink(0.0)
+                        .child(
+                            ui.row()
+                                .key(f"kas_dec_{i}")
+                                .size(24.0, 24.0).items(.Center).justify(.Center).rounded(6.0)
+                                .bg(th.bg_subtle).hover_bg(th.bg_hover).border(1.0, th.border_default)
+                                .cursor(.Pointer).on_click(state.ids.cart_dec.at(i))
+                                .child(ui.icon("minus", 12.0, th.text_primary))
+                        )
+                        .child(
+                            ui.text(f"{line.qty}").font_size(12.5).bold().mono().tabular_nums().text_color(th.text_primary).no_wrap()
+                        )
+                        .child(
+                            ui.row()
+                                .key(f"kas_inc_{i}")
+                                .size(24.0, 24.0).items(.Center).justify(.Center).rounded(6.0)
+                                .bg(th.bg_subtle).hover_bg(th.bg_hover).border(1.0, th.border_default)
+                                .cursor(.Pointer).on_click(state.ids.cart_inc.at(i))
+                                .child(ui.icon("plus", 12.0, th.text_primary))
+                        )
+                )
+                .child(
+                    ui.text(model.fmt_sek(line_tot)).font_size(12.5).bold().tabular_nums().text_color(th.text_primary).no_wrap()
+                )
+                .child(
+                    ui.row()
+                        .key(f"kas_rm_{i}")
+                        .size(24.0, 24.0).items(.Center).justify(.Center).rounded(6.0)
+                        .hover_bg(th.danger.with_alpha(0.15))
+                        .cursor(.Pointer).on_click(state.ids.cart_rm.at(i))
+                        .child(ui.icon("trash", 12.0, th.text_muted))
+                )
+            lines_col.push_child(move row)
+        }
+    }
+
+    tip_labels: []string = ["0%", "5%", "10%", "15%"]
+    tip_seg := ctrl.segmented_control(th, &tip_labels, state.tip_idx, state.ids.tip_opts.base())
+
+    mut totals_card := ui.col()
+        .key("kas_totals_card")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(8.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text("Dricks").font_size(12.0).bold().text_color(th.text_secondary).no_wrap())
+                .child(move tip_seg)
+        )
+        .child(
+            ctrl.toggle_switch(th, state.discount_on, "Stamkundsrabatt (−10%)", state.ids.discount_toggle)
+                .key("kas_discount_toggle")
+        )
+        .child(
+            ui.col().w_pct(100.0).pt(6.0).gap(4.0).border_t(1.0, th.border_subtle)
+                .child(summary_row(th, "Delsumma", model.fmt_sek(tot.subtotal_ore), false))
+                .child(summary_row(th, "Rabatt (−10%)", if tot.discount_ore > 0 { "-" + model.fmt_sek(tot.discount_ore) } else { "0 kr" }, false))
+                .child(summary_row(th, "Varav moms 12%", model.fmt_sek(tot.vat12_ore), false))
+                .child(summary_row(th, "Varav moms 25%", model.fmt_sek(tot.vat25_ore), false))
+                .child(summary_row(th, f"Dricks ({state.tip_percent()}%)", model.fmt_sek(tot.tip_ore), false))
+                .child(
+                    ui.row().w_pct(100.0).pt(6.0).items(.Center).justify(.SpaceBetween).border_t(1.0, th.border_default)
+                        .child(ui.text("ATT BETALA").font_size(12.5).bold().tracking(0.04).text_color(th.text_primary).no_wrap())
+                        .child(ui.text(model.fmt_sek(tot.total_ore)).font_size(20.0).bold().tabular_nums().text_color(em).no_wrap())
+                )
+        )
+
+    pay_btn := ui.row()
+        .key("kas_checkout_btn")
+        .w_pct(100.0)
+        .px_py(14.0, 12.0)
+        .gap(8.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(11.0)
+        .squircle(th.squircle_exp)
+        .bg(if tot.item_count > 0 { em } else { th.bg_elevated })
+        .cursor(if tot.item_count > 0 { .Pointer } else { .Default })
+        .on_click(state.ids.btn_checkout)
+        .child(ui.icon("credit-card", 16.0, if tot.item_count > 0 { color.Color::white() } else { th.text_muted }))
+        .child(
+            ui.text(if tot.item_count > 0 { f"Betala · {model.fmt_sek(tot.total_ore)}" } else { "Lägg till varor" })
+                .font_size(14.0)
+                .bold()
+                .tabular_nums()
+                .text_color(if tot.item_count > 0 { color.Color::white() } else { th.text_muted })
+                .no_wrap()
+        )
+
+    mut cart_col := ui.col()
+        .key("kas_cart_panel")
+        .h_pct(100.0)
+        .bg(th.bg_subtle)
+        .border_l(1.0, th.border_subtle)
+        .child(
+            ui.row().w_pct(100.0).px_py(14.0, 10.0).items(.Center).justify(.SpaceBetween).border_b(1.0, th.border_subtle)
+                .child(
+                    ui.row().gap(8.0).items(.Center)
+                        .child(ui.text("AKTUELL ORDER").font_size(11.0).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                        .child(ctrl.badge(th, f"{tot.item_count} st", .Info))
+                )
+                .child(ctrl.button_sized(th, "Rensa", .Ghost, .Sm, state.ids.btn_clear_cart))
+        )
+        .child(
+            ui.scroll_y(state.ids.scroll_cart)
+                .flex_1()
+                .min_h(0.0)
+                .w_pct(100.0)
+                .p(12.0)
+                .child(move lines_col)
+        )
+        .child(
+            ui.col().w_pct(100.0).p(12.0).gap(10.0).border_t(1.0, th.border_subtle)
+                .child(move totals_card)
+                .child(move pay_btn)
+        )
+
+    if panel_w > 0.0 {
+        cart_col = cart_col.w(panel_w).shrink(0.0)
+    } else {
+        cart_col = cart_col.w_pct(100.0).flex_1()
+    }
+    cart_col
+}
+
+fn summary_row(th: &theme.Theme, label: string, val: string, bold_val: bool) -> ui.Node {
+    mut vtxt := ui.text(val).font_size(12.0).tabular_nums().text_color(if bold_val { th.text_primary } else { th.text_secondary }).no_wrap()
+    if bold_val { vtxt = vtxt.bold() }
+    ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+        .child(ui.text(label).font_size(12.0).text_color(th.text_muted).no_wrap())
+        .child(move vtxt)
+}
+
+fn view_pos_catalog(state: &model.KassaState, th: &theme.Theme, avail_w: f32) -> ui.Node {
+    em := emerald_c(state.light_mode)
+    filtered := state.filtered_product_indices()
+
+    // Subtle concept-art café header banner (graceful fallback if asset not present)
+    hero := ui.row()
+        .key("kas_brand_banner")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(12.0)
+        .items(.Center)
+        .justify(.SpaceBetween)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().gap(12.0).items(.Center).flex_1().min_w(0.0)
+                .child(
+                    ui.div()
+                        .size(46.0, 46.0)
+                        .shrink(0.0)
+                        .clip_rounded(10.0)
+                        .bg(em.with_alpha(0.18))
+                        .child(ui.image_file_cover("docs/concept-art/kassa.jpg").size_full())
+                )
+                .child(
+                    ui.col().min_w(0.0).gap(2.0)
+                        .child(ui.text("Södermalm Hantverksbageri & Kafferosteri").font_size(14.0).bold().text_color(th.text_primary).ellipsis())
+                        .child(ui.text(f"Kassa #1 · {state.orders.len} avslutade köp · Dagskassa {model.fmt_sek(state.daily_revenue_ore())}").font_size(11.5).tabular_nums().text_color(th.text_muted).ellipsis())
+                )
+        )
+        .child(ctrl.badge(th, f"{filtered.len} artiklar", .Success))
+
+    // Search bar + category pills
+    search_w: f32 = if avail_w > 340.0 { 320.0 } else { avail_w - 24.0 }
+    opts := kit_in.InputOptions::default()
+        .with_icon(.Search)
+        .with_clear(state.ids.search_clear)
+        .with_badge(f"{filtered.len}")
+    search_node := kit_in.text_input_pro(th, &state.search, state.ids.search_input, search_w, &opts)
+        .key("kas_search_bar")
+
+    mut cat_bar := resp.wrap_bar(6.0)
+    for c in 0..6 {
+        cat_bar.push_child(
+            ctrl.pill_toggle(th, model.KassaState::category_name(c), state.selected_cat == c, state.ids.categories.at(c))
+                .key(f"kas_cat_{c}")
+        )
+    }
+
+    // Responsive product grid
+    mut grid := resp.auto_grid(avail_w - 12.0, 176.0, 10.0, 4)
+    for fi in 0..filtered.len {
+        idx := filtered[fi]
+        p := &state.products[idx]
+        qty := state.cart_qty_for(idx)
+        swatch := color.Color::hex(p.accent_hex)
+        low := p.stock <= 10
+
+        mut card := ui.col()
+            .key(f"kas_prod_{idx}")
+            .p(12.0)
+            .gap(8.0)
+            .rounded(12.0)
+            .squircle(th.squircle_exp)
+            .bg(if qty > 0 { th.bg_selected } else { th.bg_surface })
+            .hover_bg(th.bg_hover)
+            .border(1.0, if qty > 0 { em.with_alpha(0.75) } else { th.border_default })
+            .cursor(.Pointer)
+            .on_click(state.ids.products.at(idx))
+            .child(
+                ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                    .child(
+                        ui.row().gap(6.0).items(.Center)
+                            .child(ui.div().size(9.0, 9.0).rounded(5.0).bg(swatch))
+                            .child(ui.text(model.KassaState::category_name(p.category_idx)).font_size(10.5).bold().text_color(th.text_muted).no_wrap())
+                    )
+                    .child(
+                        if qty > 0 {
+                            ctrl.badge(th, f"×{qty}", .Success)
+                        } else {
+                            ui.text(p.sku.clone()).font_size(10.0).mono().text_color(th.text_muted).no_wrap()
+                        }
+                    )
+            )
+            .child(ui.text(p.name.clone()).font_size(14.0).bold().text_color(th.text_primary).ellipsis())
+            .child(ui.text(p.subtitle.clone()).font_size(11.0).text_color(th.text_secondary).ellipsis())
+            .child(
+                ui.row().w_pct(100.0).pt(4.0).items(.Center).justify(.SpaceBetween).border_t(1.0, th.border_subtle)
+                    .child(ui.text(model.fmt_sek(p.price_ore)).font_size(15.0).bold().tabular_nums().text_color(th.text_primary).no_wrap())
+                    .child(
+                        ui.text(f"{p.stock} kvar")
+                            .font_size(10.5)
+                            .tabular_nums()
+                            .text_color(if low { amber_c(state.light_mode) } else { th.text_muted })
+                            .no_wrap()
+                    )
+            )
+        grid.push_child(move card)
+    }
+
+    ui.col()
+        .key("kas_catalog_col")
+        .w_pct(100.0)
+        .gap(12.0)
+        .child(move hero)
+        .child(
+            ui.row().w_pct(100.0).gap(10.0).wrap().items(.Center).justify(.SpaceBetween)
+                .child(move search_node)
+                .child(move cat_bar)
+        )
+        .child(move grid)
+}
+
+fn view_sales_tab(state: &model.KassaState, th: &theme.Theme, avail_w: f32) -> ui.Node {
+    em := emerald_c(state.light_mode)
+    amb := amber_c(state.light_mode)
+    compact := avail_w < 740.0
+
+    rev := state.daily_revenue_ore()
+    avg := if state.orders.len > 0 { rev / (state.orders.len + 14) } else { 0 }
+
+    mut kpi_grid := resp.auto_grid(avail_w, 180.0, 10.0, 4)
+    kpi_grid.push_child(kpi_card(th, "DAGENS OMSÄTTNING", model.fmt_sek(rev), "+14% vs igår", em))
+    kpi_grid.push_child(kpi_card(th, "ANTAL KVITTON", f"{state.orders.len + 14} st", "Aktiva sessioner", th.accent))
+    kpi_grid.push_child(kpi_card(th, "SNITTKVITTO", model.fmt_sek(avg), "Inkl. moms", amb))
+    kpi_grid.push_child(kpi_card(th, "KORT / SWISH", "88%", "Kontantfritt fokus", th.info))
+
+    mut bar := charts.BarChartPro::new("Timförsäljning idag (SEK)", .Integer)
+    bar.subtitle = "Live-uppdateras vid varje slutfört köp"
+    bar.categories = ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00"]
+    mut vals: []f64 = []
+    for i in 0..state.hourly_sales.len { vals.push(state.hourly_sales[i]) }
+    bar.add_series(charts.BarSeries::new("Omsättning (kr)", move vals, em))
+
+    mut donut := charts.DonutChart::new("Försäljningsmix per kategori", "5 kat.", "Idag")
+    donut.add_slice(charts.DonutSlice::new("Kaffe", 34.0, color.Color::hex(0xD98E4A)))
+    donut.add_slice(charts.DonutSlice::new("Lunch", 28.0, color.Color::hex(0xE07A5F)))
+    donut.add_slice(charts.DonutSlice::new("Bakverk", 21.0, color.Color::hex(0xE0A14E)))
+    donut.add_slice(charts.DonutSlice::new("Dryck & Varor", 17.0, color.Color::hex(0x5A8DEE)))
+
+    chart_w := if avail_w > 220.0 { avail_w } else { 220.0 }
+    charts_node := if compact {
+        ui.col().w_pct(100.0).gap(12.0)
+            .child(kit_data.bar_chart_pro_node(th, &bar, chart_w, 230.0).key("kas_sales_bar"))
+            .child(kit_data.donut_chart_node(th, &donut, chart_w, 220.0).key("kas_sales_donut"))
+    } else {
+        half_w := resp.chart_width_for_viewport(chart_w, 2, 12.0)
+        ui.row().w_pct(100.0).gap(12.0)
+            .child(kit_data.bar_chart_pro_node(th, &bar, half_w, 240.0).key("kas_sales_bar"))
+            .child(kit_data.donut_chart_node(th, &donut, half_w, 240.0).key("kas_sales_donut"))
+    }
+
+    mut hist_col := ui.col()
+        .key("kas_order_history")
+        .w_pct(100.0)
+        .p(14.0)
+        .gap(8.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(ui.text("SENASTE ORDRAR & KVITTON").font_size(11.0).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+
+    for i in 0..state.orders.len {
+        o := &state.orders[i]
+        m_str := match o.method {
+            .Kort => "Kort",
+            .Swish => "Swish",
+            .Kontant => "Kontant",
+        }
+        hist_col.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(10.0, 8.0)
+                .gap(10.0)
+                .items(.Center)
+                .rounded(9.0)
+                .bg(th.bg_subtle)
+                .border(1.0, th.border_subtle)
+                .child(ui.text(o.receipt_no.clone()).font_size(12.5).bold().mono().text_color(em).no_wrap())
+                .child(ui.text(o.time_str.clone()).font_size(11.5).mono().text_color(th.text_muted).no_wrap())
+                .child(ui.text(o.summary.clone()).font_size(12.5).text_color(th.text_primary).ellipsis().flex_1())
+                .child(ctrl.badge(th, m_str, .Info))
+                .child(ui.text(model.fmt_sek(o.total_ore)).font_size(13.0).bold().tabular_nums().text_color(th.text_primary).no_wrap())
+        )
+    }
+
+    ui.col()
+        .w_pct(100.0)
+        .gap(14.0)
+        .child(move kpi_grid)
+        .child(move charts_node)
+        .child(move hist_col)
+}
+
+fn kpi_card(th: &theme.Theme, label: string, val: string, sub: string, accent: color.Color) -> ui.Node {
+    ui.col()
+        .p(14.0)
+        .gap(4.0)
+        .rounded(12.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(ui.text(label).font_size(10.5).bold().tracking(0.05).text_color(th.text_muted).no_wrap())
+        .child(ui.text(val).font_size(22.0).bold().tabular_nums().text_color(accent).no_wrap())
+        .child(ui.text(sub).font_size(11.0).text_color(th.text_secondary).no_wrap())
+}
+
+fn view_inventory_tab(state: &model.KassaState, th: &theme.Theme) -> ui.Node {
+    mut cols: []kit_data.TableColumn = []
+    cols.push(kit_data.TableColumn::new("SKU", 86.0))
+    cols.push(kit_data.TableColumn::new("Produkt", 0.0))
+    cols.push(kit_data.TableColumn::new("Kategori", 96.0))
+    cols.push(kit_data.TableColumn::numeric("Pris", 88.0))
+    cols.push(kit_data.TableColumn::numeric("Moms", 66.0))
+    cols.push(kit_data.TableColumn::numeric("Lager", 74.0))
+
+    if state.inv_sort_col >= 0 && state.inv_sort_col < cols.len {
+        cols[state.inv_sort_col].sort_dir = if state.inv_sort_asc { .Asc } else { .Desc }
+    }
+
+    mut rows: []kit_data.TableRowData = []
+    for i in 0..state.products.len {
+        p := &state.products[i]
+        rows.push(kit_data.TableRowData {
+            id: u64(i),
+            cells: [
+                p.sku.clone(),
+                p.name.clone(),
+                model.KassaState::category_name(p.category_idx),
+                model.fmt_sek(p.price_ore),
+                f"{p.vat_pct}%",
+                f"{p.stock} st",
+            ],
+            selected: i == state.selected_inv_row,
+        })
+    }
+
+    sel_idx := if state.selected_inv_row >= 0 && state.selected_inv_row < state.products.len { state.selected_inv_row } else { 0 }
+    sel_p := &state.products[sel_idx]
+
+    toolbar := ui.row()
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(10.0)
+        .wrap()
+        .items(.Center)
+        .justify(.SpaceBetween)
+        .rounded(12.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.col().gap(2.0)
+                .child(ui.text(f"Vald artikel: {sel_p.name} ({sel_p.sku})").font_size(13.5).bold().text_color(th.text_primary))
+                .child(ui.text(f"Nuvarande lagersaldo: {sel_p.stock} st · {sel_p.subtitle}").font_size(11.5).text_color(th.text_muted))
+        )
+        .child(
+            ctrl.button_sized(th, "+10 Påfyllning", .Primary, .Md, state.ids.restock_btns.at(sel_idx))
+                .key("kas_restock_btn")
+        )
+
+    tbl := kit_data.virtual_table(
+        th,
+        &cols,
+        &rows,
+        0,
+        rows.len,
+        34.0,
+        state.ids.scroll_inv,
+        state.ids.inv_headers.base(),
+        state.ids.inv_rows.base(),
+    )
+
+    ui.col()
+        .key("kas_inventory_view")
+        .w_pct(100.0)
+        .gap(12.0)
+        .child(move toolbar)
+        .child(ui.div().w_pct(100.0).h(480.0).clip_rounded(12.0).child(move tbl))
+}
+
+fn view_checkout_modal(state: &model.KassaState, th: &theme.Theme) -> ui.Node {
+    em := emerald_c(state.light_mode)
+    tot := state.compute_totals()
+
+    methods: [string; 3] = ["Kort", "Swish", "Kontant"]
+    method_subs: [string; 3] = ["Kontaktlös terminal", "QR · 123 456 78 90", "Kontantlåda SEK"]
+    method_icons: [string; 3] = ["credit-card", "smartphone", "dollar-sign"]
+    cur_m := match state.pay_method {
+        .Kort => 0,
+        .Swish => 1,
+        .Kontant => 2,
+    }
+
+    mut m_row := ui.row().w_pct(100.0).gap(10.0)
+    for i in 0..3 {
+        sel := i == cur_m
+        m_row.push_child(
+            ui.col()
+                .key(f"kas_pay_method_{i}")
+                .flex_1()
+                .p(12.0)
+                .gap(6.0)
+                .items(.Center)
+                .rounded(11.0)
+                .squircle(th.squircle_exp)
+                .bg(if sel { em.with_alpha(0.16) } else { th.bg_subtle })
+                .hover_bg(th.bg_hover)
+                .border(1.5, if sel { em } else { th.border_default })
+                .cursor(.Pointer)
+                .on_click(state.ids.pay_methods.at(i))
+                .child(ui.icon(method_icons[i].clone(), 20.0, if sel { em } else { th.text_secondary }))
+                .child(ui.text(methods[i].clone()).font_size(13.5).bold().text_color(th.text_primary).no_wrap())
+                .child(ui.text(method_subs[i].clone()).font_size(10.5).text_color(th.text_muted).no_wrap())
+        )
+    }
+
+    body := ui.col()
+        .w_pct(100.0)
+        .gap(14.0)
+        .child(
+            ui.row().w_pct(100.0).p(14.0).items(.Center).justify(.SpaceBetween).rounded(11.0).bg(th.bg_subtle).border(1.0, th.border_default)
+                .child(
+                    ui.col().gap(2.0)
+                        .child(ui.text(f"Kvitto #{state.next_receipt_seq}").font_size(12.0).mono().text_color(th.text_muted))
+                        .child(ui.text(f"{tot.item_count} artiklar · Inkl. {model.fmt_sek(tot.vat12_ore + tot.vat25_ore)} moms").font_size(12.0).text_color(th.text_secondary))
+                )
+                .child(ui.text(model.fmt_sek(tot.total_ore)).font_size(24.0).bold().tabular_nums().text_color(em).no_wrap())
+        )
+        .child(ui.text("VÄLJ BETALSÄTT").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted))
+        .child(move m_row)
+
+    mut footer: []ui.Node = []
+    footer.push(ctrl.button_sized(th, "Avbryt", .Ghost, .Md, state.ids.modal_dismiss))
+    footer.push(ctrl.button_sized(th, f"Slutför köp · {model.fmt_sek(tot.total_ore)}", .Primary, .Md, state.ids.btn_confirm_pay).key("kas_confirm_pay_btn"))
+
+    ov_kit.modal(th, "Slutför betalning", 480.0, state.ids.modal_dismiss, move body, move footer)
+}
+
+fn view_kassa_layout(state: &model.KassaState, vw: f32, traffic_inset: f32, titlebar_h: f32) -> ui.Node {
+    th := state.current_theme()
+    compact := vw < 780.0
+    header := view_titlebar(state, &th, traffic_inset, titlebar_h, compact)
+
+    mut root := ui.col()
+        .key("kas_root")
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(move header)
+
+    if compact {
+        mut tabs: []ctrl.TabItem = []
+        tabs.push(ctrl.TabItem::new("Kassa", state.ids.tabs.at(0)))
+        tabs.push(ctrl.TabItem::new("Försäljning", state.ids.tabs.at(1)))
+        tabs.push(ctrl.TabItem::new("Lager", state.ids.tabs.at(2)))
+        root.push_child(
+            ui.row().w_pct(100.0).px_py(12.0, 8.0).justify(.Center).bg(th.bg_subtle).border_b(1.0, th.border_subtle)
+                .child(ctrl.tab_group(&th, &tabs, state.tab_index(), state.ids.tab_group, .Segmented))
+        )
+    }
+
+    match state.active_tab {
+        .Pos => {
+            if compact && state.compact_show_cart {
+                root.push_child(view_cart_panel(state, &th, 0.0))
+            } else if compact {
+                root.push_child(
+                    ui.scroll_y(state.ids.scroll_catalog)
+                        .flex_1().min_h(0.0).w_pct(100.0).p(12.0)
+                        .child(view_pos_catalog(state, &th, vw - 24.0))
+                )
+            } else {
+                cart_w: f32 = if vw >= 1140.0 { 360.0 } else { 312.0 }
+                cat_w := vw - cart_w - 28.0
+                root.push_child(
+                    ui.row().w_pct(100.0).flex_1().min_w(0.0).min_h(0.0)
+                        .child(
+                            ui.scroll_y(state.ids.scroll_catalog)
+                                .flex_1().min_w(0.0).min_h(0.0).h_pct(100.0).p(14.0)
+                                .child(view_pos_catalog(state, &th, cat_w))
+                        )
+                        .child(view_cart_panel(state, &th, cart_w))
+                )
+            }
+        }
+        .Sales => {
+            root.push_child(
+                ui.scroll_y(state.ids.scroll_sales)
+                    .flex_1().min_h(0.0).w_pct(100.0).p(16.0)
+                    .child(view_sales_tab(state, &th, vw - 32.0))
+            )
+        }
+        .Inventory => {
+            root.push_child(
+                ui.scroll_y(state.ids.scroll_inv)
+                    .flex_1().min_h(0.0).w_pct(100.0).p(16.0)
+                    .child(view_inventory_tab(state, &th))
+            )
+        }
+    }
+
+    if state.checkout_open {
+        root.push_child(view_checkout_modal(state, &th))
+    }
+
+    root
+}
+
+pub fn view_kassa(state: &model.KassaState) -> ui.Node {
+    view_kassa_layout(state, state.viewport_w, state.traffic_inset, state.titlebar_height)
+}
+
+pub fn view_kassa_with_metrics(state: &model.KassaState, metrics: app_rt.WindowMetrics) -> ui.Node {
+    view_kassa_layout(state, metrics.width, metrics.traffic_light_inset, metrics.titlebar_height)
+}

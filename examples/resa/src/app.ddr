@@ -1,0 +1,641 @@
+// Resa UI (`examples/resa/src/app.ddr`) — Flight, Rail & Itinerary Planner.
+// 100% Pure-View Stilrent v3 Showcase:
+//   - Multi-trip selector (Tokyo, Lofoten, Zürich, Kyoto)
+//   - Interactive glowing `Canvas` route arc map (`FlowBezier` + `PulseCircle` + `RadialGlow`)
+//   - Tactile `LiquidGlass` boarding pass / SJ rail ticket card with barcode `Canvas`
+//   - Chronological day-by-day itinerary timeline cards
+//   - Interactive packing checklist with completion progress bar & add-item form
+//   - Trip budget `DonutChart` + expense `VirtualTable` with SEK/EUR/USD currency switcher
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.extra.charts as charts
+import stilrent.kit.controls as ctrl
+import stilrent.kit.data as kit_data
+import stilrent.kit.inputs as kit_in
+import stilrent.kit.responsive as resp
+import stilrent.kit.titlebar as kit_tb
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.node as ui
+import stilrent.style.theme as theme
+import .model as model
+
+fn sky_c(light: bool) -> color.Color {
+    if light { color.Color::hex(0x1C6EA4) } else { color.Color::hex(0x52B3F8) }
+}
+
+fn gold_c(light: bool) -> color.Color {
+    if light { color.Color::hex(0xB86A12) } else { color.Color::hex(0xF5B24E) }
+}
+
+fn teal_c(light: bool) -> color.Color {
+    if light { color.Color::hex(0x17856A) } else { color.Color::hex(0x45D1A8) }
+}
+
+fn view_titlebar(
+    state: &model.ResaState,
+    th: &theme.Theme,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    compact: bool,
+) -> ui.Node {
+    sky := sky_c(state.light_mode)
+    tr := state.active_trip()
+
+    left_slot := ui.row()
+        .gap(9.0)
+        .items(.Center)
+        .shrink(0.0)
+        .child(ui.icon("plane", 18.0, sky))
+        .child(ui.text("Resa").font_size(17.0).bold().tracking(-0.02).text_color(th.text_primary).no_wrap())
+
+    mut tabs: []ctrl.TabItem = []
+    tabs.push(ctrl.TabItem::new("Itinerary", state.ids.tabs.at(0)))
+    tabs.push(ctrl.TabItem::new("Packing", state.ids.tabs.at(1)))
+    tabs.push(ctrl.TabItem::new("Budget", state.ids.tabs.at(2)))
+
+    center_slot := if compact {
+        ui.row().px_py(10.0, 5.0).gap(6.0).items(.Center).rounded(999.0).bg(th.bg_surface).border(1.0, th.border_default)
+            .child(ui.div().size(7.0, 7.0).rounded(4.0).bg(sky))
+            .child(ui.text(f"{tr.name} · {tr.dates}").font_size(11.5).bold().text_color(th.text_primary).no_wrap())
+    } else {
+        ui.div().key("rsa_nav_tabs").child(ctrl.tab_group(th, &tabs, state.tab_index(), state.ids.tab_group, .Segmented))
+    }
+
+    cur_labels: []string = ["SEK", "EUR", "USD"]
+    mut right_slot := ui.row().gap(8.0).items(.Center).shrink(0.0)
+    if !compact {
+        right_slot.push_child(
+            ctrl.segmented_control(th, &cur_labels, state.currency_index(), state.ids.currencies.base())
+                .key("rsa_currency_seg")
+        )
+    }
+    right_slot.push_child(
+        ui.row()
+            .key("rsa_theme_btn")
+            .size(30.0, 30.0)
+            .shrink(0.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(8.0)
+            .bg(th.bg_surface)
+            .hover_bg(th.bg_hover)
+            .border(1.0, th.border_subtle)
+            .cursor(.Pointer)
+            .on_click(state.ids.btn_theme)
+            .child(ui.icon(if state.light_mode { "moon" } else { "sun" }, 15.0, th.text_secondary))
+    )
+
+    eff_h := if titlebar_h > 0.0 { titlebar_h } else { kit_tb.TITLEBAR_HEIGHT_DEFAULT }
+    kit_tb.unified_titlebar(th, traffic_inset, eff_h, move left_slot, move center_slot, move right_slot)
+        .bg(th.bg_subtle)
+}
+
+fn view_trip_sidebar(state: &model.ResaState, th: &theme.Theme) -> ui.Node {
+    sky := sky_c(state.light_mode)
+    (packed, total_pack) := state.packing_counts()
+
+    mut trip_list := ui.col().w_pct(100.0).gap(8.0)
+    for i in 0..state.trips.len {
+        t := &state.trips[i]
+        sel := i == state.selected_trip
+        trip_list.push_child(
+            ui.col()
+                .key(f"rsa_trip_{i}")
+                .w_pct(100.0)
+                .p(10.0)
+                .gap(5.0)
+                .rounded(11.0)
+                .squircle(th.squircle_exp)
+                .bg(if sel { th.bg_selected } else { th.bg_surface })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if sel { sky.with_alpha(0.75) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.trips.at(i))
+                .child(
+                    ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                        .child(ui.text(t.name.clone()).font_size(14.0).bold().text_color(th.text_primary).no_wrap())
+                        .child(ctrl.badge(th, t.status.clone(), if sel { .Info } else { .Neutral }))
+                )
+                .child(ui.text(f"{t.country} · {t.dates}").font_size(11.5).text_color(th.text_secondary).ellipsis())
+                .child(ui.text(f"{t.legs.len} legs · Budget {state.fmt_money(t.budget_sek)}").font_size(10.5).tabular_nums().text_color(th.text_muted).ellipsis())
+        )
+    }
+
+    summary := ui.col()
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(6.0)
+        .rounded(11.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(ui.text("TRIP READINESS").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted))
+        .child(ui.text(f"Packed: {packed} / {total_pack} items").font_size(12.0).tabular_nums().text_color(th.text_primary))
+        .child(ui.text(f"Allocated: {state.fmt_money(state.total_spent_sek())}").font_size(12.0).tabular_nums().text_color(sky))
+
+    ui.col()
+        .key("rsa_left_sidebar")
+        .w(248.0)
+        .shrink(0.0)
+        .h_pct(100.0)
+        .bg(th.bg_subtle)
+        .border_r(1.0, th.border_subtle)
+        .child(
+            ui.row().w_pct(100.0).px_py(12.0, 10.0).items(.Center).justify(.SpaceBetween).border_b(1.0, th.border_subtle)
+                .child(ui.text("YOUR TRIPS").font_size(10.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(ui.text(f"{state.trips.len} trips").font_size(11.0).mono().text_color(th.text_secondary).no_wrap())
+        )
+        .child(
+            ui.scroll_y(state.ids.scroll_sidebar)
+                .flex_1()
+                .min_h(0.0)
+                .w_pct(100.0)
+                .p(10.0)
+                .child(
+                    ui.col().w_pct(100.0).gap(12.0)
+                        .child(move trip_list)
+                        .child(move summary)
+                )
+        )
+}
+
+fn view_route_arc_map(state: &model.ResaState, th: &theme.Theme, card_w: f32) -> ui.Node {
+    tr := state.active_trip()
+    sky := sky_c(state.light_mode)
+    teal := teal_c(state.light_mode)
+    gold := gold_c(state.light_mode)
+
+    cw: f32 = if card_w > 260.0 { card_w - 24.0 } else { 260.0 }
+    ch: f32 = 220.0
+    map_bg := if state.light_mode { color.Color::hex(0xEAE6DE) } else { color.Color::hex(0x0D131E) }
+    grid_c := if state.light_mode { color.Color::rgba(0.15, 0.22, 0.32, 0.10) } else { color.Color::rgba(0.45, 0.68, 0.95, 0.11) }
+
+    mut ops: []ui.CanvasOp = []
+    ops.push(.FillRoundedRect(geom.Rect::new(0.0, 0.0, cw, ch), geom.CornerRadii::all(12.0), map_bg))
+
+    // Cartographic lat/lon graticule
+    for gx in 1..7 {
+        x := cw * f32(gx) / 7.0
+        ops.push(.Line(geom.Vec2::new(x, 0.0), geom.Vec2::new(x, ch), 1.0, grid_c))
+    }
+    for gy in 1..5 {
+        y := ch * f32(gy) / 5.0
+        ops.push(.Line(geom.Vec2::new(0.0, y), geom.Vec2::new(cw, y), 1.0, grid_c))
+    }
+
+    // Glowing route arcs connecting legs
+    for i in 0..tr.legs.len {
+        leg := &tr.legs[i]
+        act := i == state.selected_leg
+        p0 := geom.Vec2::new(leg.x0 * cw, leg.y0 * ch)
+        p3 := geom.Vec2::new(leg.x1 * cw, leg.y1 * ch)
+        mx := (p0.x + p3.x) * 0.5
+        lift: f32 = if leg.is_rail { 28.0 } else { 58.0 }
+        my := (if p0.y < p3.y { p0.y } else { p3.y }) - lift
+        p1 := geom.Vec2::new(p0.x + (mx - p0.x) * 0.7, if my < 18.0 { 18.0 } else { my })
+        p2 := geom.Vec2::new(p3.x - (p3.x - mx) * 0.7, if my < 18.0 { 18.0 } else { my })
+
+        arc_c := if leg.is_rail { teal } else { sky }
+        if act {
+            ops.push(.FlowBezier(p0, p1, p2, p3, 3.0, gold))
+            ops.push(.RadialGlow(p0, 26.0, gold.with_alpha(0.32)))
+            ops.push(.RadialGlow(p3, 30.0, arc_c.with_alpha(0.38)))
+            ops.push(.PulseCircle(p3, 14.0, gold))
+        } else {
+            ops.push(.CubicBezier(p0, p1, p2, p3, 1.8, arc_c.with_alpha(0.65)))
+        }
+
+        // City beacons + IATA / station codes
+        ops.push(.FillCircle(p0, 5.0, if act { gold } else { arc_c }))
+        ops.push(.StrokeCircle(p0, 8.5, 1.2, arc_c.with_alpha(0.65)))
+        ops.push(.FillCircle(p3, 5.5, if act { gold } else { arc_c }))
+        ops.push(.StrokeCircle(p3, 9.0, 1.2, arc_c.with_alpha(0.75)))
+
+        label_c := if state.light_mode { color.Color::hex(0x16202E) } else { color.Color::hex(0xE8F1FF) }
+        ops.push(.Text(geom.Vec2::new(p0.x - 14.0, p0.y + 12.0), leg.from_code.clone(), 11.0, u32(4), label_c))
+        ops.push(.Text(geom.Vec2::new(p3.x - 14.0, p3.y + 12.0), leg.to_code.clone(), 11.0, u32(4), label_c))
+    }
+
+    // Leg selector pills
+    mut leg_bar := ui.row().w_pct(100.0).gap(8.0).wrap().items(.Center)
+    for i in 0..tr.legs.len {
+        leg := &tr.legs[i]
+        act := i == state.selected_leg
+        c := if leg.is_rail { teal } else { sky }
+        leg_bar.push_child(
+            ui.row()
+                .key(f"rsa_leg_{i}")
+                .px_py(10.0, 6.0)
+                .gap(7.0)
+                .items(.Center)
+                .rounded(9.0)
+                .bg(if act { c.with_alpha(0.18) } else { th.bg_subtle })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if act { c.with_alpha(0.75) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.legs.at(i))
+                .child(ui.icon(if leg.is_rail { "compass" } else { "plane" }, 13.0, c))
+                .child(ui.text(f"{leg.from_code} → {leg.to_code}").font_size(12.0).bold().mono().text_color(th.text_primary).no_wrap())
+                .child(ui.text(leg.duration.clone()).font_size(11.0).text_color(th.text_muted).no_wrap())
+        )
+    }
+
+    ui.col()
+        .key("rsa_route_map_card")
+        .w_pct(100.0)
+        .p(12.0)
+        .gap(10.0)
+        .rounded(14.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.text(f"ROUTE ARC MAP · {tr.name} ({tr.country})").font_size(11.0).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(ctrl.badge(th, tr.travelers.clone(), .Info))
+        )
+        .child(ui.canvas(move ops).w_pct(100.0).h(ch).canvas_viewbox(cw, ch).key("rsa_route_canvas"))
+        .child(move leg_bar)
+}
+
+fn view_liquid_glass_ticket(state: &model.ResaState, th: &theme.Theme) -> ui.Node {
+    tr := state.active_trip()
+    lidx := if state.selected_leg >= 0 && state.selected_leg < tr.legs.len { state.selected_leg } else { 0 }
+    leg := &tr.legs[lidx]
+    sky := sky_c(state.light_mode)
+    teal := teal_c(state.light_mode)
+    accent := if leg.is_rail { teal } else { sky }
+
+    // Geometric barcode strip on Canvas
+    mut bops: []ui.CanvasOp = []
+    bar_c := if state.light_mode { color.Color::rgba(0.10, 0.12, 0.16, 0.78) } else { color.Color::rgba(0.95, 0.97, 1.0, 0.85) }
+    mut bx: f32 = 2.0
+    for i in 0..34 {
+        bw: f32 = if (i % 4) == 0 { 3.5 } else if (i % 3) == 0 { 1.5 } else { 2.2 }
+        bops.push(.FillRect(geom.Rect::new(bx, 0.0, bw, 28.0), bar_c))
+        bx += bw + if (i % 5) == 0 { 3.5 } else { 2.0 }
+    }
+
+    pass_card := ui.col()
+        .key("rsa_glass_ticket")
+        .w_pct(100.0)
+        .p(16.0)
+        .gap(12.0)
+        .rounded(16.0)
+        .squircle(th.squircle_exp)
+        .liquid_glass_ex(th, 14.0, 0.36, 0.18)
+        .border(1.0, accent.with_alpha(0.55))
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(
+                    ui.row().gap(8.0).items(.Center)
+                        .child(ui.icon(if leg.is_rail { "compass" } else { "plane" }, 16.0, accent))
+                        .child(ui.text(if leg.is_rail { "RAIL PASS · SJ / EXPRESS" } else { "BOARDING PASS · PRIORITY" }).font_size(10.5).bold().tracking(0.06).text_color(accent).no_wrap())
+                )
+                .child(ctrl.button_sized(th, "Next Leg →", .Ghost, .Sm, state.ids.btn_next_ticket).key("rsa_next_ticket_btn"))
+        )
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween)
+                .child(
+                    ui.col().gap(2.0)
+                        .child(ui.text(leg.from_code.clone()).font_size(28.0).bold().mono().text_color(th.text_primary).no_wrap())
+                        .child(ui.text(leg.from_city.clone()).font_size(11.5).text_color(th.text_secondary).no_wrap())
+                )
+                .child(
+                    ui.col().items(.Center).gap(2.0)
+                        .child(ui.text(leg.service_no.clone()).font_size(12.0).bold().mono().text_color(accent).no_wrap())
+                        .child(ui.text(leg.duration.clone()).font_size(11.0).text_color(th.text_muted).no_wrap())
+                )
+                .child(
+                    ui.col().items(.End).gap(2.0)
+                        .child(ui.text(leg.to_code.clone()).font_size(28.0).bold().mono().text_color(th.text_primary).no_wrap())
+                        .child(ui.text(leg.to_city.clone()).font_size(11.5).text_color(th.text_secondary).no_wrap())
+                )
+        )
+        .child(
+            ui.row().w_pct(100.0).pt(8.0).gap(12.0).wrap().justify(.SpaceBetween).border_t(1.0, th.border_subtle)
+                .child(ticket_field(th, "CARRIER", leg.carrier.clone()))
+                .child(ticket_field(th, "DEPARTS", leg.depart_time.clone()))
+                .child(ticket_field(th, if leg.is_rail { "TRACK" } else { "GATE" }, leg.gate_or_track.clone()))
+                .child(ticket_field(th, "SEAT", leg.seat.clone()))
+                .child(ticket_field(th, "PNR", leg.pnr.clone()))
+        )
+        .child(
+            ui.row().w_pct(100.0).pt(6.0).items(.Center).justify(.SpaceBetween)
+                .child(ui.canvas(move bops).size(190.0, 28.0))
+                .child(ui.text(f"REF {leg.pnr}").font_size(10.5).mono().text_color(th.text_muted).no_wrap())
+        )
+
+    // Atmospheric backdrop frame with trip cover photo behind LiquidGlass pass
+    ui.div()
+        .w_pct(100.0)
+        .p(10.0)
+        .clip_rounded(18.0)
+        .bg(if state.light_mode { color.Color::hex(0xD8E2EC) } else { color.Color::hex(0x131C2B) })
+        .border(1.0, th.border_default)
+        .child(
+            ui.image_file_cover(tr.cover_asset.clone())
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+        )
+        .child(
+            ui.div()
+                .absolute()
+                .inset_px(0.0, 0.0, 0.0, 0.0)
+                .bg(if state.light_mode { color.Color::rgba(0.95, 0.96, 0.98, 0.58) } else { color.Color::rgba(0.06, 0.09, 0.14, 0.52) })
+        )
+        .child(move pass_card)
+}
+
+fn ticket_field(th: &theme.Theme, label: string, val: string) -> ui.Node {
+    ui.col().gap(2.0)
+        .child(ui.text(label).font_size(9.5).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+        .child(ui.text(val).font_size(12.5).bold().tabular_nums().text_color(th.text_primary).no_wrap())
+}
+
+fn view_timeline(state: &model.ResaState, th: &theme.Theme) -> ui.Node {
+    tr := state.active_trip()
+    sky := sky_c(state.light_mode)
+    teal := teal_c(state.light_mode)
+
+    day_labels: []string = ["Day 1", "Day 2", "Day 3", "Day 4"]
+    day_seg := ctrl.segmented_control(th, &day_labels, state.selected_day, state.ids.days.base())
+
+    mut list := ui.col().w_pct(100.0).gap(8.0)
+    mut shown := 0
+    for i in 0..tr.stops.len {
+        st := &tr.stops[i]
+        if st.day_idx != state.selected_day { continue }
+        shown += 1
+        list.push_child(
+            ui.row()
+                .key(f"rsa_stop_{i}")
+                .w_pct(100.0)
+                .p(12.0)
+                .gap(12.0)
+                .items(.Center)
+                .rounded(11.0)
+                .squircle(th.squircle_exp)
+                .bg(if st.done { teal.with_alpha(0.10) } else { th.bg_subtle })
+                .hover_bg(th.bg_hover)
+                .border(1.0, if st.done { teal.with_alpha(0.55) } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.stops.at(i))
+                .child(ui.text(st.time_str.clone()).font_size(13.0).bold().mono().tabular_nums().text_color(sky).no_wrap())
+                .child(
+                    ui.col().flex_1().min_w(0.0).gap(2.0)
+                        .child(ui.text(st.title.clone()).font_size(13.5).bold().text_color(th.text_primary).ellipsis())
+                        .child(ui.text(st.location.clone()).font_size(11.5).text_color(th.text_secondary).ellipsis())
+                )
+                .child(ctrl.badge(th, st.kind.clone(), if st.done { .Success } else { .Neutral }))
+                .child(ui.icon(if st.done { "check" } else { "chevron-right" }, 14.0, if st.done { teal } else { th.text_muted }))
+        )
+    }
+    if shown == 0 {
+        list.push_child(
+            ui.text("Free exploration day — no scheduled reservations.").font_size(12.5).text_color(th.text_muted)
+        )
+    }
+
+    ui.col()
+        .key("rsa_timeline_card")
+        .w_pct(100.0)
+        .p(14.0)
+        .gap(10.0)
+        .rounded(14.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween).wrap().gap(8.0)
+                .child(ui.text("DAY-BY-DAY ITINERARY").font_size(11.0).bold().tracking(0.06).text_color(th.text_muted).no_wrap())
+                .child(move day_seg)
+        )
+        .child(move list)
+}
+
+fn view_packing_tab(state: &model.ResaState, th: &theme.Theme, avail_w: f32) -> ui.Node {
+    tr := state.active_trip()
+    teal := teal_c(state.light_mode)
+    (done, total) := state.packing_counts()
+    pct := if total > 0 { (done * 100) / total } else { 0 }
+
+    prog_bar := ui.row()
+        .w_pct(100.0)
+        .h(10.0)
+        .clip_rounded(999.0)
+        .bg(th.bg_subtle)
+        .child(ui.div().w_pct(f32(pct)).h_pct(100.0).bg(teal))
+
+    in_w: f32 = if avail_w > 420.0 { 320.0 } else { avail_w - 140.0 }
+    opts := kit_in.InputOptions::default().with_clear(state.ids.pack_input_clear)
+
+    mut items_col := ui.col().w_pct(100.0).gap(6.0)
+    for i in 0..tr.packing.len {
+        it := &tr.packing[i]
+        items_col.push_child(
+            ui.row()
+                .key(f"rsa_pack_item_{i}")
+                .w_pct(100.0)
+                .px_py(10.0, 8.0)
+                .items(.Center)
+                .justify(.SpaceBetween)
+                .rounded(9.0)
+                .bg(th.bg_subtle)
+                .border(1.0, th.border_subtle)
+                .child(ctrl.checkbox(th, it.packed, it.name.clone(), state.ids.packing.at(i)))
+                .child(ctrl.badge(th, it.category.clone(), if it.packed { .Success } else { .Neutral }))
+        )
+    }
+
+    ui.col()
+        .key("rsa_packing_view")
+        .w_pct(100.0)
+        .p(16.0)
+        .gap(12.0)
+        .rounded(14.0)
+        .squircle(th.squircle_exp)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween).wrap().gap(8.0)
+                .child(ui.text(f"PACKING CHECKLIST · {tr.name} ({done}/{total} · {pct}%)").font_size(13.0).bold().tabular_nums().text_color(th.text_primary))
+                .child(
+                    ui.row().gap(8.0)
+                        .child(ctrl.button_sized(th, "Pack All", .Secondary, .Sm, state.ids.btn_pack_all))
+                        .child(ctrl.button_sized(th, "Reset", .Ghost, .Sm, state.ids.btn_pack_reset))
+                )
+        )
+        .child(move prog_bar)
+        .child(
+            ui.row().w_pct(100.0).gap(8.0).wrap().items(.Center)
+                .child(kit_in.text_input_pro(th, &state.pack_input, state.ids.pack_input, if in_w > 160.0 { in_w } else { 180.0 }, &opts))
+                .child(ctrl.button_sized(th, "Add Item", .Primary, .Md, state.ids.btn_pack_add).key("rsa_pack_add_btn"))
+        )
+        .child(move items_col)
+}
+
+fn view_budget_tab(state: &model.ResaState, th: &theme.Theme, avail_w: f32) -> ui.Node {
+    tr := state.active_trip()
+    sky := sky_c(state.light_mode)
+    teal := teal_c(state.light_mode)
+    gold := gold_c(state.light_mode)
+
+    spent := state.total_spent_sek()
+    rem := tr.budget_sek - spent
+
+    mut t_sum := 0
+    mut l_sum := 0
+    mut d_sum := 0
+    mut a_sum := 0
+    for i in 0..tr.expenses.len {
+        e := &tr.expenses[i]
+        if e.category == "Transport" { t_sum += e.amount_sek }
+        else if e.category == "Lodging" { l_sum += e.amount_sek }
+        else if e.category == "Dining" { d_sum += e.amount_sek }
+        else { a_sum += e.amount_sek }
+    }
+
+    mut donut := charts.DonutChart::new(f"Trip Budget Breakdown ({tr.name})", state.fmt_money(spent), "Allocated")
+    if t_sum > 0 { donut.add_slice(charts.DonutSlice::new("Transport", f64(t_sum), sky)) }
+    if l_sum > 0 { donut.add_slice(charts.DonutSlice::new("Lodging", f64(l_sum), teal)) }
+    if d_sum > 0 { donut.add_slice(charts.DonutSlice::new("Dining", f64(d_sum), gold)) }
+    if a_sum > 0 { donut.add_slice(charts.DonutSlice::new("Activities", f64(a_sum), color.Color::hex(0x9E7BFF))) }
+
+    mut cols: []kit_data.TableColumn = []
+    cols.push(kit_data.TableColumn::new("Date", 74.0))
+    cols.push(kit_data.TableColumn::new("Expense", 0.0))
+    cols.push(kit_data.TableColumn::new("Category", 92.0))
+    cols.push(kit_data.TableColumn::numeric("Amount", 96.0))
+    cols.push(kit_data.TableColumn::new("Status", 72.0))
+
+    mut rows: []kit_data.TableRowData = []
+    for i in 0..tr.expenses.len {
+        e := &tr.expenses[i]
+        rows.push(kit_data.TableRowData {
+            id: u64(i),
+            cells: [
+                e.date.clone(),
+                e.title.clone(),
+                e.category.clone(),
+                state.fmt_money(e.amount_sek),
+                if e.paid { "Paid" } else { "Est." },
+            ],
+            selected: i == state.selected_expense,
+        })
+    }
+
+    cur_labels: []string = ["SEK", "EUR", "USD"]
+    cur_bar := ui.row().w_pct(100.0).items(.Center).justify(.SpaceBetween).wrap().gap(8.0)
+        .child(
+            ui.row().gap(10.0).wrap()
+                .child(ctrl.badge(th, f"Budget: {state.fmt_money(tr.budget_sek)}", .Info))
+                .child(ctrl.badge(th, f"Allocated: {state.fmt_money(spent)}", .Warning))
+                .child(ctrl.badge(th, f"Remaining: {state.fmt_money(rem)}", .Success))
+        )
+        .child(ctrl.segmented_control(th, &cur_labels, state.currency_index(), state.ids.currencies.base()))
+
+    tbl := kit_data.virtual_table(
+        th,
+        &cols,
+        &rows,
+        0,
+        rows.len,
+        34.0,
+        state.ids.scroll_exp,
+        state.ids.exp_headers.base(),
+        state.ids.exp_rows.base(),
+    )
+
+    cw: f32 = if avail_w > 220.0 { avail_w } else { 220.0 }
+    ui.col()
+        .key("rsa_budget_view")
+        .w_pct(100.0)
+        .gap(14.0)
+        .child(move cur_bar)
+        .child(kit_data.donut_chart_node(th, &donut, cw, 224.0).key("rsa_budget_donut"))
+        .child(ui.div().w_pct(100.0).h(260.0).clip_rounded(12.0).child(move tbl))
+}
+
+fn view_resa_layout(state: &model.ResaState, vw: f32, traffic_inset: f32, titlebar_h: f32) -> ui.Node {
+    th := state.current_theme()
+    compact := vw < 780.0
+    show_side := vw >= 940.0
+    header := view_titlebar(state, &th, traffic_inset, titlebar_h, compact)
+
+    mut root := ui.col()
+        .key("rsa_root")
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(move header)
+
+    if compact {
+        mut tabs: []ctrl.TabItem = []
+        tabs.push(ctrl.TabItem::new("Itinerary", state.ids.tabs.at(0)))
+        tabs.push(ctrl.TabItem::new("Packing", state.ids.tabs.at(1)))
+        tabs.push(ctrl.TabItem::new("Budget", state.ids.tabs.at(2)))
+        root.push_child(
+            ui.row().w_pct(100.0).px_py(12.0, 8.0).justify(.Center).bg(th.bg_subtle).border_b(1.0, th.border_subtle)
+                .child(ctrl.tab_group(&th, &tabs, state.tab_index(), state.ids.tab_group, .Segmented))
+        )
+    }
+
+    main_w := vw - (if show_side { 248.0 } else { 0.0 }) - 32.0
+
+    mut main_col := ui.col().w_pct(100.0).gap(14.0)
+    if !show_side {
+        // Horizontal trip switcher pills on Medium / Compact viewports
+        mut strip := resp.wrap_bar(6.0)
+        for i in 0..state.trips.len {
+            strip.push_child(
+                ctrl.pill_toggle(&th, state.trips[i].name.clone(), i == state.selected_trip, state.ids.trips.at(i))
+            )
+        }
+        main_col.push_child(move strip)
+    }
+
+    match state.active_tab {
+        .Itinerary => {
+            main_col.push_child(view_route_arc_map(state, &th, main_w))
+            if main_w >= 840.0 {
+                main_col.push_child(
+                    ui.row().w_pct(100.0).gap(14.0).items(.Start)
+                        .child(ui.div().flex_1().min_w(0.0).child(view_timeline(state, &th)))
+                        .child(ui.div().w(410.0).shrink(0.0).child(view_liquid_glass_ticket(state, &th)))
+                )
+            } else {
+                main_col.push_child(view_liquid_glass_ticket(state, &th))
+                main_col.push_child(view_timeline(state, &th))
+            }
+        }
+        .Packing => main_col.push_child(view_packing_tab(state, &th, main_w)),
+        .Budget => main_col.push_child(view_budget_tab(state, &th, main_w)),
+    }
+
+    mut body := ui.row().w_pct(100.0).flex_1().min_w(0.0).min_h(0.0)
+    if show_side {
+        body.push_child(view_trip_sidebar(state, &th))
+    }
+    body.push_child(
+        ui.scroll_y(state.ids.scroll_main)
+            .flex_1()
+            .min_w(0.0)
+            .min_h(0.0)
+            .h_pct(100.0)
+            .p(16.0)
+            .child(move main_col)
+    )
+
+    root.push_child(move body)
+    root
+}
+
+pub fn view_resa(state: &model.ResaState) -> ui.Node {
+    view_resa_layout(state, state.viewport_w, state.traffic_inset, state.titlebar_height)
+}
+
+pub fn view_resa_with_metrics(state: &model.ResaState, metrics: app_rt.WindowMetrics) -> ui.Node {
+    view_resa_layout(state, metrics.width, metrics.traffic_light_inset, metrics.titlebar_height)
+}

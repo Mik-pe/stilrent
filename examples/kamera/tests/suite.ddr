@@ -1,0 +1,136 @@
+// Headless verification suite for Kamera (`examples/kamera/`).
+
+capability filesystem
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.app as kapp
+import ..src.model as model
+
+fn render_ok(h: &mut hd.HeadlessApp, state: &model.KameraState) {
+    h.set_clear_color(state.current_theme().bg_base)
+    tree := kapp.view_kamera(state)
+    match h.render_frame(&tree) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "render_frame failed: " + e)
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "layout invariants failed: " + e)
+    }
+}
+
+fn render_safe(h: &mut hd.HeadlessApp, state: &model.KameraState) {
+    render_ok(h, state)
+    match h.assert_traffic_light_safe_zone(76.0, 38.0) {
+        .Ok(_) => {}
+        .Err(e) => assert(false, "traffic-light safe-zone failed: " + e)
+    }
+}
+
+@test
+fn test_kamera_render_safe_zone_and_responsive_breakpoints() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := model.KameraState::new()
+    state.set_traffic_inset(84.0)
+    render_safe(&mut h, &state)
+
+    assert(h.rect_of("kam_left_rail").is_some(), "filmstrip rail must render at 1440px")
+    assert(h.rect_of("kam_preview_viewport").is_some(), "preview viewport must render")
+    assert(h.rect_of("kam_histogram_pro").is_some(), "HistogramPro must render")
+
+    // Medium breakpoint: 900x700
+    h.resize(900.0, 700.0)
+    state.set_viewport(900.0, 700.0)
+    render_safe(&mut h, &state)
+
+    // Compact breakpoint: 620x700 (test all 3 compact tabs)
+    h.resize(620.0, 700.0)
+    state.set_viewport(620.0, 700.0)
+    assert(state.is_compact())
+    render_safe(&mut h, &state)
+
+    _ := state.handle_event(&ui.UiEvent.Click(state.ids.compact_tabs.at(1), .Left, 1))
+    render_safe(&mut h, &state)
+    _ := state.handle_event(&ui.UiEvent.Click(state.ids.compact_tabs.at(2), .Left, 1))
+    render_safe(&mut h, &state)
+}
+
+@test
+fn test_kamera_grading_lut_histogram_and_undo_redo() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return }
+    }
+    defer { h.dispose() }
+
+    mut state := model.KameraState::new()
+    state.set_traffic_inset(84.0)
+    render_safe(&mut h, &state)
+
+    // Switch photo via filmstrip
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.photos.at(2), .Left, 1)))
+    assert(state.selected_photo == 2)
+
+    // Snapshot initial histogram bins
+    bins_before := state.compute_histogram_bins(0)
+
+    // Apply Kodak Warm LUT (index 2) -> updates grade & pushes undo entry
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.luts.at(2), .Left, 1)))
+    assert(state.active_grade().lut_idx == 2)
+    assert(state.undo_stack.can_undo())
+
+    // Drag Exposure dial_pro upward -> raises exposure & changes histogram dynamically
+    exp0 := state.active_grade().exposure
+    did := state.ids.dial_exposure
+    _ := state.handle_event(&ui.UiEvent.DragStart(did, geom.Vec2::new(100.0, 100.0)))
+    assert(state.handle_event(&ui.UiEvent.DragMove(did, geom.Vec2::new(100.0, 50.0), geom.Vec2::new(0.0, -50.0))))
+    _ := state.handle_event(&ui.UiEvent.DragEnd(did, geom.Vec2::new(100.0, 50.0)))
+    assert(state.active_grade().exposure > exp0 + 0.5, "dragging exposure dial up must increase EV")
+
+    bins_after := state.compute_histogram_bins(0)
+    assert(bins_after[26] != bins_before[26] || bins_after[6] != bins_before[6], "histogram bins must dynamically react to grading")
+
+    // Drag Before/After split slider & toggle split
+    sp0 := state.split_pos
+    sid := state.ids.slider_split
+    _ := state.handle_event(&ui.UiEvent.DragStart(sid, geom.Vec2::new(100.0, 100.0)))
+    assert(state.handle_event(&ui.UiEvent.DragMove(sid, geom.Vec2::new(150.0, 100.0), geom.Vec2::new(50.0, 0.0))))
+    _ := state.handle_event(&ui.UiEvent.DragEnd(sid, geom.Vec2::new(150.0, 100.0)))
+    assert(state.split_pos > sp0)
+
+    // Undo and Redo via UndoStack
+    exp_high := state.active_grade().exposure
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_undo, .Left, 1)))
+    assert(state.active_grade().exposure < exp_high, "undo must restore prior exposure")
+    assert(state.undo_stack.can_redo())
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_redo, .Left, 1)))
+    assert(state.active_grade().exposure == exp_high, "redo must reapply exposure")
+
+    // Reset + Copy/Paste grade + Light mode toggle
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_copy_grade, .Left, 1)))
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_reset, .Left, 1)))
+    assert(state.active_grade().lut_idx == 0 && state.active_grade().exposure == 0.0)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.btn_paste_grade, .Left, 1)))
+    assert(state.active_grade().exposure == exp_high)
+
+    // Switch Histogram channel to Red & rate 5 stars
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.hist_channels.at(1), .Left, 1)))
+    assert(state.hist_channel == 1)
+    assert(state.handle_event(&ui.UiEvent.Click(state.ids.stars.at(4), .Left, 1)))
+    assert(state.active_photo().rating == 5)
+
+    // Keyboard shortcut 'b' toggles Before/After split
+    was_split := state.split_enabled
+    assert(state.handle_event(&ui.UiEvent.Key(.Char(u16(98)), u16(0), input.Modifiers::none())))
+    assert(state.split_enabled != was_split)
+
+    render_safe(&mut h, &state)
+}
