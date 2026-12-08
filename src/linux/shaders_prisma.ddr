@@ -1,7 +1,14 @@
-// 1:1 Vulkan 1.3 Prisma Shading Language (.prisma) port of src/linux/shaders_vk.ddr
-// for Stilrent's Linux Vulkan backend. Compiled directly to SPIR-V 1.3 via pure-Dunder
-// `prisma` (zero libshaderc / glslang dependency); uses Vulkan top-down NDC (-1..+1)
-// and push constants / std430 storage buffer layouts matching Metal and Vulkan 1:1.
+// 1:1 Cross-Target Prisma Shading Language (.prisma) Shaders for Stilrent v3
+// (Linux Vulkan 1.3 SPIR-V + WebGPU WGSL 1.0 — zero libshaderc / zero glslang / zero handwritten WGSL).
+// Matches src/metal/shaders.metal 1:1: Uber-SDF instanced pipeline (rounded rects, Apple squircles,
+// per-side borders, IGN-dithered linear/radial gradients, smooth falloff glows, FilmGrain & Anodized
+// micro-textures, True 3D Snell's Law Liquid Glass + Cauchy RGB dispersion, breathing PulseCircle,
+// flowing FlowBezier, AreaSlice trapezoids, Arc rings, DashedLine, ImageQuad, GlyphQuad),
+// GPU Terminal CellGrid, 5-Mip Dual-Kawase Backdrop Pyramid, and Fullscreen Present Blit.
+//
+// NDC Y convention:
+// - u.u_flags & 1u == 0u -> Vulkan top-down NDC (-1 top .. +1 bottom)
+// - u.u_flags & 1u != 0u -> WebGPU / Metal Y-up NDC (+1 top .. -1 bottom)
 
 import prisma
 
@@ -26,7 +33,7 @@ struct SdfInstance {
     extra_count: u32,
     texture_id: u32,
     z_layer: i32,
-    pad0: u32,
+    border_edges: u32,
     pad1: u32,
 }
 
@@ -102,11 +109,10 @@ fn main(
         select((vid & 1u) != 0u, x1, x0),
         select((vid & 2u) != 0u, y1, y0),
     );
-    // Vulkan NDC: x = -1..+1 (left..right), y = -1..+1 (top..bottom)
-    let ndc = vec2(
-        (corner.x / max(u.viewport_w, 1.0)) * 2.0 - 1.0,
-        (corner.y / max(u.viewport_h, 1.0)) * 2.0 - 1.0,
-    );
+    let ndc_x = (corner.x / max(u.viewport_w, 1.0)) * 2.0 - 1.0;
+    let ny_vk = (corner.y / max(u.viewport_h, 1.0)) * 2.0 - 1.0;
+    let ndc_y = select((u.u_flags & 1u) != 0u, -ny_vk, ny_vk);
+    let ndc = vec2(ndc_x, ndc_y);
 
     let local_uv = (corner - b.xy) / max(b.zw, vec2(1e-4, 1e-4));
     return SdfVsOut(vec4(ndc, 0.0, 1.0), corner, local_uv, iid);
@@ -137,6 +143,14 @@ const SDF_FLAG_GLASS: u32           = 32u;
 const SDF_FLAG_PATTERN: u32         = 64u;
 const SDF_FLAG_EDGE_FADE: u32       = 128u;
 const SDF_FLAG_DASHED: u32          = 256u;
+const SDF_FLAG_SMOOTH_FALLOFF: u32  = 512u;
+const SDF_FLAG_FLOW_ANIM: u32       = 1024u;
+const SDF_FLAG_PULSE_ANIM: u32      = 2048u;
+
+const BORDER_EDGE_TOP: u32    = 1u;
+const BORDER_EDGE_RIGHT: u32  = 2u;
+const BORDER_EDGE_BOTTOM: u32 = 4u;
+const BORDER_EDGE_LEFT: u32   = 8u;
 
 struct SdfInstance {
     bounds: vec4,
@@ -152,7 +166,7 @@ struct SdfInstance {
     extra_count: u32,
     texture_id: u32,
     z_layer: i32,
-    pad0: u32,
+    border_edges: u32,
     pad1: u32,
 }
 
@@ -234,7 +248,8 @@ fn eval_cubic_bezier(p0: vec2, p1: vec2, p2: vec2, p3: vec2, t: f32) -> vec2 {
     return p0 * (u2 * om) + p1 * (3.0 * u2 * t) + p2 * (3.0 * om * t2) + p3 * (t2 * t);
 }
 
-fn sd_cubic_bezier(p: vec2, p0: vec2, p1: vec2, p2: vec2, p3: vec2) -> f32 {
+// High-precision GPU cubic Bezier distance + curve parameter t in [0..1]
+fn sd_cubic_bezier_t(p: vec2, p0: vec2, p1: vec2, p2: vec2, p3: vec2) -> vec2 {
     let steps: i32 = 20;
     var min_d: f32 = 1e9;
     var best_t: f32 = 0.0;
@@ -242,10 +257,14 @@ fn sd_cubic_bezier(p: vec2, p0: vec2, p1: vec2, p2: vec2, p3: vec2) -> f32 {
     for (var i: i32 = 1; i <= steps; i += 1) {
         let t = f32(i) / f32(steps);
         let cur = eval_cubic_bezier(p0, p1, p2, p3, t);
-        let d = sd_segment(p, prev, cur);
+        let pa = p - prev;
+        let ba = cur - prev;
+        let denom = max(dot(ba, ba), 1e-6);
+        let h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+        let d = length(pa - ba * h);
         if d < min_d {
             min_d = d;
-            best_t = (f32(i) - 0.5) / f32(steps);
+            best_t = (f32(i - 1) + h) / f32(steps);
         }
         prev = cur;
     }
@@ -256,18 +275,112 @@ fn sd_cubic_bezier(p: vec2, p0: vec2, p1: vec2, p2: vec2, p3: vec2) -> f32 {
         let a = eval_cubic_bezier(p0, p1, p2, p3, t_lo);
         let m = eval_cubic_bezier(p0, p1, p2, p3, best_t);
         let b = eval_cubic_bezier(p0, p1, p2, p3, t_hi);
-        let d0 = sd_segment(p, a, m);
-        let d1 = sd_segment(p, m, b);
+        let ba0 = m - a;
+        let h0 = clamp(dot(p - a, ba0) / max(dot(ba0, ba0), 1e-6), 0.0, 1.0);
+        let d0 = length((p - a) - ba0 * h0);
+        let ba1 = b - m;
+        let h1 = clamp(dot(p - m, ba1) / max(dot(ba1, ba1), 1e-6), 0.0, 1.0);
+        let d1 = length((p - m) - ba1 * h1);
         if d0 < d1 {
-            min_d = min(min_d, d0);
-            best_t = 0.5 * (t_lo + best_t);
+            if d0 <= min_d {
+                min_d = d0;
+                best_t = mix(t_lo, best_t, h0);
+            }
         } else {
-            min_d = min(min_d, d1);
-            best_t = 0.5 * (best_t + t_hi);
+            if d1 <= min_d {
+                min_d = d1;
+                best_t = mix(best_t, t_hi, h1);
+            }
         }
         dt *= 0.5;
     }
-    return min_d;
+    return vec2(min_d, clamp(best_t, 0.0, 1.0));
+}
+
+fn sd_cubic_bezier(p: vec2, p0: vec2, p1: vec2, p2: vec2, p3: vec2) -> f32 {
+    return sd_cubic_bezier_t(p, p0, p1, p2, p3).x;
+}
+
+fn mix_rgba_premul(a: vec4, b: vec4, t: f32) -> vec4 {
+    let pa = vec4(a.rgb * a.a, a.a);
+    let pb = vec4(b.rgb * b.a, b.a);
+    let pm = mix(pa, pb, t);
+    if pm.a <= 1e-5 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    return vec4(pm.rgb / pm.a, pm.a);
+}
+
+fn ign_dither_tri(frag_px: vec2) -> f32 {
+    let n0 = fract(52.9829189 * fract(dot(frag_px, vec2(0.06711056, 0.00583715))));
+    let n1 = fract(52.9829189 * fract(dot(frag_px + vec2(5.588238, 13.73219), vec2(0.06711056, 0.00583715))));
+    return (n0 + n1 - 1.0) * (0.75 / 255.0);
+}
+
+fn apply_gradient_dither(col: vec4, frag_px: vec2) -> vec4 {
+    let d = ign_dither_tri(frag_px);
+    if col.a > 0.002 {
+        let rgb = clamp(col.rgb + vec3(d, d, d), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+        var a_out: f32 = col.a;
+        if a_out < 0.998 {
+            a_out = clamp(a_out + d * 0.65, 0.0, 1.0);
+        }
+        return vec4(rgb, a_out);
+    }
+    return col;
+}
+
+fn smootherstep01(t: f32) -> f32 {
+    let x = clamp(t, 0.0, 1.0);
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+}
+
+fn eval_border_mask(
+    d: f32,
+    p: vec2,
+    half_sz: vec2,
+    radii: vec4,
+    bw: f32,
+    aa: f32,
+    border_edges: u32,
+) -> f32 {
+    let edges = border_edges & 15u;
+    if edges == 0u || edges == 15u {
+        return smoothstep(-bw - aa, -bw + aa, d);
+    }
+    var bt: f32 = 0.0;
+    if (edges & BORDER_EDGE_TOP) != 0u {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, p.y + half_sz.y));
+    }
+    if (edges & BORDER_EDGE_RIGHT) != 0u {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, half_sz.x - p.x));
+    }
+    if (edges & BORDER_EDGE_BOTTOM) != 0u {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, half_sz.y - p.y));
+    }
+    if (edges & BORDER_EDGE_LEFT) != 0u {
+        bt = max(bt, 1.0 - smoothstep(bw - aa, bw + aa, p.x + half_sz.x));
+    }
+    let r = clamp(select_corner_radius(p, radii), 0.0, min(half_sz.x, half_sz.y));
+    if r > 0.001 {
+        let in_top = p.y < -half_sz.y + r;
+        let in_bot = p.y > half_sz.y - r;
+        let in_left = p.x < -half_sz.x + r;
+        let in_right = p.x > half_sz.x - r;
+        let tl_m = BORDER_EDGE_TOP | BORDER_EDGE_LEFT;
+        let tr_m = BORDER_EDGE_TOP | BORDER_EDGE_RIGHT;
+        let br_m = BORDER_EDGE_BOTTOM | BORDER_EDGE_RIGHT;
+        let bl_m = BORDER_EDGE_BOTTOM | BORDER_EDGE_LEFT;
+        let corner_active =
+            (in_top && in_left && ((edges & tl_m) == tl_m)) ||
+            (in_top && in_right && ((edges & tr_m) == tr_m)) ||
+            (in_bot && in_right && ((edges & br_m) == br_m)) ||
+            (in_bot && in_left && ((edges & bl_m) == bl_m));
+        if corner_active {
+            bt = max(bt, smoothstep(-bw - aa, -bw + aa, d));
+        }
+    }
+    return bt;
 }
 
 fn sample_gradient_stops(stop_base: u32, stop_count: u32, t: f32) -> vec4 {
@@ -284,7 +397,7 @@ fn sample_gradient_stops(stop_base: u32, stop_count: u32, t: f32) -> vec4 {
         let cur_t = extras[stop_base + i * 2u + 1u].x;
         if t <= cur_t {
             let span = max(cur_t - prev_t, 1e-5);
-            return mix(prev_c, cur_c, clamp((t - prev_t) / span, 0.0, 1.0));
+            return mix_rgba_premul(prev_c, cur_c, clamp((t - prev_t) / span, 0.0, 1.0));
         }
         prev_c = cur_c;
         prev_t = cur_t;
@@ -331,12 +444,13 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         discard;
     }
 
+    // 2. Glyph Quad (R8Unorm atlas — sample_lod satisfies WGSL non-uniform control flow!)
     if inst.kind == SDF_KIND_GLYPH_QUAD {
         if in.v_local_uv.x < 0.0 || in.v_local_uv.x > 1.0 || in.v_local_uv.y < 0.0 || in.v_local_uv.y > 1.0 {
             discard;
         }
         let uv = mix(inst.uv_or_aux.xy, inst.uv_or_aux.zw, in.v_local_uv);
-        let cov = sample(u_glyph_atlas, u_sampler, uv).r;
+        let cov = sample_lod(u_glyph_atlas, u_sampler, uv, 0.0).r;
         let a = cov * inst.fill_color.a * opacity;
         if a <= 0.001 {
             discard;
@@ -344,6 +458,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return vec4(inst.fill_color.rgb * a, a);
     }
 
+    // 3. Image Quad / External TextureTarget
     if inst.kind == SDF_KIND_IMAGE_QUAD || inst.kind == SDF_KIND_TEXTURE_TARGET {
         let half_sz = inst.bounds.zw * 0.5;
         let p = pos - (inst.bounds.xy + half_sz);
@@ -358,7 +473,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
             discard;
         }
         let uv = mix(inst.uv_or_aux.xy, inst.uv_or_aux.zw, clamp(in.v_local_uv, vec2(0.0, 0.0), vec2(1.0, 1.0)));
-        let tex_c = sample(u_image_tex, u_sampler, uv);
+        let tex_c = sample_lod(u_image_tex, u_sampler, uv, 0.0);
         let tinted = tex_c * inst.fill_color;
         let img_pm = vec4(tinted.rgb * tinted.a, tinted.a);
         let bw = inst.params.x;
@@ -374,16 +489,69 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return img_pm * (mask * opacity);
     }
 
+    // 4. Circle (solid, radial/linear gradient glow pool, or GPU time-driven breathing pulse dot)
     if inst.kind == SDF_KIND_CIRCLE {
         let half_sz = inst.bounds.zw * 0.5;
         let p = pos - (inst.bounds.xy + half_sz);
         let rad = min(half_sz.x, half_sz.y);
+
+        if (inst.flags & SDF_FLAG_PULSE_ANIM) != 0u {
+            let core_ratio = clamp(inst.uv_or_aux.x, 0.05, 1.0);
+            let speed = max(inst.uv_or_aux.y, 0.01);
+            let phase_off = inst.uv_or_aux.w;
+            let core_r = rad * core_ratio;
+            let dist = length(p);
+            let breath = 0.5 + 0.5 * sin(u.time_secs * speed * 6.2831853 + phase_off);
+            let dyn_core_r = core_r * (0.94 + 0.12 * breath);
+            let core_a = 1.0 - smoothstep(-aa, aa, dist - dyn_core_r);
+
+            let halo_r = mix(core_r * 1.15, rad, breath);
+            let halo_t = clamp((dist - dyn_core_r * 0.45) / max(halo_r - dyn_core_r * 0.45, 1e-4), 0.0, 1.0);
+            let halo_smooth = 1.0 - smootherstep01(halo_t);
+            let halo_a = halo_smooth * (0.40 - 0.16 * breath) * (1.0 - smoothstep(rad - aa, rad + aa, dist));
+
+            let col = inst.fill_color;
+            let core_ca = col.a * core_a;
+            let halo_ca = col.a * halo_a;
+            let core_rgb = mix(col.rgb, vec3(1.0, 1.0, 1.0), 0.14 * breath);
+            let core_pm = vec4(core_rgb * core_ca, core_ca);
+            let halo_pm = vec4(col.rgb * halo_ca, halo_ca);
+            let out_pm = blend_over_premul(core_pm, halo_pm) * opacity;
+            if out_pm.a <= 0.001 {
+                discard;
+            }
+            return out_pm;
+        }
+
         let d = length(p) - rad;
         let outer_a = 1.0 - smoothstep(-aa, aa, d);
         if outer_a <= 0.001 {
             discard;
         }
-        let col = inst.fill_color;
+        var col: vec4 = inst.fill_color;
+        if (inst.flags & (SDF_FLAG_LINEAR_GRADIENT | SDF_FLAG_RADIAL_GRADIENT)) != 0u {
+            var cur_c: u32 = inst.extra_offset;
+            if (inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u {
+                let hdr = extras[cur_c];
+                cur_c += 1u;
+                let cnt = u32(hdr.z);
+                let dir = hdr.xy;
+                let uv_c = clamp(in.v_local_uv, vec2(0.0, 0.0), vec2(1.0, 1.0)) - vec2(0.5, 0.5);
+                let proj = clamp(dot(uv_c, dir) + 0.5, 0.0, 1.0);
+                col = sample_gradient_stops(cur_c, cnt, proj);
+                cur_c += cnt * 2u;
+            }
+            if (inst.flags & SDF_FLAG_RADIAL_GRADIENT) != 0u {
+                let hdr = extras[cur_c];
+                cur_c += 1u;
+                let cnt = u32(hdr.w);
+                let uv = clamp(in.v_local_uv, vec2(0.0, 0.0), vec2(1.0, 1.0));
+                let dist_uv = clamp(length(uv - hdr.xy) / max(hdr.z, 1e-4), 0.0, 1.0);
+                let grad_t = select((inst.flags & SDF_FLAG_SMOOTH_FALLOFF) != 0u, smootherstep01(dist_uv), dist_uv);
+                col = sample_gradient_stops(cur_c, cnt, grad_t);
+            }
+            col = apply_gradient_dither(col, floor(pos * max(u.scale_factor, 1.0)));
+        }
         let bw = inst.params.x;
         if bw > 0.0 && inst.border_color.a > 0.0 {
             let border_t = smoothstep(-bw - aa, -bw + aa, d);
@@ -393,9 +561,13 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
             return mixed * (outer_a * opacity);
         }
         let a = col.a * outer_a * opacity;
+        if a <= 0.001 {
+            discard;
+        }
         return vec4(col.rgb * a, a);
     }
 
+    // 5. Line segment (solid or dashed)
     if inst.kind == SDF_KIND_LINE {
         let a_pt = inst.radii.xy;
         let b_pt = inst.radii.zw;
@@ -425,32 +597,39 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return vec4(inst.fill_color.rgb * a, a);
     }
 
+    // 5b. Area Slice / vertical Trapezoid (with sloped bottom support + premul gradient)
     if inst.kind == SDF_KIND_AREA_SLICE {
         let x0 = inst.radii.x;
         let y_top0 = inst.radii.y;
         let x1 = inst.radii.z;
         let y_top1 = inst.radii.w;
-        let y_bottom = inst.uv_or_aux.x;
+        let y_bot0 = inst.uv_or_aux.x;
+        let sloped_bot = inst.uv_or_aux.z > 0.5;
+        let y_bot1 = select(sloped_bot, inst.uv_or_aux.y, y_bot0);
         if pos.x < x0 || pos.x >= x1 {
             discard;
         }
         let dx = max(x1 - x0, 1e-4);
         let t = clamp((pos.x - x0) / dx, 0.0, 1.0);
         let y_top = mix(y_top0, y_top1, t);
+        let y_bottom = mix(y_bot0, y_bot1, t);
         let slope = (y_top1 - y_top0) / dx;
         let inv_norm = inversesqrt(1.0 + slope * slope);
+        let slope_bot = select(sloped_bot, (y_bot1 - y_bot0) / dx, 0.0);
+        let inv_norm_bot = select(sloped_bot, inversesqrt(1.0 + slope_bot * slope_bot), 1.0);
+
         var cov_top: f32 = 0.0;
         var cov_bot: f32 = 0.0;
         var grad_t: f32 = 0.0;
         if y_bottom >= y_top {
             let d_top = (y_top - pos.y) * inv_norm;
-            let d_bot = pos.y - y_bottom;
+            let d_bot = (pos.y - y_bottom) * inv_norm_bot;
             cov_top = 1.0 - smoothstep(-aa, aa, d_top);
             cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
             grad_t = clamp((pos.y - y_top) / max(y_bottom - y_top, 1.0), 0.0, 1.0);
         } else {
             let d_top = (pos.y - y_top) * inv_norm;
-            let d_bot = y_bottom - pos.y;
+            let d_bot = (y_bottom - pos.y) * inv_norm_bot;
             cov_top = 1.0 - smoothstep(-aa, aa, d_top);
             cov_bot = 1.0 - smoothstep(-aa, aa, d_bot);
             grad_t = clamp((y_top - pos.y) / max(y_top - y_bottom, 1.0), 0.0, 1.0);
@@ -459,7 +638,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         if mask <= 0.001 {
             discard;
         }
-        let col = mix(inst.fill_color, inst.border_color, grad_t);
+        let col = mix_rgba_premul(inst.fill_color, inst.border_color, grad_t);
         let a = col.a * mask * opacity;
         if a <= 0.001 {
             discard;
@@ -467,6 +646,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return vec4(col.rgb * a, a);
     }
 
+    // 5c. Circular Arc / Donut Ring
     if inst.kind == SDF_KIND_ARC {
         let center = inst.radii.xy;
         let radius = inst.radii.z;
@@ -509,8 +689,50 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return vec4(inst.fill_color.rgb * a, a);
     }
 
+    // 6. GPU Cubic Bezier curve (static OR time-driven flowing luminous packets)
     if inst.kind == SDF_KIND_CUBIC_BEZIER {
-        let d = sd_cubic_bezier(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw) - inst.params.x * 0.5;
+        let half_w = inst.params.x * 0.5;
+        if (inst.flags & SDF_FLAG_FLOW_ANIM) != 0u {
+            let dt_res = sd_cubic_bezier_t(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw);
+            let dist_c = dt_res.x;
+            let curve_t = dt_res.y;
+            let core_mask = 1.0 - smoothstep(-aa, aa, dist_c - half_w);
+
+            let flow = extras[inst.extra_offset];
+            let speed = flow.x;
+            let count = max(flow.y, 1.0);
+            let pw = clamp(flow.z, 0.04, 0.85);
+            let phase = fract(curve_t * count - u.time_secs * speed + flow.w);
+            var packet: f32 = 0.0;
+            if phase <= pw {
+                var u_pkt: f32 = phase / pw;
+                if speed < 0.0 {
+                    u_pkt = 1.0 - u_pkt;
+                }
+                let lead = 1.0 - smoothstep(0.72, 1.0, u_pkt);
+                let trail = smoothstep(0.0, 0.72, u_pkt);
+                packet = clamp(trail * trail * lead * 1.55, 0.0, 1.0);
+            }
+            let end_fade = smoothstep(0.0, 0.05, curve_t) * smoothstep(1.0, 0.95, curve_t);
+            packet *= end_fade;
+
+            let glow_falloff = exp(-max(dist_c - half_w * 0.5, 0.0) * 1.25 / max(half_w, 1.0));
+            let glow_a = glow_falloff * packet * inst.border_color.a * 0.42;
+
+            let base_a = inst.fill_color.a * core_mask;
+            let base_pm = vec4(inst.fill_color.rgb * base_a, base_a);
+            let pkt_rgb = mix(inst.border_color.rgb, vec3(1.0, 1.0, 1.0), packet * 0.32);
+            let pkt_a = inst.border_color.a * packet * core_mask;
+            let pkt_pm = vec4(pkt_rgb * pkt_a, pkt_a);
+            let glow_pm = vec4(inst.border_color.rgb * glow_a, glow_a);
+
+            let out_pm = blend_over_premul(pkt_pm, blend_over_premul(base_pm, glow_pm)) * opacity;
+            if out_pm.a <= 0.001 {
+                discard;
+            }
+            return out_pm;
+        }
+        let d = sd_cubic_bezier(pos, inst.radii.xy, inst.radii.zw, inst.uv_or_aux.xy, inst.uv_or_aux.zw) - half_w;
         let mask = 1.0 - smoothstep(-aa, aa, d);
         if mask <= 0.001 {
             discard;
@@ -519,6 +741,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return vec4(inst.fill_color.rgb * a, a);
     }
 
+    // 7. Standalone analytical drop shadow
     if inst.kind == SDF_KIND_DROP_SHADOW {
         let half_sz = inst.bounds.zw * 0.5;
         let sh = inst.uv_or_aux;
@@ -535,6 +758,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         return vec4(inst.fill_color.rgb * shadow_a, shadow_a);
     }
 
+    // 8. RoundedRect / Squircle / GlassRect
     let half_sz = inst.bounds.zw * 0.5;
     let p = pos - (inst.bounds.xy + half_sz);
     let use_squircle = (inst.kind == SDF_KIND_SQUIRCLE) || (inst.params.z > 2.01);
@@ -558,6 +782,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
     var has_fill_pattern: bool = false;
 
     var cur: u32 = inst.extra_offset;
+    let frag_px_dither = floor(pos * max(u.scale_factor, 1.0));
     if (inst.flags & SDF_FLAG_LINEAR_GRADIENT) != 0u {
         let hdr = extras[cur];
         cur += 1u;
@@ -565,7 +790,10 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         let dir = hdr.xy;
         let uv_c = clamp(in.v_local_uv, vec2(0.0, 0.0), vec2(1.0, 1.0)) - vec2(0.5, 0.5);
         let proj = dot(uv_c, dir) + 0.5;
-        fill_col = sample_gradient_stops(cur, cnt, clamp(proj, 0.0, 1.0));
+        fill_col = apply_gradient_dither(
+            sample_gradient_stops(cur, cnt, clamp(proj, 0.0, 1.0)),
+            frag_px_dither,
+        );
         cur += cnt * 2u;
     }
     if (inst.flags & SDF_FLAG_RADIAL_GRADIENT) != 0u {
@@ -573,8 +801,12 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
         cur += 1u;
         let cnt = u32(hdr.w);
         let uv = clamp(in.v_local_uv, vec2(0.0, 0.0), vec2(1.0, 1.0));
-        let dist = length(uv - hdr.xy) / max(hdr.z, 1e-4);
-        fill_col = sample_gradient_stops(cur, cnt, clamp(dist, 0.0, 1.0));
+        let dist = clamp(length(uv - hdr.xy) / max(hdr.z, 1e-4), 0.0, 1.0);
+        let grad_t = select((inst.flags & SDF_FLAG_SMOOTH_FALLOFF) != 0u, smootherstep01(dist), dist);
+        fill_col = apply_gradient_dither(
+            sample_gradient_stops(cur, cnt, grad_t),
+            frag_px_dither,
+        );
         cur += cnt * 2u;
     }
     if (inst.flags & SDF_FLAG_BORDER_GRADIENT) != 0u {
@@ -644,18 +876,21 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
             let px_f = pos * u.scale_factor;
             let b = bayer_4x4(uvec2(u32(px_f.x), u32(px_f.y)));
             let pat_mask = (b - 0.5) * 0.12 * pint;
-            fill_col.rgb = clamp(fill_col.rgb + vec3(pat_mask, pat_mask, pat_mask), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            let fc_rgb = clamp(fill_col.rgb + vec3(pat_mask, pat_mask, pat_mask), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+            fill_col = vec4(fc_rgb, fill_col.a);
         } else if pkind >= 1.5 && pkind < 2.5 {
             let cell = fract(pos / pscale) - vec2(0.5, 0.5);
             let dot_d = length(cell) * pscale - (pscale * 0.12);
             let pat_mask = (1.0 - smoothstep(-aa, aa, dot_d)) * pint * pat_c.a;
-            fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+            let fc_rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+            fill_col = vec4(fc_rgb, fill_col.a);
             has_fill_pattern = true;
         } else if pkind >= 2.5 && pkind < 3.5 {
             let g = abs(fract(pos / pscale + vec2(0.5, 0.5)) - vec2(0.5, 0.5)) * pscale;
             let gd = min(g.x, g.y) - 0.5;
             let pat_mask = (1.0 - smoothstep(-aa, aa, gd)) * pint * pat_c.a;
-            fill_col.rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+            let fc_rgb = mix(fill_col.rgb, pat_c.rgb, pat_mask);
+            fill_col = vec4(fc_rgb, fill_col.a);
             has_fill_pattern = true;
         } else if pkind >= 3.5 && pkind < 4.5 {
             let px_g = floor(pos * max(u.scale_factor, 1.0));
@@ -664,7 +899,8 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
             if has_glass {
                 glass_grain_delta = grain;
             } else {
-                fill_col.rgb = clamp(fill_col.rgb + vec3(grain, grain, grain), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+                let fc_rgb = clamp(fill_col.rgb + vec3(grain, grain, grain), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+                fill_col = vec4(fc_rgb, fill_col.a);
             }
         } else if pkind >= 4.5 {
             let px_a = floor(pos * max(u.scale_factor, 1.0));
@@ -678,7 +914,8 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
             if has_glass {
                 glass_grain_delta = delta_a;
             } else {
-                fill_col.rgb = clamp(fill_col.rgb + vec3(delta_a, delta_a, delta_a), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+                let fc_rgb = clamp(fill_col.rgb + vec3(delta_a, delta_a, delta_a), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+                fill_col = vec4(fc_rgb, fill_col.a);
             }
         }
     }
@@ -782,9 +1019,10 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
                     let uv_r = clamp(base_uv + off_r, clip_uv_lo, clip_uv_hi);
                     let uv_g = clamp(base_uv + off_g, clip_uv_lo, clip_uv_hi);
                     let uv_b = clamp(base_uv + off_b, clip_uv_lo, clip_uv_hi);
-                    bg.r = sample_lod(u_backdrop_tex, u_sampler, uv_r, sample_lod_v).r;
-                    bg.g = sample_lod(u_backdrop_tex, u_sampler, uv_g, sample_lod_v).g;
-                    bg.b = sample_lod(u_backdrop_tex, u_sampler, uv_b, sample_lod_v).b;
+                    let bg_r = sample_lod(u_backdrop_tex, u_sampler, uv_r, sample_lod_v).r;
+                    let bg_g = sample_lod(u_backdrop_tex, u_sampler, uv_g, sample_lod_v).g;
+                    let bg_b = sample_lod(u_backdrop_tex, u_sampler, uv_b, sample_lod_v).b;
+                    bg = vec3(bg_r, bg_g, bg_b);
                 } else {
                     let uv_g = clamp(base_uv + off_g, clip_uv_lo, clip_uv_hi);
                     bg = sample_lod(u_backdrop_tex, u_sampler, uv_g, sample_lod_v).rgb;
@@ -881,7 +1119,7 @@ fn main(in: SdfVsOut) -> @location(0) vec4 {
 
         let bw = inst.params.x;
         if bw > 0.0 && border_col.a > 0.0 {
-            let border_t = smoothstep(-bw - aa, -bw + aa, d);
+            let border_t = eval_border_mask(d, p, half_sz, inst.radii, bw, aa, inst.border_edges);
             let bord_pm = vec4(border_col.rgb * border_col.a, border_col.a);
             body_pm = mix(body_pm, blend_over_premul(bord_pm, body_pm), border_t);
         }
@@ -936,10 +1174,12 @@ fn main(
     let lx = select((vid & 1u) != 0u, u.cell_w, 0.0);
     let ly = select((vid & 2u) != 0u, u.cell_h, 0.0);
     let pos = vec2(x0 + lx, y0 + ly);
-    let ndc = vec2(
-        (pos.x / max(u.viewport_w, 1.0)) * 2.0 - 1.0,
-        (pos.y / max(u.viewport_h, 1.0)) * 2.0 - 1.0,
-    );
+    let flip_y = u.viewport_h < 0.0;
+    let vh = max(abs(u.viewport_h), 1.0);
+    let ndc_x = (pos.x / max(u.viewport_w, 1.0)) * 2.0 - 1.0;
+    let ny_vk = (pos.y / vh) * 2.0 - 1.0;
+    let ndc_y = select(flip_y, -ny_vk, ny_vk);
+    let ndc = vec2(ndc_x, ndc_y);
     return CellVsOut(vec4(ndc, 0.0, 1.0), vec2(lx, ly), pos, u.first_cell + iid);
 }
 """#
@@ -1026,7 +1266,7 @@ fn main(in: CellVsOut) -> @location(0) vec4 {
         let guv = (in.v_cell_local - gr.xy) / gr.zw;
         if guv.x >= 0.0 && guv.x <= 1.0 && guv.y >= 0.0 && guv.y <= 1.0 {
             let atlas_uv = mix(c.uv_rect.xy, c.uv_rect.zw, guv);
-            var cov: f32 = sample(u_glyph_atlas, u_sampler, atlas_uv).r;
+            var cov: f32 = sample_lod(u_glyph_atlas, u_sampler, atlas_uv, 0.0).r;
             if (c.flags & CELL_FLAG_BOLD) != 0u {
                 cov = clamp(cov * 1.25, 0.0, 1.0);
             }
@@ -1137,15 +1377,75 @@ fn main(@builtin(global_invocation_id) gid: uvec3) {
 }
 """#
 
+pub const PRESENT_VERT_PRISMA: string = r#"""
+struct PresentVsOut {
+    @builtin(position) pos: vec4,
+    @location(0) v_uv: vec2,
+}
+
+@vertex
+fn main(@builtin(vertex_index) vid: u32) -> PresentVsOut {
+    let px = select(vid == 1u, 3.0, -1.0);
+    let py = select(vid == 2u, 3.0, -1.0);
+    let uv = vec2(px * 0.5 + 0.5, 1.0 - (py * 0.5 + 0.5));
+    return PresentVsOut(vec4(px, py, 0.0, 1.0), uv);
+}
+"""#
+
+pub const PRESENT_FRAG_PRISMA: string = r#"""
+struct PresentVsOut {
+    @builtin(position) pos: vec4,
+    @location(0) v_uv: vec2,
+}
+
+@binding(0, 0) var u_canvas_tex: texture2d;
+@binding(0, 1) var u_sampler: sampler;
+
+@fragment
+fn main(in: PresentVsOut) -> @location(0) vec4 {
+    return sample_lod(u_canvas_tex, u_sampler, in.v_uv, 0.0);
+}
+"""#
+
+fn str_has(hay: string, needle: string) -> bool {
+    hb := hay.as_bytes()
+    nb := needle.as_bytes()
+    if nb.len == 0 { return true }
+    if nb.len > hb.len { return false }
+    for i in 0..(hb.len - nb.len + 1) {
+        mut ok := true
+        for j in 0..nb.len {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
 fn compile_and_check_shader(name: string, src: string) {
-    res := prisma.compile_spirv(src, "main")
+    res := prisma.compile_spirv(src.clone(), "main")
     match res {
         .Ok(words) => {
             assert(words.len > 5)
             assert(words[0] == prisma.SPV_MAGIC)
         },
         .Err(err) => {
-            print(f"Prisma compile failed for {name}: {err}")
+            print(f"Prisma SPIR-V compile failed for {name}: {err}")
+            assert(false)
+        },
+    }
+    wres := prisma.compile_wgsl(src)
+    match wres {
+        .Ok(wgsl) => {
+            assert(wgsl.len > 32)
+            assert(!str_has(wgsl.clone(), ".xyz ="), f"WGSL {name} contains illegal multi-component swizzle write")
+            assert(!str_has(wgsl.clone(), "textureSample("), f"WGSL {name} contains non-uniform textureSample()")
+        },
+        .Err(err) => {
+            print(f"Prisma WGSL compile failed for {name}: {err}")
             assert(false)
         },
     }
@@ -1159,4 +1459,6 @@ fn compile_and_check_shader(name: string, src: string) {
     compile_and_check_shader("BACKDROP_REDUCE_PRISMA", BACKDROP_REDUCE_PRISMA)
     compile_and_check_shader("BACKDROP_BLUR_H_PRISMA", BACKDROP_BLUR_H_PRISMA)
     compile_and_check_shader("BACKDROP_BLUR_V_PRISMA", BACKDROP_BLUR_V_PRISMA)
+    compile_and_check_shader("PRESENT_VERT_PRISMA", PRESENT_VERT_PRISMA)
+    compile_and_check_shader("PRESENT_FRAG_PRISMA", PRESENT_FRAG_PRISMA)
 }

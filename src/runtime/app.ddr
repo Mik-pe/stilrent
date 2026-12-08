@@ -12,6 +12,8 @@ import ..devtools.inspector as dt_insp
 import ..devtools.overlay as dt_ov
 import ..metal.renderer as mren
 import ..style.theme as theme
+import ..web.ffi as web_ffi
+import ..web.runtime as web_rt
 import .headless as hd
 import .node as ui
 import .windowed as win
@@ -347,6 +349,9 @@ impl AppCliArgs {
     }
 
     pub fn parse_default(default_w: f32, default_h: f32) -> Self {
+        if target_is("wasm32") {
+            return Self::defaults(default_w, default_h)
+        }
         argc := sys.arg_count()
         mut raw: []string = []
         for i in 1..argc {
@@ -625,6 +630,15 @@ impl AppRunner {
         view: fn(&S, WindowMetrics) -> ui.Node,
         clear_color_of: fn(&S) -> color.Color,
     ) -> i32 {
+        if target_is("wasm32") {
+            match run_pure_web(self, move state, on_init, on_event, view, clear_color_of) {
+                .Ok(_) => return 0,
+                .Err(e) => {
+                    web_ffi.log(f"{self.title} web init failed: {e}")
+                    return 1
+                },
+            }
+        }
         if self.is_headless() {
             match run_pure_headless(self, move state, on_init, view, clear_color_of) {
                 .Ok(rep) => {
@@ -918,6 +932,64 @@ pub fn run_pure_headless<S>(
         warmup_frames: warmups,
         devtools_open: show_devtools,
     })
+}
+
+struct WebPureAdapter<S> {
+    user: S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    view: fn(&S, WindowMetrics) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+}
+
+fn web_adapter_event<S>(st: &mut WebPureAdapter<S>, ev: &ui.UiEvent) -> bool {
+    (st.on_event)(&mut st.user, ev)
+}
+
+fn web_adapter_view<S>(
+    st: &WebPureAdapter<S>,
+    w: f32,
+    h: f32,
+    scale: f32,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    unified: bool,
+) -> ui.Node {
+    m := WindowMetrics::new(w, h, scale, traffic_inset, titlebar_h, unified)
+    (st.view)(&st.user, m)
+}
+
+fn web_adapter_clear<S>(st: &WebPureAdapter<S>) -> color.Color {
+    (st.clear_color_of)(&st.user)
+}
+
+pub fn run_pure_web<S>(
+    runner: &AppRunner,
+    move mut state: S,
+    on_init: fn(&mut S, &AppCliArgs, WindowMetrics),
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    view: fn(&S, WindowMetrics) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<(), string> {
+    cfg := runner.windowed_config()
+    (vw, vh, dpr) := web_ffi.get_viewport()
+    tb_h := if cfg.titlebar_height > 0.0 { cfg.titlebar_height } else { win.DEFAULT_TITLEBAR_HEIGHT }
+    init_metrics := WindowMetrics::new(vw, vh, dpr, 0.0, tb_h, false)
+    on_init(&mut state, &runner.args, init_metrics)
+    adapter := WebPureAdapter<S> {
+        user: move state,
+        on_event: on_event,
+        view: view,
+        clear_color_of: clear_color_of,
+    }
+    web_rt.mount_pure_app(
+        runner.title.clone(),
+        tb_h,
+        runner.devtools_enabled,
+        move adapter,
+        web_adapter_event<S>,
+        web_adapter_view<S>,
+        web_adapter_clear<S>,
+    )
 }
 
 // Pure-view 120Hz windowed runner: passes live `window.traffic_light_inset()` & `window.titlebar_height()`

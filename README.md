@@ -40,7 +40,8 @@ Stilrent is a ground-up, zero-shim native macOS GUI framework written entirely i
 | **Extra Domain** | `src/extra/` | Atomic JSON `AppStorage` (`storage.ddr`), responsive `PlotArea` + `LineAreaChart`/`BarChartPro`/`DonutChart`/`HistogramPro`, 50k `CandlestickSeries`, 50k `FlamegraphLayout`, `SquarifiedTreemap`, DAG `FormulaSheet`, `MarkdownDoc`, lazy `libsqlite3` `SqliteDb` |
 | **Audio DSP** | `src/audio/` | 32-voice polyphonic synth (`AudioEngine`, ADSR, RBJ biquad, mixer/VU meters, Radix-2 FFT, WAV export) + lazy lock-free atomic SPSC CoreAudio `AudioOutput` |
 | **3D & Compute** | `src/gpu3d/` | `Mat4`/`OrbitCamera`, procedural + Wavefront `.obj` meshes, `Depth32Float` PBR `Viewport3D` w/ live MSL hot-reload, 100k `ParticleSystem`, GPU `RasterCompositor` |
-| **RHI & Linux Vulkan** | `src/rhi/`, `src/linux/` | Pure-Dunder Render Hardware Interface unifying macOS Metal & Linux Vulkan 1.3 Dynamic Rendering, Prisma `.prisma` shader compiler (zero `libshaderc`), HarfBuzz + SDL3 |
+| **RHI & Linux Vulkan** | `src/rhi/`, `src/linux/` | Pure-Dunder Render Hardware Interface unifying macOS Metal, Linux Vulkan 1.3 Dynamic Rendering, & WebGPU; Prisma `.prisma` shader compiler (zero `libshaderc`), HarfBuzz + SDL3 |
+| **Web (WASM32 + WebGPU)** | `src/web/`, `web/stilrent-web.js` | Pure-Dunder `wasm32` runtime & live in-WASM Prisma → WGSL 1.0 WebGPU renderer (`AppRunner::run_pure` auto-mounts on `--target wasm32`), reusable zero-dependency host adapter (`mountStilrentApp`), 5-mip Dual-Kawase Liquid Glass, Canvas2D HiDPI glyph rasterizer, pointer capture, smooth trackpad scroll/pinch, native context menus, IME/clipboard bridge, & 0% idle CPU RAF; see app shell in `examples/web/` |
 | **2D Vector, SVG & Icons** | `src/vector/` | Pure-Dunder `Path2D` (cubic/quad Beziers, elliptical arcs, caps/joins/dashes), full SVG XML/`d="..."` parser, 4×4 supersampled AA scanline rasterizer (Non-Zero & Even-Odd), **184 bespoke Stilrent Scandinavian 24×24 vector icons** across 10 categories with zero-re-rasterization GPU theme tinting (`IconBank::get_themed` / `node_by_name`) |
 | **Accessibility & FLIP** | `src/a11y/`, `src/runtime/` | Semantic `A11yTree` (`A11yRole`, `A11yMeta`, `.role()`, `.aria_label()`, `HeadlessApp.click_label`), WCAG 2.1 luminance & AA/AAA contrast auditor, automatic `.animate_layout()` FLIP spring transitions |
 | **Live DevTools** | `src/devtools/` | In-app toggleable (`F12`) Visual Inspector, live Box-Model X-Ray overlay (margin/padding/content + crosshairs), 120Hz frame-time profiler sparkline, RHI telemetry, and live Layout + WCAG auditor |
@@ -189,6 +190,11 @@ Launch any flagship app interactively (120Hz native macOS Metal window with sync
 dunder run --example <name>
 dunder run --example <name> -- --headless-snapshot /tmp/<name>.png
 dunder run --example smedja -- --size 860x780 --headless-snapshot /tmp/smedja_split.png
+
+# Build and run unmodified pure-view apps on the Web (WebAssembly + WebGPU via Prisma WGSL)
+./examples/web/build.sh hem
+python3 -m http.server 8765
+# Open http://127.0.0.1:8765/examples/web/
 ```
 
 ---

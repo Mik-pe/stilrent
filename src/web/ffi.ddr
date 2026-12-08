@@ -1,0 +1,455 @@
+// Stilrent Pure-Dunder WebAssembly Host FFI (`src/web/ffi.ddr`).
+// Declares typed `@link(wasm32 = "stilrent_web")` imports provided by `web/stilrent-web.js`:
+//   - High-resolution clock (`performance.now`), browser logging, on-demand RAF scheduling
+//   - WebGPU shader upload (compiled live from `.prisma` -> WGSL via `prisma.compile_wgsl`!)
+//   - WebGPU texture lifecycle, zero-copy scene submission, async `createImageBitmap` loader
+//   - Browser Canvas2D native font metrics & DPR-crisp glyph rasterization
+//   - Web-native CSS cursors, page title, theme color-scheme, IME/clipboard bridge, ARIA & storage
+//
+// All externs are target-scoped to `wasm32`, imposing zero linkage cost on macOS/Linux.
+
+capability unsafe
+
+import ..core.input as input
+import ..objc as objc
+import std.bytes as bytes
+import std.ffi as ffi
+import std.sys as sys
+
+// Shader slot constants shared with `web/stilrent-web.js`
+pub const SHADER_SDF_VERT: i32        = 0
+pub const SHADER_SDF_FRAG: i32        = 1
+pub const SHADER_CELL_VERT: i32       = 2
+pub const SHADER_CELL_FRAG: i32       = 3
+pub const SHADER_BACKDROP_REDUCE: i32 = 4
+pub const SHADER_BACKDROP_BLUR_H: i32 = 5
+pub const SHADER_BACKDROP_BLUR_V: i32 = 6
+pub const SHADER_PRESENT_VERT: i32    = 7
+pub const SHADER_PRESENT_FRAG: i32    = 8
+
+// Texture format codes shared with `web/stilrent-web.js`
+pub const WEB_TEX_R8_UNORM: i32    = 0
+pub const WEB_TEX_RGBA8_UNORM: i32 = 1
+pub const WEB_TEX_BGRA8_UNORM: i32 = 2
+
+// Flat 64-byte C-layout descriptor for CellGrid draws passed directly from WASM memory
+@repr(C)
+pub struct WebCellGridDesc {
+    origin_x: f32,
+    origin_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    cols: u32,
+    rows: u32,
+    first_cell: u32,
+    cell_count: u32,
+    z_layer: i32,
+    pad0: i32,
+    pad1: i32,
+    pad2: i32,
+}
+
+@link(wasm32 = "stilrent_web")
+extern "C" {
+    fn web_now_ms() -> f64
+    fn web_log(ptr: *const u8, len: i32)
+    fn web_get_viewport(out_whs: *mut f32)
+    fn web_get_system_prefs(out_prefs: *mut i32)
+    fn web_request_frame()
+
+    fn web_gpu_set_shader(slot: i32, ptr: *const u8, len: i32) -> i32
+    fn web_gpu_init_pipelines() -> i32
+    fn web_gpu_submit_scene(
+        viewport_w: f32,
+        viewport_h: f32,
+        scale: f32,
+        time_secs: f32,
+        clear_r: f32,
+        clear_g: f32,
+        clear_b: f32,
+        clear_a: f32,
+        glyph_tex_handle: i32,
+        fallback_tex_handle: i32,
+        has_glass: i32,
+        inst_ptr: *const u8,
+        inst_count: i32,
+        extra_ptr: *const u8,
+        extra_count: i32,
+        cell_ptr: *const u8,
+        cell_count: i32,
+        grid_ptr: *const u8,
+        grid_count: i32,
+        tex_map_ptr: *const u32,
+        tex_map_count: i32,
+    ) -> i32
+
+    fn web_tex_create(fmt: i32, width: i32, height: i32) -> i32
+    fn web_tex_upload_region(tex_id: i32, x: i32, y: i32, w: i32, h: i32, data: *const u8, bytes_per_row: i32)
+    fn web_tex_destroy(tex_id: i32)
+    fn web_image_request(path_ptr: *const u8, path_len: i32, out_info: *mut i32) -> i32
+
+    fn web_font_metrics(family_id: u32, size_pt: f32, out_metrics: *mut f32)
+    fn web_font_ascii_advances(family_id: u32, size_pt: f32, out_adv: *mut f32)
+    fn web_font_measure_cp(family_id: u32, size_pt: f32, codepoint: u32) -> f32
+    fn web_font_rasterize_glyph(
+        family_id: u32,
+        size_pt: f32,
+        scale: f32,
+        codepoint: u32,
+        out_meta: *mut f32,
+        out_buf: *mut u8,
+        buf_cap: i32,
+    ) -> i32
+
+    fn web_set_cursor(kind: i32)
+    fn web_set_title(ptr: *const u8, len: i32)
+    fn web_set_theme_bg(r: f32, g: f32, b: f32, dark: i32)
+    fn web_set_text_input_state(focused: i32, x: f32, y: f32, w: f32, h: f32)
+    fn web_clipboard_write(ptr: *const u8, len: i32) -> i32
+    fn web_clipboard_read(out_buf: *mut u8, cap: i32) -> i32
+    fn web_a11y_announce(ptr: *const u8, len: i32)
+    fn web_storage_get(key_ptr: *const u8, key_len: i32, out_buf: *mut u8, cap: i32) -> i32
+    fn web_storage_set(key_ptr: *const u8, key_len: i32, val_ptr: *const u8, val_len: i32)
+}
+
+// Pack/unpack 1-based WebGPU texture IDs into opaque `objc.Id` handles (matching Linux Vulkan).
+pub unsafe fn pack_tex_handle(handle: i32) -> objc.Id {
+    if handle <= 0 { return ffi.null_mut<ffi.c_void>() }
+    ffi.from_addr_mut<ffi.c_void>(usize(handle))
+}
+
+pub unsafe fn unpack_tex_handle(ptr_h: objc.Id) -> i32 {
+    if ptr_h.is_null() { return 0 }
+    i32(ptr_h.addr())
+}
+
+pub fn now_ms() -> f64 {
+    if target_is("wasm32") {
+        return unsafe { web_now_ms() }
+    }
+    0.0
+}
+
+pub fn now_ns() -> i64 {
+    if target_is("wasm32") {
+        return i64(unsafe { web_now_ms() } * 1_000_000.0)
+    }
+    0
+}
+
+pub fn log(msg: string) {
+    if target_is("wasm32") {
+        if msg.len == 0 { return }
+        bs := msg.as_bytes()
+        unsafe { web_log(addr_of(&bs[0]), bs.len) }
+    }
+}
+
+pub fn get_viewport() -> (f32, f32, f32) {
+    if target_is("wasm32") {
+        mut out: [f32; 3] = [1280.0, 800.0, 2.0]
+        unsafe { web_get_viewport(addr_of(&mut out[0])) }
+        w := if out[0] > 0.0 { out[0] } else { 1280.0 }
+        h := if out[1] > 0.0 { out[1] } else { 800.0 }
+        s := if out[2] > 0.0 { out[2] } else { 1.0 }
+        return (w, h, s)
+    }
+    (1280.0, 800.0, 2.0)
+}
+
+pub fn get_system_prefs() -> (bool, bool) {
+    if target_is("wasm32") {
+        mut out: [i32; 2] = [1, 0]
+        unsafe { web_get_system_prefs(addr_of(&mut out[0])) }
+        return (out[0] != 0, out[1] != 0)
+    }
+    (true, false)
+}
+
+pub fn request_frame() {
+    if target_is("wasm32") {
+        unsafe { web_request_frame() }
+    }
+}
+
+pub fn gpu_set_shader(slot: i32, wgsl: &string) -> bool {
+    if target_is("wasm32") {
+        if wgsl.len == 0 { return false }
+        bs := wgsl.as_bytes()
+        return unsafe { web_gpu_set_shader(slot, addr_of(&bs[0]), bs.len) } != 0
+    }
+    false
+}
+
+pub fn gpu_init_pipelines() -> bool {
+    if target_is("wasm32") {
+        return unsafe { web_gpu_init_pipelines() } != 0
+    }
+    false
+}
+
+pub unsafe fn gpu_submit_scene(
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+    time_secs: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    glyph_tex_handle: i32,
+    fallback_tex_handle: i32,
+    has_glass: bool,
+    inst_ptr: *const u8,
+    inst_count: i32,
+    extra_ptr: *const u8,
+    extra_count: i32,
+    cell_ptr: *const u8,
+    cell_count: i32,
+    grid_ptr: *const u8,
+    grid_count: i32,
+    tex_map_ptr: *const u32,
+    tex_map_count: i32,
+) -> i32 {
+    if target_is("wasm32") {
+        return web_gpu_submit_scene(
+            viewport_w,
+            viewport_h,
+            scale,
+            time_secs,
+            clear_r,
+            clear_g,
+            clear_b,
+            clear_a,
+            glyph_tex_handle,
+            fallback_tex_handle,
+            if has_glass { 1 } else { 0 },
+            inst_ptr,
+            inst_count,
+            extra_ptr,
+            extra_count,
+            cell_ptr,
+            cell_count,
+            grid_ptr,
+            grid_count,
+            tex_map_ptr,
+            tex_map_count,
+        )
+    }
+    0
+}
+
+pub unsafe fn tex_create(fmt: i32, width: i32, height: i32) -> i32 {
+    if target_is("wasm32") {
+        return web_tex_create(fmt, width, height)
+    }
+    0
+}
+
+pub unsafe fn tex_upload_region(tex_id: i32, x: i32, y: i32, w: i32, h: i32, data: *const ffi.c_void, bytes_per_row: usize) {
+    if target_is("wasm32") {
+        if tex_id <= 0 || w <= 0 || h <= 0 || data.is_null() { return }
+        web_tex_upload_region(tex_id, x, y, w, h, data.cast<u8>(), i32(bytes_per_row))
+    }
+}
+
+pub unsafe fn tex_destroy(tex_id: i32) {
+    if target_is("wasm32") {
+        if tex_id > 0 { web_tex_destroy(tex_id) }
+    }
+}
+
+// Returns (status, gpu_tex_handle, width, height):
+//   status == 1 -> ready
+//   status == 0 -> loading asynchronously (host will trigger redraw when decoded)
+//   status == -1 -> failed
+pub fn image_request(path: &string) -> (i32, i32, i32, i32) {
+    if target_is("wasm32") {
+        if path.len == 0 { return (-1, 0, 0, 0) }
+        bs := path.as_bytes()
+        mut info: [i32; 3] = [0, 0, 0]
+        st := unsafe { web_image_request(addr_of(&bs[0]), bs.len, addr_of(&mut info[0])) }
+        return (st, info[0], info[1], info[2])
+    }
+    (-1, 0, 0, 0)
+}
+
+pub fn font_metrics(family_id: u32, size_pt: f32) -> (f32, f32, f32, f32, f32) {
+    if target_is("wasm32") {
+        mut out: [f32; 5] = [size_pt * 0.8, size_pt * 0.2, 0.0, size_pt * 0.52, size_pt * 0.72]
+        unsafe { web_font_metrics(family_id, size_pt, addr_of(&mut out[0])) }
+        return (out[0], out[1], out[2], out[3], out[4])
+    }
+    (size_pt * 0.8, size_pt * 0.2, 0.0, size_pt * 0.52, size_pt * 0.72)
+}
+
+pub fn font_ascii_advances(family_id: u32, size_pt: f32, out_adv: &mut [f32; 128]) {
+    if target_is("wasm32") {
+        unsafe { web_font_ascii_advances(family_id, size_pt, addr_of(&mut out_adv[0])) }
+    }
+}
+
+pub fn font_measure_cp(family_id: u32, size_pt: f32, codepoint: u32) -> f32 {
+    if target_is("wasm32") {
+        return unsafe { web_font_measure_cp(family_id, size_pt, codepoint) }
+    }
+    size_pt * 0.55
+}
+
+// Rasterizes a glyph at physical pixel size into an alpha8 bitmap.
+// Returns (width_px, height_px, bearing_x_px, bearing_y_px, advance_pt, pixels).
+pub fn font_rasterize_glyph(
+    family_id: u32,
+    size_pt: f32,
+    scale: f32,
+    codepoint: u32,
+) -> (i32, i32, f32, f32, f32, []u8) {
+    if target_is("wasm32") {
+        // Estimate generous buffer capacity for crisp HiDPI glyphs up to 256x256
+        est := i32((size_pt * scale * 2.2).ceil()) + 16
+        dim := if est < 64 { 64 } else if est > 384 { 384 } else { est }
+        cap := dim * dim
+        mut buf: []u8 = []
+        bytes.pad(&mut buf, cap)
+        mut meta: [f32; 5] = [0.0, 0.0, 0.0, 0.0, size_pt * 0.55]
+        written := unsafe {
+            web_font_rasterize_glyph(
+                family_id,
+                size_pt,
+                scale,
+                codepoint,
+                addr_of(&mut meta[0]),
+                addr_of(&mut buf[0]),
+                cap,
+            )
+        }
+        w := i32(meta[0])
+        h := i32(meta[1])
+        bx := meta[2]
+        by := meta[3]
+        adv := meta[4]
+        if written <= 0 || w <= 0 || h <= 0 || w * h > cap {
+            return (0, 0, 0.0, 0.0, adv, [])
+        }
+        mut pixels: []u8 = []
+        n := w * h
+        bytes.pad(&mut pixels, n)
+        for i in 0..n {
+            pixels[i] = buf[i]
+        }
+        return (w, h, bx, by, adv, move pixels)
+    }
+    (0, 0, 0.0, 0.0, size_pt * 0.55, [])
+}
+
+pub fn cursor_code(kind: input.CursorKind) -> i32 {
+    match kind {
+        .Arrow => 0,
+        .IBeam => 1,
+        .Pointer => 2,
+        .ResizeEW => 3,
+        .ResizeNS => 4,
+        .ResizeNWSE => 5,
+        .ResizeNESW => 6,
+        .Grab => 7,
+        .Grabbing => 8,
+        .Crosshair => 9,
+        .NotAllowed => 10,
+    }
+}
+
+pub fn set_cursor(kind: input.CursorKind) {
+    if target_is("wasm32") {
+        unsafe { web_set_cursor(cursor_code(kind)) }
+    }
+}
+
+pub fn set_title(title: string) {
+    if target_is("wasm32") {
+        if title.len == 0 { return }
+        bs := title.as_bytes()
+        unsafe { web_set_title(addr_of(&bs[0]), bs.len) }
+    }
+}
+
+pub fn set_theme_bg(r: f32, g: f32, b: f32, dark: bool) {
+    if target_is("wasm32") {
+        unsafe { web_set_theme_bg(r, g, b, if dark { 1 } else { 0 }) }
+    }
+}
+
+pub fn set_text_input_state(focused: bool, x: f32, y: f32, w: f32, h: f32) {
+    if target_is("wasm32") {
+        unsafe { web_set_text_input_state(if focused { 1 } else { 0 }, x, y, w, h) }
+    }
+}
+
+pub fn clipboard_write(text: string) -> bool {
+    if target_is("wasm32") {
+        if text.len == 0 {
+            mut z: [u8; 1] = [0]
+            return unsafe { web_clipboard_write(addr_of(&z[0]), 0) } != 0
+        }
+        bs := text.as_bytes()
+        return unsafe { web_clipboard_write(addr_of(&bs[0]), bs.len) } != 0
+    }
+    false
+}
+
+pub fn clipboard_read() -> Option<string> {
+    if target_is("wasm32") {
+        cap: i32 = 65536
+        mut buf: []u8 = []
+        bytes.pad(&mut buf, cap)
+        n := unsafe { web_clipboard_read(addr_of(&mut buf[0]), cap) }
+        if n < 0 { return .None }
+        if n == 0 { return .Some("") }
+        dec := sys.decode_u8(&buf[0..n])
+        if dec.ok { return .Some(dec.value) }
+        .None
+    }
+    .None
+}
+
+pub fn a11y_announce(msg: string) {
+    if target_is("wasm32") {
+        if msg.len == 0 { return }
+        bs := msg.as_bytes()
+        unsafe { web_a11y_announce(addr_of(&bs[0]), bs.len) }
+    }
+}
+
+pub fn storage_get(key: string) -> Option<string> {
+    if target_is("wasm32") {
+        if key.len == 0 { return .None }
+        kbs := key.as_bytes()
+        cap: i32 = 65536
+        mut buf: []u8 = []
+        bytes.pad(&mut buf, cap)
+        n := unsafe { web_storage_get(addr_of(&kbs[0]), kbs.len, addr_of(&mut buf[0]), cap) }
+        if n < 0 { return .None }
+        if n == 0 { return .Some("") }
+        dec := sys.decode_u8(&buf[0..n])
+        if dec.ok { return .Some(dec.value) }
+        .None
+    }
+    .None
+}
+
+pub fn storage_set(key: string, val: string) {
+    if target_is("wasm32") {
+        if key.len == 0 { return }
+        kbs := key.as_bytes()
+        if val.len == 0 {
+            mut z: [u8; 1] = [0]
+            unsafe { web_storage_set(addr_of(&kbs[0]), kbs.len, addr_of(&z[0]), 0) }
+            return
+        }
+        vbs := val.as_bytes()
+        unsafe { web_storage_set(addr_of(&kbs[0]), kbs.len, addr_of(&vbs[0]), vbs.len) }
+    }
+}

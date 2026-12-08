@@ -1,0 +1,773 @@
+// Stilrent Pure-Dunder WebAssembly Application Runtime (`src/web/runtime.ddr`).
+// App-agnostic library runtime that powers ANY Stilrent app on the Web (`--target wasm32`):
+//   - Drives the full 3-phase FramePipeline (Layout -> Prepaint -> Paint -> WebGPU)
+//   - Mirrors WindowedApp 1:1 (InteractionState, MotionBank springs, FLIP/morph_id, Keymap,
+//     OverlayHost, DevTools F12 toggle, smooth scroll glide, 0% idle CPU on-demand RAF)
+//   - Exposes flat scalar/pointer WASM exports (`stilrent_web_*`) consumed by `web/stilrent-web.js`
+//   - Syncs CSS cursors, page title, theme color-scheme, and native IME/clipboard text input rect
+
+capability unsafe, filesystem
+
+import ..core.clock as clock
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..devtools.inspector as dt_insp
+import ..devtools.overlay as dt_ov
+import ..metal.renderer as mren
+import ..runtime.interaction as inter
+import ..runtime.keymap as km
+import ..runtime.node as ui
+import ..runtime.pipeline as pipe
+import ..runtime.reconciler as rec
+import ..scene.scene as sc
+import ..style.theme as theme
+import .ffi as wffi
+import std.bytes as bytes
+import std.ffi as ffi
+import std.sys as sys
+
+// Type-erased pure-view session state held on the WASM heap for the lifetime of the browser tab.
+struct WebPureBox<S> {
+    user: S,
+    view: fn(&S, f32, f32, f32, f32, f32, bool) -> ui.Node,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    clear_color_of: fn(&S) -> color.Color,
+}
+
+fn invoke_pure_event<S>(box_addr: usize, ev: &ui.UiEvent) -> bool {
+    if box_addr == 0 { return false }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.on_event)(&mut b.user, ev),
+            .None => false,
+        }
+    }
+}
+
+fn invoke_pure_view<S>(
+    box_addr: usize,
+    w: f32,
+    h: f32,
+    scale: f32,
+    traffic_inset: f32,
+    titlebar_h: f32,
+    unified: bool,
+) -> ui.Node {
+    if box_addr == 0 { return ui.div() }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.view)(&b.user, w, h, scale, traffic_inset, titlebar_h, unified),
+            .None => ui.div(),
+        }
+    }
+}
+
+fn invoke_pure_clear<S>(box_addr: usize) -> color.Color {
+    if box_addr == 0 { return color.Color::hex(0x111317) }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.clear_color_of)(&b.user),
+            .None => color.Color::hex(0x111317),
+        }
+    }
+}
+
+fn noop_web_hook(_id: u64, _rect: geom.Rect, _scene: &mut sc.GpuScene) {}
+
+fn color_is_dark(c: color.Color) -> bool {
+    (c.r * 0.299 + c.g * 0.587 + c.b * 0.114) < 0.5
+}
+
+fn color_approx_eq(a: color.Color, b: color.Color) -> bool {
+    (a.r - b.r).abs() < 0.002 && (a.g - b.g).abs() < 0.002 &&
+        (a.b - b.b).abs() < 0.002 && (a.a - b.a).abs() < 0.002
+}
+
+fn clamp_dt_secs(now_ms: f64, last_ms: f64) -> f32 {
+    if now_ms <= last_ms { return 0.0 }
+    raw := f32((now_ms - last_ms) * 0.001)
+    if raw > 0.1 { f32(0.1) } else { raw }
+}
+
+// Heap-leaks a value `T` onto the Dunder heap and returns its stable memory address.
+// Uses a 1-element `[]T` heap allocation and zeroes the stack slice pointer so `drop` skips freeing.
+unsafe fn heap_leak<T>(move value: T) -> usize {
+    mut holder: []T = [move value]
+    item_addr := addr_of(&mut holder[0]).addr()
+    sys.memory_zero(ptr(addr_of(&mut holder).addr()), size_of([]T))
+    item_addr
+}
+
+pub struct WebSession {
+    renderer: mren.MetalRenderer,
+    pipeline: pipe.FramePipeline,
+    surface: rec.SurfaceTree,
+    interaction: inter.InteractionState,
+    keymap: km.Keymap,
+    scene: sc.GpuScene,
+    devtools: dt_insp.DevToolsState,
+    devtools_enabled: bool,
+    contexts: []string,
+    raw_events: []input.InputEvent,
+    ui_events: []ui.UiEvent,
+
+    // Erased user app callbacks
+    box_addr: usize,
+    event_fn: fn(usize, &ui.UiEvent) -> bool,
+    view_fn: fn(usize, f32, f32, f32, f32, f32, bool) -> ui.Node,
+    clear_fn: fn(usize) -> color.Color,
+
+    // Viewport & web-native chrome state
+    width: f32,
+    height: f32,
+    scale: f32,
+    titlebar_height: f32,
+    clear_color: color.Color,
+    last_cursor: input.CursorKind,
+    last_text_focused: bool,
+    last_text_rect: geom.Rect,
+    dark_pref: bool,
+    reduced_motion: bool,
+
+    // Frame pacing & telemetry
+    start_ms: f64,
+    last_frame_ms: f64,
+    frame_count: u64,
+    last_timings: pipe.FrameTimings,
+    dirty: bool,
+    continuous_redraw: bool,
+    initialized: bool,
+}
+
+static mut WEB_SESSION_ADDR: usize = 0
+
+impl WebSession {
+    fn sync_theme_bg(&mut self, c: color.Color) {
+        self.clear_color = c
+        wffi.set_theme_bg(c.r, c.g, c.b, color_is_dark(c))
+    }
+
+    fn sync_cursor_and_ime(&mut self) {
+        cur := self.interaction.active_cursor()
+        if cur != self.last_cursor {
+            self.last_cursor = cur
+            wffi.set_cursor(cur)
+        }
+        match self.interaction.focused_text_input_rect() {
+            .Some(r) => {
+                changed := !self.last_text_focused ||
+                    (r.x - self.last_text_rect.x).abs() > 0.5 ||
+                    (r.y - self.last_text_rect.y).abs() > 0.5 ||
+                    (r.w - self.last_text_rect.w).abs() > 0.5 ||
+                    (r.h - self.last_text_rect.h).abs() > 0.5
+                if changed {
+                    self.last_text_focused = true
+                    self.last_text_rect = r
+                    wffi.set_text_input_state(true, r.x, r.y, r.w, r.h)
+                }
+            },
+            .None => {
+                if self.last_text_focused {
+                    self.last_text_focused = false
+                    self.last_text_rect = geom.Rect::zero()
+                    wffi.set_text_input_state(false, 0.0, 0.0, 0.0, 0.0)
+                }
+            },
+        }
+    }
+
+    fn push_raw_event(&mut self, move ev: input.InputEvent) {
+        self.raw_events.push(move ev)
+        self.dirty = true
+        wffi.request_frame()
+    }
+
+    fn drain_events_and_step(&mut self, now_ms: f64) {
+        elapsed_ms := if now_ms >= self.start_ms { now_ms - self.start_ms } else { 0.0 }
+        dt_secs := clamp_dt_secs(elapsed_ms, self.last_frame_ms)
+        self.last_frame_ms = elapsed_ms
+
+        self.ui_events.clear()
+        for i in 0..self.raw_events.len {
+            ev := &self.raw_events[i]
+            self.dirty = true
+            match ev {
+                .Resize(w, h) => {
+                    self.width = w
+                    self.height = h
+                    self.ui_events.push(.Resize(geom.Size::new(w, h), self.scale))
+                },
+                .ScaleChange(s) => {
+                    self.scale = s
+                    self.ui_events.push(.Resize(geom.Size::new(self.width, self.height), s))
+                },
+                .KeyDown(code, vk, _, mods, _) => {
+                    match self.keymap.dispatch(&self.contexts, code, vk, mods, elapsed_ms) {
+                        .Some(act) => self.ui_events.push(.Action(move act)),
+                        .None => {},
+                    }
+                },
+                _ => {},
+            }
+            self.interaction.process_input(ev, &mut self.surface, elapsed_ms, &mut self.ui_events)
+        }
+        self.raw_events.clear()
+
+        had_glide := self.surface.has_active_scroll_glide()
+        anim_res := self.surface.step_all_animations(elapsed_ms, dt_secs)
+        if anim_res.changed { self.dirty = true }
+        if had_glide && anim_res.changed {
+            if self.interaction.refresh_hover(&mut self.ui_events) {
+                self.dirty = true
+            }
+        }
+        self.ui_events.push(.Tick(elapsed_ms))
+
+        // Dispatch translated UiEvents (DevTools F12 intercepts first, just like AppRunner)
+        for i in 0..self.ui_events.len {
+            ev := &self.ui_events[i]
+            if self.devtools_enabled && self.devtools.handle_event(ev) {
+                self.dirty = true
+                continue
+            }
+            if (self.event_fn)(self.box_addr, ev) {
+                self.dirty = true
+            }
+        }
+
+        cur_bg := (self.clear_fn)(self.box_addr)
+        if !color_approx_eq(cur_bg, self.clear_color) {
+            self.sync_theme_bg(cur_bg)
+            self.dirty = true
+        }
+    }
+
+    fn render_if_needed(&mut self, now_ms: f64) -> bool {
+        has_gpu_anim := self.scene.has_gpu_animations()
+        should_render := self.dirty || self.continuous_redraw || has_gpu_anim || self.surface.has_active_animations()
+        if should_render && self.width > 1.0 && self.height > 1.0 {
+            self.dirty = false
+            elapsed_ms := if now_ms >= self.start_ms { now_ms - self.start_ms } else { 0.0 }
+            // Web-native WindowMetrics: traffic_light_inset = 0.0, unified = false!
+            app_tree := (self.view_fn)(
+                self.box_addr,
+                self.width,
+                self.height,
+                self.scale,
+                0.0,
+                self.titlebar_height,
+                false,
+            )
+
+            t0 := clock.monotonic_ns()
+            if self.devtools_enabled && self.devtools.is_open() {
+                if self.frame_count > 0 {
+                    self.devtools.capture_from_pipeline(
+                        &self.pipeline,
+                        &app_tree,
+                        self.last_timings,
+                        self.width,
+                        self.height,
+                    )
+                }
+                dt_th := theme.Theme::dark()
+                wrapped := dt_ov.wrap_with_devtools(move app_tree, &self.devtools, &dt_th)
+                self.pipeline.run_frame(
+                    &wrapped,
+                    self.width,
+                    self.height,
+                    self.scale,
+                    f32(elapsed_ms * 0.001),
+                    &mut self.surface,
+                    &mut self.interaction,
+                    &mut self.renderer,
+                    &mut self.scene,
+                    noop_web_hook,
+                )
+            } else {
+                self.pipeline.run_frame(
+                    &app_tree,
+                    self.width,
+                    self.height,
+                    self.scale,
+                    f32(elapsed_ms * 0.001),
+                    &mut self.surface,
+                    &mut self.interaction,
+                    &mut self.renderer,
+                    &mut self.scene,
+                    noop_web_hook,
+                )
+            }
+            t1 := clock.monotonic_ns()
+            match self.renderer.render_to_webgpu(&mut self.scene, self.clear_color) {
+                .Ok(_) => {},
+                .Err(e) => wffi.log(f"stilrent web render error: {e}"),
+            }
+            t2 := clock.monotonic_ns()
+
+            self.frame_count += 1
+            frame_us := f64(t1 - t0) / 1000.0
+            gpu_us := f64(t2 - t1) / 1000.0
+            total_us := f64(t2 - t0) / 1000.0
+            fps := pipe.compute_smoothed_fps(self.last_timings.fps, total_us)
+            self.last_timings = pipe.FrameTimings {
+                layout_us: self.pipeline.last_layout_us(),
+                prepaint_us: self.pipeline.last_prepaint_us(),
+                paint_us: self.pipeline.last_paint_us(),
+                gpu_us: gpu_us,
+                total_us: total_us,
+                frame_us: frame_us,
+                instance_count: self.scene.instance_count(),
+                node_count: self.pipeline.node_count(),
+                instances: self.scene.instance_count(),
+                nodes: self.pipeline.node_count(),
+                fps: fps,
+            }
+        }
+
+        self.sync_cursor_and_ime()
+        self.dirty || self.continuous_redraw || self.surface.has_active_animations() || self.scene.has_gpu_animations()
+    }
+}
+
+unsafe fn with_session(f: fn(&mut WebSession) -> i32) -> i32 {
+    addr := WEB_SESSION_ADDR
+    if addr == 0 { return 0 }
+    mut owner: i32 = 0
+    match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+        .Some(sess) => f(sess),
+        .None => 0,
+    }
+}
+
+// Mounts any Stilrent pure-view app into the browser WebGPU canvas.
+// Called automatically by `AppRunner::run_pure` when compiled with `--target wasm32`!
+pub fn mount_pure_app<S>(
+    title: string,
+    titlebar_height: f32,
+    devtools_enabled: bool,
+    move user_state: S,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    view: fn(&S, f32, f32, f32, f32, f32, bool) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> Result<(), string> {
+    if !target_is("wasm32") {
+        return .Err("mount_pure_app requires wasm32 target")
+    }
+    (vw, vh, dpr) := wffi.get_viewport()
+    (dark_pref, reduced_motion) := wffi.get_system_prefs()
+
+    renderer := mren.MetalRenderer::new()?
+    init_bg := clear_color_of(&user_state)
+    wffi.set_title(title)
+    wffi.set_theme_bg(init_bg.r, init_bg.g, init_bg.b, color_is_dark(init_bg))
+
+    pbox := WebPureBox<S> {
+        user: move user_state,
+        view: view,
+        on_event: on_event,
+        clear_color_of: clear_color_of,
+    }
+    now := wffi.now_ms()
+    mut surface := rec.SurfaceTree::new()
+    surface.set_reduced_motion(reduced_motion)
+
+    unsafe {
+        box_addr := heap_leak<WebPureBox<S>>(move pbox)
+        mut sess := WebSession {
+            renderer: move renderer,
+            pipeline: pipe.FramePipeline::new(),
+            surface: move surface,
+            interaction: inter.InteractionState::new(),
+            keymap: km.Keymap::new(),
+            scene: sc.GpuScene::new(vw, vh, dpr),
+            devtools: dt_insp.DevToolsState::new(),
+            devtools_enabled: devtools_enabled,
+            contexts: [],
+            raw_events: [],
+            ui_events: [],
+            box_addr: box_addr,
+            event_fn: invoke_pure_event<S>,
+            view_fn: invoke_pure_view<S>,
+            clear_fn: invoke_pure_clear<S>,
+            width: vw,
+            height: vh,
+            scale: dpr,
+            titlebar_height: titlebar_height,
+            clear_color: init_bg,
+            last_cursor: .Arrow,
+            last_text_focused: false,
+            last_text_rect: geom.Rect::zero(),
+            dark_pref: dark_pref,
+            reduced_motion: reduced_motion,
+            start_ms: now,
+            last_frame_ms: 0.0,
+            frame_count: 0,
+            last_timings: pipe.FrameTimings::zero(),
+            dirty: true,
+            continuous_redraw: false,
+            initialized: true,
+        }
+        // Render initial frame immediately and request RAF if animations are active!
+        keep_animating := sess.render_if_needed(now)
+        sess_addr := heap_leak<WebSession>(move sess)
+        WEB_SESSION_ADDR = sess_addr
+        if keep_animating {
+            wffi.request_frame()
+        }
+    }
+    .Ok(())
+}
+
+// =========================================================================
+// Exported WebAssembly Entry Points (consumed by `web/stilrent-web.js`)
+// =========================================================================
+
+@export("stilrent_web_alloc")
+pub extern "C" fn stilrent_web_alloc(size: i32) -> i32 {
+    if size <= 0 { return 0 }
+    unsafe { i32(usize(sys.pool_alloc_try(usize(size)))) }
+}
+
+@export("stilrent_web_free")
+pub extern "C" fn stilrent_web_free(p: i32) {
+    if p <= 0 { return }
+    unsafe { sys.pool_free(ptr(usize(p))) }
+}
+
+@export("stilrent_web_tick")
+pub extern "C" fn stilrent_web_tick(now_ms: f64) -> i32 {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return 0 }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                sess.drain_events_and_step(now_ms)
+                if sess.render_if_needed(now_ms) { 1 } else { 0 }
+            },
+            .None => 0,
+        }
+    }
+}
+
+@export("stilrent_web_resize")
+pub extern "C" fn stilrent_web_resize(w: f32, h: f32, scale: f32) {
+    if w <= 1.0 || h <= 1.0 { return }
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                s := if scale > 0.0 { scale } else { sess.scale }
+                if (s - sess.scale).abs() > 0.01 {
+                    sess.push_raw_event(.ScaleChange(s))
+                }
+                sess.push_raw_event(.Resize(w, h))
+            },
+            .None => {},
+        }
+    }
+}
+
+fn mouse_btn_from_code(btn: i32) -> input.MouseButton {
+    if btn == 0 { return .Left }
+    if btn == 2 { return .Right }
+    if btn == 1 { return .Middle }
+    .Other(u16(if btn >= 0 { btn } else { 0 }))
+}
+
+fn scroll_phase_from_code(phase: i32) -> input.ScrollPhase {
+    if phase == 1 { return .Began }
+    if phase == 2 { return .Changed }
+    if phase == 3 { return .Ended }
+    if phase == 4 { return .Momentum }
+    if phase == 5 { return .Cancelled }
+    .None
+}
+
+@export("stilrent_web_mouse_move")
+pub extern "C" fn stilrent_web_mouse_move(x: f32, y: f32, mods: u32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(.MouseMove(x, y, input.Modifiers::from_bits(mods))),
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_mouse_down")
+pub extern "C" fn stilrent_web_mouse_down(x: f32, y: f32, btn: i32, clicks: i32, mods: u32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(.MouseDown(x, y, mouse_btn_from_code(btn), clicks, input.Modifiers::from_bits(mods))),
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_mouse_up")
+pub extern "C" fn stilrent_web_mouse_up(x: f32, y: f32, btn: i32, mods: u32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(.MouseUp(x, y, mouse_btn_from_code(btn), input.Modifiers::from_bits(mods))),
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_mouse_leave")
+pub extern "C" fn stilrent_web_mouse_leave() {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(.MouseMove(-10000.0, -10000.0, input.Modifiers::none())),
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_wheel")
+pub extern "C" fn stilrent_web_wheel(x: f32, y: f32, dx: f32, dy: f32, precise: i32, phase: i32, mods: u32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(
+                .Scroll(x, y, dx, dy, precise != 0, scroll_phase_from_code(phase), input.Modifiers::from_bits(mods)),
+            ),
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_magnify")
+pub extern "C" fn stilrent_web_magnify(x: f32, y: f32, delta: f32, mods: u32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(.Magnify(x, y, delta, input.Modifiers::from_bits(mods))),
+            .None => {},
+        }
+    }
+}
+
+fn read_utf8_from_ptr(text_ptr: i32, text_len: i32) -> string {
+    if text_ptr <= 0 || text_len <= 0 { return "" }
+    unsafe {
+        mut buf: []u8 = []
+        bytes.pad(&mut buf, text_len)
+        src := ffi.from_addr<u8>(usize(text_ptr))
+        for i in 0..text_len {
+            buf[i] = src.add(usize(i)).read()
+        }
+        dec := sys.decode_u8(&buf)
+        if dec.ok { dec.value } else { "" }
+    }
+}
+
+@export("stilrent_web_key_down")
+pub extern "C" fn stilrent_web_key_down(mac_vk: u32, mods: u32, is_repeat: i32, text_ptr: i32, text_len: i32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                txt := read_utf8_from_ptr(text_ptr, text_len)
+                vk := u16(mac_vk)
+                code := input.keycode_from_mac_vk(vk)
+                sess.push_raw_event(.KeyDown(code, vk, is_repeat != 0, input.Modifiers::from_bits(mods), move txt))
+            },
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_key_up")
+pub extern "C" fn stilrent_web_key_up(mac_vk: u32, mods: u32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                vk := u16(mac_vk)
+                code := input.keycode_from_mac_vk(vk)
+                sess.push_raw_event(.KeyUp(code, vk, input.Modifiers::from_bits(mods)))
+            },
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_text_input")
+pub extern "C" fn stilrent_web_text_input(text_ptr: i32, text_len: i32) {
+    if text_ptr <= 0 || text_len <= 0 { return }
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                txt := read_utf8_from_ptr(text_ptr, text_len)
+                if txt.len > 0 {
+                    sess.push_raw_event(.TextInput(move txt))
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_ime_preedit")
+pub extern "C" fn stilrent_web_ime_preedit(text_ptr: i32, text_len: i32, cursor_start: i32, cursor_end: i32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                txt := read_utf8_from_ptr(text_ptr, text_len)
+                sess.push_raw_event(.ImePreedit(move txt, cursor_start, cursor_end))
+            },
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_ime_commit")
+pub extern "C" fn stilrent_web_ime_commit(text_ptr: i32, text_len: i32) {
+    if text_ptr <= 0 || text_len <= 0 { return }
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                txt := read_utf8_from_ptr(text_ptr, text_len)
+                if txt.len > 0 {
+                    sess.push_raw_event(.ImeCommit(move txt))
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_focus")
+pub extern "C" fn stilrent_web_focus(focused: i32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => sess.push_raw_event(.Focus(focused != 0)),
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_system_prefs")
+pub extern "C" fn stilrent_web_system_prefs(dark: i32, reduced_motion: i32) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                sess.dark_pref = dark != 0
+                sess.reduced_motion = reduced_motion != 0
+                sess.surface.set_reduced_motion(sess.reduced_motion)
+                sess.dirty = true
+                wffi.request_frame()
+            },
+            .None => {},
+        }
+    }
+}
+
+@export("stilrent_web_notify_asset_ready")
+pub extern "C" fn stilrent_web_notify_asset_ready() {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                sess.dirty = true
+                wffi.request_frame()
+            },
+            .None => {},
+        }
+    }
+}
+
+// Writes 8 f64 stats into `out_f64_ptr`:
+// [frame_count, node_count, instance_count, layout_us, paint_us, gpu_us, glass_passes, animating]
+@export("stilrent_web_get_stats")
+pub extern "C" fn stilrent_web_get_stats(out_f64_ptr: i32) {
+    if out_f64_ptr <= 0 { return }
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                p := ffi.from_addr_mut<f64>(usize(out_f64_ptr))
+                t := sess.last_timings
+                p.add(0).write(f64(sess.frame_count))
+                p.add(1).write(f64(t.node_count))
+                p.add(2).write(f64(t.instance_count))
+                p.add(3).write(t.layout_us)
+                p.add(4).write(t.paint_us)
+                p.add(5).write(t.gpu_us)
+                p.add(6).write(f64(sess.renderer.last_glass_blur_passes()))
+                anim := if sess.surface.has_active_animations() || sess.scene.has_gpu_animations() { 1.0 } else { 0.0 }
+                p.add(7).write(anim)
+            },
+            .None => {},
+        }
+    }
+}
+
+struct HeapLeakProbe {
+    label: string,
+    nums: []i32,
+}
+
+@test
+fn test_heap_leak_preserves_owned_struct() {
+    p := HeapLeakProbe { label: "stilrent-web".clone(), nums: [10, 20, 30] }
+    unsafe {
+        addr := heap_leak<HeapLeakProbe>(move p)
+        assert(addr != 0)
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<HeapLeakProbe>(addr).as_mut(&mut owner) {
+            .Some(r) => {
+                assert(r.label == "stilrent-web")
+                assert(r.nums.len == 3 && r.nums[2] == 30)
+            },
+            .None => assert(false),
+        }
+    }
+}

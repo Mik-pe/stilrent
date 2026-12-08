@@ -1,0 +1,172 @@
+// Stilrent Pure-Dunder WebGPU Scene Renderer (`src/web/renderer.ddr`).
+// Compiles all 9 Stilrent v3 `.prisma` shaders LIVE to WGSL 1.0 via `prisma.compile_wgsl(...)`
+// right inside WebAssembly (zero handwritten WGSL files!) and submits zero-copy `GpuScene`
+// buffers straight from WASM linear memory to WebGPU!
+
+capability unsafe
+
+import ..core.clock as clock
+import ..core.color as color
+import ..linux.shaders_prisma as sprisma
+import ..metal.image_cache as image_cache
+import ..scene.scene as scene
+import .ffi as wffi
+import prisma
+import std.ffi as ffi
+
+pub struct WebGpuSceneRenderer {
+    initialized: bool,
+    tex_map_scratch: []u32,
+    grids_scratch: []wffi.WebCellGridDesc,
+    last_encode_us: f64,
+    last_gpu_submit_us: f64,
+    last_glass_blur_passes: i32,
+}
+
+fn upload_prisma_wgsl(slot: i32, name: string, src: string) -> Result<(), string> {
+    wgsl := match prisma.compile_wgsl(src) {
+        .Ok(code) => code,
+        .Err(err) => return .Err(f"webgpu: prisma WGSL compile failed for {name}: {err}"),
+    }
+    if !wffi.gpu_set_shader(slot, &wgsl) {
+        return .Err(f"webgpu: host rejected WGSL shader module for {name}")
+    }
+    .Ok(())
+}
+
+impl WebGpuSceneRenderer {
+    pub fn new() -> Result<Self, string> {
+        if target_is("wasm32") {
+            upload_prisma_wgsl(wffi.SHADER_SDF_VERT, "SDF_VERT_PRISMA", sprisma.SDF_VERT_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_SDF_FRAG, "SDF_FRAG_PRISMA", sprisma.SDF_FRAG_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_CELL_VERT, "CELL_VERT_PRISMA", sprisma.CELL_VERT_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_CELL_FRAG, "CELL_FRAG_PRISMA", sprisma.CELL_FRAG_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_BACKDROP_REDUCE, "BACKDROP_REDUCE_PRISMA", sprisma.BACKDROP_REDUCE_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_BACKDROP_BLUR_H, "BACKDROP_BLUR_H_PRISMA", sprisma.BACKDROP_BLUR_H_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_BACKDROP_BLUR_V, "BACKDROP_BLUR_V_PRISMA", sprisma.BACKDROP_BLUR_V_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_PRESENT_VERT, "PRESENT_VERT_PRISMA", sprisma.PRESENT_VERT_PRISMA)?
+            upload_prisma_wgsl(wffi.SHADER_PRESENT_FRAG, "PRESENT_FRAG_PRISMA", sprisma.PRESENT_FRAG_PRISMA)?
+
+            if !wffi.gpu_init_pipelines() {
+                return .Err("webgpu: failed to initialize WebGPU pipelines")
+            }
+            return .Ok(Self {
+                initialized: true,
+                tex_map_scratch: [],
+                grids_scratch: [],
+                last_encode_us: 0.0,
+                last_gpu_submit_us: 0.0,
+                last_glass_blur_passes: 0,
+            })
+        }
+        .Err("WebGpuSceneRenderer requires wasm32 target")
+    }
+
+    pub fn dispose(&mut self) {
+        self.initialized = false
+        self.tex_map_scratch.clear()
+        self.grids_scratch.clear()
+    }
+
+    pub fn render_scene(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+        glyph_tex_handle: i32,
+        images: &image_cache.ImageCache,
+    ) -> Result<(), string> {
+        if !self.initialized {
+            return .Err("WebGpuSceneRenderer not initialized")
+        }
+        t0 := clock.monotonic_ns()
+        sc.sort_by_layer()
+
+        // Build flat O(1) lookup table: image_id -> WebGPU texture handle
+        images.fill_web_tex_map(&mut self.tex_map_scratch)
+        fallback_handle := unsafe { wffi.unpack_tex_handle(images.fallback()) }
+
+        // Pack CellGridDraw descriptors into contiguous C-layout structs
+        self.grids_scratch.clear()
+        for gi in 0..sc.cell_grids.len {
+            g := &sc.cell_grids[gi]
+            self.grids_scratch.push(wffi.WebCellGridDesc {
+                origin_x: g.origin_x,
+                origin_y: g.origin_y,
+                cell_w: g.cell_w,
+                cell_h: g.cell_h,
+                clip_x: g.clip_rect[0],
+                clip_y: g.clip_rect[1],
+                clip_w: g.clip_rect[2],
+                clip_h: g.clip_rect[3],
+                cols: g.cols,
+                rows: g.rows,
+                first_cell: u32(g.first_cell),
+                cell_count: u32(g.cell_count),
+                z_layer: g.z_layer,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            })
+        }
+
+        t1 := clock.monotonic_ns()
+        self.last_encode_us = f64(t1 - t0) / 1000.0
+
+        unsafe {
+            inst_ptr := if sc.instances.len > 0 {
+                addr_of(&sc.instances[0]).cast<u8>()
+            } else {
+                ffi.null<u8>()
+            }
+            extra_ptr := if sc.extras.len > 0 {
+                addr_of(&sc.extras[0]).cast<u8>()
+            } else {
+                ffi.null<u8>()
+            }
+            cell_ptr := if sc.cells.len > 0 {
+                addr_of(&sc.cells[0]).cast<u8>()
+            } else {
+                ffi.null<u8>()
+            }
+            grid_ptr := if self.grids_scratch.len > 0 {
+                addr_of(&self.grids_scratch[0]).cast<u8>()
+            } else {
+                ffi.null<u8>()
+            }
+            tmap_ptr := if self.tex_map_scratch.len > 0 {
+                addr_of(&self.tex_map_scratch[0])
+            } else {
+                ffi.null<u32>()
+            }
+
+            passes := wffi.gpu_submit_scene(
+                sc.viewport_w,
+                sc.viewport_h,
+                sc.scale_factor,
+                sc.time_secs,
+                clear.r,
+                clear.g,
+                clear.b,
+                clear.a,
+                glyph_tex_handle,
+                fallback_handle,
+                sc.has_glass(),
+                inst_ptr,
+                sc.instances.len,
+                extra_ptr,
+                sc.extras.len / 4,
+                cell_ptr,
+                sc.cells.len,
+                grid_ptr,
+                self.grids_scratch.len,
+                tmap_ptr,
+                self.tex_map_scratch.len,
+            )
+            self.last_glass_blur_passes = passes
+        }
+
+        t2 := clock.monotonic_ns()
+        self.last_gpu_submit_us = f64(t2 - t1) / 1000.0
+        .Ok(())
+    }
+}

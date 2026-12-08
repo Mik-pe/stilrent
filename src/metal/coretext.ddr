@@ -2,6 +2,7 @@ capability unsafe
 
 import ..linux.fonts as linux_fonts
 import ..objc as objc
+import ..web.ffi as wffi
 import .ffi as mffi
 import std.bytes as bytes
 import std.ffi as ffi
@@ -329,7 +330,44 @@ impl FontSystem {
         }
         actual_pt := f64(size_q) / 4.0
         pt_f := f32(actual_pt)
-        if target_is("linux") {
+        if target_is("wasm32") {
+            (ascent, descent, leading, x_h, cap_h) := wffi.font_metrics(family_id, pt_f)
+            lh := (ascent + descent + leading).ceil()
+            metrics := FontMetrics {
+                ascent: ascent,
+                descent: descent,
+                leading: leading,
+                line_height: if lh < clamped { clamped } else { lh },
+                x_height: x_h,
+                cap_height: cap_h,
+                size: pt_f,
+            }
+            mut ascii_adv: [f32; 128] = [0.0; 128]
+            mut ascii_gid: [u16; 128] = [0; 128]
+            wffi.font_ascii_advances(family_id, pt_f, &mut ascii_adv)
+            for c in 0..128 {
+                ascii_gid[c] = u16(c)
+                if ascii_adv[c] <= 0.0 {
+                    ascii_adv[c] = if c == 32 || c == 9 { pt_f * 0.32 } else { pt_f * 0.55 }
+                }
+            }
+            tab_adv := compute_tabular_digit_adv(&ascii_adv, pt_f)
+            idx := self.faces.len
+            self.faces.push(CachedFont {
+                family_id: family_id,
+                size_q: size_q,
+                ct_font: ffi.null_mut<mffi.CTFont>(),
+                ft_face: ffi.null_mut<ffi.c_void>(),
+                metrics: metrics,
+                ascii_adv: ascii_adv,
+                ascii_gid: ascii_gid,
+                tabular_digit_adv: tab_adv,
+            })
+            self.last_face_idx = idx
+            self.last_family_id = family_id
+            self.last_size_q = size_q
+            return idx
+        } else if target_is("linux") {
             face := self.linux_ft.open_face_for_family(family_id, &self.custom_names, actual_pt)
             (ascent, descent, leading, x_h, cap_h) := self.linux_ft.face_metrics(face, clamped)
             lh := (ascent + descent + leading).ceil()
@@ -499,7 +537,25 @@ impl FontSystem {
                 slot = (slot + 1).bit_and(ADV_TABLE_MASK)
             }
         }
-        if target_is("linux") {
+        if target_is("wasm32") {
+            adv_pt := wffi.font_measure_cp(family_id, size_pt, codepoint)
+            gid := u16(if codepoint <= 65535 { codepoint } else { 0xFFFD })
+            self.ensure_adv_table()
+            if self.adv_count < 3072 {
+                mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
+                for _ in 0..32 {
+                    if self.adv_cache[slot].key == 0 || self.adv_cache[slot].key == key {
+                        if self.adv_cache[slot].key == 0 {
+                            self.adv_count += 1
+                        }
+                        self.adv_cache[slot] = CachedAdvance { key: key, advance: adv_pt, glyph_id: gid }
+                        break
+                    }
+                    slot = (slot + 1).bit_and(ADV_TABLE_MASK)
+                }
+            }
+            return (gid, adv_pt)
+        } else if target_is("linux") {
             face := self.faces[idx].ft_face
             (gid, adv_pt) := self.linux_ft.lookup_glyph_and_advance(face, codepoint, size_pt)
             self.ensure_adv_table()
@@ -806,7 +862,20 @@ impl FontSystem {
         s: f32 = if scale < 1.0 { 1.0 } else if scale > 4.0 { 4.0 } else { scale }
         px_size := size_pt * s
         idx := self.ensure_face(family_id, px_size)
-        if target_is("linux") {
+        if target_is("wasm32") {
+            _ := idx
+            (w, h, bx, by, adv_pt, pixels) := wffi.font_rasterize_glyph(family_id, size_pt, s, codepoint)
+            gid := u16(if codepoint <= 65535 { codepoint } else { 0xFFFD })
+            return GlyphRaster {
+                glyph_id: gid,
+                width_px: w,
+                height_px: h,
+                bearing_x_px: bx,
+                bearing_y_px: by,
+                advance_pt: adv_pt,
+                pixels: move pixels,
+            }
+        } else if target_is("linux") {
             face := self.faces[idx].ft_face
             (gid, w, h, bx, by, adv_pt, pixels) := self.linux_ft.rasterize_glyph(face, codepoint, s, size_pt)
             return GlyphRaster {

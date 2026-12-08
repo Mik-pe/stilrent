@@ -12,6 +12,8 @@ import ..rhi.rhi as rhi
 import ..scene.scene as scene
 import ..scene.types as stypes
 import ..style.style as st
+import ..web.ffi as wffi
+import ..web.renderer as web_ren
 import .atlas as atlas
 import .coretext as ct
 import .custom_shader as custom_shader
@@ -152,6 +154,7 @@ pub struct MetalRenderer {
     atlas: atlas.GlyphAtlas,
     images: image_cache.ImageCache,
     vk_renderer: Option<vk_ren.VkSceneRenderer>,
+    web_renderer: Option<web_ren.WebGpuSceneRenderer>,
 }
 
 fn ensure_ring_buffer(
@@ -368,7 +371,74 @@ fn resolve_glyph_raster_tier(size_pt: f32) -> (f32, f32) {
 
 impl MetalRenderer {
     pub fn new() -> Result<Self, string> {
-        if target_is("linux") {
+        if target_is("wasm32") {
+            wr := web_ren.WebGpuSceneRenderer::new()?
+            device := unsafe { mffi.create_device() }
+            queue := unsafe { mffi.new_command_queue(device) }
+            glyph_atlas := match atlas.GlyphAtlas::new(device, 2048) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    mut w_tmp := wr
+                    w_tmp.dispose()
+                    return .Err(e)
+                },
+            }
+            img_cache := match image_cache.ImageCache::new(device) {
+                .Ok(ic) => ic,
+                .Err(e) => {
+                    mut ga := glyph_atlas
+                    ga.dispose()
+                    mut w_tmp := wr
+                    w_tmp.dispose()
+                    return .Err(e)
+                },
+            }
+            nil := ffi.null_mut<ffi.c_void>()
+            return .Ok(Self {
+                device: device,
+                queue: queue,
+                sdf_pso: nil,
+                cell_pso: nil,
+                present_pso: nil,
+                reduce_cpso: nil,
+                blur_h_cpso: nil,
+                blur_v_cpso: nil,
+                linear_sampler: nil,
+                nearest_sampler: nil,
+                sels: unsafe { ffi.zeroed<MetalSels>() },
+                inst_ring: [nil, nil, nil],
+                inst_cap: [0, 0, 0],
+                extra_ring: [nil, nil, nil],
+                extra_cap: [0, 0, 0],
+                cell_ring: [nil, nil, nil],
+                cell_cap: [0, 0, 0],
+                frame_slot: 0,
+                grid_order_scratch: [],
+                readback_scratch: [],
+                last_encode_us: 0.0,
+                last_gpu_submit_us: 0.0,
+                last_readback_us: 0.0,
+                last_glass_blur_passes: 0,
+                time_s: 0.0,
+                time_override: false,
+                canvas_tex: nil,
+                canvas_w: 0,
+                canvas_h: 0,
+                backdrop_tex: nil,
+                backdrop_mips: [nil, nil, nil, nil, nil],
+                backdrop_mip_w: [0, 0, 0, 0, 0],
+                backdrop_mip_h: [0, 0, 0, 0, 0],
+                backdrop_mip_count: 0,
+                blur_scratch: nil,
+                backdrop_w: 0,
+                backdrop_h: 0,
+                fonts: ct.FontSystem::new(),
+                atlas: move glyph_atlas,
+                images: move img_cache,
+                vk_renderer: .None,
+                web_renderer: .Some(move wr),
+            })
+        } else if target_is("linux") {
             vk_r := vk_ren.VkSceneRenderer::new()?
             device := unsafe { mffi.create_device() }
             queue := unsafe { mffi.new_command_queue(device) }
@@ -433,6 +503,7 @@ impl MetalRenderer {
                 atlas: move glyph_atlas,
                 images: move img_cache,
                 vk_renderer: .Some(move vk_r),
+                web_renderer: .None,
             })
         } else if target_is("macos") {
             unsafe {
@@ -553,6 +624,7 @@ impl MetalRenderer {
                     atlas: move glyph_atlas,
                     images: move img_cache,
                     vk_renderer: .None,
+                    web_renderer: .None,
                 })
             }
         } else {
@@ -564,6 +636,17 @@ impl MetalRenderer {
         self.images.dispose()
         self.atlas.dispose()
         self.fonts.dispose()
+        if target_is("wasm32") {
+            match &mut self.web_renderer {
+                .Some(wr) => wr.dispose(),
+                .None => {},
+            }
+            self.web_renderer = .None
+            nil := ffi.null_mut<ffi.c_void>()
+            self.device = nil
+            self.queue = nil
+            return
+        }
         if target_is("linux") {
             match &mut self.vk_renderer {
                 .Some(vr) => vr.dispose(),
@@ -1740,6 +1823,35 @@ impl MetalRenderer {
             },
             .None => .Err("Vulkan renderer not initialized"),
         }
+    }
+
+    // WebGPU live canvas presentation (wasm32): zero-copy scene submit to browser WebGPU.
+    pub fn render_to_webgpu(
+        &mut self,
+        sc: &mut scene.GpuScene,
+        clear: color.Color,
+    ) -> Result<(), string> {
+        if !target_is("wasm32") { return .Ok(()) }
+        glyph_handle := unsafe { wffi.unpack_tex_handle(self.atlas.texture) }
+        match &mut self.web_renderer {
+            .Some(wr) => {
+                prev_t := sc.time_s()
+                if self.time_override { sc.set_time_s(self.time_s) }
+                wr.render_scene(sc, clear, glyph_handle, &self.images)?
+                if self.time_override { sc.set_time_s(prev_t) }
+                self.last_encode_us = wr.last_encode_us
+                self.last_gpu_submit_us = wr.last_gpu_submit_us
+                self.last_readback_us = 0.0
+                self.last_glass_blur_passes = wr.last_glass_blur_passes
+                .Ok(())
+            },
+            .None => .Err("WebGPU renderer not initialized"),
+        }
+    }
+
+    pub fn register_web_image(&mut self, path: string, gpu_tex_handle: i32, width: i32, height: i32) -> id.TextureId {
+        tid := self.images.register_web_image(path, gpu_tex_handle, width, height)
+        id.TextureId::new(tid)
     }
 
     // Live presentation to a CAMetalLayer drawable (macOS) or no-op stub on Linux (use render_to_vk_swapchain)
