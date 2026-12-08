@@ -173,6 +173,8 @@ if [[ "$SKIP_ROOT" -eq 0 ]]; then
         "src/pro/world_canvas.ddr"
         "src/extra/tests.ddr"
         "src/macos/macos.ddr"
+        "src/web/runtime.ddr"
+        "src/linux/shaders_prisma.ddr"
     )
 
     ROOT_SUITE_PASSED=0
@@ -249,10 +251,10 @@ for manifest in "$ROOT_DIR"/examples/*/dunder.toml; do
         ERR_DETAIL="${ERR_DETAIL:+$ERR_DETAIL$'\n'}$TEST_OUT"
     fi
 
-    # 3d. Optional Retina PNG snapshot (skip CLI-only benchmarks without --headless-snapshot)
+    # 3d. Optional Retina PNG snapshot (skip CLI-only benchmarks without --headless-snapshot / AppRunner)
     SNAP_COL="-"
     if [[ -n "$SNAPSHOT_DIR" ]]; then
-        if ! grep -q -- '--headless-snapshot' "$APP_DIR/src/main.ddr" 2>/dev/null; then
+        if ! grep -qE '(--headless-snapshot|AppRunner::new|run_pure)' "$APP_DIR/src/main.ddr" 2>/dev/null; then
             SNAP_COL="N/A (CLI)"
         else
             TOTAL_SNAPSHOTS_EXPECTED=$((TOTAL_SNAPSHOTS_EXPECTED + 1))
