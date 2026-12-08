@@ -14,6 +14,7 @@ import ..metal.renderer as mren
 import ..style.theme as theme
 import ..web.ffi as web_ffi
 import ..web.runtime as web_rt
+import .agent_qa as qa
 import .headless as hd
 import .node as ui
 import .windowed as win
@@ -256,6 +257,10 @@ pub struct AppCliArgs {
     ctx_menu: bool,
     devtools: bool,
     warmup_frames: i32,
+    qa_tree_path: string,
+    qa_script: string,
+    qa_out_dir: string,
+    qa_smoke_dir: string,
     extra_args: []string,
 }
 
@@ -275,6 +280,10 @@ impl AppCliArgs {
             ctx_menu: false,
             devtools: false,
             warmup_frames: 2,
+            qa_tree_path: "",
+            qa_script: "",
+            qa_out_dir: "",
+            qa_smoke_dir: "",
             extra_args: [],
         }
     }
@@ -349,6 +358,26 @@ impl AppCliArgs {
                 i += 1
                 continue
             }
+            if arg == "--qa-tree" && i + 1 < args.len {
+                out.qa_tree_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--qa-script" && i + 1 < args.len {
+                out.qa_script = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--qa-out" && i + 1 < args.len {
+                out.qa_out_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--qa-smoke" && i + 1 < args.len {
+                out.qa_smoke_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
             out.extra_args.push(arg.clone())
             i += 1
         }
@@ -371,7 +400,34 @@ impl AppCliArgs {
         Self::parse_default(1440.0, 900.0)
     }
 
-    pub fn is_headless(&self) -> bool { self.snapshot_path.len > 0 }
+    pub fn is_qa(&self) -> bool {
+        self.qa_tree_path.len > 0 || self.qa_script.len > 0 || self.qa_smoke_dir.len > 0
+    }
+
+    pub fn is_headless(&self) -> bool { self.snapshot_path.len > 0 || self.is_qa() }
+
+    pub fn qa_options(&self, quiet: bool) -> qa.QaCliOptions {
+        mut mode := qa.QaMode.None
+        if self.qa_smoke_dir.len > 0 {
+            mode = .Smoke
+        } else if self.qa_script.len > 0 {
+            mode = .Script
+        } else if self.qa_tree_path.len > 0 {
+            mode = .Tree
+        }
+        qa.QaCliOptions {
+            mode: mode,
+            tree_path: self.qa_tree_path.clone(),
+            script_spec: self.qa_script.clone(),
+            out_dir: self.qa_out_dir.clone(),
+            smoke_dir: self.qa_smoke_dir.clone(),
+            width: self.width,
+            height: self.height,
+            has_size: self.has_size,
+            scale: self.scale,
+            quiet: quiet,
+        }
+    }
 
     // Queries any app-specific boolean flag (e.g. `args.has_flag("--intent")`).
     pub fn has_flag(&self, flag: string) -> bool {
@@ -646,6 +702,9 @@ impl AppRunner {
                 },
             }
         }
+        if self.args.is_qa() {
+            return run_pure_qa(self, move state, on_init, on_event, view, clear_color_of)
+        }
         if self.is_headless() {
             match run_pure_headless(self, move state, on_init, view, clear_color_of) {
                 .Ok(rep) => {
@@ -706,6 +765,9 @@ impl AppRunner {
         build_resize_tree: fn(&mut S, f32, f32, f32) -> ui.Node,
         clear_color_of: fn(&S) -> color.Color,
     ) -> i32 {
+        if self.args.is_qa() {
+            return run_with_qa(self, move state, on_headless_init, on_event, build_tree, clear_color_of)
+        }
         if self.is_headless() {
             match self.run_headless_snapshot_with(move state, on_headless_init, build_tree, clear_color_of) {
                 .Ok(rep) => {
@@ -939,6 +1001,147 @@ pub fn run_pure_headless<S>(
         warmup_frames: warmups,
         devtools_open: show_devtools,
     })
+}
+
+struct PureQaAdapter<S> {
+    user: S,
+    traffic_light_inset: f32,
+    titlebar_height: f32,
+    unified_titlebar: bool,
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    view: fn(&S, WindowMetrics) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+}
+
+fn pure_qa_on_event<S>(st: &mut PureQaAdapter<S>, ev: &ui.UiEvent) -> bool {
+    (st.on_event)(&mut st.user, ev)
+}
+
+fn pure_qa_build_tree<S>(st: &mut PureQaAdapter<S>, app: &mut hd.HeadlessApp, w: f32, h: f32) -> ui.Node {
+    m := WindowMetrics::new(w, h, app.scale(), st.traffic_light_inset, st.titlebar_height, st.unified_titlebar)
+    (st.view)(&st.user, m)
+}
+
+fn pure_qa_clear_color<S>(st: &PureQaAdapter<S>) -> color.Color {
+    (st.clear_color_of)(&st.user)
+}
+
+@requires(filesystem)
+pub fn run_pure_qa<S>(
+    runner: &AppRunner,
+    move mut state: S,
+    on_init: fn(&mut S, &AppCliArgs, WindowMetrics),
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    view: fn(&S, WindowMetrics) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> i32 {
+    hm := runner.headless_metrics()
+    on_init(&mut state, &runner.args, hm)
+    mut adapter := PureQaAdapter<S> {
+        user: move state,
+        traffic_light_inset: hm.traffic_light_inset,
+        titlebar_height: hm.titlebar_height,
+        unified_titlebar: hm.unified_titlebar,
+        on_event: on_event,
+        view: view,
+        clear_color_of: clear_color_of,
+    }
+    opts := runner.args.qa_options(runner.quiet)
+    qa.execute_cli(
+        runner.title.clone(),
+        &opts,
+        hm.traffic_light_inset,
+        hm.titlebar_height,
+        hm.unified_titlebar,
+        &mut adapter,
+        pure_qa_on_event<S>,
+        pure_qa_build_tree<S>,
+        pure_qa_clear_color<S>,
+    )
+}
+
+struct RunnerQaAdapter<S> {
+    user: S,
+    args: AppCliArgs,
+    initialized: bool,
+    on_init: fn(&mut S, &mut hd.HeadlessApp, &AppCliArgs),
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+}
+
+fn runner_qa_on_event<S>(st: &mut RunnerQaAdapter<S>, ev: &ui.UiEvent) -> bool {
+    (st.on_event)(&mut st.user, ev)
+}
+
+fn runner_qa_build_tree<S>(st: &mut RunnerQaAdapter<S>, app: &mut hd.HeadlessApp, w: f32, h: f32) -> ui.Node {
+    if !st.initialized {
+        st.initialized = true
+        (st.on_init)(&mut st.user, app, &st.args)
+    }
+    (st.build_tree)(&mut st.user, app.renderer_mut(), w, h)
+}
+
+fn runner_qa_clear_color<S>(st: &RunnerQaAdapter<S>) -> color.Color {
+    (st.clear_color_of)(&st.user)
+}
+
+@requires(filesystem)
+pub fn run_with_qa<S>(
+    runner: &AppRunner,
+    move state: S,
+    on_headless_init: fn(&mut S, &mut hd.HeadlessApp, &AppCliArgs),
+    on_event: fn(&mut S, &ui.UiEvent) -> bool,
+    build_tree: fn(&mut S, &mut mren.MetalRenderer, f32, f32) -> ui.Node,
+    clear_color_of: fn(&S) -> color.Color,
+) -> i32 {
+    hm := runner.headless_metrics()
+    // Clone AppCliArgs fields needed by on_headless_init
+    mut cloned_extra: []string = []
+    for i in 0..runner.args.extra_args.len {
+        cloned_extra.push(runner.args.extra_args[i].clone())
+    }
+    args_copy := AppCliArgs {
+        snapshot_path: runner.args.snapshot_path.clone(),
+        width: runner.args.width,
+        height: runner.args.height,
+        has_size: runner.args.has_size,
+        scale: runner.args.scale,
+        light_mode: runner.args.light_mode,
+        theme_override: runner.args.theme_override,
+        tab: runner.args.tab.clone(),
+        room: runner.args.room,
+        has_room: runner.args.has_room,
+        ctx_menu: runner.args.ctx_menu,
+        devtools: runner.args.devtools,
+        warmup_frames: runner.args.warmup_frames,
+        qa_tree_path: runner.args.qa_tree_path.clone(),
+        qa_script: runner.args.qa_script.clone(),
+        qa_out_dir: runner.args.qa_out_dir.clone(),
+        qa_smoke_dir: runner.args.qa_smoke_dir.clone(),
+        extra_args: move cloned_extra,
+    }
+    mut adapter := RunnerQaAdapter<S> {
+        user: move state,
+        args: move args_copy,
+        initialized: false,
+        on_init: on_headless_init,
+        on_event: on_event,
+        build_tree: build_tree,
+        clear_color_of: clear_color_of,
+    }
+    opts := runner.args.qa_options(runner.quiet)
+    qa.execute_cli(
+        runner.title.clone(),
+        &opts,
+        hm.traffic_light_inset,
+        hm.titlebar_height,
+        hm.unified_titlebar,
+        &mut adapter,
+        runner_qa_on_event<S>,
+        runner_qa_build_tree<S>,
+        runner_qa_clear_color<S>,
+    )
 }
 
 struct WebPureAdapter<S> {
