@@ -1,0 +1,276 @@
+// Unit & Headless Metal verification suite for Stilrent Example Launcher (`examples/launcher/`).
+// Verifies:
+//   1. Complete 42-app catalog (30 flagship + 10 new v3 + gui_test + perf_bench, zero duplicates)
+//   2. Pure view (`view_launcher`) + macOS Traffic-Light Safe Zone (`assert_traffic_light_safe_zone(76.0, 38.0)`)
+//   3. Search filtering (`Cmd+K`, `/`, live query, clear, empty state, Escape)
+//   4. Category filtering across all 7 categories + All, Grid/List mode toggle, 4 themes
+//   5. Keyboard navigation (Arrow keys, Tab focus cycle, Enter launch, Esc dismiss)
+//   6. Detail inspector (docked on wide, modal sheet on narrow), Running Apps & Theme popovers,
+//      CommandPalette, Right-Click Context Menu, and responsive reflow (1440 -> 920 -> 580)
+
+capability filesystem, process
+
+import stilrent.core.geom as geom
+import stilrent.core.input as input
+import stilrent.runtime.headless as hd
+import stilrent.runtime.node as ui
+import ..src.catalog as cat
+import ..src.model as model
+import ..src.view as lview
+
+fn render_ok(h: &mut hd.HeadlessApp, state: &model.LauncherState) {
+    h.set_clear_color(state.current_theme().bg_base)
+    tree := lview.view_launcher(state)
+    match h.render_frame(&tree) {
+        .Ok(_) => {},
+        .Err(e) => assert(false, "render_frame failed: " + e),
+    }
+    match h.assert_layout_invariants() {
+        .Ok(_) => {},
+        .Err(e) => assert(false, "layout invariants failed: " + e),
+    }
+}
+
+fn render_and_check_safe_zone(h: &mut hd.HeadlessApp, state: &model.LauncherState) {
+    render_ok(h, state)
+    match h.assert_traffic_light_safe_zone(76.0, 38.0) {
+        .Ok(_) => {},
+        .Err(e) => assert(false, "traffic-light safe-zone check failed: " + e),
+    }
+}
+
+fn must_rect(h: &hd.HeadlessApp, key: string) -> geom.Rect {
+    match h.rect_of(key.clone()) {
+        .Some(r) => r,
+        .None => {
+            assert(false, "missing expected keyed node: " + key)
+            geom.Rect::zero()
+        },
+    }
+}
+
+@test
+fn test_catalog_contains_all_42_unique_apps() {
+    apps := cat.build_catalog()
+    assert(apps.len == 42, f"expected 42 showcase apps, got {apps.len}")
+
+    required: [string; 42] = [
+        "atelje", "bors", "databas", "flamma", "flode", "forma", "fysik", "hem", "hex",
+        "kalkylblad", "karta", "klang", "krets", "natverk", "orkester", "pensel", "plan",
+        "post", "ram", "ritning", "rymd", "samtal", "skal", "skift", "smed", "smedja",
+        "tidslinje", "typ", "varld", "vav",
+        "bok", "spis", "vader", "musik", "anteckning", "kamera", "kassa", "puls", "resa", "studio",
+        "gui_test", "perf_bench",
+    ]
+    for r in 0..42 {
+        mut found := false
+        for i in 0..apps.len {
+            if apps[i].slug == required[r] {
+                found = true
+                assert(apps[i].cli_command() == "dunder run --example " + required[r])
+                break
+            }
+        }
+        assert(found, "missing required app slug: " + required[r])
+    }
+
+    // Verify no duplicate slugs
+    for i in 0..apps.len {
+        for j in (i + 1)..apps.len {
+            assert(apps[i].slug != apps[j].slug, "duplicate slug: " + apps[i].slug)
+        }
+    }
+
+    // Verify every category has at least one app
+    mut st := model.LauncherState::new()
+    st.set_spawn_enabled(false)
+    for c in 0..cat.category_count() {
+        cnt := st.category_item_count(cat.category_from_index(c))
+        assert(cnt > 0, f"category {c} must be non-empty")
+    }
+}
+
+@test
+fn test_search_category_filtering_and_keyboard_navigation() {
+    mut state := model.LauncherState::new()
+    state.set_spawn_enabled(false)
+    state.set_viewport(1440.0, 900.0)
+    assert(state.filtered.len == 42)
+    assert(state.selected_app().slug == "hem")
+
+    // `/` focuses search without inserting `/`
+    ev_slash := ui.UiEvent.Text("/")
+    assert(state.handle_event(&ev_slash))
+    assert(state.search.focused && state.search.value == "")
+
+    // Type "kamera" -> filters directly to Kamera
+    ev_txt := ui.UiEvent.Text("kamera")
+    assert(state.handle_event(&ev_txt))
+    assert(state.filtered.len >= 1)
+    assert(state.apps[state.filtered[0]].slug == "kamera")
+    assert(state.selected_app().slug == "kamera")
+
+    // Escape clears search and blurs
+    ev_esc := ui.UiEvent.Key(.Escape, u16(0), input.Modifiers::none())
+    assert(state.handle_event(&ev_esc))
+    assert(!state.search.focused && state.search.value == "" && state.filtered.len == 42)
+
+    // Cmd+K focuses search again
+    cmd_mod := input.Modifiers::from_bits(input.MOD_CMD)
+    ev_cmd_k := ui.UiEvent.Key(.Char(input.KEY_K), u16(0), cmd_mod)
+    assert(state.handle_event(&ev_cmd_k) && state.search.focused)
+    _ := state.handle_event(&ev_esc)
+    assert(!state.search.focused)
+
+    // Category filter: Media & Audio (index 4) -> musik, kamera, tidslinje, klang
+    ev_cat := ui.UiEvent.Click(state.ids.categories.at(4), .Left, 1)
+    assert(state.handle_event(&ev_cat))
+    assert(state.selected_category == .MediaAudio)
+    assert(state.filtered.len == 4)
+
+    // Escape resets category back to All
+    assert(state.handle_event(&ev_esc))
+    assert(state.selected_category == .All && state.filtered.len == 42)
+
+    // Keyboard arrow navigation in grid
+    state.select_app(state.filtered[0])
+    ev_right := ui.UiEvent.Key(.Right, u16(0), input.Modifiers::none())
+    ev_left := ui.UiEvent.Key(.Left, u16(0), input.Modifiers::none())
+    ev_down := ui.UiEvent.Key(.Down, u16(0), input.Modifiers::none())
+    ev_up := ui.UiEvent.Key(.Up, u16(0), input.Modifiers::none())
+
+    assert(state.handle_event(&ev_right))
+    assert(state.selected_app_idx == state.filtered[1])
+    assert(state.handle_event(&ev_left))
+    assert(state.selected_app_idx == state.filtered[0])
+
+    cols := state.grid_columns()
+    assert(cols >= 2)
+    assert(state.handle_event(&ev_down))
+    assert(state.selected_app_idx == state.filtered[cols])
+    assert(state.handle_event(&ev_up))
+    assert(state.selected_app_idx == state.filtered[0])
+
+    // Enter launches currently selected app (in simulated test mode)
+    ev_ret := ui.UiEvent.Key(.Return, u16(0), input.Modifiers::none())
+    assert(state.handle_event(&ev_ret))
+    assert(state.running_count() == 1)
+    assert(state.is_app_running(state.selected_app_idx))
+    assert(state.recent_app_indices.len == 1)
+
+    // Stop selected app
+    ev_stop := ui.UiEvent.Click(state.ids.stop_selected, .Left, 1)
+    assert(state.handle_event(&ev_stop))
+    assert(state.running_count() == 0)
+}
+
+@test
+fn test_headless_layout_safe_zone_themes_and_overlays() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return },
+    }
+    defer { h.dispose() }
+
+    mut state := model.LauncherState::new()
+    state.set_spawn_enabled(false)
+    state.set_viewport(1440.0, 900.0)
+    state.set_traffic_inset(84.0)
+
+    // 1. Default Obsidian theme at 1440x900 with docked right inspector
+    render_and_check_safe_zone(&mut h, &state)
+    r_grid := must_rect(&h, "ln_app_grid")
+    r_insp := must_rect(&h, "ln_right_inspector")
+    assert(r_insp.x >= r_grid.x + r_grid.w - 1.0, "right inspector must sit right of app grid")
+
+    // 2. Switch through all 4 themes via Theme Popover & verify safe zone
+    ev_t_open := ui.UiEvent.Click(state.ids.theme_cycle, .Left, 1)
+    assert(state.handle_event(&ev_t_open))
+    assert(state.overlays.is_popover_open(state.ids.theme_popover))
+    render_and_check_safe_zone(&mut h, &state)
+
+    for ti in 1..4 {
+        ev_opt := ui.UiEvent.Click(state.ids.theme_opts.at(ti), .Left, 1)
+        assert(state.handle_event(&ev_opt))
+        assert(state.theme_choice == model.LauncherTheme::from_index(ti))
+        render_and_check_safe_zone(&mut h, &state)
+    }
+
+    // 3. List mode toggle + Launch via quick launch + Running Apps popover
+    ev_list := ui.UiEvent.Click(state.ids.view_list, .Left, 1)
+    assert(state.handle_event(&ev_list) && state.view_mode == .List)
+    render_and_check_safe_zone(&mut h, &state)
+    _ := must_rect(&h, "ln_app_list")
+
+    ev_ql := ui.UiEvent.Click(state.ids.quick_launch.at(2), .Left, 1)
+    assert(state.handle_event(&ev_ql) && state.running_count() == 1)
+
+    ev_run_pop := ui.UiEvent.Click(state.ids.running_toggle, .Left, 1)
+    assert(state.handle_event(&ev_run_pop) && state.overlays.is_popover_open(state.ids.running_popover))
+    render_and_check_safe_zone(&mut h, &state)
+
+    // Close popover & open Command Palette
+    ev_pal := ui.UiEvent.Click(state.ids.palette_toggle, .Left, 1)
+    assert(state.handle_event(&ev_pal) && state.palette.open)
+    render_ok(&mut h, &state)
+
+    ev_esc := ui.UiEvent.Key(.Escape, u16(0), input.Modifiers::none())
+    assert(state.handle_event(&ev_esc) && !state.palette.open)
+
+    // 4. Switch back to Grid & verify double-click launches app
+    ev_grid := ui.UiEvent.Click(state.ids.view_grid, .Left, 1)
+    assert(state.handle_event(&ev_grid) && state.view_mode == .Grid)
+    ev_dbl := ui.UiEvent.Click(state.ids.cards.at(3), .Left, 2)
+    assert(state.handle_event(&ev_dbl) && state.selected_app_idx == 3 && state.running_count() == 2)
+    render_and_check_safe_zone(&mut h, &state)
+
+    // 5. Right-click context menu on a card
+    ev_ctx := ui.UiEvent.ContextMenu(state.ids.ctx_cards.at(0), 220.0, 260.0)
+    assert(state.handle_event(&ev_ctx) && state.overlays.is_context_menu_open())
+    render_ok(&mut h, &state)
+    _ := state.handle_event(&ev_esc)
+    assert(!state.overlays.is_context_menu_open())
+}
+
+@test
+fn test_responsive_breakpoints_and_narrow_inspector_modal() {
+    mut h := match hd.HeadlessApp::new(1440.0, 900.0, 2.0) {
+        .Ok(x) => x,
+        .Err(e) => { assert(false, e); return },
+    }
+    defer { h.dispose() }
+
+    mut state := model.LauncherState::new()
+    state.set_spawn_enabled(false)
+    state.set_traffic_inset(84.0)
+
+    // Medium viewport (920x780): docked inspector collapses, full-width grid
+    h.resize(920.0, 780.0)
+    state.set_viewport(920.0, 780.0)
+    assert(!state.shows_docked_inspector())
+    render_and_check_safe_zone(&mut h, &state)
+
+    // Clicking a card on narrow/medium opens the detail modal drawer
+    ev_card := ui.UiEvent.Click(state.ids.cards.at(1), .Left, 1)
+    assert(state.handle_event(&ev_card))
+    assert(state.selected_app_idx == 1 && state.inspector_modal_open)
+    render_ok(&mut h, &state)
+
+    // Dismiss narrow modal with Escape
+    ev_esc := ui.UiEvent.Key(.Escape, u16(0), input.Modifiers::none())
+    assert(state.handle_event(&ev_esc) && !state.inspector_modal_open)
+
+    // Compact viewport (580x820): traffic-light safe zone + zero overflow
+    h.resize(580.0, 820.0)
+    state.set_viewport(580.0, 820.0)
+    assert(state.is_compact())
+    render_and_check_safe_zone(&mut h, &state)
+    r_grid := must_rect(&h, "ln_app_grid")
+    assert(r_grid.x + r_grid.w <= 580.5, "compact grid must fit 580px viewport")
+
+    // Empty search state renders cleanly without layout violations
+    state.set_search_query("zzzz_nonexistent_app_xyz")
+    assert(state.filtered.len == 0)
+    render_and_check_safe_zone(&mut h, &state)
+    _ := must_rect(&h, "ln_empty_state")
+}

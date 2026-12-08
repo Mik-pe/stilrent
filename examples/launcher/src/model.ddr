@@ -1,0 +1,1094 @@
+// Stilrent Example Launcher State, Process Runner & Event Reducer (`examples/launcher/src/model.ddr`).
+// Pure-Dunder, zero `unsafe`: deterministic `ids.ddr`, `TextInputState` live search,
+// `CommandPaletteState`, `OverlayHost` context menus & popovers, keyboard navigation,
+// and non-blocking native background launching of `dunder run --example <name>`.
+
+capability filesystem, process
+
+import std.process as proc
+import stilrent.core.input as input
+import stilrent.kit.inputs as inputs
+import stilrent.kit.overlays as ov_kit
+import stilrent.kit.responsive as resp
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.ids as ids
+import stilrent.runtime.node as ui
+import stilrent.runtime.overlay_host as ov_host
+import stilrent.style.theme as theme
+import .catalog as cat
+
+// --- Collision-Safe Deterministic Interaction IDs ---
+
+pub struct LauncherIds {
+    search_input: u64,
+    search_clear: u64,
+    categories: ids.IdRange,
+    cards: ids.IdRange,
+    quick_launch: ids.IdRange,
+    ctx_cards: ids.IdRange,
+    recent_items: ids.IdRange,
+    stop_running: ids.IdRange,
+
+    view_grid: u64,
+    view_list: u64,
+    theme_cycle: u64,
+    theme_popover: u64,
+    theme_opts: ids.IdRange,
+    running_toggle: u64,
+    running_popover: u64,
+    running_refresh: u64,
+    inspector_toggle: u64,
+    inspector_modal_dismiss: u64,
+
+    launch_primary: u64,
+    stop_selected: u64,
+    copy_cli: u64,
+
+    palette_toggle: u64,
+    palette_input: u64,
+    palette_dismiss: u64,
+    palette_items_base: u64,
+
+    scroll_main: u64,
+    scroll_inspector: u64,
+
+    ctx_launch: u64,
+    ctx_inspect: u64,
+    ctx_filter_cat: u64,
+    ctx_copy_cli: u64,
+}
+
+impl LauncherIds {
+    pub fn new() -> Self {
+        Self {
+            search_input: ids.ui_id("ln_search_input"),
+            search_clear: ids.ui_id("ln_search_clear"),
+            categories: ids.IdRange::new("ln_category", 12),
+            cards: ids.IdRange::new("ln_card", 64),
+            quick_launch: ids.IdRange::new("ln_quick_launch", 64),
+            ctx_cards: ids.IdRange::new("ln_ctx_card", 64),
+            recent_items: ids.IdRange::new("ln_recent", 16),
+            stop_running: ids.IdRange::new("ln_stop_running", 32),
+
+            view_grid: ids.ui_id("ln_view_grid"),
+            view_list: ids.ui_id("ln_view_list"),
+            theme_cycle: ids.ui_id("ln_theme_cycle"),
+            theme_popover: ids.ui_id("ln_theme_popover"),
+            theme_opts: ids.IdRange::new("ln_theme_opt", 4),
+            running_toggle: ids.ui_id("ln_running_toggle"),
+            running_popover: ids.ui_id("ln_running_popover"),
+            running_refresh: ids.ui_id("ln_running_refresh"),
+            inspector_toggle: ids.ui_id("ln_inspector_toggle"),
+            inspector_modal_dismiss: ids.ui_id("ln_inspector_modal_dismiss"),
+
+            launch_primary: ids.ui_id("ln_launch_primary"),
+            stop_selected: ids.ui_id("ln_stop_selected"),
+            copy_cli: ids.ui_id("ln_copy_cli"),
+
+            palette_toggle: ids.ui_id("ln_palette_toggle"),
+            palette_input: ids.ui_id("ln_palette_input"),
+            palette_dismiss: ids.ui_id("ln_palette_dismiss"),
+            palette_items_base: ids.IdRange::new("ln_palette_item", 128).base(),
+
+            scroll_main: ids.ui_id("ln_scroll_main"),
+            scroll_inspector: ids.ui_id("ln_scroll_inspector"),
+
+            ctx_launch: ids.ui_id("ln_ctx_launch"),
+            ctx_inspect: ids.ui_id("ln_ctx_inspect"),
+            ctx_filter_cat: ids.ui_id("ln_ctx_filter_cat"),
+            ctx_copy_cli: ids.ui_id("ln_ctx_copy_cli"),
+        }
+    }
+}
+
+// --- Launcher Theme & View Enums ---
+
+@derive(Eq, Hash, Display)
+pub enum LauncherTheme {
+    Obsidian,
+    WarmPaper,
+    Light,
+    NordicStudio,
+}
+
+impl LauncherTheme {
+    pub fn label(&self) -> string {
+        match self {
+            .Obsidian => "Obsidian",
+            .WarmPaper => "Warm Paper",
+            .Light => "Light",
+            .NordicStudio => "Nordic Studio",
+        }
+    }
+
+    pub fn icon(&self) -> string {
+        match self {
+            .Obsidian => "moon",
+            .WarmPaper => "sun",
+            .Light => "sun",
+            .NordicStudio => "palette",
+        }
+    }
+
+    pub fn is_light(&self) -> bool {
+        match self {
+            .Obsidian => false,
+            .WarmPaper => true,
+            .Light => true,
+            .NordicStudio => true,
+        }
+    }
+
+    pub fn next(&self) -> LauncherTheme {
+        match self {
+            .Obsidian => .WarmPaper,
+            .WarmPaper => .Light,
+            .Light => .NordicStudio,
+            .NordicStudio => .Obsidian,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> LauncherTheme {
+        if idx == 1 { return .WarmPaper }
+        if idx == 2 { return .Light }
+        if idx == 3 { return .NordicStudio }
+        .Obsidian
+    }
+
+    pub fn index(&self) -> i32 {
+        match self {
+            .Obsidian => 0,
+            .WarmPaper => 1,
+            .Light => 2,
+            .NordicStudio => 3,
+        }
+    }
+
+    pub fn from_cli(name: string) -> Option<LauncherTheme> {
+        low := cat.to_lower_ascii(&name)
+        if low == "obsidian" || low == "dark" { return .Some(.Obsidian) }
+        if low == "paper" || low == "warm" || low == "warm-paper" { return .Some(.WarmPaper) }
+        if low == "light" { return .Some(.Light) }
+        if low == "nordic" || low == "studio" || low == "nordic-studio" { return .Some(.NordicStudio) }
+        .None
+    }
+
+    pub fn to_theme(&self) -> theme.Theme {
+        match self {
+            .Obsidian => theme.Theme::obsidian_ink(),
+            .WarmPaper => theme.Theme::warm_paper(),
+            .Light => theme.Theme::light(),
+            .NordicStudio => theme.Theme::nordic_studio(),
+        }
+    }
+}
+
+@derive(Eq, Hash, Display)
+pub enum ViewMode {
+    Grid,
+    List,
+}
+
+@derive(Eq, Hash, Display)
+pub enum FocusZone {
+    Grid,
+    Search,
+    Categories,
+}
+
+pub struct LaunchedSession {
+    app_idx: i32,
+    slug: string,
+    title: string,
+    pid: i32,
+    running: bool,
+    simulated: bool,
+    launch_seq: i32,
+}
+
+// --- Native Non-Blocking Process Helpers ---
+
+fn is_safe_slug(slug: &string) -> bool {
+    if slug.len == 0 || slug.len > 48 { return false }
+    for i in 0..slug.len {
+        b := slug[i]
+        ok := (b >= u8(97) && b <= u8(122)) ||
+            (b >= u8(65) && b <= u8(90)) ||
+            (b >= u8(48) && b <= u8(57)) ||
+            b == u8(95) || b == u8(45)
+        if !ok { return false }
+    }
+    true
+}
+
+fn trim_ascii_ws(s: string) -> string {
+    mut lo: i32 = 0
+    mut hi: i32 = s.len
+    while lo < hi && (s[lo] == b' ' || s[lo] == b'\t' || s[lo] == b'\n' || s[lo] == b'\r') {
+        lo += 1
+    }
+    while hi > lo && (s[hi - 1] == b' ' || s[hi - 1] == b'\t' || s[hi - 1] == b'\n' || s[hi - 1] == b'\r') {
+        hi -= 1
+    }
+    if lo == 0 && hi == s.len { return s.clone() }
+    s[lo..hi]
+}
+
+fn spawn_example_detached(repo_root: &string, slug: &string) -> Result<i32, string> {
+    if target_is("wasm32") {
+        return .Err("Native launching is unavailable in WebAssembly preview")
+    }
+    if !is_safe_slug(slug) {
+        return .Err("Invalid example name")
+    }
+    script := "PATH=\"$HOME/.local/bin:$HOME/.dunder/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"; " +
+        "dunder run --example '" + slug.clone() + "' </dev/null >/dev/null 2>&1 & printf '%s' \"$!\""
+    mut cmd := proc.Command::new("/bin/sh", ["-c", script])
+    if repo_root.len > 0 {
+        cmd.set_cwd(repo_root.clone())
+    }
+    cmd.set_timeout(5000)
+    out := cmd.exec()
+    if !out.ok || out.code != 0 {
+        return .Err(f"Could not launch '{slug}' (exit {out.code})")
+    }
+    pid_str := trim_ascii_ws(out.stdout_text())
+    match app_rt.parse_i32_str(pid_str) {
+        .Some(pid) if pid > 0 => .Ok(pid),
+        _ => .Err("Spawned process did not report a PID"),
+    }
+}
+
+fn is_pid_alive(pid: i32) -> bool {
+    if target_is("wasm32") || pid <= 0 { return false }
+    mut cmd := proc.Command::new("/bin/kill", ["-0", f"{pid}"])
+    cmd.set_timeout(1500)
+    out := cmd.exec()
+    out.ok && out.code == 0
+}
+
+fn terminate_pid(pid: i32) -> bool {
+    if target_is("wasm32") || pid <= 0 { return false }
+    mut cmd := proc.Command::new("/bin/kill", ["-TERM", f"{pid}"])
+    cmd.set_timeout(1500)
+    out := cmd.exec()
+    out.ok && out.code == 0
+}
+
+// --- Main Launcher State ---
+
+pub struct LauncherState {
+    ids: LauncherIds,
+    apps: []cat.ShowcaseApp,
+    filtered: []i32,
+
+    selected_category: cat.AppCategory,
+    selected_app_idx: i32,
+    view_mode: ViewMode,
+    theme_choice: LauncherTheme,
+    show_inspector: bool,
+    inspector_modal_open: bool,
+    focus_zone: FocusZone,
+
+    search: inputs.TextInputState,
+    palette: ov_kit.CommandPaletteState,
+    palette_items: []ov_kit.CommandItem,
+    overlays: ov_host.OverlayHost,
+
+    sessions: []LaunchedSession,
+    recent_app_indices: []i32,
+    next_launch_seq: i32,
+    status_message: string,
+    status_is_error: bool,
+
+    repo_root: string,
+    spawn_enabled: bool,
+
+    viewport_w: f32,
+    viewport_h: f32,
+    traffic_inset: f32,
+    titlebar_height: f32,
+    ctx_target_app_idx: i32,
+}
+
+impl LauncherState {
+    pub fn new() -> Self {
+        apps := cat.build_catalog()
+        mut search := inputs.TextInputState::new("", "Search 42 Stilrent apps...")
+        search.focused = false
+
+        mut palette_items: []ov_kit.CommandItem = []
+        for i in 0..apps.len {
+            a := &apps[i]
+            palette_items.push(ov_kit.CommandItem::new(
+                u64(i + 1),
+                a.title.clone() + " — " + a.subtitle.clone(),
+                cat.category_label(a.category),
+                a.slug.clone(),
+            ))
+        }
+        // Append quick theme/view commands to the Command Palette
+        palette_items.push(ov_kit.CommandItem::new(u64(101), "Switch Theme: Obsidian", "Theme", ""))
+        palette_items.push(ov_kit.CommandItem::new(u64(102), "Switch Theme: Warm Paper", "Theme", ""))
+        palette_items.push(ov_kit.CommandItem::new(u64(103), "Switch Theme: Light", "Theme", ""))
+        palette_items.push(ov_kit.CommandItem::new(u64(104), "Switch Theme: Nordic Studio", "Theme", ""))
+        palette_items.push(ov_kit.CommandItem::new(u64(105), "Toggle Grid / List View", "View", ""))
+
+        mut st := Self {
+            ids: LauncherIds::new(),
+            apps: move apps,
+            filtered: [],
+
+            selected_category: .All,
+            selected_app_idx: 0,
+            view_mode: .Grid,
+            theme_choice: .Obsidian,
+            show_inspector: true,
+            inspector_modal_open: false,
+            focus_zone: .Grid,
+
+            search: move search,
+            palette: ov_kit.CommandPaletteState::new(),
+            palette_items: move palette_items,
+            overlays: ov_host.OverlayHost::with_viewport(1440.0, 900.0),
+
+            sessions: [],
+            recent_app_indices: [],
+            next_launch_seq: 1,
+            status_message: "Select any app and press Launch or Enter",
+            status_is_error: false,
+
+            repo_root: cat.detect_repo_root(),
+            spawn_enabled: !target_is("wasm32"),
+
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
+            traffic_inset: 84.0,
+            titlebar_height: 52.0,
+            ctx_target_app_idx: 0,
+        }
+        st.rebuild_filtered()
+        st
+    }
+
+    pub fn set_spawn_enabled(&mut self, enabled: bool) {
+        self.spawn_enabled = enabled && !target_is("wasm32")
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        if w > 0.0 { self.viewport_w = w }
+        if h > 0.0 { self.viewport_h = h }
+        self.overlays.set_viewport(self.viewport_w, self.viewport_h)
+    }
+
+    pub fn set_traffic_inset(&mut self, inset: f32) {
+        self.traffic_inset = inset
+    }
+
+    pub fn set_titlebar_height(&mut self, h: f32) {
+        if h > 0.0 { self.titlebar_height = h }
+    }
+
+    pub fn current_theme(&self) -> theme.Theme {
+        self.theme_choice.to_theme()
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.viewport_w < 820.0
+    }
+
+    pub fn shows_docked_inspector(&self) -> bool {
+        self.show_inspector && self.viewport_w >= 1080.0
+    }
+
+    pub fn main_content_width(&self) -> f32 {
+        insp_w: f32 = if self.shows_docked_inspector() { 348.0 } else { 0.0 }
+        w := self.viewport_w - insp_w - 36.0
+        if w > 240.0 { w } else { 240.0 }
+    }
+
+    pub fn grid_columns(&self) -> i32 {
+        if self.view_mode == .List { return 1 }
+        resp.auto_fit_cols(self.main_content_width(), 248.0, 14.0, 4)
+    }
+
+    pub fn category_item_count(&self, c: cat.AppCategory) -> i32 {
+        if c == .All { return self.apps.len }
+        mut count: i32 = 0
+        for i in 0..self.apps.len {
+            if self.apps[i].category == c {
+                count += 1
+            }
+        }
+        count
+    }
+
+    pub fn running_count(&self) -> i32 {
+        mut count: i32 = 0
+        for i in 0..self.sessions.len {
+            if self.sessions[i].running {
+                count += 1
+            }
+        }
+        count
+    }
+
+    pub fn is_app_running(&self, app_idx: i32) -> bool {
+        for i in 0..self.sessions.len {
+            if self.sessions[i].app_idx == app_idx && self.sessions[i].running {
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn active_session_for_app(&self, app_idx: i32) -> i32 {
+        mut i := self.sessions.len - 1
+        while i >= 0 {
+            if self.sessions[i].app_idx == app_idx && self.sessions[i].running {
+                return i
+            }
+            i -= 1
+        }
+        -1
+    }
+
+    pub fn selected_app(&self) -> &cat.ShowcaseApp {
+        idx := if self.selected_app_idx >= 0 && self.selected_app_idx < self.apps.len {
+            self.selected_app_idx
+        } else {
+            0
+        }
+        &self.apps[idx]
+    }
+
+    pub fn selected_filtered_pos(&self) -> i32 {
+        for i in 0..self.filtered.len {
+            if self.filtered[i] == self.selected_app_idx {
+                return i
+            }
+        }
+        -1
+    }
+
+    pub fn rebuild_filtered(&mut self) {
+        self.filtered.clear()
+        mut scores: []i32 = []
+        query := self.search.value.clone()
+
+        for i in 0..self.apps.len {
+            app := &self.apps[i]
+            if self.selected_category != .All && app.category != self.selected_category {
+                continue
+            }
+            sc := cat.app_matches_query(app, &query)
+            if sc > 0 {
+                self.filtered.push(i)
+                scores.push(sc)
+            }
+        }
+
+        // Stable insertion sort by score descending (preserves curated catalog order when query is empty)
+        if query.len > 0 {
+            for i in 1..self.filtered.len {
+                idx_v := self.filtered[i]
+                sc_v := scores[i]
+                mut j := i - 1
+                while j >= 0 && scores[j] < sc_v {
+                    self.filtered[j + 1] = self.filtered[j]
+                    scores[j + 1] = scores[j]
+                    j -= 1
+                }
+                self.filtered[j + 1] = idx_v
+                scores[j + 1] = sc_v
+            }
+        }
+
+        // Keep selection inside filtered set whenever non-empty
+        if self.filtered.len > 0 {
+            mut found := false
+            for i in 0..self.filtered.len {
+                if self.filtered[i] == self.selected_app_idx {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                self.selected_app_idx = self.filtered[0]
+            }
+        }
+    }
+
+    pub fn set_category(&mut self, c: cat.AppCategory) {
+        self.selected_category = c
+        self.rebuild_filtered()
+    }
+
+    pub fn set_search_query(&mut self, q: string) {
+        self.search.set_value(q)
+        self.rebuild_filtered()
+    }
+
+    pub fn focus_search(&mut self) {
+        self.search.focused = true
+        self.search.select_all()
+        self.focus_zone = .Search
+    }
+
+    pub fn blur_search(&mut self) {
+        self.search.focused = false
+        self.focus_zone = .Grid
+    }
+
+    pub fn select_app(&mut self, app_idx: i32) {
+        if app_idx >= 0 && app_idx < self.apps.len {
+            self.selected_app_idx = app_idx
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: i32) -> bool {
+        if self.filtered.len == 0 { return false }
+        pos := self.selected_filtered_pos()
+        cur := if pos >= 0 { pos } else { 0 }
+        mut next := cur + delta
+        if next < 0 { next = 0 }
+        if next >= self.filtered.len { next = self.filtered.len - 1 }
+        if next == cur && pos >= 0 { return false }
+        self.selected_app_idx = self.filtered[next]
+        true
+    }
+
+    fn record_recent(&mut self, app_idx: i32) {
+        mut next: []i32 = [app_idx]
+        for i in 0..self.recent_app_indices.len {
+            if self.recent_app_indices[i] != app_idx && next.len < 6 {
+                next.push(self.recent_app_indices[i])
+            }
+        }
+        self.recent_app_indices = move next
+    }
+
+    pub fn refresh_running_status(&mut self) -> bool {
+        if !self.spawn_enabled || target_is("wasm32") { return false }
+        mut changed := false
+        for i in 0..self.sessions.len {
+            if self.sessions[i].running && !self.sessions[i].simulated {
+                if !is_pid_alive(self.sessions[i].pid) {
+                    self.sessions[i].running = false
+                    changed = true
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn stop_session(&mut self, sess_idx: i32) -> bool {
+        if sess_idx < 0 || sess_idx >= self.sessions.len { return false }
+        if !self.sessions[sess_idx].running { return false }
+        if !self.sessions[sess_idx].simulated && self.spawn_enabled {
+            _ := terminate_pid(self.sessions[sess_idx].pid)
+        }
+        self.sessions[sess_idx].running = false
+        title := self.sessions[sess_idx].title.clone()
+        self.status_message = f"Stopped {title}"
+        self.status_is_error = false
+        true
+    }
+
+    pub fn launch_app(&mut self, app_idx: i32) -> bool {
+        if app_idx < 0 || app_idx >= self.apps.len { return false }
+        self.selected_app_idx = app_idx
+        slug := self.apps[app_idx].slug.clone()
+        title := self.apps[app_idx].title.clone()
+        seq := self.next_launch_seq
+        self.next_launch_seq += 1
+        self.record_recent(app_idx)
+
+        if target_is("wasm32") {
+            self.sessions.push(LaunchedSession {
+                app_idx: app_idx,
+                slug: slug.clone(),
+                title: title.clone(),
+                pid: 0,
+                running: false,
+                simulated: true,
+                launch_seq: seq,
+            })
+            self.status_message = f"Web preview: run `dunder run --example {slug}` locally"
+            self.status_is_error = false
+            return true
+        }
+
+        if !self.spawn_enabled {
+            self.sessions.push(LaunchedSession {
+                app_idx: app_idx,
+                slug: slug.clone(),
+                title: title.clone(),
+                pid: 10000 + seq,
+                running: true,
+                simulated: true,
+                launch_seq: seq,
+            })
+            self.status_message = f"Launched {title} (`dunder run --example {slug}`)"
+            self.status_is_error = false
+            return true
+        }
+
+        // Native non-blocking background launch
+        _ := self.refresh_running_status()
+        match spawn_example_detached(&self.repo_root, &slug) {
+            .Ok(pid) => {
+                self.sessions.push(LaunchedSession {
+                    app_idx: app_idx,
+                    slug: slug.clone(),
+                    title: title.clone(),
+                    pid: pid,
+                    running: true,
+                    simulated: false,
+                    launch_seq: seq,
+                })
+                self.status_message = f"Launched {title} (PID {pid})"
+                self.status_is_error = false
+            },
+            .Err(err) => {
+                self.status_message = err
+                self.status_is_error = true
+            },
+        }
+        true
+    }
+
+    pub fn build_context_menu_items(&self) -> []ov_kit.ContextMenuItem {
+        idx := if self.ctx_target_app_idx >= 0 && self.ctx_target_app_idx < self.apps.len {
+            self.ctx_target_app_idx
+        } else {
+            self.selected_app_idx
+        }
+        app := &self.apps[idx]
+        cat_lbl := cat.category_label(app.category)
+        mut items: []ov_kit.ContextMenuItem = []
+        items.push(ov_kit.ContextMenuItem::header(app.title.clone() + " · " + cat_lbl.clone()))
+        items.push(ov_kit.ContextMenuItem::item("Launch " + app.title.clone(), "↵", self.ids.ctx_launch).with_icon("play"))
+        items.push(ov_kit.ContextMenuItem::item("Inspect Details", "", self.ids.ctx_inspect).with_icon("inspector"))
+        items.push(ov_kit.ContextMenuItem::separator())
+        items.push(ov_kit.ContextMenuItem::item("Filter: " + cat_lbl, "", self.ids.ctx_filter_cat).with_icon("filter"))
+        items.push(ov_kit.ContextMenuItem::item("Show CLI Command", "", self.ids.ctx_copy_cli).with_icon("terminal"))
+        items
+    }
+
+    fn execute_palette_command(&mut self, cmd_id: u64) -> bool {
+        self.palette.open = false
+        if cmd_id >= u64(1) && cmd_id <= u64(self.apps.len) {
+            idx := i32(cmd_id - u64(1))
+            return self.launch_app(idx)
+        }
+        if cmd_id == u64(101) { self.theme_choice = .Obsidian; return true }
+        if cmd_id == u64(102) { self.theme_choice = .WarmPaper; return true }
+        if cmd_id == u64(103) { self.theme_choice = .Light; return true }
+        if cmd_id == u64(104) { self.theme_choice = .NordicStudio; return true }
+        if cmd_id == u64(105) {
+            self.view_mode = if self.view_mode == .Grid { .List } else { .Grid }
+            return true
+        }
+        false
+    }
+
+    fn handle_palette_event(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Click(cid, _, _) => {
+                if cid == self.ids.palette_dismiss {
+                    self.palette.open = false
+                    return true
+                }
+                if cid >= self.ids.palette_items_base {
+                    rel := cid - self.ids.palette_items_base
+                    if rel > u64(0) && rel < u64(200) {
+                        return self.execute_palette_command(rel)
+                    }
+                }
+                false
+            },
+            .Key(code, _, _) => {
+                match code {
+                    .Escape => { self.palette.open = false; true },
+                    .Up => { self.palette.move_up(); true },
+                    .Down => { self.palette.move_down(); true },
+                    .Return => {
+                        match self.palette.selected_command_id(&self.palette_items) {
+                            .Some(cid) => self.execute_palette_command(cid),
+                            .None => { self.palette.open = false; true },
+                        }
+                    },
+                    .Backspace => {
+                        if self.palette.query.len > 0 {
+                            next_q := self.palette.query[0..(self.palette.query.len - 1)]
+                            self.palette.set_query(next_q, &self.palette_items)
+                        }
+                        true
+                    },
+                    _ => false,
+                }
+            },
+            .Text(txt) => {
+                if txt.len > 0 {
+                    next_q := self.palette.query.clone() + txt.clone()
+                    self.palette.set_query(next_q, &self.palette_items)
+                    return true
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    pub fn handle_event(&mut self, ev: &ui.UiEvent) -> bool {
+        // 1. Keep viewport & OverlayHost synchronized
+        match ev {
+            .Resize(sz, _) => {
+                self.set_viewport(sz.w, sz.h)
+                if self.shows_docked_inspector() {
+                    self.inspector_modal_open = false
+                }
+                return true
+            },
+            _ => {},
+        }
+
+        // 2. Command Palette intercepts when open
+        if self.palette.open {
+            return self.handle_palette_event(ev)
+        }
+
+        // 3. OverlayHost (Context Menu & Popovers)
+        ctx_items := self.build_context_menu_items()
+        ov_res := self.overlays.handle_event(ev, &ctx_items)
+        match ov_res.opened_target() {
+            .Some(tid) => {
+                match self.ids.ctx_cards.index_of(tid) {
+                    .Some(idx) if idx < self.apps.len => {
+                        self.ctx_target_app_idx = idx
+                        self.selected_app_idx = idx
+                    },
+                    _ => {},
+                }
+            },
+            .None => {},
+        }
+        match ov_res.action() {
+            .Some(aid) => {
+                if aid == self.ids.ctx_launch {
+                    return self.launch_app(self.ctx_target_app_idx)
+                }
+                if aid == self.ids.ctx_inspect {
+                    self.selected_app_idx = self.ctx_target_app_idx
+                    if self.shows_docked_inspector() {
+                        self.show_inspector = true
+                    } else {
+                        self.inspector_modal_open = true
+                    }
+                    return true
+                }
+                if aid == self.ids.ctx_filter_cat {
+                    if self.ctx_target_app_idx >= 0 && self.ctx_target_app_idx < self.apps.len {
+                        c := self.apps[self.ctx_target_app_idx].category
+                        self.set_category(c)
+                    }
+                    return true
+                }
+                if aid == self.ids.ctx_copy_cli {
+                    if self.ctx_target_app_idx >= 0 && self.ctx_target_app_idx < self.apps.len {
+                        cmd := self.apps[self.ctx_target_app_idx].cli_command()
+                        self.status_message = f"CLI: {cmd}"
+                        self.status_is_error = false
+                    }
+                    return true
+                }
+            },
+            .None => {},
+        }
+        if ov_res.is_consumed() {
+            return ov_res.is_dirty()
+        }
+
+        // 4. Global keyboard shortcuts & search routing
+        match ev {
+            .Key(code, _, mods) => {
+                primary := mods.cmd() || mods.ctrl()
+
+                // Cmd/Ctrl + Shift + P -> Command Palette
+                if primary && mods.shift() {
+                    match code {
+                        .Char(ch) if ch == u16(112) || ch == u16(80) || ch == input.KEY_P => {
+                            self.blur_search()
+                            self.overlays.close_all()
+                            self.palette.toggle(&self.palette_items)
+                            return true
+                        },
+                        _ => {},
+                    }
+                }
+
+                // Cmd/Ctrl + K -> focus search bar
+                if primary && !mods.shift() {
+                    match code {
+                        .Char(ch) if ch == u16(107) || ch == u16(75) || ch == input.KEY_K => {
+                            self.overlays.close_all()
+                            self.focus_search()
+                            return true
+                        },
+                        _ => {},
+                    }
+                }
+
+                // Escape: dismiss modal -> clear/blur search -> reset category
+                match code {
+                    .Escape => {
+                        if self.inspector_modal_open {
+                            self.inspector_modal_open = false
+                            return true
+                        }
+                        if self.search.value.len > 0 {
+                            self.set_search_query("")
+                            self.blur_search()
+                            return true
+                        }
+                        if self.search.focused {
+                            self.blur_search()
+                            return true
+                        }
+                        if self.selected_category != .All {
+                            self.set_category(.All)
+                            return true
+                        }
+                        return false
+                    },
+                    .Tab => {
+                        if mods.shift() {
+                            self.focus_zone = match self.focus_zone {
+                                .Search => .Grid,
+                                .Categories => .Search,
+                                .Grid => .Categories,
+                            }
+                        } else {
+                            self.focus_zone = match self.focus_zone {
+                                .Search => .Categories,
+                                .Categories => .Grid,
+                                .Grid => .Search,
+                            }
+                        }
+                        self.search.focused = self.focus_zone == .Search
+                        return true
+                    },
+                    .Return => {
+                        if self.filtered.len > 0 {
+                            return self.launch_app(self.selected_app_idx)
+                        }
+                        return false
+                    },
+                    _ => {},
+                }
+
+                // Arrow navigation works smoothly even while search is focused for Up/Down,
+                // and for all 4 directions when Grid/Categories is focused!
+                if !self.search.focused {
+                    match code {
+                        .Right => {
+                            if self.focus_zone == .Categories {
+                                next_c := (cat.category_index(self.selected_category) + 1) % cat.category_count()
+                                self.set_category(cat.category_from_index(next_c))
+                                return true
+                            }
+                            return self.move_selection(1)
+                        },
+                        .Left => {
+                            if self.focus_zone == .Categories {
+                                prev_c := (cat.category_index(self.selected_category) + cat.category_count() - 1) % cat.category_count()
+                                self.set_category(cat.category_from_index(prev_c))
+                                return true
+                            }
+                            return self.move_selection(-1)
+                        },
+                        .Down => {
+                            return self.move_selection(self.grid_columns())
+                        },
+                        .Up => {
+                            return self.move_selection(-self.grid_columns())
+                        },
+                        _ => {},
+                    }
+                } else {
+                    match code {
+                        .Down => { return self.move_selection(self.grid_columns()) },
+                        .Up => { return self.move_selection(-self.grid_columns()) },
+                        _ => {},
+                    }
+                }
+            },
+            .Text(txt) => {
+                // `/` when search isn't focused immediately focuses search without inserting `/`
+                if !self.search.focused && txt == "/" {
+                    self.focus_search()
+                    return true
+                }
+            },
+            _ => {},
+        }
+
+        // 5. Search bar TextInputState handling (when focused or clicked)
+        if self.search.focused {
+            before := self.search.value.clone()
+            before_cur := self.search.cursor
+            before_anc := self.search.anchor
+            changed := self.search.handle_event(ev, self.ids.search_input)
+            if changed || self.search.value != before {
+                self.rebuild_filtered()
+                return true
+            }
+            if self.search.cursor != before_cur || self.search.anchor != before_anc {
+                return true
+            }
+        }
+
+        // 6. Clicks on launcher controls & cards
+        match ev {
+            .Click(cid, btn, click_count) => {
+                if btn != .Left { return false }
+
+                if cid == self.ids.search_input {
+                    self.search.focused = true
+                    self.focus_zone = .Search
+                    _ := self.search.handle_event(ev, self.ids.search_input)
+                    return true
+                }
+                if cid == self.ids.search_clear {
+                    self.set_search_query("")
+                    self.search.focused = true
+                    self.focus_zone = .Search
+                    return true
+                }
+
+                // Clicking outside search blurs search
+                if self.search.focused {
+                    self.search.focused = false
+                    self.focus_zone = .Grid
+                }
+
+                if cid == self.ids.inspector_modal_dismiss {
+                    self.inspector_modal_open = false
+                    return true
+                }
+
+                if cid == self.ids.view_grid {
+                    self.view_mode = .Grid
+                    return true
+                }
+                if cid == self.ids.view_list {
+                    self.view_mode = .List
+                    return true
+                }
+                if cid == self.ids.theme_cycle {
+                    _ := self.overlays.toggle_popover(self.ids.theme_popover)
+                    return true
+                }
+                match self.ids.theme_opts.index_of(cid) {
+                    .Some(ti) => {
+                        self.theme_choice = LauncherTheme::from_index(ti)
+                        self.overlays.close_popover()
+                        return true
+                    },
+                    .None => {},
+                }
+                if cid == self.ids.running_toggle {
+                    _ := self.refresh_running_status()
+                    _ := self.overlays.toggle_popover(self.ids.running_popover)
+                    return true
+                }
+                if cid == self.ids.running_refresh {
+                    _ := self.refresh_running_status()
+                    return true
+                }
+                if cid == self.ids.inspector_toggle {
+                    if self.viewport_w >= 1080.0 {
+                        self.show_inspector = !self.show_inspector
+                    } else {
+                        self.inspector_modal_open = !self.inspector_modal_open
+                    }
+                    return true
+                }
+                if cid == self.ids.palette_toggle {
+                    self.overlays.close_all()
+                    self.palette.toggle(&self.palette_items)
+                    return true
+                }
+                if cid == self.ids.launch_primary {
+                    return self.launch_app(self.selected_app_idx)
+                }
+                if cid == self.ids.stop_selected {
+                    sidx := self.active_session_for_app(self.selected_app_idx)
+                    if sidx >= 0 {
+                        return self.stop_session(sidx)
+                    }
+                    return false
+                }
+                if cid == self.ids.copy_cli {
+                    cmd := self.selected_app().cli_command()
+                    self.status_message = f"CLI: {cmd}"
+                    self.status_is_error = false
+                    return true
+                }
+
+                // Category pills
+                match self.ids.categories.index_of(cid) {
+                    .Some(ci) if ci < cat.category_count() => {
+                        self.set_category(cat.category_from_index(ci))
+                        return true
+                    },
+                    _ => {},
+                }
+
+                // Quick-launch buttons on cards
+                match self.ids.quick_launch.index_of(cid) {
+                    .Some(idx) if idx < self.apps.len => {
+                        return self.launch_app(idx)
+                    },
+                    _ => {},
+                }
+
+                // Card selection (single click selects & opens detail drawer on narrow screens; double-click launches!)
+                match self.ids.cards.index_of(cid) {
+                    .Some(idx) if idx < self.apps.len => {
+                        self.select_app(idx)
+                        if click_count >= 2 {
+                            return self.launch_app(idx)
+                        }
+                        if !self.shows_docked_inspector() {
+                            self.inspector_modal_open = true
+                        }
+                        return true
+                    },
+                    _ => {},
+                }
+
+                // Recent launches click -> select
+                match self.ids.recent_items.index_of(cid) {
+                    .Some(ri) if ri < self.recent_app_indices.len => {
+                        self.select_app(self.recent_app_indices[ri])
+                        return true
+                    },
+                    _ => {},
+                }
+
+                // Stop running app button in popover
+                match self.ids.stop_running.index_of(cid) {
+                    .Some(si) if si < self.sessions.len => {
+                        return self.stop_session(si)
+                    },
+                    _ => {},
+                }
+
+                false
+            },
+            _ => ov_res.is_dirty(),
+        }
+    }
+}
