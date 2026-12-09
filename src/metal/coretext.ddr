@@ -3,6 +3,7 @@ capability unsafe
 import ..linux.fonts as linux_fonts
 import ..objc as objc
 import ..web.ffi as wffi
+import ..windows.fonts as win_fonts
 import .ffi as mffi
 import std.bytes as bytes
 import std.ffi as ffi
@@ -86,6 +87,7 @@ pub struct FontSystem {
     adv_cache: []CachedAdvance,
     adv_count: i32,
     linux_ft: linux_fonts.LinuxFtContext,
+    win_ft: win_fonts.WinFontContext,
 }
 
 fn hash_adv_key(family_id: u32, size_q: i32, codepoint: u32) -> u64 {
@@ -251,6 +253,7 @@ impl FontSystem {
             adv_cache: [],
             adv_count: 0,
             linux_ft: linux_fonts.LinuxFtContext::empty(),
+            win_ft: win_fonts.WinFontContext::empty(),
         }
     }
 
@@ -270,6 +273,13 @@ impl FontSystem {
                 }
             }
             self.linux_ft.dispose()
+        } else if target_is("windows") {
+            for i in 0..self.faces.len {
+                if !self.faces[i].ft_face.is_null() {
+                    self.win_ft.done_face(self.faces[i].ft_face)
+                }
+            }
+            self.win_ft.dispose()
         }
         self.faces.clear()
         self.last_face_idx = -1
@@ -293,6 +303,12 @@ impl FontSystem {
             for i in 0..self.faces.len {
                 if !self.faces[i].ft_face.is_null() {
                     self.linux_ft.done_face(self.faces[i].ft_face)
+                }
+            }
+        } else if target_is("windows") {
+            for i in 0..self.faces.len {
+                if !self.faces[i].ft_face.is_null() {
+                    self.win_ft.done_face(self.faces[i].ft_face)
                 }
             }
         }
@@ -384,6 +400,42 @@ impl FontSystem {
             mut ascii_gid: [u16; 128] = [0; 128]
             for c in 0..128 {
                 (g, a) := self.linux_ft.lookup_glyph_and_advance(face, u32(c), pt_f)
+                ascii_gid[c] = g
+                ascii_adv[c] = a
+            }
+            tab_adv := compute_tabular_digit_adv(&ascii_adv, pt_f)
+            idx := self.faces.len
+            self.faces.push(CachedFont {
+                family_id: family_id,
+                size_q: size_q,
+                ct_font: ffi.null_mut<mffi.CTFont>(),
+                ft_face: face,
+                metrics: metrics,
+                ascii_adv: ascii_adv,
+                ascii_gid: ascii_gid,
+                tabular_digit_adv: tab_adv,
+            })
+            self.last_face_idx = idx
+            self.last_family_id = family_id
+            self.last_size_q = size_q
+            return idx
+        } else if target_is("windows") {
+            face := self.win_ft.open_face_for_family(family_id, &self.custom_names, actual_pt)
+            (ascent, descent, leading, x_h, cap_h) := self.win_ft.face_metrics(face, clamped)
+            lh := (ascent + descent + leading).ceil()
+            metrics := FontMetrics {
+                ascent: ascent,
+                descent: descent,
+                leading: leading,
+                line_height: if lh < clamped { clamped } else { lh },
+                x_height: x_h,
+                cap_height: cap_h,
+                size: pt_f,
+            }
+            mut ascii_adv: [f32; 128] = [0.0; 128]
+            mut ascii_gid: [u16; 128] = [0; 128]
+            for c in 0..128 {
+                (g, a) := self.win_ft.lookup_glyph_and_advance(face, u32(c), pt_f)
                 ascii_gid[c] = g
                 ascii_adv[c] = a
             }
@@ -558,6 +610,24 @@ impl FontSystem {
         } else if target_is("linux") {
             face := self.faces[idx].ft_face
             (gid, adv_pt) := self.linux_ft.lookup_glyph_and_advance(face, codepoint, size_pt)
+            self.ensure_adv_table()
+            if self.adv_count < 3072 {
+                mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
+                for _ in 0..32 {
+                    if self.adv_cache[slot].key == 0 || self.adv_cache[slot].key == key {
+                        if self.adv_cache[slot].key == 0 {
+                            self.adv_count += 1
+                        }
+                        self.adv_cache[slot] = CachedAdvance { key: key, advance: adv_pt, glyph_id: gid }
+                        break
+                    }
+                    slot = (slot + 1).bit_and(ADV_TABLE_MASK)
+                }
+            }
+            return (gid, adv_pt)
+        } else if target_is("windows") {
+            face := self.faces[idx].ft_face
+            (gid, adv_pt) := self.win_ft.lookup_glyph_and_advance(face, codepoint, size_pt)
             self.ensure_adv_table()
             if self.adv_count < 3072 {
                 mut slot := i32(key.bit_and(u64(ADV_TABLE_MASK)))
@@ -878,6 +948,21 @@ impl FontSystem {
             face := self.faces[idx].ft_face
             (_lgid, logical_adv_pt) := self.lookup_glyph_and_advance(family_id, size_pt, codepoint)
             (gid, w, h, bx, by, _adv_pt, pixels) := self.linux_ft.rasterize_glyph(face, codepoint, s, size_pt)
+            return GlyphRaster {
+                glyph_id: gid,
+                width_px: w,
+                height_px: h,
+                bearing_x_px: bx,
+                bearing_y_px: by,
+                advance_pt: logical_adv_pt,
+                pixels: move pixels,
+            }
+        } else if target_is("windows") {
+            px_size := size_pt * s
+            idx := self.ensure_face(family_id, px_size)
+            face := self.faces[idx].ft_face
+            (_lgid, logical_adv_pt) := self.lookup_glyph_and_advance(family_id, size_pt, codepoint)
+            (gid, w, h, bx, by, _adv_pt, pixels) := self.win_ft.rasterize_glyph(face, codepoint, s, size_pt)
             return GlyphRaster {
                 glyph_id: gid,
                 width_px: w,

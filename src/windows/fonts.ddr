@@ -1,0 +1,618 @@
+// Pure-Dunder Windows native FontSystem backend via gdi32.dll (std.dl, zero C shims, zero third-party DLLs).
+// Uses 4x-supersampled UNHINTED TrueType outlines (`GetGlyphOutlineW` with `GGO_GRAY8_BITMAP | GGO_UNHINTED`),
+// exact subpixel phase-preserving box downsampling (1024-level analytic AA, zero GDI grid-fit jumping),
+// matching unhinted outline metrics & advances, and automatic Windows system fallback chain
+// (Segoe UI Symbol, Consolas, Cambria, Segoe UI Emoji, Arial) for box-drawing & symbols.
+
+capability unsafe
+
+import std.bytes as bytes
+import std.dl as dl
+import std.ffi as ffi
+
+const FW_REGULAR: i32 = 400
+const FW_BOLD: i32 = 700
+const DEFAULT_CHARSET: u32 = 1
+const OUT_TT_PRECIS: u32 = 4
+const CLIP_DEFAULT_PRECIS: u32 = 0
+const ANTIALIASED_QUALITY: u32 = 4
+const DEFAULT_PITCH: u32 = 0
+
+const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1
+const GGO_METRICS: u32 = 0
+const GGO_GRAY8_BITMAP: u32 = 6
+const GGO_GLYPH_INDEX: u32 = 0x0080
+const GGO_UNHINTED: u32 = 0x0100
+const GDI_ERROR_U32: u32 = 0xFFFFFFFF
+
+@repr(C)
+struct TextMetricW {
+    tm_height: i32,
+    tm_ascent: i32,
+    tm_descent: i32,
+    tm_internal_leading: i32,
+    tm_external_leading: i32,
+    tm_ave_char_width: i32,
+    tm_max_char_width: i32,
+    tm_weight: i32,
+    tm_overhang: i32,
+    tm_digitized_aspect_x: i32,
+    tm_digitized_aspect_y: i32,
+    tm_first_char: u16,
+    tm_last_char: u16,
+    tm_default_char: u16,
+    tm_break_char: u16,
+    tm_italic: u8,
+    tm_underlined: u8,
+    tm_struck_out: u8,
+    tm_pitch_and_family: u8,
+    tm_char_set: u8,
+}
+
+@repr(C)
+struct GlyphMetrics {
+    black_box_x: u32,
+    black_box_y: u32,
+    origin_x: i32,
+    origin_y: i32,
+    cell_inc_x: i16,
+    cell_inc_y: i16,
+}
+
+@repr(C)
+struct Mat2 {
+    e11_f: u16,
+    e11_v: i16,
+    e12_f: u16,
+    e12_v: i16,
+    e21_f: u16,
+    e21_v: i16,
+    e22_f: u16,
+    e22_v: i16,
+}
+
+@repr(C)
+struct AbcFloat {
+    a: f32,
+    b: f32,
+    c: f32,
+}
+
+type FnCreateCompatibleDC = extern "system" fn(*mut ffi.c_void) -> *mut ffi.c_void
+type FnDeleteDC = extern "system" fn(*mut ffi.c_void) -> i32
+type FnSelectObject = extern "system" fn(*mut ffi.c_void, *mut ffi.c_void) -> *mut ffi.c_void
+type FnDeleteObject = extern "system" fn(*mut ffi.c_void) -> i32
+type FnCreateFontW = extern "system" fn(
+    i32, i32, i32, i32, i32,
+    u32, u32, u32, u32, u32, u32, u32, u32,
+    *const u16,
+) -> *mut ffi.c_void
+type FnGetTextMetricsW = extern "system" fn(*mut ffi.c_void, *mut TextMetricW) -> i32
+type FnGetGlyphIndicesW = extern "system" fn(*mut ffi.c_void, *const u16, i32, *mut u16, u32) -> u32
+type FnGetGlyphOutlineW = extern "system" fn(
+    *mut ffi.c_void, u32, u32, *mut GlyphMetrics, u32, *mut ffi.c_void, *const Mat2,
+) -> u32
+type FnGetCharABCWidthsFloatW = extern "system" fn(*mut ffi.c_void, u32, u32, *mut AbcFloat) -> i32
+
+struct WinFaceEntry {
+    hfont_hi: *mut ffi.c_void,
+    size_pt: f32,
+    oversample: i32,
+    hi_height: i32,
+    weight: i32,
+    italic: bool,
+    in_use: bool,
+}
+
+struct WinFallbackFont {
+    family: string,
+    hfont: *mut ffi.c_void,
+    last_height: i32,
+}
+
+pub struct WinFontContext {
+    gdi_lib_handle: usize,
+    hdc: *mut ffi.c_void,
+    create_dc: usize,
+    delete_dc: usize,
+    select_obj: usize,
+    delete_obj: usize,
+    create_font: usize,
+    get_tm: usize,
+    get_glyph_indices: usize,
+    get_glyph_outline: usize,
+    get_abc_float: usize,
+    entries: []WinFaceEntry,
+    fallbacks: []WinFallbackFont,
+    fallbacks_loaded: bool,
+    scratch: []u8,
+    accum: []u32,
+    ready: bool,
+}
+
+fn identity_mat2() -> Mat2 {
+    Mat2 {
+        e11_f: 0, e11_v: 1,
+        e12_f: 0, e12_v: 0,
+        e21_f: 0, e21_v: 0,
+        e22_f: 0, e22_v: 1,
+    }
+}
+
+fn floor_div(a: i32, d: i32) -> i32 {
+    q := a / d
+    r := a % d
+    if r < 0 { q - 1 } else { q }
+}
+
+fn ceil_div(a: i32, d: i32) -> i32 {
+    -floor_div(-a, d)
+}
+
+fn choose_oversample(pt: f32) -> i32 {
+    if pt <= 96.0 { 4 } else if pt <= 192.0 { 2 } else { 1 }
+}
+
+fn map_family_spec(family_id: u32, custom_names: &[]string) -> (string, i32, bool) {
+    if family_id == 0 { return ("Segoe UI", FW_REGULAR, false) }
+    if family_id == 1 { return ("Segoe UI", FW_BOLD, false) }
+    if family_id == 2 { return ("Segoe UI", FW_REGULAR, true) }
+    if family_id == 3 { return ("Segoe UI", FW_BOLD, true) }
+    if family_id == 4 { return ("Consolas", FW_REGULAR, false) }
+    if family_id == 5 { return ("Consolas", FW_BOLD, false) }
+    if family_id == 6 { return ("Georgia", FW_REGULAR, false) }
+    if family_id >= 16 {
+        idx := i32(family_id - 16)
+        if idx >= 0 && idx < custom_names.len {
+            name := custom_names[idx].clone()
+            // Map common macOS PostScript names cleanly to Windows equivalents
+            if name == "Menlo-Regular" || name == "SFMono-Regular" { return ("Consolas", FW_REGULAR, false) }
+            if name == "Menlo-Bold" || name == "SFMono-Bold" { return ("Consolas", FW_BOLD, false) }
+            if name == "HelveticaNeue" || name == "Helvetica" { return ("Segoe UI", FW_REGULAR, false) }
+            if name == "HelveticaNeue-Bold" { return ("Segoe UI", FW_BOLD, false) }
+            if name == "TimesNewRomanPSMT" { return ("Times New Roman", FW_REGULAR, false) }
+            return (name, FW_REGULAR, false)
+        }
+    }
+    ("Segoe UI", FW_REGULAR, false)
+}
+
+impl WinFontContext {
+    pub fn empty() -> Self {
+        Self {
+            gdi_lib_handle: 0,
+            hdc: ffi.null_mut<ffi.c_void>(),
+            create_dc: 0,
+            delete_dc: 0,
+            select_obj: 0,
+            delete_obj: 0,
+            create_font: 0,
+            get_tm: 0,
+            get_glyph_indices: 0,
+            get_glyph_outline: 0,
+            get_abc_float: 0,
+            entries: [],
+            fallbacks: [],
+            fallbacks_loaded: false,
+            scratch: [],
+            accum: [],
+            ready: false,
+        }
+    }
+
+    pub fn ensure_init(&mut self) -> bool {
+        if self.ready { return true }
+        if !target_is("windows") { return false }
+        unsafe {
+            lib := match dl.Library::open_first(&["gdi32.dll"], .Now) {
+                .Ok(l) => l,
+                .Err(_) => return false,
+            }
+            p_cdc := match lib.try_symbol("CreateCompatibleDC") { .Some(p) => p, .None => return false }
+            p_ddc := match lib.try_symbol("DeleteDC") { .Some(p) => p, .None => return false }
+            p_sel := match lib.try_symbol("SelectObject") { .Some(p) => p, .None => return false }
+            p_del := match lib.try_symbol("DeleteObject") { .Some(p) => p, .None => return false }
+            p_cf := match lib.try_symbol("CreateFontW") { .Some(p) => p, .None => return false }
+            p_tm := match lib.try_symbol("GetTextMetricsW") { .Some(p) => p, .None => return false }
+            p_ggi := match lib.try_symbol("GetGlyphIndicesW") { .Some(p) => p, .None => return false }
+            p_ggo := match lib.try_symbol("GetGlyphOutlineW") { .Some(p) => p, .None => return false }
+            p_abc := match lib.try_symbol("GetCharABCWidthsFloatW") { .Some(p) => p, .None => ptr(0) }
+
+            f_cdc: FnCreateCompatibleDC = ffi_fn(p_cdc)
+            hdc := f_cdc(ffi.null_mut<ffi.c_void>())
+            if hdc.is_null() { return false }
+
+            self.gdi_lib_handle = usize(lib.leak())
+            self.hdc = hdc
+            self.create_dc = usize(p_cdc)
+            self.delete_dc = usize(p_ddc)
+            self.select_obj = usize(p_sel)
+            self.delete_obj = usize(p_del)
+            self.create_font = usize(p_cf)
+            self.get_tm = usize(p_tm)
+            self.get_glyph_indices = usize(p_ggi)
+            self.get_glyph_outline = usize(p_ggo)
+            self.get_abc_float = usize(p_abc)
+            self.ready = true
+            true
+        }
+    }
+
+    unsafe fn create_hfont(&self, family: string, px_height: i32, weight: i32, italic: bool) -> *mut ffi.c_void {
+        if self.create_font == 0 { return ffi.null_mut<ffi.c_void>() }
+        ws := match ffi.WString::new(family) {
+            .Ok(w) => w,
+            .Err(_) => return ffi.null_mut<ffi.c_void>(),
+        }
+        h := if px_height > 0 { -px_height } else { -16 }
+        f_cf: FnCreateFontW = ffi_fn(self.create_font)
+        f_cf(
+            h,
+            0,
+            0,
+            0,
+            weight,
+            if italic { u32(1) } else { u32(0) },
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            DEFAULT_PITCH,
+            ws.as_w_ptr(),
+        )
+    }
+
+    fn ensure_fallbacks(&mut self) {
+        if self.fallbacks_loaded || !self.ready { return }
+        self.fallbacks_loaded = true
+        names: [string; 5] = [
+            "Segoe UI Symbol",
+            "Consolas",
+            "Cambria",
+            "Segoe UI Emoji",
+            "Arial",
+        ]
+        for i in 0..5 {
+            self.fallbacks.push(WinFallbackFont {
+                family: names[i].clone(),
+                hfont: ffi.null_mut<ffi.c_void>(),
+                last_height: 0,
+            })
+        }
+    }
+
+    pub fn open_face_for_family(&mut self, family_id: u32, custom_names: &[]string, size_pt: f64) -> *mut ffi.c_void {
+        if !self.ensure_init() { return ffi.null_mut<ffi.c_void>() }
+        (family, weight, italic) := map_family_spec(family_id, custom_names)
+        pt := f32(if size_pt < 4.0 { 4.0 } else if size_pt > 512.0 { 512.0 } else { size_pt })
+        ss := choose_oversample(pt)
+        raw_hi := i32((f64(pt) * f64(ss)).round_ties_even())
+        hi_h := if raw_hi > 0 { raw_hi } else { ss }
+        unsafe {
+            hfont_hi := self.create_hfont(family, hi_h, weight, italic)
+            if hfont_hi.is_null() {
+                return ffi.null_mut<ffi.c_void>()
+            }
+            for i in 0..self.entries.len {
+                if !self.entries[i].in_use {
+                    self.entries[i] = WinFaceEntry {
+                        hfont_hi: hfont_hi,
+                        size_pt: pt,
+                        oversample: ss,
+                        hi_height: hi_h,
+                        weight: weight,
+                        italic: italic,
+                        in_use: true,
+                    }
+                    return ffi.from_addr_mut<ffi.c_void>(usize(i + 1))
+                }
+            }
+            idx := self.entries.len
+            self.entries.push(WinFaceEntry {
+                hfont_hi: hfont_hi,
+                size_pt: pt,
+                oversample: ss,
+                hi_height: hi_h,
+                weight: weight,
+                italic: italic,
+                in_use: true,
+            })
+            ffi.from_addr_mut<ffi.c_void>(usize(idx + 1))
+        }
+    }
+
+    pub fn done_face(&mut self, face: *mut ffi.c_void) {
+        if face.is_null() || self.delete_obj == 0 { return }
+        idx := i32(face.addr()) - 1
+        if idx < 0 || idx >= self.entries.len || !self.entries[idx].in_use { return }
+        unsafe {
+            f_del: FnDeleteObject = ffi_fn(self.delete_obj)
+            if !self.entries[idx].hfont_hi.is_null() {
+                _ := f_del(self.entries[idx].hfont_hi)
+                self.entries[idx].hfont_hi = ffi.null_mut<ffi.c_void>()
+            }
+            self.entries[idx].in_use = false
+        }
+    }
+
+    fn face_index(&self, face: *mut ffi.c_void) -> i32 {
+        if face.is_null() { return -1 }
+        idx := i32(face.addr()) - 1
+        if idx < 0 || idx >= self.entries.len || !self.entries[idx].in_use { return -1 }
+        idx
+    }
+
+    pub fn face_metrics(&self, face: *mut ffi.c_void, fallback_pt: f32) -> (f32, f32, f32, f32, f32) {
+        idx := self.face_index(face)
+        if idx < 0 || !self.ready {
+            return (fallback_pt * 0.8, fallback_pt * 0.2, 0.0, fallback_pt * 0.5, fallback_pt * 0.72)
+        }
+        hf := self.entries[idx].hfont_hi
+        div := f32(self.entries[idx].oversample)
+        unsafe {
+            f_sel: FnSelectObject = ffi_fn(self.select_obj)
+            f_tm: FnGetTextMetricsW = ffi_fn(self.get_tm)
+            prev := f_sel(self.hdc, hf)
+            mut tm := ffi.zeroed<TextMetricW>()
+            ok := f_tm(self.hdc, addr_of(&mut tm))
+            _ := f_sel(self.hdc, prev)
+            if ok == 0 || tm.tm_ascent <= 0 {
+                return (fallback_pt * 0.8, fallback_pt * 0.2, 0.0, fallback_pt * 0.5, fallback_pt * 0.72)
+            }
+            ascent := f32(tm.tm_ascent) / div
+            descent := f32(tm.tm_descent) / div
+            leading := if tm.tm_external_leading > 0 { f32(tm.tm_external_leading) / div } else { 0.0 }
+            (ascent, descent, leading, ascent * 0.58, ascent * 0.80)
+        }
+    }
+
+    unsafe fn glyph_index_for_selected_font(&self, codepoint: u32) -> u16 {
+        if codepoint == 0 || codepoint > 0xFFFF || self.get_glyph_indices == 0 {
+            return 0
+        }
+        f_ggi: FnGetGlyphIndicesW = ffi_fn(self.get_glyph_indices)
+        mut ch: u16 = u16(codepoint)
+        mut gid: u16 = 0
+        rc := f_ggi(self.hdc, addr_of(&ch), 1, addr_of(&mut gid), GGI_MARK_NONEXISTING_GLYPHS)
+        if rc == GDI_ERROR_U32 || gid == 0xFFFF {
+            return 0
+        }
+        gid
+    }
+
+    unsafe fn resolve_hfont_for_codepoint(&mut self, primary: *mut ffi.c_void, px_height: i32, codepoint: u32) -> (*mut ffi.c_void, u16) {
+        f_sel: FnSelectObject = ffi_fn(self.select_obj)
+        prev := f_sel(self.hdc, primary)
+        gid := self.glyph_index_for_selected_font(codepoint)
+        _ := f_sel(self.hdc, prev)
+        if gid != 0 || codepoint < 128 || codepoint > 0xFFFF {
+            return (primary, gid)
+        }
+        self.ensure_fallbacks()
+        eff_h := if px_height > 0 { px_height } else { 48 }
+        f_del: FnDeleteObject = ffi_fn(self.delete_obj)
+        for i in 0..self.fallbacks.len {
+            if self.fallbacks[i].hfont.is_null() || self.fallbacks[i].last_height != eff_h {
+                if !self.fallbacks[i].hfont.is_null() {
+                    _ := f_del(self.fallbacks[i].hfont)
+                }
+                self.fallbacks[i].hfont = self.create_hfont(self.fallbacks[i].family.clone(), eff_h, FW_REGULAR, false)
+                self.fallbacks[i].last_height = eff_h
+            }
+            fh := self.fallbacks[i].hfont
+            if fh.is_null() { continue }
+            p2 := f_sel(self.hdc, fh)
+            fgid := self.glyph_index_for_selected_font(codepoint)
+            _ := f_sel(self.hdc, p2)
+            if fgid != 0 {
+                return (fh, fgid)
+            }
+        }
+        (primary, 0)
+    }
+
+    pub fn lookup_glyph_and_advance(&mut self, face: *mut ffi.c_void, codepoint: u32, fallback_pt: f32) -> (u16, f32) {
+        idx := self.face_index(face)
+        if idx < 0 || !self.ready {
+            return (0, fallback_pt * 0.6)
+        }
+        if codepoint == 9 {
+            return (0, fallback_pt * 0.35)
+        }
+        primary := self.entries[idx].hfont_hi
+        div := f32(self.entries[idx].oversample)
+        hi_h := self.entries[idx].hi_height
+        unsafe {
+            (hf, gid) := self.resolve_hfont_for_codepoint(primary, hi_h, codepoint)
+            if gid == 0 {
+                adv := if codepoint == 32 { fallback_pt * 0.30 } else { fallback_pt * 0.55 }
+                return (0, adv)
+            }
+            f_sel: FnSelectObject = ffi_fn(self.select_obj)
+            prev := f_sel(self.hdc, hf)
+            mut adv: f32 = 0.0
+            // Prefer unhinted outline metrics so advances match the unhinted supersampled glyph outlines 1:1
+            f_ggo: FnGetGlyphOutlineW = ffi_fn(self.get_glyph_outline)
+            mut gm := ffi.zeroed<GlyphMetrics>()
+            mat := identity_mat2()
+            rc := f_ggo(
+                self.hdc,
+                u32(gid),
+                GGO_METRICS.bit_or(GGO_GLYPH_INDEX).bit_or(GGO_UNHINTED),
+                addr_of(&mut gm),
+                0,
+                ffi.null_mut<ffi.c_void>(),
+                addr_of(&mat),
+            )
+            if rc != GDI_ERROR_U32 && gm.cell_inc_x > 0 {
+                adv = f32(gm.cell_inc_x) / div
+            }
+            if adv <= 0.0 && self.get_abc_float != 0 && codepoint <= 0xFFFF {
+                f_abc: FnGetCharABCWidthsFloatW = ffi_fn(self.get_abc_float)
+                mut abc := ffi.zeroed<AbcFloat>()
+                if f_abc(self.hdc, codepoint, codepoint, addr_of(&mut abc)) != 0 {
+                    adv = (abc.a + abc.b + abc.c) / div
+                }
+            }
+            _ := f_sel(self.hdc, prev)
+            if adv <= 0.0 {
+                adv = if codepoint == 32 { fallback_pt * 0.30 } else { fallback_pt * 0.55 }
+            }
+            (gid, adv)
+        }
+    }
+
+    pub fn rasterize_glyph(
+        &mut self,
+        face: *mut ffi.c_void,
+        codepoint: u32,
+        scale: f32,
+        fallback_pt: f32,
+    ) -> (u16, i32, i32, f32, f32, f32, []u8) {
+        idx := self.face_index(face)
+        if idx < 0 || !self.ready {
+            return (0, 0, 0, 0.0, 0.0, fallback_pt * 0.6, [])
+        }
+        primary := self.entries[idx].hfont_hi
+        ss := self.entries[idx].oversample
+        hi_h := self.entries[idx].hi_height
+        div_pt := f32(ss) * scale
+        unsafe {
+            (hf, gid) := self.resolve_hfont_for_codepoint(primary, hi_h, codepoint)
+            if gid == 0 || codepoint == 32 || codepoint == 9 || codepoint == 10 || codepoint == 13 {
+                adv := if codepoint == 32 || codepoint == 9 { fallback_pt * 0.30 } else { fallback_pt * 0.55 }
+                return (gid, 0, 0, 0.0, 0.0, adv, [])
+            }
+            f_sel: FnSelectObject = ffi_fn(self.select_obj)
+            f_ggo: FnGetGlyphOutlineW = ffi_fn(self.get_glyph_outline)
+            prev := f_sel(self.hdc, hf)
+            mut gm := ffi.zeroed<GlyphMetrics>()
+            mat := identity_mat2()
+            flags := GGO_GRAY8_BITMAP.bit_or(GGO_GLYPH_INDEX).bit_or(GGO_UNHINTED)
+            needed := f_ggo(
+                self.hdc,
+                u32(gid),
+                flags,
+                addr_of(&mut gm),
+                0,
+                ffi.null_mut<ffi.c_void>(),
+                addr_of(&mat),
+            )
+            if needed == GDI_ERROR_U32 || needed == 0 || gm.black_box_x == 0 || gm.black_box_y == 0 {
+                _ := f_sel(self.hdc, prev)
+                adv_pt := if gm.cell_inc_x > 0 { f32(gm.cell_inc_x) / div_pt } else { fallback_pt * 0.55 }
+                return (gid, 0, 0, 0.0, 0.0, adv_pt, [])
+            }
+            bw_hi := i32(gm.black_box_x)
+            bh_hi := i32(gm.black_box_y)
+            if bw_hi <= 0 || bh_hi <= 0 || bw_hi > 2048 || bh_hi > 2048 || needed > u32(4 * 1024 * 1024) {
+                _ := f_sel(self.hdc, prev)
+                adv_pt := if gm.cell_inc_x > 0 { f32(gm.cell_inc_x) / div_pt } else { fallback_pt * 0.55 }
+                return (gid, 0, 0, 0.0, 0.0, adv_pt, [])
+            }
+            if self.scratch.len < i32(needed) {
+                self.scratch.clear()
+                bytes.pad(&mut self.scratch, i32(needed))
+            }
+            got := f_ggo(
+                self.hdc,
+                u32(gid),
+                flags,
+                addr_of(&mut gm),
+                needed,
+                addr_of(&mut self.scratch[0]).cast<ffi.c_void>(),
+                addr_of(&mat),
+            )
+            _ := f_sel(self.hdc, prev)
+            if got == GDI_ERROR_U32 {
+                adv_pt := if gm.cell_inc_x > 0 { f32(gm.cell_inc_x) / div_pt } else { fallback_pt * 0.55 }
+                return (gid, 0, 0, 0.0, 0.0, adv_pt, [])
+            }
+
+            // Preserve exact subpixel phase (1/ss pixel precision) while box-filtering ss x ss -> 1 output pixel!
+            pad: i32 = 2
+            ox_hi := gm.origin_x
+            oy_hi := gm.origin_y
+            min_x := floor_div(ox_hi, ss) - pad
+            max_x := ceil_div(ox_hi + bw_hi, ss) + pad
+            min_yd := floor_div(-oy_hi, ss) - pad
+            max_yd := ceil_div(-oy_hi + bh_hi, ss) + pad
+            out_w := max_x - min_x
+            out_h := max_yd - min_yd
+            adv_pt := if gm.cell_inc_x > 0 { f32(gm.cell_inc_x) / div_pt } else { fallback_pt * 0.55 }
+            if out_w <= 0 || out_h <= 0 || out_w > 512 || out_h > 512 {
+                return (gid, 0, 0, 0.0, 0.0, adv_pt, [])
+            }
+
+            total_px := out_w * out_h
+            if self.accum.len < total_px {
+                self.accum.clear()
+                for _ in 0..total_px { self.accum.push(0) }
+            } else {
+                for i in 0..total_px { self.accum[i] = 0 }
+            }
+
+            stride := ((bw_hi + 3) / 4) * 4
+            for sy in 0..bh_hi {
+                dy := floor_div(-oy_hi + sy, ss) - min_yd
+                row_off := dy * out_w
+                src_base := sy * stride
+                for sx in 0..bw_hi {
+                    v := u32(self.scratch[src_base + sx])
+                    if v != 0 {
+                        dx := floor_div(ox_hi + sx, ss) - min_x
+                        self.accum[row_off + dx] += v
+                    }
+                }
+            }
+
+            max_sum := u32(ss * ss * 64)
+            half_sum := max_sum / u32(2)
+            mut pixels: []u8 = []
+            bytes.pad(&mut pixels, total_px)
+            for i in 0..total_px {
+                s_val := self.accum[i]
+                if s_val == 0 {
+                    pixels[i] = u8(0)
+                } else if s_val >= max_sum {
+                    pixels[i] = u8(255)
+                } else {
+                    a := (s_val * u32(255) + half_sum) / max_sum
+                    pixels[i] = u8(if a > u32(255) { u32(255) } else { a })
+                }
+            }
+            (gid, out_w, out_h, f32(min_x), f32(-min_yd), adv_pt, move pixels)
+        }
+    }
+
+    pub fn dispose(&mut self) {
+        if self.delete_obj != 0 {
+            unsafe {
+                f_del: FnDeleteObject = ffi_fn(self.delete_obj)
+                for i in 0..self.entries.len {
+                    if self.entries[i].in_use {
+                        if !self.entries[i].hfont_hi.is_null() { _ := f_del(self.entries[i].hfont_hi) }
+                    }
+                }
+                for i in 0..self.fallbacks.len {
+                    if !self.fallbacks[i].hfont.is_null() { _ := f_del(self.fallbacks[i].hfont) }
+                }
+            }
+        }
+        self.entries.clear()
+        self.fallbacks.clear()
+        self.fallbacks_loaded = false
+        if !self.hdc.is_null() && self.delete_dc != 0 {
+            unsafe {
+                f_ddc: FnDeleteDC = ffi_fn(self.delete_dc)
+                _ := f_ddc(self.hdc)
+            }
+            self.hdc = ffi.null_mut<ffi.c_void>()
+        }
+        self.scratch.clear()
+        self.accum.clear()
+        self.ready = false
+    }
+}

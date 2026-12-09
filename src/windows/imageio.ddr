@@ -1,0 +1,232 @@
+// Pure-Dunder Windows native image decoder via gdiplus.dll + ole32.dll + kernel32.dll (std.dl).
+// Zero C shims, zero third-party DLLs; decodes JPEG, PNG, BMP, GIF, and TIFF to straight RGBA8.
+
+capability unsafe
+
+import std.bytes as bytes
+import std.dl as dl
+import std.ffi as ffi
+
+const GMEM_MOVEABLE: u32 = 0x0002
+const IMAGE_LOCK_MODE_READ: u32 = 1
+const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026200A
+
+@repr(C)
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: *const ffi.c_void,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+@repr(C)
+struct GpRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+@repr(C)
+struct GpBitmapData {
+    width: u32,
+    height: u32,
+    stride: i32,
+    pixel_format: i32,
+    scan0: *mut u8,
+    reserved: usize,
+}
+
+type FnGlobalAlloc = extern "system" fn(u32, usize) -> *mut ffi.c_void
+type FnGlobalLock = extern "system" fn(*mut ffi.c_void) -> *mut u8
+type FnGlobalUnlock = extern "system" fn(*mut ffi.c_void) -> i32
+type FnGlobalFree = extern "system" fn(*mut ffi.c_void) -> *mut ffi.c_void
+type FnCreateStreamOnHGlobal = extern "system" fn(*mut ffi.c_void, i32, *mut *mut ffi.c_void) -> i32
+type FnIUnknownRelease = extern "system" fn(*mut ffi.c_void) -> u32
+
+type FnGdiplusStartup = extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut ffi.c_void) -> i32
+type FnGdipCreateBitmapFromStream = extern "system" fn(*mut ffi.c_void, *mut *mut ffi.c_void) -> i32
+type FnGdipGetImageWidth = extern "system" fn(*mut ffi.c_void, *mut u32) -> i32
+type FnGdipGetImageHeight = extern "system" fn(*mut ffi.c_void, *mut u32) -> i32
+type FnGdipBitmapLockBits = extern "system" fn(*mut ffi.c_void, *const GpRect, u32, i32, *mut GpBitmapData) -> i32
+type FnGdipBitmapUnlockBits = extern "system" fn(*mut ffi.c_void, *mut GpBitmapData) -> i32
+type FnGdipDisposeImage = extern "system" fn(*mut ffi.c_void) -> i32
+
+@link(windows = "c")
+extern "C" {
+    @link_name("memcpy")
+    fn win_memcpy(dst: *mut ffi.c_void, src: *const ffi.c_void, n: usize) -> *mut ffi.c_void
+}
+
+static mut GDIPLUS_READY: bool = false
+static mut GDIPLUS_TOKEN: usize = 0
+static mut FN_GLOBAL_ALLOC: usize = 0
+static mut FN_GLOBAL_LOCK: usize = 0
+static mut FN_GLOBAL_UNLOCK: usize = 0
+static mut FN_GLOBAL_FREE: usize = 0
+static mut FN_CREATE_STREAM: usize = 0
+static mut FN_CREATE_BITMAP: usize = 0
+static mut FN_GET_WIDTH: usize = 0
+static mut FN_GET_HEIGHT: usize = 0
+static mut FN_LOCK_BITS: usize = 0
+static mut FN_UNLOCK_BITS: usize = 0
+static mut FN_DISPOSE_IMG: usize = 0
+
+unsafe fn ensure_gdiplus() -> Result<(), string> {
+    if GDIPLUS_READY { return .Ok(()) }
+    if !target_is("windows") { return .Err("imageio-windows: not Windows") }
+    k32 := dl.Library::open_first(&["kernel32.dll"], .Now)?
+    ole := dl.Library::open_first(&["ole32.dll"], .Now)?
+    gdip := dl.Library::open_first(&["gdiplus.dll"], .Now)?
+
+    p_galloc := match k32.try_symbol("GlobalAlloc") { .Some(p) => p, .None => return .Err("imageio-windows: missing GlobalAlloc") }
+    p_glock := match k32.try_symbol("GlobalLock") { .Some(p) => p, .None => return .Err("imageio-windows: missing GlobalLock") }
+    p_gunlock := match k32.try_symbol("GlobalUnlock") { .Some(p) => p, .None => return .Err("imageio-windows: missing GlobalUnlock") }
+    p_gfree := match k32.try_symbol("GlobalFree") { .Some(p) => p, .None => return .Err("imageio-windows: missing GlobalFree") }
+    p_cstream := match ole.try_symbol("CreateStreamOnHGlobal") { .Some(p) => p, .None => return .Err("imageio-windows: missing CreateStreamOnHGlobal") }
+
+    p_start := match gdip.try_symbol("GdiplusStartup") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdiplusStartup") }
+    p_cbmp := match gdip.try_symbol("GdipCreateBitmapFromStream") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdipCreateBitmapFromStream") }
+    p_gw := match gdip.try_symbol("GdipGetImageWidth") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdipGetImageWidth") }
+    p_gh := match gdip.try_symbol("GdipGetImageHeight") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdipGetImageHeight") }
+    p_lock := match gdip.try_symbol("GdipBitmapLockBits") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdipBitmapLockBits") }
+    p_unlock := match gdip.try_symbol("GdipBitmapUnlockBits") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdipBitmapUnlockBits") }
+    p_disp := match gdip.try_symbol("GdipDisposeImage") { .Some(p) => p, .None => return .Err("imageio-windows: missing GdipDisposeImage") }
+
+    f_start: FnGdiplusStartup = ffi_fn(p_start)
+    mut token: usize = 0
+    inp := GdiplusStartupInput {
+        gdiplus_version: 1,
+        debug_event_callback: ffi.null<ffi.c_void>(),
+        suppress_background_thread: 0,
+        suppress_external_codecs: 0,
+    }
+    st := f_start(addr_of(&mut token), addr_of(&inp), ffi.null_mut<ffi.c_void>())
+    if st != 0 {
+        return .Err(f"imageio-windows: GdiplusStartup failed ({st})")
+    }
+
+    _ := k32.leak()
+    _ := ole.leak()
+    _ := gdip.leak()
+    GDIPLUS_TOKEN = token
+    FN_GLOBAL_ALLOC = usize(p_galloc)
+    FN_GLOBAL_LOCK = usize(p_glock)
+    FN_GLOBAL_UNLOCK = usize(p_gunlock)
+    FN_GLOBAL_FREE = usize(p_gfree)
+    FN_CREATE_STREAM = usize(p_cstream)
+    FN_CREATE_BITMAP = usize(p_cbmp)
+    FN_GET_WIDTH = usize(p_gw)
+    FN_GET_HEIGHT = usize(p_gh)
+    FN_LOCK_BITS = usize(p_lock)
+    FN_UNLOCK_BITS = usize(p_unlock)
+    FN_DISPOSE_IMG = usize(p_disp)
+    GDIPLUS_READY = true
+    .Ok(())
+}
+
+unsafe fn release_com(obj: *mut ffi.c_void) {
+    if obj.is_null() { return }
+    vtbl := obj.cast<*const usize>().read()
+    if vtbl.is_null() { return }
+    fn_addr := vtbl.add(2).read()
+    if fn_addr == 0 { return }
+    f_rel: FnIUnknownRelease = ffi_fn(fn_addr)
+    _ := f_rel(obj)
+}
+
+pub fn decode_bytes_windows(data: &[]u8) -> Result<(i32, i32, []u8), string> {
+    if !target_is("windows") {
+        return .Err("imageio-windows: unsupported platform")
+    }
+    if data.len < 4 {
+        return .Err("imageio-windows: data too short")
+    }
+    unsafe {
+        ensure_gdiplus()?
+        f_galloc: FnGlobalAlloc = ffi_fn(FN_GLOBAL_ALLOC)
+        f_glock: FnGlobalLock = ffi_fn(FN_GLOBAL_LOCK)
+        f_gunlock: FnGlobalUnlock = ffi_fn(FN_GLOBAL_UNLOCK)
+        f_gfree: FnGlobalFree = ffi_fn(FN_GLOBAL_FREE)
+        f_cstream: FnCreateStreamOnHGlobal = ffi_fn(FN_CREATE_STREAM)
+        f_cbmp: FnGdipCreateBitmapFromStream = ffi_fn(FN_CREATE_BITMAP)
+        f_gw: FnGdipGetImageWidth = ffi_fn(FN_GET_WIDTH)
+        f_gh: FnGdipGetImageHeight = ffi_fn(FN_GET_HEIGHT)
+        f_lock: FnGdipBitmapLockBits = ffi_fn(FN_LOCK_BITS)
+        f_unlock: FnGdipBitmapUnlockBits = ffi_fn(FN_UNLOCK_BITS)
+        f_disp: FnGdipDisposeImage = ffi_fn(FN_DISPOSE_IMG)
+
+        hglob := f_galloc(GMEM_MOVEABLE, usize(data.len))
+        if hglob.is_null() {
+            return .Err("imageio-windows: GlobalAlloc failed")
+        }
+        mem := f_glock(hglob)
+        if mem.is_null() {
+            _ := f_gfree(hglob)
+            return .Err("imageio-windows: GlobalLock failed")
+        }
+        _ := win_memcpy(mem.cast<ffi.c_void>(), addr_of(&data[0]).cast<ffi.c_void>(), usize(data.len))
+        _ := f_gunlock(hglob)
+
+        mut stream: *mut ffi.c_void = ffi.null_mut<ffi.c_void>()
+        hr := f_cstream(hglob, 1, addr_of(&mut stream))
+        if hr != 0 || stream.is_null() {
+            _ := f_gfree(hglob)
+            return .Err(f"imageio-windows: CreateStreamOnHGlobal failed ({hr})")
+        }
+        defer { release_com(stream) }
+
+        mut bmp: *mut ffi.c_void = ffi.null_mut<ffi.c_void>()
+        st_b := f_cbmp(stream, addr_of(&mut bmp))
+        if st_b != 0 || bmp.is_null() {
+            return .Err(f"imageio-windows: GdipCreateBitmapFromStream failed ({st_b})")
+        }
+        defer { _ := f_disp(bmp) }
+
+        mut wu: u32 = 0
+        mut hu: u32 = 0
+        if f_gw(bmp, addr_of(&mut wu)) != 0 || f_gh(bmp, addr_of(&mut hu)) != 0 {
+            return .Err("imageio-windows: failed to query image dimensions")
+        }
+        w := i32(wu)
+        h := i32(hu)
+        if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            return .Err(f"imageio-windows: invalid image dimensions {w}x{h}")
+        }
+
+        rect := GpRect { x: 0, y: 0, w: w, h: h }
+        mut bdata := ffi.zeroed<GpBitmapData>()
+        st_l := f_lock(bmp, addr_of(&rect), IMAGE_LOCK_MODE_READ, PIXEL_FORMAT_32BPP_ARGB, addr_of(&mut bdata))
+        if st_l != 0 || bdata.scan0.is_null() {
+            return .Err(f"imageio-windows: GdipBitmapLockBits failed ({st_l})")
+        }
+        defer { _ := f_unlock(bmp, addr_of(&mut bdata)) }
+
+        mut rgba: []u8 = []
+        bytes.pad(&mut rgba, w * h * 4)
+        stride := bdata.stride
+        abs_stride := if stride >= 0 { stride } else { -stride }
+        for y in 0..h {
+            src_row := if stride >= 0 {
+                bdata.scan0.add(usize(y * abs_stride))
+            } else {
+                // Bottom-up scanline layout
+                ffi.from_addr_mut<u8>(bdata.scan0.addr() - usize(y * abs_stride))
+            }
+            dst_base := y * w * 4
+            for x in 0..w {
+                so := usize(x * 4)
+                b := src_row.add(so).read()
+                g := src_row.add(so + 1).read()
+                r := src_row.add(so + 2).read()
+                a := src_row.add(so + 3).read()
+                d := dst_base + x * 4
+                rgba[d] = r
+                rgba[d + 1] = g
+                rgba[d + 2] = b
+                rgba[d + 3] = a
+            }
+        }
+        .Ok((w, h, move rgba))
+    }
+}

@@ -174,7 +174,7 @@ if [[ "$SKIP_ROOT" -eq 0 ]]; then
         "src/extra/tests.ddr"
         "src/macos/macos.ddr"
         "src/web/runtime.ddr"
-        "src/linux/shaders_prisma.ddr"
+        "src/vulkan/shaders_prisma.ddr"
     )
 
     ROOT_SUITE_PASSED=0

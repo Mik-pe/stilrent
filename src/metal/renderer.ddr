@@ -5,8 +5,8 @@ import ..core.color as color
 import ..core.geom as geom
 import ..core.id as id
 import ..core.png as png
-import ..linux.vk as lvk
-import ..linux.vk_renderer as vk_ren
+import ..vulkan.vk as vk
+import ..vulkan.vk_renderer as vk_ren
 import ..objc as objc
 import ..rhi.rhi as rhi
 import ..scene.scene as scene
@@ -446,7 +446,7 @@ impl MetalRenderer {
                 vk_renderer: .None,
                 web_renderer: .Some(move wr),
             })
-        } else if target_is("linux") {
+        } else if target_is("linux") || target_is("windows") {
             vk_r := vk_ren.VkSceneRenderer::new()?
             device := unsafe { mffi.create_device() }
             queue := unsafe { mffi.new_command_queue(device) }
@@ -640,7 +640,7 @@ impl MetalRenderer {
                 })
             }
         } else {
-            return .Err("MetalRenderer is only supported on macOS and Linux (Vulkan 1.3)")
+            return .Err("MetalRenderer is only supported on macOS, Linux/Windows (Vulkan 1.3), and WebGPU")
         }
     }
 
@@ -659,7 +659,7 @@ impl MetalRenderer {
             self.queue = nil
             return
         }
-        if target_is("linux") {
+        if target_is("linux") || target_is("windows") {
             match &mut self.vk_renderer {
                 .Some(vr) => vr.dispose(),
                 .None => {},
@@ -773,7 +773,7 @@ impl MetalRenderer {
         u: custom_shader.CustomShaderUniforms,
     ) -> bool {
         if !cs.is_ready() { return false }
-        if target_is("linux") {
+        if target_is("linux") || target_is("windows") {
             return cs.encode(self.queue, w, h, u)
         } else if target_is("macos") {
             unsafe {
@@ -903,10 +903,14 @@ impl MetalRenderer {
         (raster_pt, qscale) := resolve_glyph_raster_tier(size_pt)
         exact_1x := (qscale - 1.0).abs() < 1e-4
         scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
-        inv_scale := 1.0 / scale
-        px_to_pt := inv_scale * qscale
-        baseline_px := (baseline_y * scale).round_ties_even()
-        mut page_idx := self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
+        // Supersample the glyph atlas at >= 2x on 1x/1.25x/1.5x displays and use continuous subpixel
+        // positioning (no 1px integer snapping!) to eliminate letter-hopping & 1x aliasing.
+        atlas_scale: f32 = if scale < 2.0 { 2.0 } else { scale }
+        inv_atlas := 1.0 / atlas_scale
+        px_to_pt := inv_atlas * qscale
+        snap_1x := exact_1x && scale >= 2.0
+        baseline_px := (baseline_y * atlas_scale).round_ties_even()
+        mut page_idx := self.atlas.ensure_ascii_page(family_id, raster_pt, atlas_scale)
         mut gen := self.atlas.generation
         for i in 0..glyphs.len {
             pg := glyphs[i]
@@ -916,28 +920,28 @@ impl MetalRenderer {
                 if self.atlas.ascii_pages[page_idx].present[b] {
                     self.atlas.ascii_pages[page_idx].glyphs[b]
                 } else {
-                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, scale, cp)
+                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, atlas_scale, cp)
                     if self.atlas.generation != gen {
                         gen = self.atlas.generation
-                        page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
+                        page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, atlas_scale)
                     }
                     gg
                 }
             } else {
-                gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, scale, cp)
+                gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, atlas_scale, cp)
                 if self.atlas.generation != gen {
                     gen = self.atlas.generation
-                    page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
+                    page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, atlas_scale)
                 }
                 gg
             }
             if g.valid {
                 px_pos := x + pg.x
-                if exact_1x {
-                    gx := ((px_pos * scale).round_ties_even() + g.bearing_x_px) * inv_scale
-                    gy := (baseline_px - g.bearing_y_px) * inv_scale
-                    gw := f32(g.width_px) * inv_scale
-                    gh := f32(g.height_px) * inv_scale
+                if snap_1x {
+                    gx := ((px_pos * atlas_scale).round_ties_even() + g.bearing_x_px) * inv_atlas
+                    gy := (baseline_px - g.bearing_y_px) * inv_atlas
+                    gw := f32(g.width_px) * inv_atlas
+                    gh := f32(g.height_px) * inv_atlas
                     sc.push_glyph(
                         geom.Rect::new(gx, gy, gw, gh),
                         [g.u0, g.v0, g.u1, g.v1],
@@ -995,10 +999,12 @@ impl MetalRenderer {
             return width
         }
         scale := if sc.scale_factor > 0.0 { sc.scale_factor } else { 1.0 }
-        inv_scale := 1.0 / scale
-        px_to_pt := inv_scale * qscale
-        baseline_px := (baseline_y * scale).round_ties_even()
-        mut page_idx := self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
+        atlas_scale: f32 = if scale < 2.0 { 2.0 } else { scale }
+        inv_atlas := 1.0 / atlas_scale
+        px_to_pt := inv_atlas * qscale
+        snap_1x := exact_1x && scale >= 2.0
+        baseline_px := (baseline_y * atlas_scale).round_ties_even()
+        mut page_idx := self.atlas.ensure_ascii_page(family_id, raster_pt, atlas_scale)
         mut gen := self.atlas.generation
         mut pen_x := x
         mut emitted: i32 = 0
@@ -1014,19 +1020,19 @@ impl MetalRenderer {
                 g := if self.atlas.ascii_pages[page_idx].present[b] {
                     self.atlas.ascii_pages[page_idx].glyphs[b]
                 } else {
-                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, scale, u32(b))
+                    gg := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, atlas_scale, u32(b))
                     if self.atlas.generation != gen {
                         gen = self.atlas.generation
-                        page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
+                        page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, atlas_scale)
                     }
                     gg
                 }
                 if g.valid {
-                    if exact_1x {
-                        gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
-                        gy := (baseline_px - g.bearing_y_px) * inv_scale
-                        gw := f32(g.width_px) * inv_scale
-                        gh := f32(g.height_px) * inv_scale
+                    if snap_1x {
+                        gx := ((pen_x * atlas_scale).round_ties_even() + g.bearing_x_px) * inv_atlas
+                        gy := (baseline_px - g.bearing_y_px) * inv_atlas
+                        gw := f32(g.width_px) * inv_atlas
+                        gh := f32(g.height_px) * inv_atlas
                         sc.push_glyph(
                             geom.Rect::new(gx, gy, gw, gh),
                             [g.u0, g.v0, g.u1, g.v1],
@@ -1060,17 +1066,17 @@ impl MetalRenderer {
                 if emitted > 0 && letter_spacing != 0.0 {
                     pen_x += letter_spacing
                 }
-                g := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, scale, cp)
+                g := self.atlas.get_or_rasterize(&mut self.fonts, family_id, raster_pt, atlas_scale, cp)
                 if self.atlas.generation != gen {
                     gen = self.atlas.generation
-                    page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, scale)
+                    page_idx = self.atlas.ensure_ascii_page(family_id, raster_pt, atlas_scale)
                 }
                 if g.valid {
-                    if exact_1x {
-                        gx := ((pen_x * scale).round_ties_even() + g.bearing_x_px) * inv_scale
-                        gy := (baseline_px - g.bearing_y_px) * inv_scale
-                        gw := f32(g.width_px) * inv_scale
-                        gh := f32(g.height_px) * inv_scale
+                    if snap_1x {
+                        gx := ((pen_x * atlas_scale).round_ties_even() + g.bearing_x_px) * inv_atlas
+                        gy := (baseline_px - g.bearing_y_px) * inv_atlas
+                        gw := f32(g.width_px) * inv_atlas
+                        gh := f32(g.height_px) * inv_atlas
                         sc.push_glyph(
                             geom.Rect::new(gx, gy, gw, gh),
                             [g.u0, g.v0, g.u1, g.v1],
@@ -1671,8 +1677,8 @@ impl MetalRenderer {
         clear: color.Color,
         out_bgra: &mut []u8,
     ) -> Result<(i32, i32), string> {
-        if target_is("linux") {
-            glyph_slot := lvk.unpack_tex_slot(self.atlas.texture)
+        if target_is("linux") || target_is("windows") {
+            glyph_slot := vk.unpack_tex_slot(self.atlas.texture)
             match &mut self.vk_renderer {
                 .Some(vr) => {
                     prev_t := sc.time_s()
@@ -1682,6 +1688,7 @@ impl MetalRenderer {
                     self.last_encode_us = vr.last_encode_us
                     self.last_gpu_submit_us = vr.last_gpu_submit_us
                     self.last_readback_us = vr.last_readback_us
+                    self.last_glass_blur_passes = vr.last_glass_blur_passes
                     return .Ok(res)
                 },
                 .None => return .Err("Vulkan renderer not initialized"),
@@ -1705,8 +1712,8 @@ impl MetalRenderer {
         clear: color.Color,
         out_rgba: &mut []u8,
     ) -> Result<(i32, i32), string> {
-        if target_is("linux") {
-            glyph_slot := lvk.unpack_tex_slot(self.atlas.texture)
+        if target_is("linux") || target_is("windows") {
+            glyph_slot := vk.unpack_tex_slot(self.atlas.texture)
             match &mut self.vk_renderer {
                 .Some(vr) => {
                     prev_t := sc.time_s()
@@ -1716,6 +1723,7 @@ impl MetalRenderer {
                     self.last_encode_us = vr.last_encode_us
                     self.last_gpu_submit_us = vr.last_gpu_submit_us
                     self.last_readback_us = vr.last_readback_us
+                    self.last_glass_blur_passes = vr.last_glass_blur_passes
                     return .Ok(res)
                 },
                 .None => return .Err("Vulkan renderer not initialized"),
@@ -1776,8 +1784,8 @@ impl MetalRenderer {
         clear: color.Color,
         out_path: string,
     ) -> Result<(i32, i32), string> {
-        if target_is("linux") {
-            glyph_slot := lvk.unpack_tex_slot(self.atlas.texture)
+        if target_is("linux") || target_is("windows") {
+            glyph_slot := vk.unpack_tex_slot(self.atlas.texture)
             match &mut self.vk_renderer {
                 .Some(vr) => {
                     prev_t := sc.time_s()
@@ -1787,6 +1795,7 @@ impl MetalRenderer {
                     self.last_encode_us = vr.last_encode_us
                     self.last_gpu_submit_us = vr.last_gpu_submit_us
                     self.last_readback_us = vr.last_readback_us
+                    self.last_glass_blur_passes = vr.last_glass_blur_passes
                     return .Ok(res)
                 },
                 .None => return .Err("Vulkan renderer not initialized"),
@@ -1822,17 +1831,17 @@ impl MetalRenderer {
         .Err("unsupported platform")
     }
 
-    // Linux Vulkan live swapchain presentation (renders offscreen canvas -> blits to swapchain)
+    // Vulkan live swapchain presentation (Linux & Windows)
     pub fn render_to_vk_swapchain(
         &mut self,
         sc: &mut scene.GpuScene,
         clear: color.Color,
-        swapchain: &mut lvk.VkSwapchainState,
+        swapchain: &mut vk.VkSwapchainState,
         width_px: i32,
         height_px: i32,
     ) -> Result<(), string> {
-        if !target_is("linux") || width_px <= 0 || height_px <= 0 { return .Ok(()) }
-        glyph_slot := lvk.unpack_tex_slot(self.atlas.texture)
+        if !(target_is("linux") || target_is("windows")) || width_px <= 0 || height_px <= 0 { return .Ok(()) }
+        glyph_slot := vk.unpack_tex_slot(self.atlas.texture)
         match &mut self.vk_renderer {
             .Some(vr) => {
                 prev_t := sc.time_s()
@@ -1842,6 +1851,7 @@ impl MetalRenderer {
                 self.last_encode_us = vr.last_encode_us
                 self.last_gpu_submit_us = vr.last_gpu_submit_us
                 self.last_readback_us = 0.0
+                self.last_glass_blur_passes = vr.last_glass_blur_passes
                 .Ok(())
             },
             .None => .Err("Vulkan renderer not initialized"),
@@ -1877,7 +1887,7 @@ impl MetalRenderer {
         id.TextureId::new(tid)
     }
 
-    // Live presentation to a CAMetalLayer drawable (macOS) or no-op stub on Linux (use render_to_vk_swapchain)
+    // Live presentation to a CAMetalLayer drawable (macOS) or no-op stub on Vulkan (use render_to_vk_swapchain)
     pub fn render_to_drawable(
         &mut self,
         sc: &mut scene.GpuScene,

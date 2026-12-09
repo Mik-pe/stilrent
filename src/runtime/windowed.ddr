@@ -16,6 +16,7 @@ import ..macos.display_link as dl
 import ..macos.window as mac_win
 import ..metal.renderer as mren
 import ..scene.scene as sc
+import ..windows.window as win_win
 import .interaction as inter
 import .keymap as km
 import .node as ui
@@ -163,6 +164,7 @@ pub struct WindowedApp {
     app: Option<mac_app.MacApp>,
     window: Option<mac_win.MacWindow>,
     linux_host: Option<linux_win.LinuxWindowHost>,
+    win_host: Option<win_win.Win32WindowHost>,
     display_link: Option<dl.DisplayLink>,
     renderer: mren.MetalRenderer,
     pipeline: pipe.FramePipeline,
@@ -253,6 +255,58 @@ impl WindowedApp {
                 app: .None,
                 window: .None,
                 linux_host: .Some(move host),
+                win_host: .None,
+                display_link: .None,
+                renderer: move renderer,
+                pipeline: pipe.FramePipeline::new(),
+                surface: rec.SurfaceTree::new(),
+                interaction: inter.InteractionState::new(),
+                keymap: km.Keymap::with_defaults(),
+                scene: sc.GpuScene::new(lw, lh, sc_scale),
+                clear_color: cfg.clear_color,
+                contexts: [],
+                start_ns: now_ns,
+                last_frame_ms: 0.0,
+                frame_count: 0,
+                last_timings: pipe.FrameTimings::zero(),
+                raw_events_scratch: [],
+                ui_events_scratch: [],
+                continuous_redraw: false,
+                running: true,
+                dirty: true,
+                last_cursor: .None,
+                last_ime_focused: false,
+                last_ime_rect: geom.Rect::zero(),
+                wake_timeout_ms: .None,
+                unified_titlebar: false,
+                titlebar_height: 0.0,
+            })
+        } else if target_is("windows") {
+            mut renderer := mren.MetalRenderer::new()?
+            host := match win_win.Win32WindowHost::new(
+                cfg.title.clone(),
+                cfg.width,
+                cfg.height,
+                cfg.min_width,
+                cfg.min_height,
+                cfg.resizable,
+                color_is_dark(cfg.clear_color),
+            ) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    renderer.dispose()
+                    return .Err(e)
+                },
+            }
+            sc_scale := host.scale()
+            lw := host.width()
+            lh := host.height()
+            now_ns := clock.monotonic_ns()
+            return .Ok(Self {
+                app: .None,
+                window: .None,
+                linux_host: .None,
+                win_host: .Some(move host),
                 display_link: .None,
                 renderer: move renderer,
                 pipeline: pipe.FramePipeline::new(),
@@ -322,6 +376,7 @@ impl WindowedApp {
                 app: .Some(move app),
                 window: .Some(move window),
                 linux_host: .None,
+                win_host: .None,
                 display_link: move display_link,
                 renderer: move renderer,
                 pipeline: pipe.FramePipeline::new(),
@@ -348,7 +403,7 @@ impl WindowedApp {
                 titlebar_height: win_tb_h,
             })
         }
-        .Err("WindowedApp is only supported on macOS and Linux")
+        .Err("WindowedApp is only supported on macOS, Linux, and Windows")
     }
 
     pub fn dispose(&mut self) {
@@ -358,6 +413,14 @@ impl WindowedApp {
                 .None => {},
             }
             self.linux_host = .None
+            self.renderer.dispose()
+            return
+        } else if target_is("windows") {
+            match &mut self.win_host {
+                .Some(h) => h.dispose(),
+                .None => {},
+            }
+            self.win_host = .None
             self.renderer.dispose()
             return
         } else if target_is("macos") {
@@ -380,12 +443,17 @@ impl WindowedApp {
                 .None => {},
             }
         }
-        dl.WakeHandle::linux()
+        dl.WakeHandle::external()
     }
 
     pub fn is_dark_mode(&self) -> bool {
         if target_is("linux") {
             return match &self.linux_host {
+                .Some(h) => h.is_dark_mode(),
+                .None => true,
+            }
+        } else if target_is("windows") {
+            return match &self.win_host {
                 .Some(h) => h.is_dark_mode(),
                 .None => true,
             }
@@ -399,7 +467,12 @@ impl WindowedApp {
     }
 
     pub fn set_dark_appearance(&self, dark: bool) {
-        if target_is("macos") {
+        if target_is("windows") {
+            match &self.win_host {
+                .Some(h) => h.set_dark_appearance(dark),
+                .None => {},
+            }
+        } else if target_is("macos") {
             match &self.window {
                 .Some(w) => w.set_dark_appearance(dark),
                 .None => {},
@@ -488,6 +561,11 @@ impl WindowedApp {
                 .Some(h) => h.logical_size(),
                 .None => geom.Size::new(0.0, 0.0),
             }
+        } else if target_is("windows") {
+            return match &self.win_host {
+                .Some(h) => h.logical_size(),
+                .None => geom.Size::new(0.0, 0.0),
+            }
         } else if target_is("macos") {
             return match &self.window {
                 .Some(w) => w.logical_size(),
@@ -506,6 +584,11 @@ impl WindowedApp {
     fn host_scale(&self) -> f32 {
         if target_is("linux") {
             return match &self.linux_host {
+                .Some(h) => h.scale(),
+                .None => 1.0,
+            }
+        } else if target_is("windows") {
+            return match &self.win_host {
                 .Some(h) => h.scale(),
                 .None => 1.0,
             }
@@ -555,6 +638,11 @@ impl WindowedApp {
                 .Some(h) => h.clipboard_read(),
                 .None => .None,
             }
+        } else if target_is("windows") {
+            return match &self.win_host {
+                .Some(h) => h.clipboard_read(),
+                .None => .None,
+            }
         } else if target_is("macos") {
             return match &self.app {
                 .Some(a) => a.clipboard_read(),
@@ -577,6 +665,11 @@ impl WindowedApp {
                 .Some(h) => h.clipboard_write(text),
                 .None => false,
             }
+        } else if target_is("windows") {
+            return match &self.win_host {
+                .Some(h) => h.clipboard_write(text),
+                .None => false,
+            }
         } else if target_is("macos") {
             return match &self.app {
                 .Some(a) => a.clipboard_write(text),
@@ -591,6 +684,11 @@ impl WindowedApp {
     pub fn set_title(&self, title: string) {
         if target_is("linux") {
             match &self.linux_host {
+                .Some(h) => h.set_title(title),
+                .None => {},
+            }
+        } else if target_is("windows") {
+            match &self.win_host {
                 .Some(h) => h.set_title(title),
                 .None => {},
             }
@@ -689,6 +787,11 @@ impl WindowedApp {
                 .Some(h) => !h.is_closed(),
                 .None => false,
             }
+        } else if target_is("windows") {
+            return match &self.win_host {
+                .Some(h) => !h.is_closed(),
+                .None => false,
+            }
         } else if target_is("macos") {
             return match &self.window {
                 .Some(w) => !w.is_closed(),
@@ -714,6 +817,11 @@ impl WindowedApp {
                 .Some(h) => h.wait_events(timeout, &mut self.raw_events_scratch),
                 .None => {},
             }
+        } else if target_is("windows") {
+            match &mut self.win_host {
+                .Some(h) => h.wait_events(timeout, &mut self.raw_events_scratch),
+                .None => {},
+            }
         } else if target_is("macos") {
             match &mut self.app {
                 .Some(a) => {
@@ -735,6 +843,11 @@ impl WindowedApp {
         self.last_cursor = .Some(kind)
         if target_is("linux") {
             match &mut self.linux_host {
+                .Some(h) => h.set_cursor(kind),
+                .None => {},
+            }
+        } else if target_is("windows") {
+            match &mut self.win_host {
                 .Some(h) => h.set_cursor(kind),
                 .None => {},
             }
@@ -780,6 +893,11 @@ impl WindowedApp {
                         .Some(h) => h.set_text_input_rect(.Some(r)),
                         .None => {},
                     }
+                } else if target_is("windows") {
+                    match &self.win_host {
+                        .Some(h) => h.set_text_input_rect(.Some(r)),
+                        .None => {},
+                    }
                 } else if target_is("macos") {
                     match &mut self.window {
                         .Some(w) => w.set_text_input_rect(.Some(r)),
@@ -793,6 +911,11 @@ impl WindowedApp {
                 self.last_ime_rect = geom.Rect::zero()
                 if target_is("linux") {
                     match &self.linux_host {
+                        .Some(h) => h.set_text_input_rect(.None),
+                        .None => {},
+                    }
+                } else if target_is("windows") {
+                    match &self.win_host {
                         .Some(h) => h.set_text_input_rect(.None),
                         .None => {},
                     }
@@ -837,6 +960,19 @@ impl WindowedApp {
                     pw := if override_pw > 0 { override_pw } else { pw0 }
                     ph := if override_ph > 0 { override_ph } else { ph0 }
                     self.renderer.render_to_vk_swapchain(&mut self.scene, self.clear_color, &mut h.swapchain, pw, ph)?;
+                },
+                .None => {},
+            }
+            return .Ok(())
+        } else if target_is("windows") {
+            match &mut self.win_host {
+                .Some(h) => {
+                    (pw0, ph0) := h.pixel_size()
+                    pw := if override_pw > 0 { override_pw } else { pw0 }
+                    ph := if override_ph > 0 { override_ph } else { ph0 }
+                    if pw > 0 && ph > 0 {
+                        self.renderer.render_to_vk_swapchain(&mut self.scene, self.clear_color, &mut h.swapchain, pw, ph)?;
+                    }
                 },
                 .None => {},
             }

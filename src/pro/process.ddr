@@ -34,7 +34,34 @@ struct VmStat64Buf {
     words: [u32; 104],
 }
 
-@link("c")
+@repr(C)
+struct WinMemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_ext_virtual: u64,
+}
+
+@repr(C)
+struct WinFileTime {
+    low: u32,
+    high: u32,
+}
+
+@link(windows = "kernel32")
+extern "system" {
+    @link_name("GlobalMemoryStatusEx")
+    fn win_global_memory_status_ex(buf: *mut WinMemoryStatusEx) -> i32
+    @link_name("GetSystemTimes")
+    fn win_get_system_times(idle: *mut WinFileTime, kernel: *mut WinFileTime, user: *mut WinFileTime) -> i32
+}
+
+@link(macos = "c", linux = "c")
 extern "C" {
     @link_name("mach_host_self")
     fn c_mach_host_self() -> u32
@@ -59,6 +86,7 @@ extern "C" {
 }
 
 fn read_proc_file(path: *const ffi.c_char) -> string {
+    if !target_is("linux") && !target_is("macos") { return "" }
     mut out: []u8 = []
     mut buf: [u8; 4096] = [0; 4096]
     unsafe {
@@ -222,10 +250,16 @@ pub fn run_command_full(
 }
 
 pub fn run_shell(shell_cmd: string, cwd: string, timeout_ms: i64) -> ProcessOutput {
+    if target_is("windows") {
+        return run_command("cmd.exe", ["/C", shell_cmd.clone()], cwd, timeout_ms)
+    }
     run_command("/bin/sh", ["-c", shell_cmd.clone()], cwd, timeout_ms)
 }
 
 pub fn run_git(args: []string, repo_dir: string) -> ProcessOutput {
+    if target_is("windows") {
+        return run_command("git", args, repo_dir, 15000)
+    }
     run_command("/usr/bin/git", args, repo_dir, 15000)
 }
 
@@ -581,8 +615,79 @@ pub struct TelemetrySampler {
     page_size: u64,
 }
 
+fn win_filetime_u64(ft: WinFileTime) -> u64 {
+    u64(ft.high).shl(32).bit_or(u64(ft.low))
+}
+
+fn parse_win_tasklist_csv_line(line: string) -> Option<ProcessInfo> {
+    // Format: "Image Name","PID","Session Name","Session#","Mem Usage"
+    mut cols: []string = []
+    mut i: i32 = 0
+    n := line.len
+    while i < n {
+        if line[i] == b'"' {
+            i += 1
+            start := i
+            while i < n && line[i] != b'"' { i += 1 }
+            cols.push(line[start..i])
+            if i < n { i += 1 }
+            if i < n && line[i] == b',' { i += 1 }
+        } else {
+            start := i
+            while i < n && line[i] != b',' && line[i] != b'\r' { i += 1 }
+            cols.push(line[start..i])
+            if i < n && line[i] == b',' { i += 1 } else { break }
+        }
+    }
+    if cols.len < 5 { return .None }
+    pid := parse_i32_token(cols[1])
+    if pid <= 0 { return .None }
+    // Parse "12,345 K" -> digits only
+    mut mem_kb: u64 = 0
+    ms := &cols[4]
+    for k in 0..ms.len {
+        b := ms[k]
+        if b >= b'0' && b <= b'9' {
+            mem_kb = mem_kb * 10 + u64(b - b'0')
+        }
+    }
+    .Some(ProcessInfo {
+        pid: pid,
+        ppid: 0,
+        cpu_pct: 0.0,
+        mem_pct: 0.0,
+        rss_kb: mem_kb,
+        state: "R",
+        user: cols[2].clone(),
+        command: cols[0].clone(),
+    })
+}
+
 impl TelemetrySampler {
     pub fn new() -> Self {
+        if target_is("windows") {
+            lcores := proc.host_cpus()
+            eff_cores := if lcores > 0 { lcores } else { 1 }
+            mut tot_mem: u64 = 0
+            unsafe {
+                mut ms := ffi.zeroed<WinMemoryStatusEx>()
+                ms.dw_length = u32(size_of(WinMemoryStatusEx))
+                if win_global_memory_status_ex(addr_of(&mut ms)) != 0 {
+                    tot_mem = ms.ull_total_phys
+                }
+            }
+            return Self {
+                has_prev_cpu: false,
+                prev_user: 0,
+                prev_system: 0,
+                prev_idle: 0,
+                prev_nice: 0,
+                logical_cores: eff_cores,
+                physical_cores: eff_cores,
+                total_mem_bytes: tot_mem,
+                page_size: 4096,
+            }
+        }
         if target_is("linux") {
             lcores := proc.host_cpus()
             eff_cores := if lcores > 0 { lcores } else { 1 }
@@ -647,6 +752,23 @@ impl TelemetrySampler {
             s_t = ls
             i_t = li
             n_t = ln
+        } else if target_is("windows") {
+            unsafe {
+                mut idle_ft := ffi.zeroed<WinFileTime>()
+                mut kern_ft := ffi.zeroed<WinFileTime>()
+                mut user_ft := ffi.zeroed<WinFileTime>()
+                if win_get_system_times(addr_of(&mut idle_ft), addr_of(&mut kern_ft), addr_of(&mut user_ft)) != 0 {
+                    idle_v := win_filetime_u64(idle_ft)
+                    kern_v := win_filetime_u64(kern_ft)
+                    user_v := win_filetime_u64(user_ft)
+                    // Windows kernel time includes idle time
+                    sys_v := if kern_v >= idle_v { kern_v - idle_v } else { u64(0) }
+                    u_t = user_v
+                    s_t = sys_v
+                    i_t = idle_v
+                    n_t = 0
+                }
+            }
         }
 
         mut usage_pct: f32 = 0.0
@@ -697,6 +819,32 @@ impl TelemetrySampler {
     }
 
     pub fn sample_memory(&self) -> MemorySample {
+        if target_is("windows") {
+            mut tot_b := self.total_mem_bytes
+            mut avail_b: u64 = 0
+            unsafe {
+                mut ms := ffi.zeroed<WinMemoryStatusEx>()
+                ms.dw_length = u32(size_of(WinMemoryStatusEx))
+                if win_global_memory_status_ex(addr_of(&mut ms)) != 0 {
+                    tot_b = ms.ull_total_phys
+                    avail_b = ms.ull_avail_phys
+                }
+            }
+            used_b := if tot_b >= avail_b { tot_b - avail_b } else { u64(0) }
+            pct := if tot_b > 0 { f32(f64(used_b) * 100.0 / f64(tot_b)) } else { 0.0 }
+            return MemorySample {
+                total_bytes: tot_b,
+                used_bytes: used_b,
+                free_bytes: avail_b,
+                active_bytes: used_b,
+                inactive_bytes: 0,
+                wired_bytes: 0,
+                compressed_bytes: 0,
+                cached_bytes: 0,
+                page_size: self.page_size,
+                usage_pct: pct,
+            }
+        }
         if target_is("linux") {
             txt := read_proc_file(c"/proc/meminfo".as_ptr())
             tot_b := linux_parse_meminfo_kb(&txt, "MemTotal:") * 1024
@@ -807,6 +955,27 @@ impl TelemetrySampler {
     pub fn sample_processes(&self, limit: i32) -> []ProcessInfo {
         mut procs: []ProcessInfo = []
         max_n := if limit > 0 { limit } else { 128 }
+        if target_is("windows") {
+            out := run_command("tasklist.exe", ["/FO", "CSV", "/NH"], "", 5000)
+            if !out.succeeded() { return procs }
+            text := out.stdout
+            mut line_start: i32 = 0
+            for i in 0..=text.len {
+                if i == text.len || text[i] == b'\n' {
+                    if i > line_start {
+                        match parse_win_tasklist_csv_line(text[line_start..i]) {
+                            .Some(info) => {
+                                procs.push(move info)
+                                if procs.len >= max_n { return procs }
+                            },
+                            .None => {},
+                        }
+                    }
+                    line_start = i + 1
+                }
+            }
+            return procs
+        }
         out := if target_is("linux") {
             run_command(
                 "/usr/bin/ps",
@@ -867,6 +1036,31 @@ impl TelemetrySampler {
 
 @test
 fn test_sync_and_async_subprocess() {
+    if target_is("windows") {
+        out := run_command("cmd.exe", ["/C", "echo stilrent-pro-ok"], "", 5000)
+        assert(out.succeeded())
+        assert(out.stdout.len >= 15)
+
+        sh := run_shell("echo hello_world", "", 5000)
+        assert(sh.succeeded())
+        assert(sh.stdout.len >= 11)
+
+        mut ap := match AsyncProcess::spawn("cmd.exe", ["/C", "echo async_line & echo err_line 1>&2"], "") {
+            .Ok(p) => p,
+            .Err(_) => { assert(false); return },
+        }
+        assert(ap.pid() > 0)
+        mut tries: i32 = 0
+        while !ap.poll() && tries < 200 {
+            sys.sleep_ms(5)
+            tries += 1
+        }
+        assert(ap.is_done())
+        assert(ap.exit_code() == 0)
+        assert(ap.stdout_text().len > 0)
+        assert(ap.stderr_text().len > 0)
+        return
+    }
     out := run_command("/bin/echo", ["stilrent-pro-ok"], "", 5000)
     assert(out.succeeded())
     assert(out.stdout.len >= 15)

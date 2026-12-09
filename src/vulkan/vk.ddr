@@ -1,4 +1,4 @@
-// Pure-Dunder Linux Vulkan 1.3 Dynamic Rendering + libshaderc_shared backend (std.dl, zero C shims).
+// Pure-Dunder Cross-Platform Vulkan 1.3 Dynamic Rendering backend for Linux & Windows (std.dl, zero C shims).
 // Works headlessly over SSH (zero display server) AND windowed via SDL3 Vulkan surfaces on Wayland/X11.
 
 capability unsafe
@@ -57,6 +57,7 @@ pub const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1000001001
 pub const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1000044000
 pub const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1000044001
 pub const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1000044002
+pub const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1000009000
 
 // VkFormat
 pub const VK_FORMAT_UNDEFINED: u32 = 0
@@ -870,6 +871,15 @@ struct VkSwapchainCreateInfoKHR {
 }
 
 @repr(C)
+struct VkWin32SurfaceCreateInfoKHR {
+    s_type: u32,
+    p_next: *const ffi.c_void,
+    flags: u32,
+    hinstance: *mut ffi.c_void,
+    hwnd: *mut ffi.c_void,
+}
+
+@repr(C)
 struct VkPresentInfoKHR {
     s_type: u32,
     p_next: *const ffi.c_void,
@@ -964,6 +974,7 @@ type FnVkCmdDispatch = extern "C" fn(*mut ffi.c_void, u32, u32, u32)
 type FnVkGetSurfCaps = extern "C" fn(*mut ffi.c_void, u64, *mut VkSurfaceCapabilitiesKHR) -> i32
 type FnVkGetSurfFormats = extern "C" fn(*mut ffi.c_void, u64, *mut u32, *mut VkSurfaceFormatKHR) -> i32
 type FnVkGetSurfSupport = extern "C" fn(*mut ffi.c_void, u32, u64, *mut u32) -> i32
+type FnVkCreateWin32Surface = extern "C" fn(*mut ffi.c_void, *const VkWin32SurfaceCreateInfoKHR, *const ffi.c_void, *mut u64) -> i32
 type FnVkDestroySurface = extern "C" fn(*mut ffi.c_void, u64, *const ffi.c_void)
 type FnVkCreateSwapchain = extern "C" fn(*mut ffi.c_void, *const VkSwapchainCreateInfoKHR, *const ffi.c_void, *mut u64) -> i32
 type FnVkDestroySwapchain = extern "C" fn(*mut ffi.c_void, u64, *const ffi.c_void)
@@ -981,12 +992,16 @@ type FnScResBytes = extern "C" fn(*mut ffi.c_void) -> *const u8
 type FnScResErr = extern "C" fn(*mut ffi.c_void) -> *const ffi.c_char
 type FnScResRelease = extern "C" fn(*mut ffi.c_void)
 
-@link(linux = "c")
+@link(linux = "c", windows = "c")
 extern "C" {
     @link_name("memcpy")
     fn c_memcpy(dst: *mut ffi.c_void, src: *const ffi.c_void, n: usize) -> *mut ffi.c_void
     @link_name("getenv")
     fn c_getenv(name: *const ffi.c_char) -> *const ffi.c_char
+}
+
+@link(linux = "c")
+extern "C" {
     @link_name("mkdir")
     fn c_mkdir(path: *const ffi.c_char, mode: u32) -> i32
     @link_name("open")
@@ -997,6 +1012,24 @@ extern "C" {
     fn c_write(fd: i32, buf: *const ffi.c_void, count: usize) -> isize
     @link_name("close")
     fn c_close(fd: i32) -> i32
+}
+
+@link(windows = "kernel32")
+extern "system" {
+    @link_name("CreateDirectoryA")
+    fn win_create_dir_a(path: *const ffi.c_char, sec: *const ffi.c_void) -> i32
+}
+
+@link(windows = "c")
+extern "C" {
+    @link_name("_open")
+    fn win_open(path: *const ffi.c_char, flags: i32, mode: i32) -> i32
+    @link_name("_read")
+    fn win_read(fd: i32, buf: *mut ffi.c_void, count: u32) -> i32
+    @link_name("_write")
+    fn win_write(fd: i32, buf: *const ffi.c_void, count: u32) -> i32
+    @link_name("_close")
+    fn win_close(fd: i32) -> i32
 }
 
 // --- Managed GPU Buffer & Texture Slot Tables ---
@@ -1101,6 +1134,7 @@ struct VkFns {
     get_surf_formats: usize,
     get_surf_present_modes: usize,
     get_surf_support: usize,
+    create_win32_surface: usize,
     destroy_surface: usize,
     create_swapchain: usize,
     destroy_swapchain: usize,
@@ -1210,7 +1244,11 @@ unsafe fn iproc_opt(inst: *mut ffi.c_void, name: string) -> usize {
 pub unsafe fn ensure_context() -> Result<(), string> {
     if VK_READY { return .Ok(()) }
 
-    vk_lib := dl.Library::open_first(&["libvulkan.so.1", "libvulkan.so"], .Now)?
+    vk_lib := if target_is("windows") {
+        dl.Library::open_first(&["vulkan-1.dll"], .Now)?
+    } else {
+        dl.Library::open_first(&["libvulkan.so.1", "libvulkan.so"], .Now)?
+    }
     p_gipa := match vk_lib.try_symbol("vkGetInstanceProcAddr") {
         .Some(p) => p, .None => return .Err("vulkan: missing vkGetInstanceProcAddr"),
     }
@@ -1256,6 +1294,7 @@ pub unsafe fn ensure_context() -> Result<(), string> {
     mut has_wayland := false
     mut has_xlib := false
     mut has_xcb := false
+    mut has_win32 := false
     if ext_cnt > 0 && ext_cnt < 512 {
         mut exts: []VkExtensionProperties = []
         z := ffi.zeroed<VkExtensionProperties>()
@@ -1266,10 +1305,12 @@ pub unsafe fn ensure_context() -> Result<(), string> {
             if cstr_eq(&exts[i].extension_name, "VK_KHR_wayland_surface") { has_wayland = true }
             if cstr_eq(&exts[i].extension_name, "VK_KHR_xlib_surface") { has_xlib = true }
             if cstr_eq(&exts[i].extension_name, "VK_KHR_xcb_surface") { has_xcb = true }
+            if cstr_eq(&exts[i].extension_name, "VK_KHR_win32_surface") { has_win32 = true }
         }
     }
 
-    mut inst_ext_ptrs: [*const ffi.c_char; 4] = [
+    mut inst_ext_ptrs: [*const ffi.c_char; 5] = [
+        ffi.null<ffi.c_char>(),
         ffi.null<ffi.c_char>(),
         ffi.null<ffi.c_char>(),
         ffi.null<ffi.c_char>(),
@@ -1289,6 +1330,10 @@ pub unsafe fn ensure_context() -> Result<(), string> {
         }
         if has_xcb {
             inst_ext_ptrs[i32(inst_ext_n)] = c"VK_KHR_xcb_surface".as_ptr()
+            inst_ext_n += 1
+        }
+        if has_win32 {
+            inst_ext_ptrs[i32(inst_ext_n)] = c"VK_KHR_win32_surface".as_ptr()
             inst_ext_n += 1
         }
     }
@@ -1514,6 +1559,7 @@ pub unsafe fn ensure_context() -> Result<(), string> {
     FNS.get_surf_formats = iproc_opt(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR")
     FNS.get_surf_present_modes = iproc_opt(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR")
     FNS.get_surf_support = iproc_opt(inst, "vkGetPhysicalDeviceSurfaceSupportKHR")
+    FNS.create_win32_surface = iproc_opt(inst, "vkCreateWin32SurfaceKHR")
     FNS.destroy_surface = iproc_opt(inst, "vkDestroySurfaceKHR")
     if has_swapchain {
         FNS.create_swapchain = dproc_opt(dev, "vkCreateSwapchainKHR")
@@ -1644,6 +1690,19 @@ pub fn shader_cache_stats() -> (u64, u64) {
 // --- Persistent Disk Cache Helpers (~/.cache/stilrent/) via POSIX libc ---
 
 unsafe fn cache_root_dir() -> string {
+    if target_is("windows") {
+        la := c_getenv(c"LOCALAPPDATA".as_ptr())
+        if !la.is_null() {
+            s := cstr_to_string(la)
+            if s.len > 0 { return s + "/stilrent" }
+        }
+        tmp := c_getenv(c"TEMP".as_ptr())
+        if !tmp.is_null() {
+            s := cstr_to_string(tmp)
+            if s.len > 0 { return s + "/stilrent-cache" }
+        }
+        return "stilrent-cache"
+    }
     xdg := c_getenv(c"XDG_CACHE_HOME".as_ptr())
     if !xdg.is_null() {
         s := cstr_to_string(xdg)
@@ -1659,12 +1718,44 @@ unsafe fn cache_root_dir() -> string {
 
 unsafe fn ensure_dir_one(path: string) {
     match ffi.CString::new(path) {
-        .Ok(cs) => { _ := c_mkdir(cs.as_c_ptr(), u32(0x1ED)) }, // 0755
+        .Ok(cs) => {
+            if target_is("windows") {
+                _ := win_create_dir_a(cs.as_c_ptr(), ffi.null<ffi.c_void>())
+            } else if target_is("linux") {
+                _ := c_mkdir(cs.as_c_ptr(), u32(0x1ED)) // 0755
+            }
+        },
         .Err(_) => {},
     }
 }
 
 unsafe fn ensure_cache_dirs() -> string {
+    if target_is("windows") {
+        la := c_getenv(c"LOCALAPPDATA".as_ptr())
+        if !la.is_null() {
+            s := cstr_to_string(la)
+            if s.len > 0 {
+                ensure_dir_one(s.clone())
+                root := s + "/stilrent"
+                ensure_dir_one(root.clone())
+                ensure_dir_one(root.clone() + "/spirv")
+                return root
+            }
+        }
+        tmp := c_getenv(c"TEMP".as_ptr())
+        if !tmp.is_null() {
+            s := cstr_to_string(tmp)
+            if s.len > 0 {
+                root := s + "/stilrent-cache"
+                ensure_dir_one(root.clone())
+                ensure_dir_one(root.clone() + "/spirv")
+                return root
+            }
+        }
+        ensure_dir_one("stilrent-cache")
+        ensure_dir_one("stilrent-cache/spirv")
+        return "stilrent-cache"
+    }
     xdg := c_getenv(c"XDG_CACHE_HOME".as_ptr())
     if !xdg.is_null() {
         s := cstr_to_string(xdg)
@@ -1697,19 +1788,37 @@ unsafe fn posix_read_file(path: string, max_bytes: usize) -> Option<[]u8> {
         .Ok(c) => c,
         .Err(_) => return .None,
     }
-    fd := c_open(cs.as_c_ptr(), 0, 0) // O_RDONLY
-    if fd < 0 { return .None }
-    defer { _ := c_close(fd) }
-    mut out: []u8 = []
-    mut chunk: [u8; 8192] = [0; 8192]
-    while usize(out.len) < max_bytes {
-        n := c_read(fd, addr_of(&mut chunk[0]).cast<ffi.c_void>(), 8192)
-        if n <= 0 { break }
-        old_len := out.len
-        bytes.pad(&mut out, i32(n))
-        _ := c_memcpy(addr_of(&mut out[old_len]).cast<ffi.c_void>(), addr_of(&chunk[0]).cast<ffi.c_void>(), usize(n))
+    if target_is("windows") {
+        // _O_RDONLY | _O_BINARY = 0x8000
+        fd := win_open(cs.as_c_ptr(), 0x8000, 0)
+        if fd < 0 { return .None }
+        defer { _ := win_close(fd) }
+        mut out: []u8 = []
+        mut chunk: [u8; 8192] = [0; 8192]
+        while usize(out.len) < max_bytes {
+            n := win_read(fd, addr_of(&mut chunk[0]).cast<ffi.c_void>(), u32(8192))
+            if n <= 0 { break }
+            old_len := out.len
+            bytes.pad(&mut out, n)
+            _ := c_memcpy(addr_of(&mut out[old_len]).cast<ffi.c_void>(), addr_of(&chunk[0]).cast<ffi.c_void>(), usize(n))
+        }
+        return if out.len == 0 { .None } else { .Some(move out) }
+    } else if target_is("linux") {
+        fd := c_open(cs.as_c_ptr(), 0, 0) // O_RDONLY
+        if fd < 0 { return .None }
+        defer { _ := c_close(fd) }
+        mut out: []u8 = []
+        mut chunk: [u8; 8192] = [0; 8192]
+        while usize(out.len) < max_bytes {
+            n := c_read(fd, addr_of(&mut chunk[0]).cast<ffi.c_void>(), 8192)
+            if n <= 0 { break }
+            old_len := out.len
+            bytes.pad(&mut out, i32(n))
+            _ := c_memcpy(addr_of(&mut out[old_len]).cast<ffi.c_void>(), addr_of(&chunk[0]).cast<ffi.c_void>(), usize(n))
+        }
+        return if out.len == 0 { .None } else { .Some(move out) }
     }
-    if out.len == 0 { .None } else { .Some(move out) }
+    .None
 }
 
 unsafe fn posix_write_file(path: string, data: *const ffi.c_void, len: usize) -> bool {
@@ -1718,18 +1827,36 @@ unsafe fn posix_write_file(path: string, data: *const ffi.c_void, len: usize) ->
         .Ok(c) => c,
         .Err(_) => return false,
     }
-    // Linux O_WRONLY|O_CREAT|O_TRUNC = 1 | 0x40 | 0x200 = 0x241, mode 0644 = 0x1A4
-    fd := c_open(cs.as_c_ptr(), 0x241, u32(0x1A4))
-    if fd < 0 { return false }
-    defer { _ := c_close(fd) }
-    mut written: usize = 0
-    src := data.cast<u8>()
-    while written < len {
-        n := c_write(fd, src.add(written).cast<ffi.c_void>(), len - written)
-        if n <= 0 { return false }
-        written += usize(n)
+    if target_is("windows") {
+        // _O_WRONLY (0x1) | _O_CREAT (0x100) | _O_TRUNC (0x200) | _O_BINARY (0x8000) = 0x8301
+        fd := win_open(cs.as_c_ptr(), 0x8301, 0x0180)
+        if fd < 0 { return false }
+        defer { _ := win_close(fd) }
+        mut written: usize = 0
+        src := data.cast<u8>()
+        while written < len {
+            rem := len - written
+            chunk_n: u32 = if rem > usize(1048576) { u32(1048576) } else { u32(rem) }
+            n := win_write(fd, src.add(written).cast<ffi.c_void>(), chunk_n)
+            if n <= 0 { return false }
+            written += usize(n)
+        }
+        return true
+    } else if target_is("linux") {
+        // Linux O_WRONLY|O_CREAT|O_TRUNC = 1 | 0x40 | 0x200 = 0x241, mode 0644 = 0x1A4
+        fd := c_open(cs.as_c_ptr(), 0x241, u32(0x1A4))
+        if fd < 0 { return false }
+        defer { _ := c_close(fd) }
+        mut written: usize = 0
+        src := data.cast<u8>()
+        while written < len {
+            n := c_write(fd, src.add(written).cast<ffi.c_void>(), len - written)
+            if n <= 0 { return false }
+            written += usize(n)
+        }
+        return true
     }
-    true
+    false
 }
 
 unsafe fn init_pipeline_cache(dev: *mut ffi.c_void) {
@@ -1777,7 +1904,11 @@ pub unsafe fn save_pipeline_cache() -> Result<(), string> {
 
 unsafe fn ensure_shaderc() -> Result<(), string> {
     if SC_COMPILER != 0 { return .Ok(()) }
-    sc_lib := dl.Library::open_first(&["libshaderc_shared.so.1", "libshaderc_shared.so"], .Now)?
+    sc_lib := if target_is("windows") {
+        dl.Library::open_first(&["shaderc_shared.dll"], .Now)?
+    } else {
+        dl.Library::open_first(&["libshaderc_shared.so.1", "libshaderc_shared.so"], .Now)?
+    }
     p_sc_init := match sc_lib.try_symbol("shaderc_compiler_initialize") {
         .Some(p) => p, .None => return .Err("vulkan: missing shaderc_compiler_initialize"),
     }
@@ -2510,7 +2641,63 @@ pub unsafe fn upload_texture_region(
     }
     f_copy: FnVkCmdCopyBufferToImage = ffi_fn(FNS.cmd_copy_buf_to_img)
     f_copy(cmd, sbuf, TEX_SLOTS[idx].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, addr_of(&reg))
-    cmd_transition_slot(cmd, slot_id, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    mips := TEX_SLOTS[idx].mip_levels
+    full_upload := x == 0 && y == 0 && w == TEX_SLOTS[idx].width && h == TEX_SLOTS[idx].height
+    if mips > 1 && full_upload && TEX_SLOTS[idx].vk_format == VK_FORMAT_R8G8B8A8_UNORM {
+        img := TEX_SLOTS[idx].image
+        f_blit: FnVkCmdBlitImage = ffi_fn(FNS.cmd_blit_image)
+        mut mw := w
+        mut mh := h
+        for m in 1..i32(mips) {
+            nw := if mw > 1 { mw / 2 } else { 1 }
+            nh := if mh > 1 { mh / 2 } else { 1 }
+            cmd_transition_mip_raw(
+                cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, u32(m - 1), 1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            )
+            blit := VkImageBlit {
+                src_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: u32(m - 1),
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offsets: [
+                    VkOffset3D { x: 0, y: 0, z: 0 },
+                    VkOffset3D { x: mw, y: mh, z: 1 },
+                ],
+                dst_subresource: VkImageSubresourceLayers {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    mip_level: u32(m),
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offsets: [
+                    VkOffset3D { x: 0, y: 0, z: 0 },
+                    VkOffset3D { x: nw, y: nh, z: 1 },
+                ],
+            }
+            f_blit(
+                cmd,
+                img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                1, addr_of(&blit), VK_FILTER_LINEAR,
+            )
+            cmd_transition_mip_raw(
+                cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, u32(m - 1), 1,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            )
+            mw = nw
+            mh = nh
+        }
+        cmd_transition_mip_raw(
+            cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, mips - 1, 1,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        )
+        TEX_SLOTS[idx].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    } else {
+        cmd_transition_slot(cmd, slot_id, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    }
     _ := submit_and_wait_imm()
 }
 
@@ -3280,6 +3467,9 @@ impl VkSwapchainState {
         if f_caps(vk_phys_device(), self.surface, addr_of(&mut caps)) != VK_SUCCESS {
             return .Err("vulkan: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed")
         }
+        if caps.current_extent.width == 0 || caps.current_extent.height == 0 {
+            return .Ok(())
+        }
         mut w := if req_w > 0 { u32(req_w) } else { u32(1) }
         mut h := if req_h > 0 { u32(req_h) } else { u32(1) }
         if caps.current_extent.width != 0xFFFFFFFF && caps.current_extent.width > 0 {
@@ -3580,4 +3770,25 @@ impl VkSwapchainState {
         }
         self.images.clear()
     }
+}
+
+pub unsafe fn create_win32_surface(hinstance: *mut ffi.c_void, hwnd: *mut ffi.c_void) -> Result<u64, string> {
+    ensure_context()?
+    if FNS.create_win32_surface == 0 {
+        return .Err("vulkan: VK_KHR_win32_surface not supported by instance")
+    }
+    sci := VkWin32SurfaceCreateInfoKHR {
+        s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+        p_next: ffi.null<ffi.c_void>(),
+        flags: 0,
+        hinstance: hinstance,
+        hwnd: hwnd,
+    }
+    mut surf: u64 = 0
+    f: FnVkCreateWin32Surface = ffi_fn(FNS.create_win32_surface)
+    rc := f(vk_instance(), addr_of(&sci), ffi.null<ffi.c_void>(), addr_of(&mut surf))
+    if rc != VK_SUCCESS || surf == 0 {
+        return .Err(f"vulkan: vkCreateWin32SurfaceKHR failed (VkResult={rc})")
+    }
+    .Ok(surf)
 }
