@@ -1,0 +1,1647 @@
+// Prat (`examples/prat/`) — Pure-Declarative iPhone & macOS Chat UI.
+// Safe-area aware (Dynamic Island + Home Indicator + Keyboard), adaptive mobile push/pop
+// + desktop 2-pane split view, Liquid Glass floating tab bar, rich interactive message cards.
+
+import stilrent.core.color as color
+import stilrent.core.geom as geom
+import stilrent.kit.inputs as inputs
+import stilrent.runtime.app as app_rt
+import stilrent.runtime.node as ui
+import stilrent.style.style as st
+import stilrent.style.theme as theme
+import .model as m
+
+// --- Reusable Visual Primitives ---
+
+fn build_avatar(initials: string, hex1: u32, hex2: u32, sz: f32, online: bool, ring_bg: color.Color) -> ui.Node {
+    mut box := ui.div()
+        .size(sz, sz)
+        .rounded(sz * 0.5)
+        .gradient(.Linear(st.LinearGradient::two(135.0, color.Color::hex(hex1), color.Color::hex(hex2))))
+        .items(.Center)
+        .justify(.Center)
+        .child(
+            ui.text(initials)
+                .font_size(sz * 0.36)
+                .bold()
+                .text_color(color.Color::white())
+                .no_wrap()
+        )
+    if online {
+        dot_sz := if sz >= 44.0 { f32(13.0) } else { f32(10.0) }
+        box.push_child(
+            ui.div()
+                .absolute()
+                .right(0.0)
+                .bottom(0.0)
+                .size(dot_sz, dot_sz)
+                .rounded(dot_sz * 0.5)
+                .bg(color.Color::hex(0x22C55E))
+                .border(2.0, ring_bg)
+        )
+    }
+    box
+}
+
+fn build_icon_circle_btn(th: &theme.Theme, icon_name: string, click_id: u64, key_name: string, accent_tint: bool) -> ui.Node {
+    bg := if accent_tint { th.accent } else { th.bg_elevated }
+    fg := if accent_tint { color.Color::white() } else { th.text_primary }
+    mut btn := ui.div()
+        .key(key_name)
+        .size(38.0, 38.0)
+        .rounded(19.0)
+        .bg(bg)
+        .border(1.0, if accent_tint { color.Color::rgba(1.0, 1.0, 1.0, 0.16) } else { th.border_subtle })
+        .items(.Center)
+        .justify(.Center)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.icon(icon_name, 17.0, fg))
+    if !th.motion.is_instant() {
+        btn = btn.press_scale(0.92)
+    }
+    btn
+}
+
+fn build_pill_chip(th: &theme.Theme, label: string, active: bool, badge: i32, click_id: u64, key_name: string) -> ui.Node {
+    bg := if active { th.accent } else { th.bg_elevated }
+    fg := if active { color.Color::white() } else { th.text_secondary }
+    mut pill := ui.row()
+        .key(key_name)
+        .h(32.0)
+        .px(13.0)
+        .gap(6.0)
+        .items(.Center)
+        .justify(.Center)
+        .rounded(16.0)
+        .bg(bg)
+        .border(1.0, if active { color.Color::rgba(1.0, 1.0, 1.0, 0.16) } else { th.border_subtle })
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(ui.text(label).font_size(13.0).bold().text_color(fg).no_wrap())
+    if badge > 0 {
+        pill.push_child(
+            ui.div()
+                .px_py(6.0, 1.0)
+                .rounded(9.0)
+                .bg(if active { color.Color::rgba(1.0, 1.0, 1.0, 0.24) } else { th.accent_muted })
+                .child(
+                    ui.text(f"{badge}")
+                        .font_size(11.0)
+                        .bold()
+                        .tabular_nums()
+                        .text_color(if active { color.Color::white() } else { th.accent })
+                        .no_wrap()
+                )
+        )
+    }
+    if !th.motion.is_instant() {
+        pill = pill.press_scale(0.95)
+    }
+    pill
+}
+
+// --- Inbox / Chats List ---
+
+fn build_chat_row(
+    state: &m.PratState,
+    th: &theme.Theme,
+    chat_idx: i32,
+    is_selected: bool,
+    split_mode: bool,
+) -> ui.Node {
+    c := &state.chats[chat_idx]
+    is_typing := state.typing_chat == chat_idx
+
+    preview := if is_typing {
+        f"{state.typing_sender} skriver..."
+    } else if c.messages.len > 0 {
+        last := &c.messages[c.messages.len - 1]
+        prefix := if last.from_me { "Du: " } else if c.kind == .Group { f"{last.sender}: " } else { "" }
+        body := match last.kind {
+            .VoiceMemo => f"Röstmeddelande ({last.voice_secs}s)",
+            .Poll => f"Omröstning: {last.card_title}",
+            .LocationCard => f"Plats: {last.card_title}",
+            .CodeCard => f"Kod: {last.card_title}",
+            .Text => last.text.clone(),
+        }
+        prefix + body
+    } else {
+        c.subtitle.clone()
+    }
+
+    row_bg := if split_mode && is_selected {
+        th.accent_muted
+    } else if c.unread > 0 {
+        th.bg_surface
+    } else {
+        color.Color::transparent()
+    }
+    row_border := if split_mode && is_selected {
+        th.accent
+    } else if c.unread > 0 {
+        th.border_subtle
+    } else {
+        color.Color::transparent()
+    }
+
+    mut title_row := ui.row()
+        .w_pct(100.0)
+        .min_w(0.0)
+        .items(.Center)
+        .gap(6.0)
+        .child(
+            ui.text(c.name.clone())
+                .font_size(15.5)
+                .bold()
+                .text_color(th.text_primary)
+                .ellipsis()
+                .flex_1()
+                .min_w(0.0)
+        )
+    if c.pinned {
+        title_row.push_child(ui.icon("pin", 12.0, th.text_muted))
+    }
+    if c.muted {
+        title_row.push_child(ui.icon("bell-off", 12.0, th.text_muted))
+    }
+    title_row.push_child(
+        ui.text(c.last_time.clone())
+            .font_size(12.0)
+            .tabular_nums()
+            .text_color(if c.unread > 0 { th.accent } else { th.text_muted })
+            .no_wrap()
+    )
+
+    mut sub_row := ui.row()
+        .w_pct(100.0)
+        .min_w(0.0)
+        .items(.Center)
+        .gap(8.0)
+        .child(
+            ui.text(preview)
+                .font_size(13.5)
+                .text_color(if is_typing { th.accent } else if c.unread > 0 { th.text_primary } else { th.text_secondary })
+                .ellipsis()
+                .flex_1()
+                .min_w(0.0)
+        )
+    if c.unread > 0 {
+        sub_row.push_child(
+            ui.div()
+                .h(20.0)
+                .px(7.0)
+                .rounded(10.0)
+                .bg(th.accent)
+                .items(.Center)
+                .justify(.Center)
+                .child(
+                    ui.text(f"{c.unread}")
+                        .font_size(11.5)
+                        .bold()
+                        .tabular_nums()
+                        .text_color(color.Color::white())
+                        .no_wrap()
+                )
+        )
+    }
+
+    mut card := ui.row()
+        .key(f"prat_chat_row_{c.id}")
+        .w_pct(100.0)
+        .min_w(0.0)
+        .px_py(12.0, 11.0)
+        .gap(12.0)
+        .items(.Center)
+        .rounded(16.0)
+        .squircle(4.2)
+        .bg(row_bg)
+        .border(1.0, row_border)
+        .hover_bg(th.bg_hover)
+        .cursor(.Pointer)
+        .on_click(state.ids.chat_rows.at(chat_idx))
+        .child(build_avatar(c.initials.clone(), c.avatar_hex, c.avatar_hex_2, 48.0, c.online, th.bg_base))
+        .child(
+            ui.col()
+                .flex_1()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(move title_row)
+                .child(move sub_row)
+        )
+    if !th.motion.is_instant() {
+        card = card.press_scale(0.985)
+    }
+    card
+}
+
+fn build_inbox_pane(state: &m.PratState, th: &theme.Theme, top_pad: f32, bottom_pad: f32, split_mode: bool) -> ui.Node {
+    unread_n := state.total_unread()
+    theme_ic := if state.is_dark() { "sun" } else { "moon" }
+
+    // Header bar (clears Dynamic Island on iPhone!)
+    header := ui.row()
+        .key("prat_inbox_header")
+        .w_pct(100.0)
+        .pt(top_pad)
+        .pb(10.0)
+        .px(16.0)
+        .items(.Center)
+        .gap(10.0)
+        .child(
+            ui.col()
+                .flex_1()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    ui.text("Prat")
+                        .font_size(28.0)
+                        .bold()
+                        .tracking(-0.5)
+                        .text_color(th.text_primary)
+                        .no_wrap()
+                )
+                .child(
+                    ui.text(if unread_n > 0 { f"{unread_n} olästa · {state.chats.len} samtal" } else { f"Allt läst · {state.chats.len} samtal" })
+                        .font_size(12.5)
+                        .text_color(th.text_muted)
+                        .no_wrap()
+                )
+        )
+        .child(build_icon_circle_btn(th, theme_ic, state.ids.btn_theme_toggle, "prat_btn_theme", false))
+        .child(build_icon_circle_btn(th, "plus", state.ids.btn_new_chat, "prat_btn_new", true))
+
+    // Search input
+    mut search_opts := inputs.InputOptions::default()
+    search_opts.icon = .Search
+    search_opts.height = 38.0
+    search_box := ui.div()
+        .w_pct(100.0)
+        .px(16.0)
+        .pb(10.0)
+        .child(inputs.text_input_pro(th, &state.search_input, state.ids.input_search, 0.0, &search_opts))
+
+    // Filter pills
+    filters := ui.row()
+        .w_pct(100.0)
+        .px(16.0)
+        .pb(10.0)
+        .gap(8.0)
+        .wrap()
+        .items(.Center)
+        .child(build_pill_chip(th, "Alla", state.filter == .All, 0, state.ids.filters.at(0), "flt_all"))
+        .child(build_pill_chip(th, "Olästa", state.filter == .Unread, unread_n, state.ids.filters.at(1), "flt_unread"))
+        .child(build_pill_chip(th, "Grupper", state.filter == .Groups, 0, state.ids.filters.at(2), "flt_grp"))
+        .child(build_pill_chip(th, "AI", state.filter == .Ai, 0, state.ids.filters.at(3), "flt_ai"))
+
+    // Scrollable conversation list
+    visible := state.filtered_chat_indices()
+    mut list := ui.scroll_y(state.ids.scroll_inbox)
+        .key("prat_inbox_scroll")
+        .flex_1()
+        .w_pct(100.0)
+        .min_h(0.0)
+        .px(10.0)
+        .gap(4.0)
+
+    if visible.len == 0 {
+        list.push_child(
+            ui.col()
+                .w_pct(100.0)
+                .py(48.0)
+                .items(.Center)
+                .justify(.Center)
+                .gap(8.0)
+                .child(ui.icon("message-circle", 28.0, th.text_muted))
+                .child(ui.text("Inga matchande chattar").font_size(15.0).bold().text_color(th.text_secondary))
+                .child(ui.text("Testa ett annat filter eller starta en ny chatt.").font_size(13.0).text_color(th.text_muted))
+        )
+    } else {
+        for i in 0..visible.len {
+            ci := visible[i]
+            list.push_child(build_chat_row(state, th, ci, ci == state.selected_chat, split_mode))
+        }
+    }
+    // Bottom breathing room for floating tab bar
+    list.push_child(ui.div().w_pct(100.0).h(bottom_pad + 84.0))
+
+    ui.col()
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(move header)
+        .child(move search_box)
+        .child(move filters)
+        .child(move list)
+}
+
+// --- Rich Message Cards ---
+
+fn build_voice_card(state: &m.PratState, th: &theme.Theme, msg_idx: i32, msg: &m.Message) -> ui.Node {
+    playing := state.playing_voice_chat == state.selected_chat && state.playing_voice_msg == msg_idx
+    prog := if playing { state.voice_progress } else { f32(0.0) }
+    heights: [f32; 16] = [8.0, 14.0, 22.0, 12.0, 24.0, 18.0, 10.0, 20.0, 26.0, 15.0, 11.0, 22.0, 17.0, 9.0, 19.0, 12.0]
+
+    mut bars := ui.row()
+        .flex_1()
+        .h(28.0)
+        .gap(3.0)
+        .items(.Center)
+    for bi in 0..16 {
+        frac := f32(bi) / 16.0
+        lit := playing && frac <= prog
+        bar_c := if lit {
+            if msg.from_me { color.Color::white() } else { th.accent }
+        } else {
+            if msg.from_me { color.Color::rgba(1.0, 1.0, 1.0, 0.35) } else { th.text_muted }
+        }
+        bars.push_child(
+            ui.div()
+                .w(3.5)
+                .h(heights[bi])
+                .rounded(2.0)
+                .bg(bar_c)
+        )
+    }
+
+    rem_s := if playing {
+        r := i32(f32(msg.voice_secs) * (1.0 - prog))
+        if r < 0 { 0 } else { r }
+    } else {
+        msg.voice_secs
+    }
+    dur_lbl := if rem_s < 10 { f"0:0{rem_s}" } else { f"0:{rem_s}" }
+
+    mut play_btn := ui.div()
+        .key(f"prat_voice_btn_{msg.id}")
+        .size(34.0, 34.0)
+        .rounded(17.0)
+        .bg(if msg.from_me { color.Color::rgba(1.0, 1.0, 1.0, 0.22) } else { th.accent })
+        .items(.Center)
+        .justify(.Center)
+        .cursor(.Pointer)
+        .on_click(state.ids.voice_play.at(msg_idx))
+        .child(ui.icon(if playing { "pause" } else { "play" }, 14.0, color.Color::white()))
+    if !th.motion.is_instant() {
+        play_btn = play_btn.press_scale(0.90)
+    }
+
+    ui.col()
+        .w_pct(100.0)
+        .mt(6.0)
+        .p(10.0)
+        .gap(6.0)
+        .rounded(12.0)
+        .bg(if msg.from_me { color.Color::rgba(0.0, 0.0, 0.0, 0.16) } else { th.bg_elevated })
+        .border(1.0, if msg.from_me { color.Color::rgba(1.0, 1.0, 1.0, 0.14) } else { th.border_subtle })
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .gap(10.0)
+                .child(move play_btn)
+                .child(move bars)
+                .child(
+                    ui.text(dur_lbl)
+                        .font_size(12.0)
+                        .bold()
+                        .tabular_nums()
+                        .text_color(if msg.from_me { color.Color::white() } else { th.text_secondary })
+                        .no_wrap()
+                )
+        )
+        .child(
+            ui.text(msg.card_subtitle.clone())
+                .font_size(11.5)
+                .text_color(if msg.from_me { color.Color::rgba(1.0, 1.0, 1.0, 0.78) } else { th.text_muted })
+        )
+}
+
+fn build_poll_card(state: &m.PratState, th: &theme.Theme, msg_idx: i32, msg: &m.Message) -> ui.Node {
+    mut total_votes := 0
+    for i in 0..msg.poll_options.len {
+        total_votes += msg.poll_options[i].votes
+    }
+
+    mut box := ui.col()
+        .w_pct(100.0)
+        .mt(8.0)
+        .p(10.0)
+        .gap(7.0)
+        .rounded(12.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_subtle)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .gap(6.0)
+                .child(ui.icon("chart-bar", 14.0, th.accent))
+                .child(ui.text(msg.card_title.clone()).font_size(13.0).bold().text_color(th.text_primary).flex_1().min_w(0.0))
+                .child(ui.text(f"{total_votes} röster").font_size(11.5).tabular_nums().text_color(th.text_muted).no_wrap())
+        )
+
+    for oi in 0..msg.poll_options.len {
+        opt := &msg.poll_options[oi]
+        pct := if total_votes > 0 { f32(opt.votes) * 100.0 / f32(total_votes) } else { f32(0.0) }
+        pct_i := i32(pct + 0.5)
+        slot := msg_idx * 4 + oi
+
+        mut opt_btn := ui.col()
+            .key(f"prat_poll_{msg.id}_{oi}")
+            .w_pct(100.0)
+            .p(8.0)
+            .gap(5.0)
+            .rounded(9.0)
+            .bg(if opt.voted { th.accent_muted } else { th.bg_surface })
+            .border(1.0, if opt.voted { th.accent } else { th.border_subtle })
+            .cursor(.Pointer)
+            .on_click(state.ids.poll_opts.at(slot))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .items(.Center)
+                    .gap(6.0)
+                    .child(ui.icon(if opt.voted { "check-circle" } else { "circle" }, 14.0, if opt.voted { th.accent } else { th.text_muted }))
+                    .child(ui.text(opt.label.clone()).font_size(12.5).bold().text_color(th.text_primary).flex_1().min_w(0.0))
+                    .child(ui.text(f"{pct_i}%").font_size(11.5).bold().tabular_nums().text_color(if opt.voted { th.accent } else { th.text_muted }).no_wrap())
+            )
+            .child(
+                ui.div()
+                    .w_pct(100.0)
+                    .h(4.0)
+                    .rounded(2.0)
+                    .bg(th.bg_elevated)
+                    .child(
+                        ui.div()
+                            .w_pct(if pct < 4.0 { 4.0 } else { pct })
+                            .h(4.0)
+                            .rounded(2.0)
+                            .bg(if opt.voted { th.accent } else { th.text_muted })
+                    )
+            )
+        if !th.motion.is_instant() {
+            opt_btn = opt_btn.press_scale(0.98)
+        }
+        box.push_child(move opt_btn)
+    }
+    box
+}
+
+fn build_code_card(th: &theme.Theme, msg: &m.Message) -> ui.Node {
+    ui.col()
+        .w_pct(100.0)
+        .mt(8.0)
+        .rounded(11.0)
+        .bg(color.Color::hex(0x0B0F19))
+        .border(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.12))
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(10.0, 6.0)
+                .items(.Center)
+                .gap(6.0)
+                .border_b(1.0, color.Color::rgba(1.0, 1.0, 1.0, 0.08))
+                .child(ui.icon("code", 13.0, color.Color::hex(0x38BDF8)))
+                .child(ui.text(msg.card_title.clone()).font_size(11.5).bold().text_color(color.Color::hex(0xE2E8F0)).flex_1().min_w(0.0))
+                .child(ui.text(msg.card_meta.clone()).font_size(10.5).text_color(color.Color::hex(0x94A3B8)).no_wrap())
+        )
+        .child(
+            ui.div()
+                .w_pct(100.0)
+                .px_py(10.0, 9.0)
+                .child(
+                    ui.text(msg.card_subtitle.clone())
+                        .mono()
+                        .font_size(11.5)
+                        .text_color(color.Color::hex(0x7DD3FC))
+                )
+        )
+}
+
+fn build_location_card(th: &theme.Theme, msg: &m.Message) -> ui.Node {
+    ui.row()
+        .w_pct(100.0)
+        .mt(8.0)
+        .p(10.0)
+        .gap(10.0)
+        .items(.Center)
+        .rounded(12.0)
+        .bg(th.bg_base)
+        .border(1.0, th.border_subtle)
+        .child(
+            ui.div()
+                .size(40.0, 40.0)
+                .rounded(12.0)
+                .gradient(.Linear(st.LinearGradient::two(135.0, color.Color::hex(0x0284C7), color.Color::hex(0x10B981))))
+                .items(.Center)
+                .justify(.Center)
+                .child(ui.icon("map-pin", 18.0, color.Color::white()))
+        )
+        .child(
+            ui.col()
+                .flex_1()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(ui.text(msg.card_title.clone()).font_size(13.5).bold().text_color(th.text_primary))
+                .child(ui.text(msg.card_subtitle.clone()).font_size(12.0).text_color(th.text_secondary))
+                .child(ui.text(msg.card_meta.clone()).font_size(11.0).text_color(th.text_muted))
+        )
+}
+
+// --- Message Bubble + Reactions ---
+
+fn build_message_item(state: &m.PratState, th: &theme.Theme, chat: &m.Conversation, msg_idx: i32, bubble_max_w: f32) -> ui.Node {
+    msg := &chat.messages[msg_idx]
+    pad_v := if state.compact_bubbles { f32(8.0) } else { f32(11.0) }
+    pad_h := if state.compact_bubbles { f32(12.0) } else { f32(14.0) }
+    is_selected := state.selected_msg_idx == msg_idx
+
+    mut bubble := ui.col()
+        .key(f"prat_bubble_{msg.id}")
+        .max_w(bubble_max_w)
+        .px_py(pad_h, pad_v)
+        .gap(4.0)
+        .rounded(18.0)
+        .squircle(4.0)
+        .cursor(.Pointer)
+        .on_click(state.ids.msg_bubbles.at(msg_idx))
+
+    if msg.from_me {
+        c_end := match state.theme_preset {
+            .MidnightAmber => color.Color::hex(0xF97316),
+            _ => color.Color::hex(0x2563EB),
+        }
+        bubble = bubble
+            .gradient(.Linear(st.LinearGradient::two(135.0, th.accent, c_end)))
+            .border(if is_selected { 1.5 } else { 0.0 }, color.Color::rgba(1.0, 1.0, 1.0, 0.55))
+    } else {
+        bubble = bubble
+            .bg(th.bg_surface)
+            .border(if is_selected { 1.5 } else { 1.0 }, if is_selected { th.accent } else { th.border_subtle })
+    }
+
+    if !msg.from_me && chat.kind == .Group {
+        bubble.push_child(
+            ui.text(msg.sender.clone())
+                .font_size(12.0)
+                .bold()
+                .text_color(color.Color::hex(msg.avatar_hex))
+        )
+    }
+
+    bubble.push_child(
+        ui.text(msg.text.clone())
+            .font_size(14.5)
+            .text_color(if msg.from_me { color.Color::white() } else { th.text_primary })
+    )
+
+    match msg.kind {
+        .VoiceMemo => bubble.push_child(build_voice_card(state, th, msg_idx, msg)),
+        .Poll => bubble.push_child(build_poll_card(state, th, msg_idx, msg)),
+        .CodeCard => bubble.push_child(build_code_card(th, msg)),
+        .LocationCard => bubble.push_child(build_location_card(th, msg)),
+        .Text => {},
+    }
+
+    // Timestamp + read check
+    mut meta_row := ui.row()
+        .w_pct(100.0)
+        .mt(2.0)
+        .gap(4.0)
+        .items(.Center)
+        .justify(.End)
+        .child(
+            ui.text(msg.time_label.clone())
+                .font_size(10.5)
+                .tabular_nums()
+                .text_color(if msg.from_me { color.Color::rgba(1.0, 1.0, 1.0, 0.72) } else { th.text_muted })
+                .no_wrap()
+        )
+    if msg.from_me && state.read_receipts {
+        meta_row.push_child(ui.icon("check", 11.0, color.Color::rgba(1.0, 1.0, 1.0, 0.85)))
+    }
+    bubble.push_child(move meta_row)
+
+    // Stack bubble + reaction pills + optional quick reaction picker
+    mut col := ui.col()
+        .w_pct(100.0)
+        .gap(5.0)
+        .items(if msg.from_me { .End } else { .Start })
+
+    if msg.from_me {
+        col.push_child(move bubble)
+    } else {
+        col.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .gap(8.0)
+                .items(.End)
+                .child(build_avatar(msg.initials.clone(), msg.avatar_hex, msg.avatar_hex, 28.0, false, th.bg_base))
+                .child(move bubble)
+        )
+    }
+
+    // Existing reaction pills
+    if msg.reactions.len > 0 {
+        mut rrow := ui.row()
+            .pl(if msg.from_me { 0.0 } else { 36.0 })
+            .gap(6.0)
+            .wrap()
+            .items(.Center)
+        for ri in 0..msg.reactions.len {
+            r := &msg.reactions[ri]
+            slot := msg_idx * 4 + ri
+            rc := color.Color::hex(r.tint_hex)
+            mut rpill := ui.row()
+                .key(f"prat_rpill_{msg.id}_{ri}")
+                .h(26.0)
+                .px(9.0)
+                .gap(5.0)
+                .items(.Center)
+                .rounded(13.0)
+                .bg(if r.mine { th.accent_muted } else { th.bg_surface })
+                .border(1.0, if r.mine { th.accent } else { th.border_subtle })
+                .cursor(.Pointer)
+                .on_click(state.ids.reaction_pills.at(slot))
+                .child(ui.icon(r.icon.clone(), 12.0, rc))
+                .child(
+                    ui.text(f"{r.count}")
+                        .font_size(11.5)
+                        .bold()
+                        .tabular_nums()
+                        .text_color(if r.mine { th.accent } else { th.text_secondary })
+                        .no_wrap()
+                )
+            if !th.motion.is_instant() {
+                rpill = rpill.press_scale(0.90)
+            }
+            rrow.push_child(move rpill)
+        }
+        col.push_child(move rrow)
+    }
+
+    // Quick Reaction Picker Bar when message is tapped
+    if is_selected {
+        r_icons: [string; 5] = ["heart", "flame", "thumbs-up", "sparkles", "zap"]
+        r_hexes: [u32; 5] = [0xEC4899, 0xF97316, 0x3B82F6, 0xA855F7, 0xEAB308]
+        mut bar := ui.row()
+            .key(f"prat_rpicker_{msg.id}")
+            .ml(if msg.from_me { 0.0 } else { 36.0 })
+            .px_py(8.0, 5.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(20.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_default)
+        for ri in 0..5 {
+            mut rbtn := ui.div()
+                .key(f"prat_rpick_{msg.id}_{ri}")
+                .size(32.0, 32.0)
+                .rounded(16.0)
+                .bg(th.bg_surface)
+                .items(.Center)
+                .justify(.Center)
+                .cursor(.Pointer)
+                .on_click(state.ids.msg_react_bar.at(ri))
+                .child(ui.icon(r_icons[ri].clone(), 15.0, color.Color::hex(r_hexes[ri])))
+            if !th.motion.is_instant() {
+                rbtn = rbtn.press_scale(0.86)
+            }
+            bar.push_child(move rbtn)
+        }
+        col.push_child(move bar)
+    }
+
+    col
+}
+
+// --- Active Chat Thread View ---
+
+fn build_thread_pane(
+    state: &m.PratState,
+    th: &theme.Theme,
+    top_pad: f32,
+    bottom_pad: f32,
+    pane_w: f32,
+    split_mode: bool,
+) -> ui.Node {
+    ci := state.selected_chat
+    if ci < 0 || ci >= state.chats.len {
+        return ui.div().size_full().bg(th.bg_base)
+    }
+    chat := &state.chats[ci]
+    is_typing := state.typing_chat == ci
+
+    // Navigation header
+    mut header := ui.row()
+        .key("prat_thread_header")
+        .w_pct(100.0)
+        .pt(top_pad)
+        .pb(10.0)
+        .px(12.0)
+        .gap(10.0)
+        .items(.Center)
+        .bg(th.bg_surface)
+        .border_b(1.0, th.border_subtle)
+
+    if !split_mode {
+        header.push_child(
+            ui.row()
+                .key("prat_back_btn")
+                .h(38.0)
+                .px(8.0)
+                .gap(2.0)
+                .items(.Center)
+                .rounded(19.0)
+                .bg(th.bg_elevated)
+                .cursor(.Pointer)
+                .on_click(state.ids.btn_back)
+                .child(ui.icon("chevron-left", 18.0, th.accent))
+                .child(ui.text("Chattar").font_size(14.0).bold().text_color(th.accent).no_wrap())
+        )
+    }
+
+    sub_text := if is_typing { f"{state.typing_sender} skriver..." } else { chat.subtitle.clone() }
+    header.push_child(
+        ui.row()
+            .flex_1()
+            .min_w(0.0)
+            .gap(10.0)
+            .items(.Center)
+            .cursor(.Pointer)
+            .on_click(state.ids.btn_info)
+            .child(build_avatar(chat.initials.clone(), chat.avatar_hex, chat.avatar_hex_2, 36.0, chat.online, th.bg_surface))
+            .child(
+                ui.col()
+                    .flex_1()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(ui.text(chat.name.clone()).font_size(16.0).bold().text_color(th.text_primary).ellipsis())
+                    .child(
+                        ui.text(sub_text)
+                            .font_size(12.0)
+                            .text_color(if is_typing { th.accent } else { th.text_muted })
+                            .ellipsis()
+                    )
+            )
+    )
+    header.push_child(build_icon_circle_btn(th, "info", state.ids.btn_info, "prat_btn_info", state.show_info))
+
+    // Scrollable message stream
+    mut feed := ui.scroll_y(state.ids.scroll_thread)
+        .key(f"prat_feed_{chat.id}")
+        .flex_1()
+        .w_pct(100.0)
+        .min_h(0.0)
+        .px_py(12.0, 14.0)
+        .gap(10.0)
+
+    feed.push_child(
+        ui.row()
+            .w_pct(100.0)
+            .justify(.Center)
+            .pb(4.0)
+            .child(
+                ui.div()
+                    .px_py(10.0, 4.0)
+                    .rounded(10.0)
+                    .bg(th.bg_surface)
+                    .child(ui.text("Idag · Tryck på ett meddelande för att reagera").font_size(11.0).text_color(th.text_muted).no_wrap())
+            )
+    )
+
+    bubble_max_w := (pane_w - 76.0).clamp(220.0, 520.0)
+    for mi in 0..chat.messages.len {
+        feed.push_child(build_message_item(state, th, chat, mi, bubble_max_w))
+    }
+
+    // Live animated typing bubble
+    if is_typing {
+        phase := i32(state.now_ms / 240.0) % 3
+        mut dots := ui.row().gap(5.0).items(.Center)
+        for di in 0..3 {
+            lit := di == phase
+            dots.push_child(
+                ui.div()
+                    .size(if lit { 8.0 } else { 6.0 }, if lit { 8.0 } else { 6.0 })
+                    .rounded(4.0)
+                    .bg(if lit { th.accent } else { th.text_muted })
+            )
+        }
+        feed.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .gap(8.0)
+                .items(.Center)
+                .child(
+                    ui.row()
+                        .px_py(14.0, 10.0)
+                        .gap(8.0)
+                        .items(.Center)
+                        .rounded(16.0)
+                        .bg(th.bg_surface)
+                        .border(1.0, th.border_subtle)
+                        .child(ui.text(f"{state.typing_sender} skriver").font_size(12.5).text_color(th.text_secondary).no_wrap())
+                        .child(move dots)
+                )
+        )
+    }
+
+    // Quick-reply one-tap suggestion strip
+    mut qrow := ui.row()
+        .w_pct(100.0)
+        .px(12.0)
+        .pt(8.0)
+        .pb(4.0)
+        .gap(7.0)
+        .wrap()
+        .items(.Center)
+    for qi in 0..chat.quick_replies.len {
+        mut qbtn := ui.row()
+            .key(f"prat_qr_{chat.id}_{qi}")
+            .h(30.0)
+            .px(11.0)
+            .gap(5.0)
+            .items(.Center)
+            .rounded(15.0)
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_subtle)
+            .cursor(.Pointer)
+            .on_click(state.ids.quick_replies.at(qi))
+            .child(ui.icon("sparkles", 11.0, th.accent))
+            .child(ui.text(chat.quick_replies[qi].clone()).font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+        if !th.motion.is_instant() {
+            qbtn = qbtn.press_scale(0.94)
+        }
+        qrow.push_child(move qbtn)
+    }
+
+    // Composer bar (clears home indicator OR lifts above iOS software keyboard!)
+    mut comp_opts := inputs.InputOptions::default()
+    comp_opts.height = 40.0
+    has_draft := state.composer_input.value.len > 0
+
+    mut send_btn := ui.div()
+        .key("prat_btn_send")
+        .size(40.0, 40.0)
+        .rounded(20.0)
+        .bg(th.accent)
+        .items(.Center)
+        .justify(.Center)
+        .cursor(.Pointer)
+        .on_click(state.ids.btn_send)
+        .child(ui.icon(if has_draft { "send" } else { "thumbs-up" }, 17.0, color.Color::white()))
+    if !th.motion.is_instant() {
+        send_btn = send_btn.press_scale(0.90)
+    }
+
+    composer := ui.col()
+        .w_pct(100.0)
+        .bg(th.bg_surface)
+        .border_t(1.0, th.border_subtle)
+        .pb(bottom_pad)
+        .child(move qrow)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .px_py(12.0, 6.0)
+                .gap(8.0)
+                .items(.Center)
+                .child(
+                    ui.div()
+                        .flex_1()
+                        .min_w(0.0)
+                        .child(inputs.text_input_pro(th, &state.composer_input, state.ids.input_composer, 0.0, &comp_opts))
+                )
+                .child(move send_btn)
+        )
+
+    ui.col()
+        .size_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .bg(th.bg_base)
+        .child(move header)
+        .child(move feed)
+        .child(move composer)
+}
+
+// --- Chat Details / Info View ---
+
+fn build_chat_info_pane(state: &m.PratState, th: &theme.Theme, top_pad: f32, bottom_pad: f32) -> ui.Node {
+    ci := state.selected_chat
+    if ci < 0 || ci >= state.chats.len {
+        return ui.div().size_full().bg(th.bg_base)
+    }
+    chat := &state.chats[ci]
+
+    header := ui.row()
+        .w_pct(100.0)
+        .pt(top_pad)
+        .pb(10.0)
+        .px(12.0)
+        .items(.Center)
+        .gap(10.0)
+        .bg(th.bg_surface)
+        .border_b(1.0, th.border_subtle)
+        .child(
+            ui.row()
+                .h(36.0)
+                .px(10.0)
+                .gap(4.0)
+                .items(.Center)
+                .rounded(18.0)
+                .bg(th.bg_elevated)
+                .cursor(.Pointer)
+                .on_click(state.ids.btn_info_close)
+                .child(ui.icon("chevron-left", 16.0, th.accent))
+                .child(ui.text("Tillbaka").font_size(13.5).bold().text_color(th.accent).no_wrap())
+        )
+        .child(ui.text("Samtalsinfo").font_size(16.0).bold().text_color(th.text_primary).flex_1().min_w(0.0))
+
+    mut body := ui.scroll_y(state.ids.scroll_info)
+        .flex_1()
+        .w_pct(100.0)
+        .min_h(0.0)
+        .p(16.0)
+        .gap(14.0)
+
+    // Hero identity card
+    body.push_child(
+        ui.col()
+            .w_pct(100.0)
+            .p(20.0)
+            .gap(10.0)
+            .items(.Center)
+            .rounded(20.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(build_avatar(chat.initials.clone(), chat.avatar_hex, chat.avatar_hex_2, 72.0, chat.online, th.bg_surface))
+            .child(ui.text(chat.name.clone()).font_size(20.0).bold().text_color(th.text_primary))
+            .child(ui.text(chat.subtitle.clone()).font_size(13.0).text_color(th.text_muted))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .pt(6.0)
+                    .gap(10.0)
+                    .child(
+                        ui.row()
+                            .flex_1()
+                            .h(42.0)
+                            .gap(8.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(12.0)
+                            .bg(if chat.pinned { th.accent_muted } else { th.bg_elevated })
+                            .border(1.0, if chat.pinned { th.accent } else { th.border_subtle })
+                            .cursor(.Pointer)
+                            .on_click(state.ids.btn_pin_chat)
+                            .child(ui.icon("pin", 15.0, if chat.pinned { th.accent } else { th.text_primary }))
+                            .child(ui.text(if chat.pinned { "Fäst" } else { "Fäst chatt" }).font_size(13.0).bold().text_color(if chat.pinned { th.accent } else { th.text_primary }).no_wrap())
+                    )
+                    .child(
+                        ui.row()
+                            .flex_1()
+                            .h(42.0)
+                            .gap(8.0)
+                            .items(.Center)
+                            .justify(.Center)
+                            .rounded(12.0)
+                            .bg(if chat.muted { th.accent_muted } else { th.bg_elevated })
+                            .border(1.0, if chat.muted { th.accent } else { th.border_subtle })
+                            .cursor(.Pointer)
+                            .on_click(state.ids.btn_mute_chat)
+                            .child(ui.icon(if chat.muted { "bell-off" } else { "bell" }, 15.0, if chat.muted { th.accent } else { th.text_primary }))
+                            .child(ui.text(if chat.muted { "Ljud av" } else { "Notiser på" }).font_size(13.0).bold().text_color(if chat.muted { th.accent } else { th.text_primary }).no_wrap())
+                    )
+            )
+    )
+
+    // Members card
+    mut members_card := ui.col()
+        .w_pct(100.0)
+        .p(14.0)
+        .gap(10.0)
+        .rounded(18.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .gap(6.0)
+                .child(ui.icon("users", 15.0, th.accent))
+                .child(ui.text(f"Deltagare ({chat.members.len})").font_size(14.0).bold().text_color(th.text_primary))
+        )
+
+    for mi in 0..chat.members.len {
+        mem := &chat.members[mi]
+        members_card.push_child(
+            ui.row()
+                .w_pct(100.0)
+                .py(4.0)
+                .gap(10.0)
+                .items(.Center)
+                .child(build_avatar(mem.initials.clone(), mem.avatar_hex, mem.avatar_hex, 36.0, mem.online, th.bg_surface))
+                .child(
+                    ui.col()
+                        .flex_1()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(ui.text(mem.name.clone()).font_size(14.0).bold().text_color(th.text_primary))
+                        .child(ui.text(mem.role.clone()).font_size(12.0).text_color(th.text_muted))
+                )
+                .child(
+                    ui.text(if mem.online { "Online" } else { "Borta" })
+                        .font_size(11.5)
+                        .bold()
+                        .text_color(if mem.online { color.Color::hex(0x22C55E) } else { th.text_muted })
+                        .no_wrap()
+                )
+        )
+    }
+    body.push_child(move members_card)
+    body.push_child(ui.div().w_pct(100.0).h(bottom_pad + 20.0))
+
+    ui.col()
+        .size_full()
+        .bg(th.bg_base)
+        .child(move header)
+        .child(move body)
+}
+
+// --- Moments / Live Status Tab ---
+
+fn build_moments_pane(state: &m.PratState, th: &theme.Theme, top_pad: f32, bottom_pad: f32) -> ui.Node {
+    header := ui.row()
+        .w_pct(100.0)
+        .pt(top_pad)
+        .pb(12.0)
+        .px(16.0)
+        .items(.Center)
+        .gap(10.0)
+        .child(
+            ui.col()
+                .flex_1()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(ui.text("Ögonblick").font_size(28.0).bold().tracking(-0.5).text_color(th.text_primary))
+                .child(ui.text("Vad dina vänner & grupper gör just nu").font_size(12.5).text_color(th.text_muted))
+        )
+        .child(
+            ui.row()
+                .key("prat_post_mood")
+                .h(36.0)
+                .px(13.0)
+                .gap(6.0)
+                .items(.Center)
+                .rounded(18.0)
+                .bg(th.accent)
+                .cursor(.Pointer)
+                .on_click(state.ids.btn_post_mood)
+                .child(ui.icon("sparkles", 14.0, color.Color::white()))
+                .child(ui.text("Dela status").font_size(13.0).bold().text_color(color.Color::white()).no_wrap())
+        )
+
+    mut feed := ui.scroll_y(state.ids.scroll_moments)
+        .flex_1()
+        .w_pct(100.0)
+        .min_h(0.0)
+        .px(14.0)
+        .gap(12.0)
+
+    for i in 0..state.moments.len {
+        post := &state.moments[i]
+        mut card := ui.col()
+            .key(f"prat_moment_{post.id}")
+            .w_pct(100.0)
+            .p(15.0)
+            .gap(10.0)
+            .rounded(18.0)
+            .squircle(4.2)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .gap(10.0)
+                    .items(.Center)
+                    .child(build_avatar(post.initials.clone(), post.avatar_hex, post.avatar_hex, 40.0, true, th.bg_surface))
+                    .child(
+                        ui.col()
+                            .flex_1()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(ui.text(post.author.clone()).font_size(15.0).bold().text_color(th.text_primary))
+                            .child(ui.text(post.time_ago.clone()).font_size(12.0).text_color(th.text_muted))
+                    )
+                    .child(
+                        ui.row()
+                            .px_py(9.0, 4.0)
+                            .gap(5.0)
+                            .items(.Center)
+                            .rounded(12.0)
+                            .bg(th.accent_muted)
+                            .child(ui.icon(post.mood_icon.clone(), 12.0, th.accent))
+                            .child(ui.text(post.mood_tag.clone()).font_size(11.5).bold().text_color(th.accent).no_wrap())
+                    )
+            )
+            .child(ui.text(post.text.clone()).font_size(14.5).text_color(th.text_primary))
+            .child(
+                ui.row()
+                    .w_pct(100.0)
+                    .pt(4.0)
+                    .gap(10.0)
+                    .items(.Center)
+                    .child(
+                        ui.row()
+                            .key(f"prat_mlike_{post.id}")
+                            .h(34.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .items(.Center)
+                            .rounded(17.0)
+                            .bg(if post.liked { color.Color::rgba(0.925, 0.282, 0.600, 0.16) } else { th.bg_elevated })
+                            .border(1.0, if post.liked { color.Color::hex(0xEC4899) } else { th.border_subtle })
+                            .cursor(.Pointer)
+                            .on_click(state.ids.moment_likes.at(i))
+                            .child(ui.icon("heart", 14.0, if post.liked { color.Color::hex(0xEC4899) } else { th.text_secondary }))
+                            .child(ui.text(f"{post.likes}").font_size(13.0).bold().tabular_nums().text_color(if post.liked { color.Color::hex(0xEC4899) } else { th.text_secondary }).no_wrap())
+                    )
+                    .child(
+                        ui.row()
+                            .key(f"prat_mopen_{post.id}")
+                            .h(34.0)
+                            .px(12.0)
+                            .gap(6.0)
+                            .items(.Center)
+                            .rounded(17.0)
+                            .bg(th.bg_elevated)
+                            .border(1.0, th.border_subtle)
+                            .cursor(.Pointer)
+                            .on_click(state.ids.moment_open.at(i))
+                            .child(ui.icon("message-circle", 14.0, th.accent))
+                            .child(ui.text("Öppna chatt").font_size(12.5).bold().text_color(th.text_primary).no_wrap())
+                    )
+            )
+        feed.push_child(move card)
+    }
+    feed.push_child(ui.div().w_pct(100.0).h(bottom_pad + 84.0))
+
+    ui.col()
+        .size_full()
+        .bg(th.bg_base)
+        .child(move header)
+        .child(move feed)
+}
+
+// --- Settings & Theme Studio Tab ---
+
+fn build_toggle_row(state: &m.PratState, th: &theme.Theme, icon_name: string, title: string, desc: string, on: bool, click_id: u64, key_name: string) -> ui.Node {
+    off_track := if state.is_dark() { color.Color::hex(0x2A3447) } else { color.Color::hex(0xD5D0C5) }
+    ui.row()
+        .key(key_name)
+        .w_pct(100.0)
+        .px_py(14.0, 12.0)
+        .gap(12.0)
+        .items(.Center)
+        .rounded(15.0)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_subtle)
+        .cursor(.Pointer)
+        .on_click(click_id)
+        .child(
+            ui.div()
+                .size(34.0, 34.0)
+                .rounded(10.0)
+                .bg(th.accent_muted)
+                .items(.Center)
+                .justify(.Center)
+                .child(ui.icon(icon_name, 16.0, th.accent))
+        )
+        .child(
+            ui.col()
+                .flex_1()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(ui.text(title).font_size(14.5).bold().text_color(th.text_primary))
+                .child(ui.text(desc).font_size(12.0).text_color(th.text_muted))
+        )
+        .child(
+            ui.row()
+                .w(48.0)
+                .h(28.0)
+                .p(3.0)
+                .rounded(14.0)
+                .bg(if on { th.accent } else { off_track })
+                .border(1.0, if on { color.Color::rgba(1.0, 1.0, 1.0, 0.14) } else { th.border_default })
+                .justify(if on { .End } else { .Start })
+                .items(.Center)
+                .child(ui.div().size(20.0, 20.0).rounded(10.0).bg(color.Color::white()))
+        )
+}
+
+fn build_settings_pane(state: &m.PratState, th: &theme.Theme, top_pad: f32, bottom_pad: f32) -> ui.Node {
+    header := ui.col()
+        .w_pct(100.0)
+        .pt(top_pad)
+        .pb(12.0)
+        .px(16.0)
+        .gap(2.0)
+        .child(ui.text("Tema & Profil").font_size(28.0).bold().tracking(-0.5).text_color(th.text_primary))
+        .child(ui.text("Stilrent iOS · Dunder 2.5.1 Metal Engine").font_size(12.5).text_color(th.text_muted))
+
+    mut list := ui.scroll_y(state.ids.scroll_settings)
+        .flex_1()
+        .w_pct(100.0)
+        .min_h(0.0)
+        .px(14.0)
+        .gap(12.0)
+
+    // Profile & live stats card
+    list.push_child(
+        ui.row()
+            .w_pct(100.0)
+            .p(16.0)
+            .gap(14.0)
+            .items(.Center)
+            .rounded(18.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_subtle)
+            .child(build_avatar("DU", 0x2563EB, 0x06B6D4, 54.0, true, th.bg_surface))
+            .child(
+                ui.col()
+                    .flex_1()
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(ui.text("Ditt Konto").font_size(17.0).bold().text_color(th.text_primary))
+                    .child(
+                        ui.text(f"{state.messages_sent} skickade · {state.reactions_given} reaktioner · {state.chats.len} chattar")
+                            .font_size(12.5)
+                            .tabular_nums()
+                            .text_color(th.text_secondary)
+                    )
+            )
+    )
+
+    // Theme Picker (3 curated Scandinavian presets)
+    names: [string; 3] = ["Nordisk Natt", "Varmt Papper", "Midnatts-Amber"]
+    sw_bg: [u32; 3] = [0x090C12, 0xF7F5F0, 0x0D0B0A]
+    sw_ac: [u32; 3] = [0x3B82F6, 0x2563EB, 0xEA580C]
+    mut theme_row := ui.row().w_pct(100.0).gap(8.0)
+    for ti in 0..3 {
+        sel := (ti == 0 && state.theme_preset == .NordicNight) ||
+            (ti == 1 && state.theme_preset == .WarmPaper) ||
+            (ti == 2 && state.theme_preset == .MidnightAmber)
+        mut card := ui.col()
+            .key(f"prat_theme_{ti}")
+            .flex_1()
+            .p(11.0)
+            .gap(8.0)
+            .items(.Center)
+            .rounded(15.0)
+            .bg(if sel { th.accent_muted } else { th.bg_surface })
+            .border(if sel { 1.5 } else { 1.0 }, if sel { th.accent } else { th.border_subtle })
+            .cursor(.Pointer)
+            .on_click(state.ids.theme_cards.at(ti))
+            .child(
+                ui.row()
+                    .size(44.0, 28.0)
+                    .p(4.0)
+                    .gap(4.0)
+                    .rounded(9.0)
+                    .bg(color.Color::hex(sw_bg[ti]))
+                    .border(1.0, th.border_default)
+                    .items(.Center)
+                    .justify(.Center)
+                    .child(ui.div().size(14.0, 14.0).rounded(7.0).bg(color.Color::hex(sw_ac[ti])))
+            )
+            .child(ui.text(names[ti].clone()).font_size(12.0).bold().text_color(th.text_primary).no_wrap())
+        theme_row.push_child(move card)
+    }
+    list.push_child(
+        ui.col()
+            .w_pct(100.0)
+            .gap(8.0)
+            .child(ui.text("UTSEENDE").font_size(11.5).bold().tracking(0.8).text_color(th.text_muted).pl(4.0))
+            .child(move theme_row)
+    )
+
+    // Interactive toggles
+    list.push_child(build_toggle_row(state, th, "sparkles", "Liquid Glass-nav", "3D optisk refraktion i bottenmenyn", state.liquid_glass, state.ids.btn_toggle_glass, "tog_glass"))
+    list.push_child(build_toggle_row(state, th, "sliders", "Kompakta bubblor", "Visa fler meddelanden per skärm", state.compact_bubbles, state.ids.btn_toggle_compact, "tog_compact"))
+    list.push_child(build_toggle_row(state, th, "check-circle", "Läsbevis", "Visa bock på skickade meddelanden", state.read_receipts, state.ids.btn_toggle_receipts, "tog_rcpt"))
+
+    // Reset demo button
+    list.push_child(
+        ui.row()
+            .key("prat_btn_reset")
+            .w_pct(100.0)
+            .h(44.0)
+            .gap(8.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(14.0)
+            .bg(th.bg_surface)
+            .border(1.0, th.border_default)
+            .cursor(.Pointer)
+            .on_click(state.ids.btn_reset_demo)
+            .child(ui.icon("rotate-ccw", 15.0, th.text_secondary))
+            .child(ui.text("Återställ demochattar").font_size(14.0).bold().text_color(th.text_primary))
+    )
+    list.push_child(ui.div().w_pct(100.0).h(bottom_pad + 84.0))
+
+    ui.col()
+        .size_full()
+        .bg(th.bg_base)
+        .child(move header)
+        .child(move list)
+}
+
+// --- Floating Liquid Glass Bottom Tab Bar ---
+
+fn build_floating_tab_bar(state: &m.PratState, th: &theme.Theme, bottom_pad: f32) -> ui.Node {
+    unread_n := state.total_unread()
+    labels: [string; 3] = ["Chattar", "Flöde", "Tema"]
+    ic_names: [string; 3] = ["message-circle", "sparkles", "sliders"]
+
+    mut pill := ui.row()
+        .key("prat_bottom_tabs")
+        .px_py(8.0, 6.0)
+        .gap(6.0)
+        .items(.Center)
+        .rounded(28.0)
+        .squircle(4.2)
+
+    if state.liquid_glass {
+        tint := if state.is_dark() {
+            color.Color::rgba(0.07, 0.09, 0.14, 0.72)
+        } else {
+            color.Color::rgba(0.98, 0.97, 0.95, 0.80)
+        }
+        rim := if state.is_dark() {
+            color.Color::rgba(1.0, 1.0, 1.0, 0.24)
+        } else {
+            color.Color::rgba(0.0, 0.0, 0.0, 0.14)
+        }
+        mut g := st.Glass::liquid_default(tint, rim)
+        g.blur_sigma = 14.0
+        pill = pill.material(th, .GlassCustom(g))
+    } else {
+        pill = pill
+            .bg(th.bg_elevated)
+            .border(1.0, th.border_default)
+    }
+
+    for i in 0..3 {
+        active := (i == 0 && state.tab == .Chats) ||
+            (i == 1 && state.tab == .Moments) ||
+            (i == 2 && state.tab == .Settings)
+        fg := if active { color.Color::white() } else { th.text_secondary }
+
+        mut tab_btn := ui.row()
+            .key(f"prat_tab_{i}")
+            .h(42.0)
+            .px(16.0)
+            .gap(7.0)
+            .items(.Center)
+            .justify(.Center)
+            .rounded(21.0)
+            .bg(if active { th.accent } else { color.Color::transparent() })
+            .cursor(.Pointer)
+            .on_click(state.ids.root_tabs.at(i))
+            .child(ui.icon(ic_names[i].clone(), 16.0, fg))
+            .child(ui.text(labels[i].clone()).font_size(13.5).bold().text_color(fg).no_wrap())
+
+        if i == 0 && unread_n > 0 && !active {
+            tab_btn.push_child(
+                ui.div()
+                    .px_py(5.0, 1.0)
+                    .rounded(8.0)
+                    .bg(th.accent)
+                    .child(ui.text(f"{unread_n}").font_size(10.5).bold().tabular_nums().text_color(color.Color::white()).no_wrap())
+            )
+        }
+        if !th.motion.is_instant() {
+            tab_btn = tab_btn.press_scale(0.94)
+        }
+        pill.push_child(move tab_btn)
+    }
+
+    ui.row()
+        .absolute()
+        .left(0.0)
+        .right(0.0)
+        .bottom(bottom_pad)
+        .justify(.Center)
+        .with_z(120)
+        .child(move pill)
+}
+
+// --- New Chat Modal Sheet ---
+
+fn build_new_chat_modal(state: &m.PratState, th: &theme.Theme) -> ui.Node {
+    titles: [string; 4] = ["Kaffeklubben", "Löpning · Djurgården", "Spelkväll · Fredag", "Anteckningar till mig"]
+    descs: [string; 4] = ["Specialkaffe & rosterier i stan", "Morgonjogg 10 km runt kanalen", "Brädspel & snacks på fredag", "Spara länkar & snabba idéer"]
+    icons_n: [string; 4] = ["sun", "compass", "sparkles", "bookmark"]
+    hexes: [u32; 4] = [0xD97706, 0x16A34A, 0x9333EA, 0x3B82F6]
+
+    mut sheet := ui.col()
+        .key("prat_new_chat_sheet")
+        .w(340.0)
+        .max_w(356.0)
+        .p(18.0)
+        .gap(10.0)
+        .rounded(22.0)
+        .squircle(4.2)
+        .bg(th.bg_surface)
+        .border(1.0, th.border_default)
+        .child(
+            ui.row()
+                .w_pct(100.0)
+                .items(.Center)
+                .child(ui.text("Starta nytt samtal").font_size(18.0).bold().text_color(th.text_primary).flex_1().min_w(0.0))
+                .child(build_icon_circle_btn(th, "x", state.ids.btn_new_close, "prat_new_x", false))
+        )
+
+    for i in 0..4 {
+        sheet.push_child(
+            ui.row()
+                .key(f"prat_new_opt_{i}")
+                .w_pct(100.0)
+                .p(11.0)
+                .gap(12.0)
+                .items(.Center)
+                .rounded(14.0)
+                .bg(th.bg_elevated)
+                .border(1.0, th.border_subtle)
+                .cursor(.Pointer)
+                .on_click(state.ids.new_chat_opts.at(i))
+                .child(
+                    ui.div()
+                        .size(38.0, 38.0)
+                        .rounded(12.0)
+                        .bg(color.Color::hex(hexes[i]))
+                        .items(.Center)
+                        .justify(.Center)
+                        .child(ui.icon(icons_n[i].clone(), 17.0, color.Color::white()))
+                )
+                .child(
+                    ui.col()
+                        .flex_1()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(ui.text(titles[i].clone()).font_size(14.5).bold().text_color(th.text_primary))
+                        .child(ui.text(descs[i].clone()).font_size(12.0).text_color(th.text_muted))
+                )
+                .child(ui.icon("chevron-right", 16.0, th.text_muted))
+        )
+    }
+
+    ui.modal(color.Color::rgba(0.0, 0.0, 0.0, 0.52), 0.0, state.ids.btn_new_close)
+        .key("prat_new_modal")
+        .with_z(240)
+        .items(.Center)
+        .justify(.Center)
+        .child(move sheet)
+}
+
+// --- Root View (Adaptive iPhone Mobile + macOS Split View) ---
+
+pub fn view_prat(state: &m.PratState, metrics: app_rt.WindowMetrics) -> ui.Node {
+    th := state.current_theme()
+    split_mode := !target_is("ios") && metrics.width >= 820.0
+
+    top_pad := if metrics.safe_top > 0.0 {
+        metrics.safe_top + 6.0
+    } else if metrics.unified_titlebar {
+        if metrics.titlebar_height > 0.0 { metrics.titlebar_height } else { f32(44.0) }
+    } else {
+        f32(16.0)
+    }
+
+    bottom_tab_pad := if metrics.safe_bottom > 0.0 { metrics.safe_bottom + 4.0 } else { f32(16.0) }
+    composer_bottom_pad := if metrics.keyboard_height > 0.0 {
+        metrics.keyboard_height + 6.0
+    } else if metrics.safe_bottom > 0.0 {
+        metrics.safe_bottom + 4.0
+    } else {
+        f32(14.0)
+    }
+
+    mut root := ui.div()
+        .key("prat_root")
+        .size_full()
+        .bg(th.bg_base)
+
+    if split_mode {
+        // Desktop / iPad Split View: Inbox + Active Thread side-by-side
+        left_pane := ui.div()
+            .w(360.0)
+            .h_pct(100.0)
+            .border_r(1.0, th.border_subtle)
+            .child(match state.tab {
+                .Chats => build_inbox_pane(state, &th, top_pad, bottom_tab_pad, true),
+                .Moments => build_moments_pane(state, &th, top_pad, bottom_tab_pad),
+                .Settings => build_settings_pane(state, &th, top_pad, bottom_tab_pad),
+            })
+
+        right_pane := ui.div()
+            .flex_1()
+            .h_pct(100.0)
+            .min_w(0.0)
+            .child(if state.show_info {
+                build_chat_info_pane(state, &th, top_pad, composer_bottom_pad)
+            } else {
+                build_thread_pane(state, &th, top_pad, composer_bottom_pad, metrics.width - 360.0, true)
+            })
+
+        root.push_child(
+            ui.row()
+                .size_full()
+                .child(move left_pane)
+                .child(move right_pane)
+        )
+        root.push_child(
+            ui.row()
+                .absolute()
+                .left(0.0)
+                .w(360.0)
+                .bottom(bottom_tab_pad)
+                .justify(.Center)
+                .with_z(120)
+                .child(build_floating_tab_bar_inner(state, &th))
+        )
+    } else {
+        // iPhone Mobile Navigation: Inbox/Moments/Settings <-> Chat Thread <-> Chat Info
+        if state.tab == .Chats && state.in_thread {
+            if state.show_info {
+                root.push_child(build_chat_info_pane(state, &th, top_pad, composer_bottom_pad))
+            } else {
+                root.push_child(build_thread_pane(state, &th, top_pad, composer_bottom_pad, metrics.width, false))
+            }
+        } else {
+            root.push_child(match state.tab {
+                .Chats => build_inbox_pane(state, &th, top_pad, bottom_tab_pad, false),
+                .Moments => build_moments_pane(state, &th, top_pad, bottom_tab_pad),
+                .Settings => build_settings_pane(state, &th, top_pad, bottom_tab_pad),
+            })
+            root.push_child(build_floating_tab_bar(state, &th, bottom_tab_pad))
+        }
+    }
+
+    if state.show_new_chat {
+        root.push_child(build_new_chat_modal(state, &th))
+    }
+
+    root
+}
+
+fn build_floating_tab_bar_inner(state: &m.PratState, th: &theme.Theme) -> ui.Node {
+    unread_n := state.total_unread()
+    labels: [string; 3] = ["Chattar", "Flöde", "Tema"]
+    ic_names: [string; 3] = ["message-circle", "sparkles", "sliders"]
+
+    mut pill := ui.row()
+        .key("prat_bottom_tabs_split")
+        .px_py(6.0, 5.0)
+        .gap(4.0)
+        .items(.Center)
+        .rounded(26.0)
+        .squircle(4.2)
+    if state.liquid_glass {
+        pill = pill.glass_lens_pill(th)
+    } else {
+        pill = pill.bg(th.bg_elevated).border(1.0, th.border_default)
+    }
+    for i in 0..3 {
+        active := (i == 0 && state.tab == .Chats) ||
+            (i == 1 && state.tab == .Moments) ||
+            (i == 2 && state.tab == .Settings)
+        fg := if active { color.Color::white() } else { th.text_secondary }
+        mut tab_btn := ui.row()
+            .h(38.0)
+            .px(14.0)
+            .gap(6.0)
+            .items(.Center)
+            .rounded(19.0)
+            .bg(if active { th.accent } else { color.Color::transparent() })
+            .cursor(.Pointer)
+            .on_click(state.ids.root_tabs.at(i))
+            .child(ui.icon(ic_names[i].clone(), 15.0, fg))
+            .child(ui.text(labels[i].clone()).font_size(13.0).bold().text_color(fg).no_wrap())
+        if i == 0 && unread_n > 0 && !active {
+            tab_btn.push_child(
+                ui.div()
+                    .px_py(5.0, 1.0)
+                    .rounded(8.0)
+                    .bg(th.accent)
+                    .child(ui.text(f"{unread_n}").font_size(10.0).bold().tabular_nums().text_color(color.Color::white()).no_wrap())
+            )
+        }
+        pill.push_child(move tab_btn)
+    }
+    pill
+}

@@ -1,0 +1,1153 @@
+// Stilrent Pure-Dunder Native iOS Runtime (`src/ios/runtime.ddr`).
+// 100% Pure-Dunder, zero C/ObjC/Swift shims — runs ANY `AppRunner::run_pure` Stilrent app
+// natively on iPhone & iPad (`arm64-ios-simulator` and `arm64-ios`):
+//   - Full-screen edge-to-edge UIKit + CAMetalLayer + Metal 2.x + CoreText + ImageIO
+//   - Live safe-area insets (Dynamic Island / notch / home indicator) & keyboard height via WindowMetrics
+//   - Touch-to-click, drag-control preservation, and natural touch scrolling with iOS inertial deceleration
+//   - Native iOS software keyboard integration via `UIKeyInput` on `StilrentMetalView`
+//   - Automatic status-bar light/dark style sync & 0% idle GPU redraw discipline via `CADisplayLink`
+
+capability unsafe, filesystem
+
+import ..core.clock as clock
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..metal.renderer as mren
+import ..objc as objc
+import ..runtime.interaction as inter
+import ..runtime.keymap as km
+import ..runtime.node as ui
+import ..runtime.pipeline as pipe
+import ..runtime.reconciler as rec
+import ..scene.scene as sc
+import std.dl as dl
+import std.ffi as ffi
+import std.math as math
+import std.sys as sys
+
+@link(ios = "uikit")
+extern "C" {
+    fn UIApplicationMain(argc: i32, argv: *mut *mut ffi.c_char, principal: objc.Id, delegate: objc.Id) -> i32
+}
+
+@link(ios = "c")
+extern "C" {
+    fn _NSGetArgc() -> *mut i32
+    fn _NSGetArgv() -> *mut *mut *mut ffi.c_char
+}
+
+// Pure-view erased callbacks matching AppRunner::run_pure
+struct IosPureBox<S> {
+    user: S,
+    init_fn: fn(&mut S, f32, f32, f32, f32, f32, f32, f32),
+    event_fn: fn(&mut S, &ui.UiEvent) -> bool,
+    view_fn: fn(&S, f32, f32, f32, f32, f32, f32, f32, f32) -> ui.Node,
+    clear_fn: fn(&S) -> color.Color,
+}
+
+fn invoke_ios_init<S>(
+    box_addr: usize,
+    w: f32,
+    h: f32,
+    scale: f32,
+    safe_top: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+    safe_right: f32,
+) {
+    if box_addr == 0 { return }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<IosPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.init_fn)(&mut b.user, w, h, scale, safe_top, safe_bottom, safe_left, safe_right),
+            .None => {},
+        }
+    }
+}
+
+fn invoke_ios_event<S>(box_addr: usize, ev: &ui.UiEvent) -> bool {
+    if box_addr == 0 { return false }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<IosPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.event_fn)(&mut b.user, ev),
+            .None => false,
+        }
+    }
+}
+
+fn invoke_ios_view<S>(
+    box_addr: usize,
+    w: f32,
+    h: f32,
+    scale: f32,
+    safe_top: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+    safe_right: f32,
+    kb_h: f32,
+) -> ui.Node {
+    if box_addr == 0 { return ui.div() }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<IosPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.view_fn)(&b.user, w, h, scale, safe_top, safe_bottom, safe_left, safe_right, kb_h),
+            .None => ui.div(),
+        }
+    }
+}
+
+fn invoke_ios_clear<S>(box_addr: usize) -> color.Color {
+    if box_addr == 0 { return color.Color::hex(0x0b0e14) }
+    unsafe {
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<IosPureBox<S>>(box_addr).as_mut(&mut owner) {
+            .Some(b) => (b.clear_fn)(&b.user),
+            .None => color.Color::hex(0x0b0e14),
+        }
+    }
+}
+
+fn noop_ios_hook(_id: u64, _rect: geom.Rect, _scene: &mut sc.GpuScene) {}
+
+fn color_is_dark(c: color.Color) -> bool {
+    (c.r * 0.299 + c.g * 0.587 + c.b * 0.114) < 0.5
+}
+
+fn color_approx_eq(a: color.Color, b: color.Color) -> bool {
+    (a.r - b.r).abs() < 0.002 &&
+        (a.g - b.g).abs() < 0.002 &&
+        (a.b - b.b).abs() < 0.002 &&
+        (a.a - b.a).abs() < 0.002
+}
+
+fn clamp_dt_secs(now_ms: f64, last_ms: f64) -> f32 {
+    if now_ms <= last_ms { return 0.0 }
+    raw := f32((now_ms - last_ms) * 0.001)
+    if raw > 0.1 { f32(0.1) } else { raw }
+}
+
+unsafe fn heap_leak<T>(move value: T) -> usize {
+    mut holder: []T = [move value]
+    item_addr := addr_of(&mut holder[0]).addr()
+    sys.memory_zero(ptr(addr_of(&mut holder).addr()), size_of([]T))
+    item_addr
+}
+
+// Single-finger touch state machine with scroll disambiguation & natural iOS inertial momentum.
+pub struct TouchTracker {
+    active_touch: usize,
+    start_x: f32,
+    start_y: f32,
+    last_x: f32,
+    last_y: f32,
+    last_ms: f64,
+    is_scrolling: bool,
+    vel_x: f32,
+    vel_y: f32,
+    inertia_active: bool,
+    inertia_x: f32,
+    inertia_y: f32,
+    inertia_vx: f32,
+    inertia_vy: f32,
+}
+
+impl TouchTracker {
+    pub fn new() -> Self {
+        Self {
+            active_touch: 0,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            last_ms: 0.0,
+            is_scrolling: false,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            inertia_active: false,
+            inertia_x: 0.0,
+            inertia_y: 0.0,
+            inertia_vx: 0.0,
+            inertia_vy: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.active_touch = 0
+        self.is_scrolling = false
+        self.vel_x = 0.0
+        self.vel_y = 0.0
+        self.inertia_active = false
+        self.inertia_vx = 0.0
+        self.inertia_vy = 0.0
+    }
+
+    pub fn on_began(&mut self, touch_id: usize, x: f32, y: f32, now_ms: f64, out: &mut []input.InputEvent) {
+        if touch_id == 0 || self.active_touch != 0 { return }
+        self.inertia_active = false
+        self.inertia_vx = 0.0
+        self.inertia_vy = 0.0
+        self.active_touch = touch_id
+        self.start_x = x
+        self.start_y = y
+        self.last_x = x
+        self.last_y = y
+        self.last_ms = now_ms
+        self.is_scrolling = false
+        self.vel_x = 0.0
+        self.vel_y = 0.0
+        mods := input.Modifiers::none()
+        out.push(.MouseMove(x, y, mods))
+        out.push(.MouseDown(x, y, .Left, 1, mods))
+    }
+
+    pub fn on_moved(
+        &mut self,
+        touch_id: usize,
+        x: f32,
+        y: f32,
+        now_ms: f64,
+        has_active_drag: bool,
+        out: &mut []input.InputEvent,
+    ) {
+        if touch_id == 0 || touch_id != self.active_touch { return }
+        dx := x - self.last_x
+        dy := y - self.last_y
+        mods := input.Modifiers::none()
+
+        if !self.is_scrolling && !has_active_drag {
+            tdx := x - self.start_x
+            tdy := y - self.start_y
+            if tdx * tdx + tdy * tdy >= 64.0 {
+                self.is_scrolling = true
+                // Cancel pending press/click cleanly off-screen before scrolling
+                out.push(.MouseMove(-10000.0, -10000.0, mods))
+                out.push(.MouseUp(-10000.0, -10000.0, .Left, mods))
+                out.push(.Scroll(self.start_x, self.start_y, -tdx, -tdy, true, .Began, mods))
+                self.last_x = x
+                self.last_y = y
+                self.last_ms = now_ms
+                return
+            }
+        }
+
+        if self.is_scrolling {
+            if dx.abs() > 0.001 || dy.abs() > 0.001 {
+                out.push(.Scroll(x, y, -dx, -dy, true, .Changed, mods))
+                dt_ms := now_ms - self.last_ms
+                dt := if dt_ms > 4.0 { f32(dt_ms * 0.001) } else { f32(0.008) }
+                inst_vx := -dx / dt
+                inst_vy := -dy / dt
+                self.vel_x = self.vel_x * 0.62 + inst_vx * 0.38
+                self.vel_y = self.vel_y * 0.62 + inst_vy * 0.38
+            }
+        } else {
+            out.push(.MouseMove(x, y, mods))
+        }
+
+        self.last_x = x
+        self.last_y = y
+        self.last_ms = now_ms
+    }
+
+    pub fn on_ended(&mut self, touch_id: usize, x: f32, y: f32, now_ms: f64, out: &mut []input.InputEvent) {
+        if touch_id == 0 || touch_id != self.active_touch { return }
+        self.active_touch = 0
+        mods := input.Modifiers::none()
+        if self.is_scrolling {
+            self.is_scrolling = false
+            out.push(.Scroll(x, y, 0.0, 0.0, true, .Ended, mods))
+            stale := (now_ms - self.last_ms) > 90.0
+            if !stale && (self.vel_x.abs() > 45.0 || self.vel_y.abs() > 45.0) {
+                self.inertia_active = true
+                self.inertia_x = x
+                self.inertia_y = y
+                self.inertia_vx = self.vel_x.clamp(-4200.0, 4200.0)
+                self.inertia_vy = self.vel_y.clamp(-4200.0, 4200.0)
+            }
+        } else {
+            out.push(.MouseMove(x, y, mods))
+            out.push(.MouseUp(x, y, .Left, mods))
+            // Clear touch hover state after tap release so buttons don't stay hovered
+            out.push(.MouseMove(-10000.0, -10000.0, mods))
+        }
+    }
+
+    pub fn on_cancelled(&mut self, touch_id: usize, out: &mut []input.InputEvent) {
+        if touch_id == 0 || touch_id != self.active_touch { return }
+        self.active_touch = 0
+        self.is_scrolling = false
+        self.inertia_active = false
+        mods := input.Modifiers::none()
+        out.push(.MouseMove(-10000.0, -10000.0, mods))
+        out.push(.MouseUp(-10000.0, -10000.0, .Left, mods))
+    }
+
+    pub fn step_inertia(&mut self, dt_secs: f32, out: &mut []input.InputEvent) -> bool {
+        if !self.inertia_active || dt_secs <= 0.0 { return false }
+        dx := self.inertia_vx * dt_secs
+        dy := self.inertia_vy * dt_secs
+        if dx.abs() > 0.05 || dy.abs() > 0.05 {
+            out.push(.Scroll(self.inertia_x, self.inertia_y, dx, dy, true, .Momentum, input.Modifiers::none()))
+        }
+        decay := f32(math.exp(f64(-dt_secs) * 4.2))
+        self.inertia_vx = self.inertia_vx * decay
+        self.inertia_vy = self.inertia_vy * decay
+        if self.inertia_vx.abs() < 12.0 && self.inertia_vy.abs() < 12.0 {
+            self.inertia_active = false
+            self.inertia_vx = 0.0
+            self.inertia_vy = 0.0
+            return false
+        }
+        true
+    }
+}
+
+struct IosHost {
+    // UIKit handles
+    view_class: objc.Class,
+    scene_delegate_class: objc.Class,
+    scene: objc.Id,
+    window: objc.Id,
+    container_view: objc.Id,
+    view: objc.Id,
+    layer: objc.Id,
+    display_link: objc.Id,
+    haptic_gen: objc.Id,
+    active: bool,
+    initialized: bool,
+    finished: bool,
+    error: string,
+
+    // Viewport & safe area (logical points)
+    width: f32,
+    height: f32,
+    scale: f32,
+    safe_top: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+    safe_right: f32,
+    keyboard_height: f32,
+    keyboard_open: bool,
+
+    // Stilrent rendering & UI state
+    renderer: Option<mren.MetalRenderer>,
+    pipeline: pipe.FramePipeline,
+    surface: rec.SurfaceTree,
+    interaction: inter.InteractionState,
+    keymap: km.Keymap,
+    scene_gpu: sc.GpuScene,
+    raw_events: []input.InputEvent,
+    ui_events: []ui.UiEvent,
+    touch: TouchTracker,
+
+    // App callbacks
+    box_addr: usize,
+    init_fn: fn(usize, f32, f32, f32, f32, f32, f32, f32),
+    event_fn: fn(usize, &ui.UiEvent) -> bool,
+    view_fn: fn(usize, f32, f32, f32, f32, f32, f32, f32, f32) -> ui.Node,
+    clear_fn: fn(usize) -> color.Color,
+
+    // Clear color & theme sync
+    clear_color: color.Color,
+    last_dark_bar: i32,
+    last_bg_synced: bool,
+
+    // Timing
+    start_ns: i64,
+    last_frame_ms: f64,
+    frame_count: u64,
+    dirty: bool,
+}
+
+static mut IOS_HOST_ADDR: usize = 0
+
+impl IosHost {
+    fn elapsed_ms(&self) -> f64 {
+        f64(clock.monotonic_ns() - self.start_ns) / 1_000_000.0
+    }
+
+    unsafe fn sync_window_appearance(&mut self, c: color.Color) {
+        if self.last_bg_synced && color_approx_eq(c, self.clear_color) {
+            return
+        }
+        self.clear_color = c
+        self.last_bg_synced = true
+        dark := color_is_dark(c)
+        style_val: i32 = if dark { 2 } else { 1 }
+        if style_val != self.last_dark_bar && !self.window.is_null() {
+            self.last_dark_bar = style_val
+            objc.msg_set_isize(self.window, objc.sel(c"setOverrideUserInterfaceStyle:"), isize(style_val))
+        }
+        if !self.container_view.is_null() {
+            uicolor := objc.msg_rgba_color(
+                objc.cls(c"UIColor"),
+                objc.sel(c"colorWithRed:green:blue:alpha:"),
+                f64(c.r),
+                f64(c.g),
+                f64(c.b),
+                1.0,
+            )
+            objc.msg_set_ptr(self.container_view, objc.sel(c"setBackgroundColor:"), uicolor)
+        }
+    }
+
+    unsafe fn sync_keyboard(&mut self) {
+        if self.view.is_null() { return }
+        want_kb := match self.interaction.focused_text_input_rect() {
+            .Some(_) => true,
+            .None => false,
+        }
+        if want_kb && !self.keyboard_open {
+            self.keyboard_open = true
+            _ := objc.msg_get_u8(self.view, objc.sel(c"becomeFirstResponder"))
+        } else if !want_kb && self.keyboard_open {
+            self.keyboard_open = false
+            _ := objc.msg_get_u8(self.view, objc.sel(c"resignFirstResponder"))
+        }
+    }
+
+    unsafe fn fire_haptic_light(&mut self) {
+        if self.haptic_gen.is_null() {
+            cls := objc.cls(c"UIImpactFeedbackGenerator")
+            if !cls.is_null() {
+                gen := objc.msg_ptr_isize(objc.msg_ptr(cls, objc.sel(c"alloc")), objc.sel(c"initWithStyle:"), 0)
+                if !gen.is_null() {
+                    self.haptic_gen = gen
+                }
+            }
+        }
+        if !self.haptic_gen.is_null() {
+            objc.msg_void(self.haptic_gen, objc.sel(c"impactOccurred"))
+        }
+    }
+
+    unsafe fn read_metrics(&self) -> (f32, f32, f32, f32, f32, f32, f32) {
+        if self.view.is_null() {
+            return (393.0, 852.0, 3.0, 59.0, 34.0, 0.0, 0.0)
+        }
+        bounds := objc.msg_get_rect(self.view, objc.sel(c"bounds"))
+        traits := objc.msg_ptr(self.view, objc.sel(c"traitCollection"))
+        mut sc_val := if !traits.is_null() {
+            f32(objc.msg_get_f64(traits, objc.sel(c"displayScale")))
+        } else {
+            f32(0.0)
+        }
+        if sc_val < 1.0 {
+            scr := objc.msg_ptr(objc.cls(c"UIScreen"), objc.sel(c"mainScreen"))
+            if !scr.is_null() {
+                sc_val = f32(objc.msg_get_f64(scr, objc.sel(c"scale")))
+            }
+        }
+        if sc_val < 1.0 { sc_val = 2.0 }
+        insets := objc.msg_get_insets(self.view, objc.sel(c"safeAreaInsets"))
+        w := f32(bounds.size.width)
+        h := f32(bounds.size.height)
+        (w, h, sc_val, f32(insets.top), f32(insets.bottom), f32(insets.left), f32(insets.right))
+    }
+
+    unsafe fn ensure_initialized(&mut self, w: f32, h: f32, sc_val: f32, st: f32, sb: f32, sl: f32, sr: f32) -> Result<(), string> {
+        if self.initialized { return .Ok }
+        mut ren := mren.MetalRenderer::new()?
+        if !self.layer.is_null() {
+            objc.msg_set_ptr(self.layer, objc.sel(c"setDevice:"), ren.device())
+            objc.msg_set_usize(self.layer, objc.sel(c"setPixelFormat:"), 80) // MTLPixelFormatBGRA8Unorm
+            objc.msg_set_bool(self.layer, objc.sel(c"setFramebufferOnly:"), 1)
+            objc.msg_set_f64(self.layer, objc.sel(c"setContentsScale:"), f64(sc_val))
+            objc.msg_set_size(
+                self.layer,
+                objc.sel(c"setDrawableSize:"),
+                objc.CGSize { width: f64(w * sc_val), height: f64(h * sc_val) },
+            )
+        }
+        self.renderer = .Some(move ren)
+        self.width = w
+        self.height = h
+        self.scale = sc_val
+        self.safe_top = st
+        self.safe_bottom = sb
+        self.safe_left = sl
+        self.safe_right = sr
+        self.initialized = true
+        self.dirty = true
+        (self.init_fn)(self.box_addr, w, h, sc_val, st, sb, sl, sr)
+        bg := (self.clear_fn)(self.box_addr)
+        self.sync_window_appearance(bg)
+        .Ok
+    }
+
+    unsafe fn tick(&mut self) -> Result<(), string> {
+        if !self.active || self.finished || self.view.is_null() || self.layer.is_null() {
+            return .Ok
+        }
+        (w, h, sc_val, st, sb, sl, sr) := self.read_metrics()
+        if w < 1.0 || h < 1.0 { return .Ok }
+
+        if !self.initialized {
+            self.ensure_initialized(w, h, sc_val, st, sb, sl, sr)?
+        }
+
+        resized := (w - self.width).abs() > 0.25 ||
+            (h - self.height).abs() > 0.25 ||
+            (sc_val - self.scale).abs() > 0.01
+        insets_changed := (st - self.safe_top).abs() > 0.25 ||
+            (sb - self.safe_bottom).abs() > 0.25 ||
+            (sl - self.safe_left).abs() > 0.25 ||
+            (sr - self.safe_right).abs() > 0.25
+
+        if resized {
+            self.width = w
+            self.height = h
+            self.scale = sc_val
+            objc.msg_set_f64(self.view, objc.sel(c"setContentScaleFactor:"), f64(sc_val))
+            objc.msg_set_f64(self.layer, objc.sel(c"setContentsScale:"), f64(sc_val))
+            objc.msg_set_size(
+                self.layer,
+                objc.sel(c"setDrawableSize:"),
+                objc.CGSize { width: f64(w * sc_val), height: f64(h * sc_val) },
+            )
+            self.raw_events.push(.Resize(w, h))
+            self.dirty = true
+        }
+        if insets_changed {
+            self.safe_top = st
+            self.safe_bottom = sb
+            self.safe_left = sl
+            self.safe_right = sr
+            self.dirty = true
+        }
+
+        now_ms := self.elapsed_ms()
+        dt_secs := clamp_dt_secs(now_ms, self.last_frame_ms)
+        self.last_frame_ms = now_ms
+
+        if self.touch.step_inertia(dt_secs, &mut self.raw_events) {
+            self.dirty = true
+        }
+
+        self.ui_events.clear()
+        for i in 0..self.raw_events.len {
+            ev := &self.raw_events[i]
+            prev_len := self.ui_events.len
+            if self.interaction.process_input_dirty(ev, &mut self.surface, now_ms, &mut self.ui_events) ||
+                self.ui_events.len > prev_len {
+                self.dirty = true
+            }
+        }
+        self.raw_events.clear()
+
+        if self.interaction.validate_modal_trap(&mut self.ui_events) {
+            self.dirty = true
+        }
+        anim_res := self.surface.step_all_animations(now_ms, dt_secs)
+        if anim_res.changed { self.dirty = true }
+
+        mut fired_click := false
+        for i in 0..self.ui_events.len {
+            uev := &self.ui_events[i]
+            if (self.event_fn)(self.box_addr, uev) {
+                self.dirty = true
+                match uev {
+                    .Click(_, _, _) => { fired_click = true },
+                    _ => {},
+                }
+            }
+        }
+        if fired_click {
+            self.fire_haptic_light()
+        }
+        if (self.event_fn)(self.box_addr, &ui.UiEvent.Tick(now_ms)) {
+            self.dirty = true
+        }
+        self.sync_keyboard()
+
+        cur_bg := (self.clear_fn)(self.box_addr)
+        if !color_approx_eq(cur_bg, self.clear_color) {
+            self.sync_window_appearance(cur_bg)
+            self.dirty = true
+        }
+
+        has_gpu_anim := self.scene_gpu.has_gpu_animations()
+        if !self.dirty && !has_gpu_anim && !self.surface.has_active_animations() && self.frame_count > 0 {
+            return .Ok
+        }
+
+        self.dirty = false
+        root := (self.view_fn)(
+            self.box_addr,
+            self.width,
+            self.height,
+            self.scale,
+            self.safe_top,
+            self.safe_bottom,
+            self.safe_left,
+            self.safe_right,
+            self.keyboard_height,
+        )
+
+        match &mut self.renderer {
+            .Some(ren) => {
+                mut hook := fn(cid: u64, cr: geom.Rect, cs: &mut sc.GpuScene) { noop_ios_hook(cid, cr, cs) }
+                self.pipeline.run_frame_ms(
+                    &root,
+                    self.width,
+                    self.height,
+                    self.scale,
+                    now_ms,
+                    &mut self.surface,
+                    &mut self.interaction,
+                    ren,
+                    &mut self.scene_gpu,
+                    &mut hook,
+                )
+                pool := objc.pool_push()
+                defer { objc.pool_pop(pool) }
+                drawable := objc.msg_ptr(self.layer, objc.sel(c"nextDrawable"))
+                if !drawable.is_null() {
+                    pw := i32((self.width * self.scale).round())
+                    ph := i32((self.height * self.scale).round())
+                    ren.render_to_drawable(&mut self.scene_gpu, self.clear_color, drawable, pw, ph)?
+                }
+                if ren.needs_redraw_for_atlas() {
+                    self.dirty = true
+                }
+            },
+            .None => {},
+        }
+        self.sync_keyboard()
+        self.frame_count += 1
+        .Ok
+    }
+
+    unsafe fn pause(&mut self) {
+        if !self.active { return }
+        self.active = false
+        if !self.display_link.is_null() {
+            objc.msg_set_bool(self.display_link, objc.sel(c"setPaused:"), 1)
+        }
+        self.touch.reset()
+    }
+
+    unsafe fn close_scene(&mut self) {
+        self.pause()
+        self.finished = true
+        if !self.display_link.is_null() {
+            objc.msg_void(self.display_link, objc.sel(c"invalidate"))
+            objc.release(self.display_link)
+            self.display_link = ffi.null_mut<ffi.c_void>()
+        }
+        if !self.window.is_null() {
+            objc.msg_set_bool(self.window, objc.sel(c"setHidden:"), 1)
+            objc.release(self.window)
+            self.window = ffi.null_mut<ffi.c_void>()
+        }
+        if !self.haptic_gen.is_null() {
+            objc.release(self.haptic_gen)
+            self.haptic_gen = ffi.null_mut<ffi.c_void>()
+        }
+        self.scene = ffi.null_mut<ffi.c_void>()
+        self.container_view = ffi.null_mut<ffi.c_void>()
+        self.view = ffi.null_mut<ffi.c_void>()
+        self.layer = ffi.null_mut<ffi.c_void>()
+        match &mut self.renderer {
+            .Some(ren) => { ren.dispose() },
+            .None => {},
+        }
+        self.renderer = .None
+    }
+}
+
+unsafe fn with_ios_host(f: &mut FnMut(&mut IosHost)) {
+    if IOS_HOST_ADDR == 0 { return }
+    mut owner: i32 = 0
+    match ffi.from_addr_mut<IosHost>(IOS_HOST_ADDR).as_mut(&mut owner) {
+        .Some(host) => f(host),
+        .None => {},
+    }
+}
+
+// --- UIKit Delegate & View Callbacks ---
+
+extern "C" fn ios_scene_configuration(_delegate: objc.Id, _sel: objc.Sel, _app: objc.Id, session: objc.Id, _opts: objc.Id) -> objc.Id {
+    unsafe {
+        mut result := ffi.null_mut<ffi.c_void>()
+        mut cb := fn[session, &mut result](host: &mut IosHost) {
+            role := objc.msg_ptr(session, objc.sel(c"role"))
+            cfg := objc.msg_ptr_2ptrs(
+                objc.alloc(c"UISceneConfiguration"),
+                objc.sel(c"initWithName:sessionRole:"),
+                ffi.null_mut<ffi.c_void>(),
+                role,
+            )
+            proto := objc.objc_getProtocol(c"UIWindowSceneDelegate".as_ptr())
+            if !proto.is_null() {
+                if objc.class_conformsToProtocol(host.scene_delegate_class, proto) == 0 {
+                    _ := objc.class_addProtocol(host.scene_delegate_class, proto)
+                }
+            }
+            objc.msg_set_ptr(cfg, objc.sel(c"setDelegateClass:"), host.scene_delegate_class)
+            result = objc.autorelease(cfg)
+        }
+        with_ios_host(&mut cb)
+        result
+    }
+}
+
+extern "C" fn ios_will_terminate(_delegate: objc.Id, _sel: objc.Sel, _app: objc.Id) {
+    unsafe {
+        mut cb := fn(host: &mut IosHost) { host.close_scene() }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_connect_scene(delegate: objc.Id, _sel: objc.Sel, scene: objc.Id, _session: objc.Id, _opts: objc.Id) {
+    unsafe {
+        mut cb := fn[delegate, scene](host: &mut IosHost) {
+            if !host.scene.is_null() { return }
+            host.scene = scene
+
+            win := objc.msg_ptr_ptr(objc.alloc(c"UIWindow"), objc.sel(c"initWithWindowScene:"), scene)
+            if win.is_null() {
+                host.error = "UIKit could not create UIWindow"
+                return
+            }
+            host.window = win
+
+            vc := objc.new_obj(c"UIViewController")
+            defer { objc.release(vc) }
+            container := objc.msg_ptr(vc, objc.sel(c"view"))
+            bounds := objc.msg_get_rect(container, objc.sel(c"bounds"))
+
+            view := objc.msg_new_view(
+                objc.msg_ptr(host.view_class, objc.sel(c"alloc")),
+                objc.sel(c"initWithFrame:"),
+                bounds,
+            )
+            defer { objc.release(view) }
+            if container.is_null() || view.is_null() {
+                host.error = "UIKit could not create StilrentMetalView"
+                return
+            }
+
+            // Full-bleed edge-to-edge Metal view (safe areas handled declaratively via WindowMetrics)
+            objc.msg_set_usize(view, objc.sel(c"setAutoresizingMask:"), 18) // FlexibleWidth | FlexibleHeight
+            objc.msg_set_bool(view, objc.sel(c"setUserInteractionEnabled:"), 1)
+            objc.msg_set_bool(view, objc.sel(c"setMultipleTouchEnabled:"), 0)
+            objc.msg_set_ptr(container, objc.sel(c"addSubview:"), view)
+
+            layer := objc.msg_ptr(view, objc.sel(c"layer"))
+            if layer.is_null() {
+                host.error = "StilrentMetalView missing CAMetalLayer"
+                return
+            }
+            host.container_view = container
+            host.view = view
+            host.layer = layer
+
+            // Default dark background until app clear_color syncs
+            bg := objc.msg_rgba_color(objc.cls(c"UIColor"), objc.sel(c"colorWithRed:green:blue:alpha:"), 0.043, 0.055, 0.078, 1.0)
+            objc.msg_set_ptr(container, objc.sel(c"setBackgroundColor:"), bg)
+            objc.msg_set_isize(win, objc.sel(c"setOverrideUserInterfaceStyle:"), 2)
+            objc.msg_set_ptr(win, objc.sel(c"setRootViewController:"), vc)
+
+            // Observe iOS keyboard frame notifications
+            nc := objc.msg_ptr(objc.cls(c"NSNotificationCenter"), objc.sel(c"defaultCenter"))
+            if !nc.is_null() {
+                n_show := objc.nsstring_cstr(c"UIKeyboardWillShowNotification")
+                n_chg := objc.nsstring_cstr(c"UIKeyboardWillChangeFrameNotification")
+                n_hide := objc.nsstring_cstr(c"UIKeyboardWillHideNotification")
+                nil := ffi.null_mut<ffi.c_void>()
+                objc.msg_add_observer(nc, objc.sel(c"addObserver:selector:name:object:"), delegate, objc.sel(c"stilrentKeyboardChanged:"), n_show, nil)
+                objc.msg_add_observer(nc, objc.sel(c"addObserver:selector:name:object:"), delegate, objc.sel(c"stilrentKeyboardChanged:"), n_chg, nil)
+                objc.msg_add_observer(nc, objc.sel(c"addObserver:selector:name:object:"), delegate, objc.sel(c"stilrentKeyboardHidden:"), n_hide, nil)
+            }
+
+            // Create CADisplayLink driven by the window scene (or screen fallback)
+            dl_sel := objc.sel(c"displayLinkWithTarget:selector:")
+            source := if objc.msg_get_bool_sel(scene, objc.sel(c"respondsToSelector:"), dl_sel) != 0 {
+                scene
+            } else {
+                objc.msg_ptr(scene, objc.sel(c"screen"))
+            }
+            link := objc.msg_ptr_ptr_sel(source, dl_sel, delegate, objc.sel(c"stilrentFrame:"))
+            if link.is_null() {
+                host.error = "UIKit could not create CADisplayLink"
+                return
+            }
+            host.display_link = objc.retain(link)
+            objc.msg_set_bool(link, objc.sel(c"setPaused:"), 1)
+            run_loop := objc.msg_ptr(objc.cls(c"NSRunLoop"), objc.sel(c"mainRunLoop"))
+            objc.msg_set_2ptrs(link, objc.sel(c"addToRunLoop:forMode:"), run_loop, objc.NSRunLoopCommonModes)
+
+            objc.msg_void(win, objc.sel(c"makeKeyAndVisible"))
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_scene_window(_delegate: objc.Id, _sel: objc.Sel) -> objc.Id {
+    unsafe {
+        mut win := ffi.null_mut<ffi.c_void>()
+        mut cb := fn[&mut win](host: &mut IosHost) { win = host.window }
+        with_ios_host(&mut cb)
+        win
+    }
+}
+
+extern "C" fn ios_activate_scene(_delegate: objc.Id, _sel: objc.Sel, scene: objc.Id) {
+    unsafe {
+        mut cb := fn[scene](host: &mut IosHost) {
+            if scene != host.scene || host.finished { return }
+            host.active = true
+            host.dirty = true
+            if !host.display_link.is_null() {
+                objc.msg_set_bool(host.display_link, objc.sel(c"setPaused:"), 0)
+            }
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_deactivate_scene(_delegate: objc.Id, _sel: objc.Sel, scene: objc.Id) {
+    unsafe {
+        mut cb := fn[scene](host: &mut IosHost) {
+            if scene == host.scene { host.pause() }
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_disconnect_scene(_delegate: objc.Id, _sel: objc.Sel, scene: objc.Id) {
+    unsafe {
+        mut cb := fn[scene](host: &mut IosHost) {
+            if scene == host.scene { host.close_scene() }
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_display_frame(_delegate: objc.Id, _sel: objc.Sel, _link: objc.Id) {
+    unsafe {
+        mut cb := fn(host: &mut IosHost) {
+            match host.tick() {
+                .Ok => {},
+                .Err(e) => {
+                    host.error = move e
+                    host.pause()
+                },
+            }
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_keyboard_changed(_delegate: objc.Id, _sel: objc.Sel, notif: objc.Id) {
+    unsafe {
+        mut cb := fn[notif](host: &mut IosHost) {
+            if notif.is_null() { return }
+            info := objc.msg_ptr(notif, objc.sel(c"userInfo"))
+            if info.is_null() { return }
+            key := objc.nsstring_cstr(c"UIKeyboardFrameEndUserInfoKey")
+            val := objc.msg_ptr_ptr(info, objc.sel(c"objectForKey:"), key)
+            if val.is_null() { return }
+            rect := objc.msg_get_rect(val, objc.sel(c"CGRectValue"))
+            // Compute overlap from bottom of window
+            kb_top := f32(rect.origin.y)
+            mut kb_h := host.height - kb_top
+            if kb_h < 0.0 { kb_h = 0.0 }
+            if kb_h > host.height * 0.75 { kb_h = f32(rect.size.height) }
+            if (kb_h - host.keyboard_height).abs() > 0.5 {
+                host.keyboard_height = kb_h
+                host.dirty = true
+            }
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_keyboard_hidden(_delegate: objc.Id, _sel: objc.Sel, _notif: objc.Id) {
+    unsafe {
+        mut cb := fn(host: &mut IosHost) {
+            if host.keyboard_height > 0.0 {
+                host.keyboard_height = 0.0
+                host.dirty = true
+            }
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_layer_class(_cls: objc.Id, _sel: objc.Sel) -> objc.Id {
+    unsafe { objc.cls(c"CAMetalLayer") }
+}
+
+extern "C" fn ios_can_become_first_responder(_view: objc.Id, _sel: objc.Sel) -> u8 { 1 }
+extern "C" fn ios_has_text(_view: objc.Id, _sel: objc.Sel) -> u8 { 1 }
+
+extern "C" fn ios_insert_text(_view: objc.Id, _sel: objc.Sel, ns_str: objc.Id) {
+    unsafe {
+        txt := objc.nsstring_to_string(ns_str)
+        if txt.len == 0 { return }
+        mut cb := fn[txt](host: &mut IosHost) {
+            if txt == "\n" || txt == "\r" {
+                host.raw_events.push(.KeyDown(.Return, input.KEY_RETURN, false, input.Modifiers::none(), "\n"))
+            } else {
+                host.raw_events.push(.TextInput(txt.clone()))
+            }
+            host.dirty = true
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_delete_backward(_view: objc.Id, _sel: objc.Sel) {
+    unsafe {
+        mut cb := fn(host: &mut IosHost) {
+            host.raw_events.push(.KeyDown(.Backspace, input.KEY_BACKSPACE, false, input.Modifiers::none(), ""))
+            host.dirty = true
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+extern "C" fn ios_view_touches(view: objc.Id, method: objc.Sel, touches: objc.Id, _event: objc.Id) {
+    unsafe {
+        mut cb := fn[view, method, touches](host: &mut IosHost) {
+            if view != host.view || !host.active { return }
+            sel_began := objc.sel(c"touchesBegan:withEvent:")
+            sel_moved := objc.sel(c"touchesMoved:withEvent:")
+            sel_ended := objc.sel(c"touchesEnded:withEvent:")
+
+            is_began := method == sel_began
+            touch := if is_began {
+                objc.msg_ptr(touches, objc.sel(c"anyObject"))
+            } else {
+                if host.touch.active_touch == 0 { return }
+                active := ffi.from_addr_mut<ffi.c_void>(host.touch.active_touch)
+                if objc.msg_get_bool_ptr(touches, objc.sel(c"containsObject:"), active) == 0 {
+                    return
+                }
+                active
+            }
+            if touch.is_null() { return }
+            pt := objc.msg_get_point_ptr(touch, objc.sel(c"locationInView:"), view)
+            x := f32(pt.x)
+            y := f32(pt.y)
+            tid := touch.addr()
+            now_ms := host.elapsed_ms()
+
+            if is_began {
+                host.touch.on_began(tid, x, y, now_ms, &mut host.raw_events)
+            } else if method == sel_moved {
+                has_drag := host.interaction.has_active_drag()
+                host.touch.on_moved(tid, x, y, now_ms, has_drag, &mut host.raw_events)
+            } else if method == sel_ended {
+                host.touch.on_ended(tid, x, y, now_ms, &mut host.raw_events)
+            } else {
+                host.touch.on_cancelled(tid, &mut host.raw_events)
+            }
+            host.dirty = true
+        }
+        with_ios_host(&mut cb)
+    }
+}
+
+unsafe fn register_ios_classes() -> Result<(objc.Class, objc.Class, objc.Class), string> {
+    nsobj := objc.cls(c"NSObject")
+    uiview := objc.cls(c"UIView")
+    if nsobj.is_null() || uiview.is_null() {
+        return .Err("UIKit / Foundation classes not loaded")
+    }
+
+    // 1. StilrentAppDelegate
+    app_cls := objc.objc_allocateClassPair(nsobj, c"StilrentAppDelegate".as_ptr(), 0)
+    if app_cls.is_null() {
+        return .Err("failed to allocate StilrentAppDelegate")
+    }
+    _ := objc.class_add_method_3ids_ret_id(
+        app_cls,
+        objc.sel(c"application:configurationForConnectingSceneSession:options:"),
+        ios_scene_configuration,
+        c"@@:@@@".as_ptr(),
+    )
+    _ := objc.class_addMethod(app_cls, objc.sel(c"applicationWillTerminate:"), ios_will_terminate, c"v@:@".as_ptr())
+    objc.objc_registerClassPair(app_cls)
+
+    // 2. StilrentSceneDelegate
+    scene_cls := objc.objc_allocateClassPair(nsobj, c"StilrentSceneDelegate".as_ptr(), 0)
+    if scene_cls.is_null() {
+        return .Err("failed to allocate StilrentSceneDelegate")
+    }
+    _ := objc.class_add_method_3ids(
+        scene_cls,
+        objc.sel(c"scene:willConnectToSession:options:"),
+        ios_connect_scene,
+        c"v@:@@@".as_ptr(),
+    )
+    _ := objc.class_add_method_ret_id(scene_cls, objc.sel(c"window"), ios_scene_window, c"@@:".as_ptr())
+    _ := objc.class_addMethod(scene_cls, objc.sel(c"sceneDidBecomeActive:"), ios_activate_scene, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(scene_cls, objc.sel(c"sceneWillResignActive:"), ios_deactivate_scene, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(scene_cls, objc.sel(c"sceneDidDisconnect:"), ios_disconnect_scene, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(scene_cls, objc.sel(c"stilrentFrame:"), ios_display_frame, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(scene_cls, objc.sel(c"stilrentKeyboardChanged:"), ios_keyboard_changed, c"v@:@".as_ptr())
+    _ := objc.class_addMethod(scene_cls, objc.sel(c"stilrentKeyboardHidden:"), ios_keyboard_hidden, c"v@:@".as_ptr())
+    objc.objc_registerClassPair(scene_cls)
+
+    // 3. StilrentMetalView (CAMetalLayer-backed UIView + Touch + UIKeyInput)
+    view_cls := objc.objc_allocateClassPair(uiview, c"StilrentMetalView".as_ptr(), 0)
+    if view_cls.is_null() {
+        return .Err("failed to allocate StilrentMetalView")
+    }
+    meta_cls := objc.object_getClass(view_cls)
+    _ := objc.class_add_method_ret_id(meta_cls, objc.sel(c"layerClass"), ios_layer_class, c"#@:".as_ptr())
+
+    _ := objc.class_add_method_2ids(view_cls, objc.sel(c"touchesBegan:withEvent:"), ios_view_touches, c"v@:@@".as_ptr())
+    _ := objc.class_add_method_2ids(view_cls, objc.sel(c"touchesMoved:withEvent:"), ios_view_touches, c"v@:@@".as_ptr())
+    _ := objc.class_add_method_2ids(view_cls, objc.sel(c"touchesEnded:withEvent:"), ios_view_touches, c"v@:@@".as_ptr())
+    _ := objc.class_add_method_2ids(view_cls, objc.sel(c"touchesCancelled:withEvent:"), ios_view_touches, c"v@:@@".as_ptr())
+
+    // Adopt UIKeyInput for native iOS software keyboard support
+    key_proto := objc.objc_getProtocol(c"UIKeyInput".as_ptr())
+    if !key_proto.is_null() {
+        _ := objc.class_addProtocol(view_cls, key_proto)
+    }
+    _ := objc.class_add_method_ret_bool(view_cls, objc.sel(c"canBecomeFirstResponder"), ios_can_become_first_responder, c"B@:".as_ptr())
+    _ := objc.class_add_method_ret_bool(view_cls, objc.sel(c"hasText"), ios_has_text, c"B@:".as_ptr())
+    _ := objc.class_addMethod(view_cls, objc.sel(c"insertText:"), ios_insert_text, c"v@:@".as_ptr())
+    _ := objc.class_add_method_void(view_cls, objc.sel(c"deleteBackward"), ios_delete_backward, c"v@:".as_ptr())
+
+    objc.objc_registerClassPair(view_cls)
+    .Ok((app_cls, scene_cls, view_cls))
+}
+
+// Mounts and runs any pure-view Stilrent app inside UIApplicationMain on iOS (`arm64-ios` & `arm64-ios-simulator`).
+pub fn run_pure_app<S>(
+    move user_state: S,
+    init_fn: fn(&mut S, f32, f32, f32, f32, f32, f32, f32),
+    event_fn: fn(&mut S, &ui.UiEvent) -> bool,
+    view_fn: fn(&S, f32, f32, f32, f32, f32, f32, f32, f32) -> ui.Node,
+    clear_fn: fn(&S) -> color.Color,
+) -> Result<(), string> {
+    if !target_is("ios") {
+        return .Err("ios.run_pure_app is only available on iOS targets")
+    }
+    unsafe {
+        if IOS_HOST_ADDR != 0 {
+            return .Err("iOS runtime already active")
+        }
+        // Ensure QuartzCore is loaded so CAMetalLayer is registered before +layerClass
+        _ := dl.open(ptr(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore".as_ptr().addr()), 2)
+
+        (_, scene_cls, view_cls) := register_ios_classes()?
+
+        boxed := IosPureBox<S> {
+            user: move user_state,
+            init_fn: init_fn,
+            event_fn: event_fn,
+            view_fn: view_fn,
+            clear_fn: clear_fn,
+        }
+        box_addr := heap_leak(move boxed)
+
+        nil := ffi.null_mut<ffi.c_void>()
+        mut host := IosHost {
+            view_class: view_cls,
+            scene_delegate_class: scene_cls,
+            scene: nil,
+            window: nil,
+            container_view: nil,
+            view: nil,
+            layer: nil,
+            display_link: nil,
+            haptic_gen: nil,
+            active: false,
+            initialized: false,
+            finished: false,
+            error: "",
+            width: 393.0,
+            height: 852.0,
+            scale: 3.0,
+            safe_top: 59.0,
+            safe_bottom: 34.0,
+            safe_left: 0.0,
+            safe_right: 0.0,
+            keyboard_height: 0.0,
+            keyboard_open: false,
+            renderer: .None,
+            pipeline: pipe.FramePipeline::new(),
+            surface: rec.SurfaceTree::new(),
+            interaction: inter.InteractionState::new(),
+            keymap: km.Keymap::with_standard_defaults(),
+            scene_gpu: sc.GpuScene::new(393.0, 852.0, 3.0),
+            raw_events: [],
+            ui_events: [],
+            touch: TouchTracker::new(),
+            box_addr: box_addr,
+            init_fn: invoke_ios_init<S>,
+            event_fn: invoke_ios_event<S>,
+            view_fn: invoke_ios_view<S>,
+            clear_fn: invoke_ios_clear<S>,
+            clear_color: color.Color::hex(0x0b0e14),
+            last_dark_bar: -1,
+            last_bg_synced: false,
+            start_ns: clock.monotonic_ns(),
+            last_frame_ms: 0.0,
+            frame_count: 0,
+            dirty: true,
+        }
+
+        IOS_HOST_ADDR = addr_of(&mut host).addr()
+        defer { IOS_HOST_ADDR = 0 }
+
+        pool := objc.pool_push()
+        delegate_name := objc.nsstring_cstr(c"StilrentAppDelegate")
+        argc := _NSGetArgc().read()
+        argv := _NSGetArgv().read()
+        rc := UIApplicationMain(argc, argv, nil, delegate_name)
+        host.close_scene()
+        objc.pool_pop(pool)
+
+        if host.error.len > 0 {
+            return .Err(host.error.clone())
+        }
+        if rc != 0 {
+            return .Err(f"UIApplicationMain exited with code {rc}")
+        }
+        .Ok
+    }
+}
+
+@test
+fn test_ios_touch_tracker_tap_scroll_and_inertia() {
+    mut tr := TouchTracker::new()
+    mut evs: []input.InputEvent = []
+
+    // 1. Tap under 8pt slop -> MouseDown + MouseUp + offscreen hover clear
+    tr.on_began(101, 120.0, 240.0, 0.0, &mut evs)
+    assert(evs.len == 2)
+    tr.on_moved(101, 122.0, 242.0, 16.0, false, &mut evs)
+    assert(!tr.is_scrolling)
+    tr.on_ended(101, 122.0, 242.0, 32.0, &mut evs)
+    assert(!tr.inertia_active)
+    assert(evs.len >= 5)
+
+    // 2. Vertical drag > 8pt -> cancels press and emits natural Scroll + inertia
+    evs.clear()
+    tr.on_began(202, 180.0, 500.0, 100.0, &mut evs)
+    tr.on_moved(202, 180.0, 480.0, 116.0, false, &mut evs)
+    assert(tr.is_scrolling)
+    tr.on_moved(202, 180.0, 440.0, 132.0, false, &mut evs)
+    tr.on_ended(202, 180.0, 440.0, 140.0, &mut evs)
+    assert(tr.inertia_active)
+    assert(tr.inertia_vy > 0.0)
+
+    // 3. Inertia decays smoothly to zero
+    mut steps := 0
+    while tr.step_inertia(0.016, &mut evs) && steps < 300 {
+        steps += 1
+    }
+    assert(!tr.inertia_active)
+    assert(steps > 5 && steps < 250)
+}
+

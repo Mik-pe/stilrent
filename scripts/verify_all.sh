@@ -173,6 +173,7 @@ if [[ "$SKIP_ROOT" -eq 0 ]]; then
         "src/pro/world_canvas.ddr"
         "src/extra/tests.ddr"
         "src/macos/macos.ddr"
+        "src/ios/runtime.ddr"
         "src/web/runtime.ddr"
         "src/vulkan/shaders_prisma.ddr"
     )
