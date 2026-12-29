@@ -113,8 +113,10 @@ pub struct InteractionState {
     // rather than of its scrollbar.
     by_touch: bool,
     // What the finger scrolls, from its first move until the glide is over, whatever comes to lie
-    // where it began. 0 when that scrolls itself.
+    // where it began. 0 before that.
     held_scroll_key: u64,
+    // Whose wheel that is: what scrolls itself on the page may hear it, not the page.
+    held_wheel_id: u64,
 }
 
 fn can_consume_scroll_axis(offset: f32, max_scroll: f32, delta: f32, enabled: bool) -> bool {
@@ -208,6 +210,7 @@ impl InteractionState {
             last_visual_dirty: false,
             by_touch: false,
             held_scroll_key: 0,
+            held_wheel_id: 0,
         }
     }
 
@@ -845,7 +848,8 @@ impl InteractionState {
     fn held_scroll_index(&self) -> i32 {
         if self.held_scroll_key == 0 { return -1 }
         for idx in &self.scroll_hitboxes {
-            if self.hitboxes[idx].stable_key == self.held_scroll_key { return idx }
+            // What opened over it since stops it, as it stops a wheel.
+            if self.hitboxes[idx].stable_key == self.held_scroll_key && self.hitboxes[idx].z_layer >= self.modal_trap_z { return idx }
         }
         -1
     }
@@ -1555,7 +1559,7 @@ impl InteractionState {
                 if self.by_touch && phase == .Began { self.held_scroll_key = 0 }
                 held_idx := if self.by_touch { self.held_scroll_index() } else { -1 }
                 wheel_id := if held_idx >= 0 {
-                    self.hitboxes[held_idx].scroll_id
+                    self.held_wheel_id
                 } else if hit_idx >= 0 {
                     hb := &self.hitboxes[hit_idx]
                     if hb.scroll_id != 0 {
@@ -1603,7 +1607,10 @@ impl InteractionState {
                         target_idx = self.pick_scroll_chain_target(p, dx, dy, min_z, surface)
                     }
                     if target_idx >= 0 {
-                        if self.by_touch { self.held_scroll_key = self.hitboxes[target_idx].stable_key }
+                        if self.by_touch && held_idx < 0 {
+                            self.held_scroll_key = self.hitboxes[target_idx].stable_key
+                            self.held_wheel_id = wheel_id
+                        }
                         shb := &self.hitboxes[target_idx]
                         glide := !precise && (phase == .Ended || phase == .None)
                         new_off := surface.apply_scroll_delta(shb.stable_key, eff_dx, eff_dy, glide)
@@ -1892,6 +1899,49 @@ fn finger(
     assert(surf.scroll_offset(100).y == 150.0 && surf.scroll_offset(200).y == 0.0)
     // What was scrolled is what a finger may catch as it glides.
     assert(inter.touch_target(geom.Vec2::new(50.0, 200.0)).glides && !inter.touch_target(geom.Vec2::new(500.0, 200.0)).glides)
+}
+
+@test fn test_a_finger_on_what_scrolls_itself_tells_it_all_the_way_and_a_dialog_stops_the_page() {
+    mut inter := InteractionState::new()
+    mut surf := rec.SurfaceTree::new()
+    mut tr := touch_in.TouchTracker::new()
+    surf.begin_frame()
+    surf.touch(100, "page")
+    surf.record_scroll_layout(100, 0, geom.Rect::new(0.0, 0.0, 400.0, 400.0), geom.Size::new(400.0, 400.0), geom.Size::new(400.0, 800.0), false, true)
+    inter.set_by_touch(true)
+    inter.begin_prepaint()
+    mut page := make_test_hitbox(100, geom.Rect::new(0.0, 0.0, 400.0, 400.0), 0, 1)
+    page.scroll_id = 100
+    page.max_scroll = geom.Vec2::new(0.0, 400.0)
+    inter.push_hitbox(move page)
+    mut own := make_test_hitbox(700, geom.Rect::new(0.0, 100.0, 400.0, 200.0), 0, 2)
+    own.scroll_id = 700
+    own.click_id = 700
+    inter.push_hitbox(move own)
+    inter.mark_last_hitbox_custom_scroll()
+    mut raw: []input.InputEvent = []
+    mut out: []ui.UiEvent = []
+    p := geom.Vec2::new(50.0, 200.0)
+    tr.on_began(1, p.x, p.y, 0.0, inter.touch_target(p), &mut raw)
+    for i in 1..=5 { tr.on_moved(1, 50.0, 200.0 - f32(i) * 12.0, f64(i) * 16.0, inter.has_active_drag(), &mut raw) }
+    for k in 0..raw.len { _ := inter.process_input_dirty(&raw[k], &mut surf, 0.0, &mut out) }
+    mut told: i32 = 0
+    for i in 0..out.len {
+        match out[i] {
+            .Wheel(id, _, _, _) => {
+                assert(id == 700)
+                told += 1
+            },
+            _ => {},
+        }
+    }
+    assert(told == 5)
+    // A dialog opens as it glides.
+    before := surf.scroll_offset(100).y
+    inter.set_modal_trap(10)
+    more: input.InputEvent = .Scroll(50.0, 200.0, 0.0, 30.0, true, .Changed, input.Modifiers::from_bits(0))
+    _ := inter.process_input_dirty(&more, &mut surf, 100.0, &mut out)
+    assert(surf.scroll_offset(100).y == before)
 }
 
 @test fn test_interaction_nested_scroll_chaining_and_axis_routing() {
