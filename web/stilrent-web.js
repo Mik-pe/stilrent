@@ -1788,7 +1788,30 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   let lastDownBtn = -1;
   let clickCount = 1;
 
+  // A finger scrolls what is under it, which the program tells from a tap or a drag. One finger
+  // at a time; a program built before it took touches gets them as a mouse.
+  const takesTouch = typeof instance.exports.stilrent_web_touch === 'function';
+  if (takesTouch) canvas.dataset.touch = '';
+  let finger = -1;
+  const onTouch = (kind, e) => {
+    if (!takesTouch || e.pointerType !== 'touch') return false;
+    if (kind === 0 ? finger !== -1 : finger !== e.pointerId) return true;
+    if (kind === 0) {
+      finger = e.pointerId;
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      if (!isTextFocused) canvas.focus({ preventScroll: true });
+    } else if (kind > 1) {
+      finger = -1;
+    }
+    const [x, y] = toCanvasLocal(e);
+    instance.exports.stilrent_web_touch(kind, e.pointerId, x, y, e.timeStamp);
+    // A press shows at once, and a field takes the keyboard within the person's own gesture.
+    if (kind === 1 || instance.exports.stilrent_web_tick(performance.now())) scheduleFrame();
+    return true;
+  };
+
   listen(canvas, 'pointerdown', (e) => {
+    if (onTouch(0, e)) return;
     // Ignore secondary touch fingers while a primary pointer interaction is active
     if (e.isPrimary === false && activePointerId !== -1) return;
     if (e.button === 2 && !e.shiftKey) e.preventDefault();
@@ -1822,6 +1845,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   });
 
   listen(canvas, 'pointermove', (e) => {
+    if (onTouch(1, e)) return;
     if (e.isPrimary === false && activePointerId !== -1) return;
     const mods = eventModifiers(e);
     if (activePointerId === e.pointerId && typeof e.getCoalescedEvents === 'function') {
@@ -1856,8 +1880,9 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     const keep = instance.exports.stilrent_web_tick(performance.now());
     if (keep) scheduleFrame();
   };
-  listen(canvas, 'pointerup', handlePointerEnd);
+  listen(canvas, 'pointerup', (e) => { if (!onTouch(2, e)) handlePointerEnd(e); });
   listen(canvas, 'pointercancel', (e) => {
+    if (onTouch(3, e)) return;
     pressedButtons = 0;
     handlePointerEnd(e);
   });
@@ -1877,7 +1902,8 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     }
   });
 
-  listen(canvas, 'pointerleave', () => {
+  listen(canvas, 'pointerleave', (e) => {
+    if (takesTouch && e.pointerType === 'touch') return;
     if (activePointerId === -1 && pressedButtons === 0) {
       instance.exports.stilrent_web_mouse_leave();
       scheduleFrame();

@@ -4,6 +4,7 @@ import ..core.geom as geom
 import ..core.input as input
 import .node as ui
 import .reconciler as rec
+import .touch as touch_in
 
 pub struct Hitbox {
     stable_key: u64,
@@ -108,6 +109,9 @@ pub struct InteractionState {
     prev_modal_trap_z: i32,
 
     last_visual_dirty: bool,
+    // The pointer is a finger: it hovers over nothing as it scrolls, and takes hold of what scrolls
+    // rather than of its scrollbar.
+    by_touch: bool,
 }
 
 fn can_consume_scroll_axis(offset: f32, max_scroll: f32, delta: f32, enabled: bool) -> bool {
@@ -199,6 +203,7 @@ impl InteractionState {
             modal_trap_z: -1_000_000,
             prev_modal_trap_z: -1_000_000,
             last_visual_dirty: false,
+            by_touch: false,
         }
     }
 
@@ -659,6 +664,7 @@ impl InteractionState {
 
     // Returns index of topmost unoccluded scrollbar strip hitbox (vertical right 14px or horizontal bottom 14px) at `p`, or -1.
     fn hit_test_scrollbar_strip(&self, p: geom.Vec2) -> i32 {
+        if self.by_touch { return -1 }
         min_z := self.min_unoccluded_z_at(p)
         mut best_sb := -1
         mut best_sb_z := -2_000_000_000
@@ -812,6 +818,27 @@ impl InteractionState {
             }
         }
         fallback_idx
+    }
+
+    pub fn set_by_touch(&mut self, on: bool) { self.by_touch = on }
+
+    // What a finger that comes down at `p` meets.
+    pub fn touch_target(&self, p: geom.Vec2) -> touch_in.Under {
+        s := self.hit_test_scroll_index(p)
+        own := s >= 0 && s < self.hb_auto_scroll.len && !self.hb_auto_scroll[s]
+        wide := s >= 0 && self.hitboxes[s].max_scroll.x > 0.5
+        tall := s >= 0 && self.hitboxes[s].max_scroll.y > 0.5
+        idx := self.hit_test_index(p)
+        touch_in.Under { pans: own || wide || tall, free: own || (wide && tall), text: idx >= 0 && self.hitboxes[idx].cursor == .IBeam }
+    }
+
+    // Whether anything under `p` can still scroll by `delta`; true where that is not known, since
+    // what is there scrolls itself.
+    pub fn can_scroll_on(&mut self, p: geom.Vec2, delta: geom.Vec2, surface: &rec.SurfaceTree) -> bool {
+        s := self.hit_test_scroll_index(p)
+        if s < 0 || (s < self.hb_auto_scroll.len && !self.hb_auto_scroll[s]) { return true }
+        min_z := self.min_unoccluded_z_at(p)
+        self.pick_scroll_chain_target(p, delta.x, delta.y, min_z, surface) >= 0
     }
 
     // Re-runs hover & cursor hit-testing at `p` (used by MouseMove, MouseUp, Scroll, and glide/prepaint refreshes).
@@ -1222,7 +1249,7 @@ impl InteractionState {
 
                 // Check interactive vertical & horizontal scrollbar thumb/track grab first on Left mouse-down,
                 // honoring z-layer occlusion so higher-z drawers/popovers are never pierced!
-                if btn == .Left {
+                if btn == .Left && !self.by_touch {
                     min_z := self.min_unoccluded_z_at(p)
                     mut best_sb := -1
                     mut best_sb_horiz := false
@@ -1553,7 +1580,9 @@ impl InteractionState {
                 }
 
                 // Re-hit-test hover & cursor at the wheel coordinates so hover/cursor stay synced
-                if !self.sb_dragging && !self.drag_started && !self.mouse_down_active {
+                if self.by_touch {
+                    self.has_mouse_pos = false
+                } else if !self.sb_dragging && !self.drag_started && !self.mouse_down_active {
                     _ := self.sync_hover_at(p, out)
                 }
             },
@@ -1678,6 +1707,98 @@ fn make_test_hitbox(key: u64, rect: geom.Rect, z: i32, order: i32) -> Hitbox {
         blocks_pointer: false,
         max_scroll: geom.Vec2::zero(),
         show_scrollbar: false,
+    }
+}
+
+// A finger down at `from`, on by `dy` in steps, and up: how many clicks and drags came of it.
+fn finger(
+    inter: &mut InteractionState, surf: &mut rec.SurfaceTree, tr: &mut touch_in.TouchTracker,
+    from: geom.Vec2, dy: f32, at: f64,
+) -> (i32, i32) {
+    mut raw: []input.InputEvent = []
+    mut out: []ui.UiEvent = []
+    mut read: i32 = 0
+    under := inter.touch_target(from)
+    tr.on_began(1, from.x, from.y, at, under, &mut raw)
+    for step in 0..6 {
+        while read < raw.len {
+            _ := inter.process_input_dirty(&raw[read], surf, at, &mut out)
+            read += 1
+        }
+        if step < 5 {
+            drag := inter.has_active_drag()
+            tr.on_moved(1, from.x, from.y + dy * f32(step + 1) / 5.0, at + f64(step + 1) * 100.0, drag, &mut raw)
+        }
+    }
+    tr.on_ended(1, from.x, from.y + dy, at + 900.0, &mut raw)
+    while read < raw.len {
+        _ := inter.process_input_dirty(&raw[read], surf, at, &mut out)
+        read += 1
+    }
+    mut clicks: i32 = 0
+    mut drags: i32 = 0
+    for i in 0..out.len {
+        match out[i] {
+            .Click(_, _, _) => { clicks += 1 },
+            .DragMove(_, _, _) => { drags += 1 },
+            _ => {},
+        }
+    }
+    (clicks, drags)
+}
+
+@test fn test_a_finger_scrolls_the_page_and_taps_what_is_on_it() {
+    mut inter := InteractionState::new()
+    mut surf := rec.SurfaceTree::new()
+    mut tr := touch_in.TouchTracker::new()
+    surf.begin_frame()
+    surf.touch(100, "page")
+    surf.record_scroll_layout(100, 0, geom.Rect::new(0.0, 0.0, 400.0, 400.0), geom.Size::new(400.0, 400.0), geom.Size::new(400.0, 800.0), false, true)
+    inter.begin_prepaint()
+    mut page := make_test_hitbox(100, geom.Rect::new(0.0, 0.0, 400.0, 400.0), 0, 1)
+    page.scroll_id = 100
+    page.max_scroll = geom.Vec2::new(0.0, 400.0)
+    page.show_scrollbar = true
+    inter.push_hitbox(move page)
+    mut key := make_test_hitbox(200, geom.Rect::new(0.0, 0.0, 400.0, 100.0), 0, 2)
+    key.click_id = 200
+    inter.push_hitbox(move key)
+    mut knob := make_test_hitbox(300, geom.Rect::new(0.0, 100.0, 300.0, 100.0), 0, 3)
+    knob.drag_id = 300
+    inter.push_hitbox(move knob)
+    inter.set_by_touch(true)
+
+    assert(finger(&mut inter, &mut surf, &mut tr, geom.Vec2::new(50.0, 50.0), 0.0, 0.0) == (1, 0), "a tap is a click")
+    assert(surf.scroll_offset(100).y == 0.0)
+    assert(finger(&mut inter, &mut surf, &mut tr, geom.Vec2::new(50.0, 90.0), -60.0, 2000.0) == (0, 0), "a finger that moves presses nothing")
+    assert(surf.scroll_offset(100).y == 60.0, "the page follows the finger")
+    // At the side too: the page follows, not its scrollbar.
+    assert(finger(&mut inter, &mut surf, &mut tr, geom.Vec2::new(395.0, 350.0), -50.0, 4000.0) == (0, 0))
+    assert(surf.scroll_offset(100).y == 110.0)
+    (clicks, drags) := finger(&mut inter, &mut surf, &mut tr, geom.Vec2::new(50.0, 150.0), -40.0, 6000.0)
+    assert(clicks == 0 && drags > 0, "what is dragged is dragged")
+    assert(surf.scroll_offset(100).y == 110.0)
+
+    // Taken by the system: a key is not clicked, and a drag ends where the finger was.
+    for (from, to) in [(geom.Vec2::new(50.0, 50.0), f32(52.0)), (geom.Vec2::new(50.0, 150.0), f32(170.0))] {
+        mut raw: []input.InputEvent = []
+        mut out: []ui.UiEvent = []
+        tr.on_began(1, from.x, from.y, 9000.0, inter.touch_target(from), &mut raw)
+        tr.on_moved(1, from.x, to, 9016.0, from.y > 100.0, &mut raw)
+        tr.on_cancelled(1, &mut raw)
+        for i in 0..raw.len { _ := inter.process_input_dirty(&raw[i], &mut surf, 9016.0, &mut out) }
+        mut ends: i32 = 0
+        for i in 0..out.len {
+            match out[i] {
+                .Click(_, _, _) => assert(false, "clicked"),
+                .DragEnd(_, at) => {
+                    ends += 1
+                    assert(at.y == to)
+                },
+                _ => {},
+            }
+        }
+        assert(ends == (if from.y > 100.0 { 1 } else { 0 }) && !inter.has_active_drag())
     }
 }
 
