@@ -20,10 +20,10 @@ import ..runtime.keymap as km
 import ..runtime.node as ui
 import ..runtime.pipeline as pipe
 import ..runtime.reconciler as rec
+import ..runtime.touch as touch_in
 import ..scene.scene as sc
 import std.dl as dl
 import std.ffi as ffi
-import std.math as math
 import std.sys as sys
 
 @link(ios = "uikit")
@@ -135,175 +135,6 @@ unsafe fn heap_leak<T>(move value: T) -> usize {
     item_addr
 }
 
-// Single-finger touch state machine with scroll disambiguation & natural iOS inertial momentum.
-pub struct TouchTracker {
-    active_touch: usize,
-    start_x: f32,
-    start_y: f32,
-    last_x: f32,
-    last_y: f32,
-    last_ms: f64,
-    is_scrolling: bool,
-    vel_x: f32,
-    vel_y: f32,
-    inertia_active: bool,
-    inertia_x: f32,
-    inertia_y: f32,
-    inertia_vx: f32,
-    inertia_vy: f32,
-}
-
-impl TouchTracker {
-    pub fn new() -> Self {
-        Self {
-            active_touch: 0,
-            start_x: 0.0,
-            start_y: 0.0,
-            last_x: 0.0,
-            last_y: 0.0,
-            last_ms: 0.0,
-            is_scrolling: false,
-            vel_x: 0.0,
-            vel_y: 0.0,
-            inertia_active: false,
-            inertia_x: 0.0,
-            inertia_y: 0.0,
-            inertia_vx: 0.0,
-            inertia_vy: 0.0,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.active_touch = 0
-        self.is_scrolling = false
-        self.vel_x = 0.0
-        self.vel_y = 0.0
-        self.inertia_active = false
-        self.inertia_vx = 0.0
-        self.inertia_vy = 0.0
-    }
-
-    pub fn on_began(&mut self, touch_id: usize, x: f32, y: f32, now_ms: f64, out: &mut []input.InputEvent) {
-        if touch_id == 0 || self.active_touch != 0 { return }
-        self.inertia_active = false
-        self.inertia_vx = 0.0
-        self.inertia_vy = 0.0
-        self.active_touch = touch_id
-        self.start_x = x
-        self.start_y = y
-        self.last_x = x
-        self.last_y = y
-        self.last_ms = now_ms
-        self.is_scrolling = false
-        self.vel_x = 0.0
-        self.vel_y = 0.0
-        mods := input.Modifiers::none()
-        out.push(.MouseMove(x, y, mods))
-        out.push(.MouseDown(x, y, .Left, 1, mods))
-    }
-
-    pub fn on_moved(
-        &mut self,
-        touch_id: usize,
-        x: f32,
-        y: f32,
-        now_ms: f64,
-        has_active_drag: bool,
-        out: &mut []input.InputEvent,
-    ) {
-        if touch_id == 0 || touch_id != self.active_touch { return }
-        dx := x - self.last_x
-        dy := y - self.last_y
-        mods := input.Modifiers::none()
-
-        if !self.is_scrolling && !has_active_drag {
-            tdx := x - self.start_x
-            tdy := y - self.start_y
-            if tdx * tdx + tdy * tdy >= 64.0 {
-                self.is_scrolling = true
-                // Cancel pending press/click cleanly off-screen before scrolling
-                out.push(.MouseMove(-10000.0, -10000.0, mods))
-                out.push(.MouseUp(-10000.0, -10000.0, .Left, mods))
-                out.push(.Scroll(self.start_x, self.start_y, -tdx, -tdy, true, .Began, mods))
-                self.last_x = x
-                self.last_y = y
-                self.last_ms = now_ms
-                return
-            }
-        }
-
-        if self.is_scrolling {
-            if dx.abs() > 0.001 || dy.abs() > 0.001 {
-                out.push(.Scroll(x, y, -dx, -dy, true, .Changed, mods))
-                dt_ms := now_ms - self.last_ms
-                dt := if dt_ms > 4.0 { f32(dt_ms * 0.001) } else { f32(0.008) }
-                inst_vx := -dx / dt
-                inst_vy := -dy / dt
-                self.vel_x = self.vel_x * 0.62 + inst_vx * 0.38
-                self.vel_y = self.vel_y * 0.62 + inst_vy * 0.38
-            }
-        } else {
-            out.push(.MouseMove(x, y, mods))
-        }
-
-        self.last_x = x
-        self.last_y = y
-        self.last_ms = now_ms
-    }
-
-    pub fn on_ended(&mut self, touch_id: usize, x: f32, y: f32, now_ms: f64, out: &mut []input.InputEvent) {
-        if touch_id == 0 || touch_id != self.active_touch { return }
-        self.active_touch = 0
-        mods := input.Modifiers::none()
-        if self.is_scrolling {
-            self.is_scrolling = false
-            out.push(.Scroll(x, y, 0.0, 0.0, true, .Ended, mods))
-            stale := (now_ms - self.last_ms) > 90.0
-            if !stale && (self.vel_x.abs() > 45.0 || self.vel_y.abs() > 45.0) {
-                self.inertia_active = true
-                self.inertia_x = x
-                self.inertia_y = y
-                self.inertia_vx = self.vel_x.clamp(-4200.0, 4200.0)
-                self.inertia_vy = self.vel_y.clamp(-4200.0, 4200.0)
-            }
-        } else {
-            out.push(.MouseMove(x, y, mods))
-            out.push(.MouseUp(x, y, .Left, mods))
-            // Clear touch hover state after tap release so buttons don't stay hovered
-            out.push(.MouseMove(-10000.0, -10000.0, mods))
-        }
-    }
-
-    pub fn on_cancelled(&mut self, touch_id: usize, out: &mut []input.InputEvent) {
-        if touch_id == 0 || touch_id != self.active_touch { return }
-        self.active_touch = 0
-        self.is_scrolling = false
-        self.inertia_active = false
-        mods := input.Modifiers::none()
-        out.push(.MouseMove(-10000.0, -10000.0, mods))
-        out.push(.MouseUp(-10000.0, -10000.0, .Left, mods))
-    }
-
-    pub fn step_inertia(&mut self, dt_secs: f32, out: &mut []input.InputEvent) -> bool {
-        if !self.inertia_active || dt_secs <= 0.0 { return false }
-        dx := self.inertia_vx * dt_secs
-        dy := self.inertia_vy * dt_secs
-        if dx.abs() > 0.05 || dy.abs() > 0.05 {
-            out.push(.Scroll(self.inertia_x, self.inertia_y, dx, dy, true, .Momentum, input.Modifiers::none()))
-        }
-        decay := f32(math.exp(f64(-dt_secs) * 4.2))
-        self.inertia_vx = self.inertia_vx * decay
-        self.inertia_vy = self.inertia_vy * decay
-        if self.inertia_vx.abs() < 12.0 && self.inertia_vy.abs() < 12.0 {
-            self.inertia_active = false
-            self.inertia_vx = 0.0
-            self.inertia_vy = 0.0
-            return false
-        }
-        true
-    }
-}
-
 struct IosHost {
     // UIKit handles
     view_class: objc.Class,
@@ -340,7 +171,7 @@ struct IosHost {
     scene_gpu: sc.GpuScene,
     raw_events: []input.InputEvent,
     ui_events: []ui.UiEvent,
-    touch: TouchTracker,
+    touch: touch_in.TouchTracker,
 
     // App callbacks
     box_addr: usize,
@@ -522,7 +353,9 @@ impl IosHost {
         dt_secs := clamp_dt_secs(now_ms, self.last_frame_ms)
         self.last_frame_ms = now_ms
 
-        if self.touch.step_inertia(dt_secs, &mut self.raw_events) {
+        (at, going) := self.touch.inertia()
+        moves := self.interaction.can_scroll_on(at, going, &self.surface)
+        if self.touch.step_inertia(dt_secs, moves, &mut self.raw_events) {
             self.dirty = true
         }
 
@@ -923,8 +756,8 @@ extern "C" fn ios_view_touches(view: objc.Id, method: objc.Sel, touches: objc.Id
             touch := if is_began {
                 objc.msg_ptr(touches, objc.sel(c"anyObject"))
             } else {
-                if host.touch.active_touch == 0 { return }
-                active := ffi.from_addr_mut<ffi.c_void>(host.touch.active_touch)
+                if !host.touch.is_down() { return }
+                active := ffi.from_addr_mut<ffi.c_void>(host.touch.touch_id())
                 if objc.msg_get_bool_ptr(touches, objc.sel(c"containsObject:"), active) == 0 {
                     return
                 }
@@ -938,7 +771,9 @@ extern "C" fn ios_view_touches(view: objc.Id, method: objc.Sel, touches: objc.Id
             now_ms := host.elapsed_ms()
 
             if is_began {
-                host.touch.on_began(tid, x, y, now_ms, &mut host.raw_events)
+                host.interaction.set_by_touch(true)
+                under := host.interaction.touch_target(geom.Vec2::new(x, y))
+                host.touch.on_began(tid, x, y, now_ms, under, &mut host.raw_events)
             } else if method == sel_moved {
                 has_drag := host.interaction.has_active_drag()
                 host.touch.on_moved(tid, x, y, now_ms, has_drag, &mut host.raw_events)
@@ -1082,7 +917,7 @@ pub fn run_pure_app<S>(
             scene_gpu: sc.GpuScene::new(393.0, 852.0, 3.0),
             raw_events: [],
             ui_events: [],
-            touch: TouchTracker::new(),
+            touch: touch_in.TouchTracker::new(),
             box_addr: box_addr,
             init_fn: invoke_ios_init<S>,
             event_fn: invoke_ios_event<S>,
@@ -1117,37 +952,3 @@ pub fn run_pure_app<S>(
         .Ok
     }
 }
-
-@test
-fn test_ios_touch_tracker_tap_scroll_and_inertia() {
-    mut tr := TouchTracker::new()
-    mut evs: []input.InputEvent = []
-
-    // 1. Tap under 8pt slop -> MouseDown + MouseUp + offscreen hover clear
-    tr.on_began(101, 120.0, 240.0, 0.0, &mut evs)
-    assert(evs.len == 2)
-    tr.on_moved(101, 122.0, 242.0, 16.0, false, &mut evs)
-    assert(!tr.is_scrolling)
-    tr.on_ended(101, 122.0, 242.0, 32.0, &mut evs)
-    assert(!tr.inertia_active)
-    assert(evs.len >= 5)
-
-    // 2. Vertical drag > 8pt -> cancels press and emits natural Scroll + inertia
-    evs.clear()
-    tr.on_began(202, 180.0, 500.0, 100.0, &mut evs)
-    tr.on_moved(202, 180.0, 480.0, 116.0, false, &mut evs)
-    assert(tr.is_scrolling)
-    tr.on_moved(202, 180.0, 440.0, 132.0, false, &mut evs)
-    tr.on_ended(202, 180.0, 440.0, 140.0, &mut evs)
-    assert(tr.inertia_active)
-    assert(tr.inertia_vy > 0.0)
-
-    // 3. Inertia decays smoothly to zero
-    mut steps := 0
-    while tr.step_inertia(0.016, &mut evs) && steps < 300 {
-        steps += 1
-    }
-    assert(!tr.inertia_active)
-    assert(steps > 5 && steps < 250)
-}
-

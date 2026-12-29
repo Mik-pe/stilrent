@@ -20,6 +20,7 @@ import ..runtime.keymap as km
 import ..runtime.node as ui
 import ..runtime.pipeline as pipe
 import ..runtime.reconciler as rec
+import ..runtime.touch as touch_in
 import ..scene.scene as sc
 import ..style.theme as theme
 import .ffi as wffi
@@ -158,6 +159,7 @@ pub struct WebSession {
     dirty: bool,
     continuous_redraw: bool,
     initialized: bool,
+    touch: touch_in.TouchTracker,
 }
 
 static mut WEB_SESSION_ADDR: usize = 0
@@ -208,6 +210,12 @@ impl WebSession {
         dt_secs := clamp_dt_secs(elapsed_ms, self.last_frame_ms)
         self.last_frame_ms = elapsed_ms
 
+        if self.touch.is_gliding() {
+            (at, going) := self.touch.inertia()
+            moves := self.interaction.can_scroll_on(at, going, &self.surface)
+            _ := self.touch.step_inertia(dt_secs, moves, &mut self.raw_events)
+        }
+
         self.ui_events.clear()
         mut saw_resize := false
         for i in 0..self.raw_events.len {
@@ -241,6 +249,7 @@ impl WebSession {
                 .Focus(focused) => {
                     if !focused {
                         self.keymap.cancel_chord()
+                        self.touch.reset()
                     }
                 },
                 _ => {},
@@ -373,7 +382,7 @@ impl WebSession {
         }
 
         self.sync_cursor_and_ime()
-        self.dirty || self.continuous_redraw || self.surface.has_active_animations() || self.scene.has_gpu_animations()
+        self.dirty || self.touch.is_gliding() || self.continuous_redraw || self.surface.has_active_animations() || self.scene.has_gpu_animations()
     }
 }
 
@@ -459,6 +468,7 @@ pub fn mount_pure_app<S>(
             dirty: true,
             continuous_redraw: false,
             initialized: true,
+            touch: touch_in.TouchTracker::new(),
         }
         // Render initial frame immediately and request RAF if animations are active!
         keep_animating := sess.render_if_needed(now)
@@ -578,7 +588,10 @@ pub extern "C" fn stilrent_web_mouse_move(x: f32, y: f32, mods: u32) {
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => sess.push_raw_event(.MouseMove(x, y, input.Modifiers::from_bits(mods))),
+            .Some(sess) => {
+                sess.interaction.set_by_touch(false)
+                sess.push_raw_event(.MouseMove(x, y, input.Modifiers::from_bits(mods)))
+            },
             .None => {},
         }
     }
@@ -591,7 +604,10 @@ pub extern "C" fn stilrent_web_mouse_down(x: f32, y: f32, btn: i32, clicks: i32,
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => sess.push_raw_event(.MouseDown(x, y, mouse_btn_from_code(btn), clicks, input.Modifiers::from_bits(mods))),
+            .Some(sess) => {
+                sess.interaction.set_by_touch(false)
+                sess.push_raw_event(.MouseDown(x, y, mouse_btn_from_code(btn), clicks, input.Modifiers::from_bits(mods)))
+            },
             .None => {},
         }
     }
@@ -605,6 +621,37 @@ pub extern "C" fn stilrent_web_mouse_up(x: f32, y: f32, btn: i32, mods: u32) {
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
             .Some(sess) => sess.push_raw_event(.MouseUp(x, y, mouse_btn_from_code(btn), input.Modifiers::from_bits(mods))),
+            .None => {},
+        }
+    }
+}
+
+// A finger: `kind` 0 as it comes down, 1 as it moves, 2 as it lifts, 3 when the system took it.
+// `at_ms` is the event's own time, which a glide's speed is reckoned by.
+@export("stilrent_web_touch")
+pub extern "C" fn stilrent_web_touch(kind: i32, id: i32, x: f32, y: f32, at_ms: f64) {
+    unsafe {
+        addr := WEB_SESSION_ADDR
+        if addr == 0 { return }
+        mut owner: i32 = 0
+        match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
+            .Some(sess) => {
+                // 0 is no touch to the tracker.
+                tid := usize(id.cast_unsigned()) + 1
+                sess.interaction.set_by_touch(true)
+                if kind == 0 {
+                    under := sess.interaction.touch_target(geom.Vec2::new(x, y))
+                    sess.touch.on_began(tid, x, y, at_ms, under, &mut sess.raw_events)
+                } else if kind == 1 {
+                    has_drag := sess.interaction.has_active_drag()
+                    sess.touch.on_moved(tid, x, y, at_ms, has_drag, &mut sess.raw_events)
+                } else if kind == 2 {
+                    sess.touch.on_ended(tid, x, y, at_ms, &mut sess.raw_events)
+                } else {
+                    sess.touch.on_cancelled(tid, &mut sess.raw_events)
+                }
+                wffi.request_frame()
+            },
             .None => {},
         }
     }
@@ -630,9 +677,12 @@ pub extern "C" fn stilrent_web_wheel(x: f32, y: f32, dx: f32, dy: f32, precise: 
         if addr == 0 { return }
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
-            .Some(sess) => sess.push_raw_event(
-                .Scroll(x, y, dx, dy, precise != 0, scroll_phase_from_code(phase), input.Modifiers::from_bits(mods)),
-            ),
+            .Some(sess) => {
+                sess.interaction.set_by_touch(false)
+                sess.push_raw_event(
+                    .Scroll(x, y, dx, dy, precise != 0, scroll_phase_from_code(phase), input.Modifiers::from_bits(mods)),
+                )
+            },
             .None => {},
         }
     }

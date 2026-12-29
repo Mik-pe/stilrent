@@ -1,0 +1,405 @@
+// One finger, as the pointer events the rest of Stilrent takes: a tap is a click, a finger that
+// moves scrolls what is under it (unless something there is dragged) and lets it glide on as it
+// lifts. Used by the iOS runtime and by the web runtime.
+
+import ..core.geom as geom
+import ..core.input as input
+import std.math as math
+
+// Taps that follow each other this soon and this near are a double tap.
+const TAPS_WITHIN_MS: f64 = 420.0
+const TAPS_APART: f32 = 24.0
+
+// What lies under a finger as it comes down (`InteractionState::touch_target`).
+pub struct Under {
+    // Something there scrolls, so a finger that moves scrolls it.
+    pans: bool,
+    // It scrolls both ways, or scrolls itself: it is moved both ways at once. Anything else keeps
+    // to the way the finger set out.
+    free: bool,
+    // What glides is there, so the finger takes hold of it.
+    glides: bool,
+    // A text field: it is pressed (and brings up a keyboard) only once the finger lifts without
+    // having scrolled, and a finger that moves scrolls rather than selects.
+    text: bool,
+}
+
+// Single-finger touch state machine with scroll disambiguation & natural iOS inertial momentum.
+pub struct TouchTracker {
+    active_touch: usize,
+    start_x: f32,
+    start_y: f32,
+    last_x: f32,
+    last_y: f32,
+    last_ms: f64,
+    is_scrolling: bool,
+    pans: bool,
+    free: bool,
+    // Which way it scrolls, once it does: 1 or 0 for each.
+    along_x: f32,
+    along_y: f32,
+    // The press is held back until the finger lifts.
+    waits: bool,
+    // The last press, for a tap that follows it at once.
+    taps: i32,
+    tap_ms: f64,
+    tap_x: f32,
+    tap_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    inertia_active: bool,
+    inertia_x: f32,
+    inertia_y: f32,
+    inertia_vx: f32,
+    inertia_vy: f32,
+}
+
+impl TouchTracker {
+    pub fn new() -> Self {
+        Self {
+            active_touch: 0,
+            start_x: 0.0,
+            start_y: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            last_ms: 0.0,
+            is_scrolling: false,
+            pans: false,
+            free: false,
+            along_x: 1.0,
+            along_y: 1.0,
+            waits: false,
+            taps: 0,
+            tap_ms: 0.0,
+            tap_x: 0.0,
+            tap_y: 0.0,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            inertia_active: false,
+            inertia_x: 0.0,
+            inertia_y: 0.0,
+            inertia_vx: 0.0,
+            inertia_vy: 0.0,
+        }
+    }
+
+    pub fn is_down(&self) -> bool { self.active_touch != 0 }
+    pub fn touch_id(&self) -> usize { self.active_touch }
+    pub fn is_gliding(&self) -> bool { self.inertia_active }
+
+    // Where the glide takes place, and which way it goes.
+    pub fn inertia(&self) -> (geom.Vec2, geom.Vec2) {
+        (geom.Vec2::new(self.inertia_x, self.inertia_y), geom.Vec2::new(self.inertia_vx, self.inertia_vy))
+    }
+
+    pub fn reset(&mut self) {
+        self.active_touch = 0
+        self.is_scrolling = false
+        self.waits = false
+        self.vel_x = 0.0
+        self.vel_y = 0.0
+        self.inertia_active = false
+        self.inertia_vx = 0.0
+        self.inertia_vy = 0.0
+    }
+
+    pub fn on_began(&mut self, touch_id: usize, x: f32, y: f32, now_ms: f64, under: Under, out: &mut []input.InputEvent) {
+        if touch_id == 0 || self.active_touch != 0 { return }
+        // A finger that stops a glide takes hold of it, and presses nothing.
+        // One elsewhere, or as the glide is all but over, stops it and is a finger like any other.
+        caught := self.inertia_active && under.glides &&
+            (self.inertia_vx.abs() > 45.0 || self.inertia_vy.abs() > 45.0)
+        self.inertia_active = false
+        self.inertia_vx = 0.0
+        self.inertia_vy = 0.0
+        self.active_touch = touch_id
+        self.start_x = x
+        self.start_y = y
+        self.last_x = x
+        self.last_y = y
+        self.last_ms = now_ms
+        self.is_scrolling = caught
+        self.pans = under.pans || caught
+        self.free = under.free
+        // What was caught goes on the way it went.
+        if !caught {
+            self.along_x = 1.0
+            self.along_y = 1.0
+        }
+        self.waits = under.text && under.pans && !caught
+        self.vel_x = 0.0
+        self.vel_y = 0.0
+        if caught {
+            self.taps = 0
+            return
+        }
+        near := (x - self.tap_x).abs() < TAPS_APART && (y - self.tap_y).abs() < TAPS_APART
+        self.taps = if self.taps > 0 && self.taps < 3 && near && now_ms - self.tap_ms < TAPS_WITHIN_MS { self.taps + 1 } else { 1 }
+        self.tap_ms = now_ms
+        self.tap_x = x
+        self.tap_y = y
+        if self.waits { return }
+        mods := input.Modifiers::none()
+        out.push(.MouseMove(x, y, mods))
+        out.push(.MouseDown(x, y, .Left, self.taps, mods))
+    }
+
+    pub fn on_moved(
+        &mut self,
+        touch_id: usize,
+        x: f32,
+        y: f32,
+        now_ms: f64,
+        has_active_drag: bool,
+        out: &mut []input.InputEvent,
+    ) {
+        if touch_id == 0 || touch_id != self.active_touch { return }
+        mods := input.Modifiers::none()
+
+        if !self.is_scrolling && self.pans && !has_active_drag {
+            tdx := x - self.start_x
+            tdy := y - self.start_y
+            if tdx * tdx + tdy * tdy >= 64.0 {
+                self.is_scrolling = true
+                self.taps = 0
+                if !self.free {
+                    self.along_x = if tdx.abs() > tdy.abs() { 1.0 } else { 0.0 }
+                    self.along_y = 1.0 - self.along_x
+                }
+                // Cancel pending press/click cleanly off-screen before scrolling
+                if !self.waits {
+                    out.push(.MouseMove(-10000.0, -10000.0, mods))
+                    out.push(.MouseUp(-10000.0, -10000.0, .Left, mods))
+                }
+                self.waits = false
+                out.push(.Scroll(self.start_x, self.start_y, -tdx * self.along_x, -tdy * self.along_y, true, .Began, mods))
+                self.last_x = x
+                self.last_y = y
+                self.last_ms = now_ms
+                return
+            }
+        }
+
+        if self.is_scrolling {
+            dx := (x - self.last_x) * self.along_x
+            dy := (y - self.last_y) * self.along_y
+            if dx.abs() > 0.001 || dy.abs() > 0.001 {
+                // Where the finger came down: what it took hold of there is what it moves.
+                out.push(.Scroll(self.start_x, self.start_y, -dx, -dy, true, .Changed, mods))
+                dt_ms := now_ms - self.last_ms
+                dt := if dt_ms > 4.0 { f32(dt_ms * 0.001) } else { f32(0.008) }
+                inst_vx := -dx / dt
+                inst_vy := -dy / dt
+                self.vel_x = self.vel_x * 0.62 + inst_vx * 0.38
+                self.vel_y = self.vel_y * 0.62 + inst_vy * 0.38
+            }
+        } else if !self.waits {
+            out.push(.MouseMove(x, y, mods))
+        }
+
+        self.last_x = x
+        self.last_y = y
+        self.last_ms = now_ms
+    }
+
+    pub fn on_ended(&mut self, touch_id: usize, x: f32, y: f32, now_ms: f64, out: &mut []input.InputEvent) {
+        if touch_id == 0 || touch_id != self.active_touch { return }
+        self.active_touch = 0
+        mods := input.Modifiers::none()
+        if self.is_scrolling {
+            self.is_scrolling = false
+            out.push(.Scroll(self.start_x, self.start_y, 0.0, 0.0, true, .Ended, mods))
+            stale := (now_ms - self.last_ms) > 90.0
+            if !stale && (self.vel_x.abs() > 45.0 || self.vel_y.abs() > 45.0) {
+                self.inertia_active = true
+                self.inertia_x = self.start_x
+                self.inertia_y = self.start_y
+                self.inertia_vx = self.vel_x.clamp(-4200.0, 4200.0)
+                self.inertia_vy = self.vel_y.clamp(-4200.0, 4200.0)
+            }
+        } else {
+            // Where it lifts is no move: a finger drifts as it taps, and that would begin a drag.
+            if self.waits {
+                self.waits = false
+                out.push(.MouseMove(x, y, mods))
+                out.push(.MouseDown(x, y, .Left, self.taps, mods))
+            }
+            out.push(.MouseUp(x, y, .Left, mods))
+            // Clear touch hover state after tap release so buttons don't stay hovered
+            out.push(.MouseMove(-10000.0, -10000.0, mods))
+        }
+    }
+
+    pub fn on_cancelled(&mut self, touch_id: usize, out: &mut []input.InputEvent) {
+        if touch_id == 0 || touch_id != self.active_touch { return }
+        self.active_touch = 0
+        pressed := !self.is_scrolling && !self.waits
+        self.is_scrolling = false
+        self.waits = false
+        self.inertia_active = false
+        if !pressed { return }
+        // What is dragged is let go where the finger was last seen, and what is pressed is not
+        // clicked: a click needs the button that came down last, so another one comes down first,
+        // far off where it meets nothing.
+        mods := input.Modifiers::none()
+        out.push(.MouseDown(-10000.0, -10000.0, .Right, 1, mods))
+        out.push(.MouseUp(self.last_x, self.last_y, .Left, mods))
+        out.push(.MouseUp(self.last_x, self.last_y, .Right, mods))
+        out.push(.MouseMove(-10000.0, -10000.0, mods))
+    }
+
+    // `moves` is whether what glides can still go that way: at its end the glide is over.
+    pub fn step_inertia(&mut self, dt_secs: f32, moves: bool, out: &mut []input.InputEvent) -> bool {
+        if self.inertia_active && !moves { self.reset_inertia() }
+        if !self.inertia_active { return false }
+        if dt_secs <= 0.0 { return true }
+        dx := self.inertia_vx * dt_secs
+        dy := self.inertia_vy * dt_secs
+        if dx.abs() > 0.05 || dy.abs() > 0.05 {
+            out.push(.Scroll(self.inertia_x, self.inertia_y, dx, dy, true, .Momentum, input.Modifiers::none()))
+        }
+        decay := f32(math.exp(f64(-dt_secs) * 4.2))
+        self.inertia_vx = self.inertia_vx * decay
+        self.inertia_vy = self.inertia_vy * decay
+        if self.inertia_vx.abs() < 12.0 && self.inertia_vy.abs() < 12.0 {
+            self.reset_inertia()
+            return false
+        }
+        true
+    }
+
+    fn reset_inertia(&mut self) {
+        self.inertia_active = false
+        self.inertia_vx = 0.0
+        self.inertia_vy = 0.0
+    }
+}
+
+const PANS: Under = Under { pans: true, free: false, glides: false, text: false }
+
+@test
+fn test_touch_tracker_tap_scroll_and_inertia() {
+    mut tr := TouchTracker::new()
+    mut evs: []input.InputEvent = []
+
+    // 1. Tap under 8pt slop -> MouseDown + MouseUp + offscreen hover clear
+    tr.on_began(101, 120.0, 240.0, 0.0, PANS, &mut evs)
+    assert(evs.len == 2)
+    tr.on_moved(101, 122.0, 242.0, 16.0, false, &mut evs)
+    assert(!tr.is_scrolling)
+    tr.on_ended(101, 122.0, 242.0, 32.0, &mut evs)
+    assert(!tr.inertia_active)
+    assert(evs.len == 5)
+
+    // 2. Vertical drag > 8pt -> cancels press and emits natural Scroll + inertia
+    evs.clear()
+    tr.on_began(202, 180.0, 500.0, 100.0, PANS, &mut evs)
+    tr.on_moved(202, 180.0, 480.0, 116.0, false, &mut evs)
+    assert(tr.is_scrolling)
+    tr.on_moved(202, 180.0, 440.0, 132.0, false, &mut evs)
+    tr.on_ended(202, 180.0, 440.0, 140.0, &mut evs)
+    assert(tr.inertia_active)
+    assert(tr.inertia_vy > 0.0)
+
+    // 3. Inertia decays smoothly to zero
+    mut steps := 0
+    while tr.step_inertia(0.016, true, &mut evs) && steps < 300 {
+        steps += 1
+    }
+    assert(!tr.inertia_active)
+    assert(steps > 5 && steps < 250)
+}
+
+@test
+fn test_touch_tracker_catches_a_glide_and_ends_it_at_an_edge() {
+    mut tr := TouchTracker::new()
+    mut evs: []input.InputEvent = []
+    tr.on_began(1, 100.0, 500.0, 0.0, PANS, &mut evs)
+    tr.on_moved(1, 100.0, 480.0, 16.0, false, &mut evs)
+    tr.on_moved(1, 100.0, 440.0, 32.0, false, &mut evs)
+    tr.on_ended(1, 100.0, 440.0, 40.0, &mut evs)
+    assert(tr.is_gliding())
+    // A finger that stops it presses nothing, and scrolls from its first point on.
+    evs.clear()
+    tr.on_began(2, 100.0, 300.0, 100.0, Under { pans: true, free: false, glides: true, text: false }, &mut evs)
+    assert(evs.len == 0 && !tr.is_gliding())
+    tr.on_moved(2, 100.0, 297.0, 116.0, false, &mut evs)
+    match evs[0] { .Scroll(_, _, _, dy, _, _, _) => assert(dy == 3.0), _ => assert(false) }
+    tr.on_ended(2, 100.0, 297.0, 400.0, &mut evs)
+    assert(!tr.is_gliding(), "a finger that rested lets go without a glide")
+    for i in 0..evs.len { match evs[i] { .MouseDown(_, _, _, _, _) => assert(false, "pressed"), _ => {} } }
+    // One that comes down elsewhere stops it too, and presses.
+    tr.on_began(4, 100.0, 500.0, 450.0, PANS, &mut evs)
+    tr.on_moved(4, 100.0, 450.0, 466.0, false, &mut evs)
+    tr.on_moved(4, 100.0, 400.0, 482.0, false, &mut evs)
+    tr.on_ended(4, 100.0, 400.0, 490.0, &mut evs)
+    evs.clear()
+    tr.on_began(5, 300.0, 20.0, 495.0, Under { pans: false, free: false, glides: false, text: false }, &mut evs)
+    assert(!tr.is_gliding() && evs.len == 2)
+    tr.on_ended(5, 300.0, 20.0, 499.0, &mut evs)
+    // At the end of what it scrolls the glide is over, so that the next tap is a tap.
+    tr.on_began(3, 100.0, 500.0, 500.0, PANS, &mut evs)
+    tr.on_moved(3, 100.0, 450.0, 516.0, false, &mut evs)
+    tr.on_moved(3, 100.0, 400.0, 532.0, false, &mut evs)
+    tr.on_ended(3, 100.0, 400.0, 540.0, &mut evs)
+    assert(tr.is_gliding() && !tr.step_inertia(0.016, false, &mut evs) && !tr.is_gliding())
+}
+
+@test
+fn test_touch_tracker_leaves_what_cannot_scroll_and_holds_a_field_back() {
+    mut tr := TouchTracker::new()
+    mut evs: []input.InputEvent = []
+    // Nothing under it scrolls: it is a pointer that is down, however far it goes.
+    tr.on_began(1, 100.0, 100.0, 0.0, Under { pans: false, free: false, glides: false, text: false }, &mut evs)
+    tr.on_moved(1, 100.0, 200.0, 16.0, false, &mut evs)
+    tr.on_ended(1, 100.0, 200.0, 32.0, &mut evs)
+    for i in 0..evs.len { match evs[i] { .Scroll(_, _, _, _, _, _, _) => assert(false, "scrolled"), _ => {} } }
+    // A field is pressed as the finger lifts, and not at all once it scrolled.
+    evs.clear()
+    field := Under { pans: true, free: false, glides: false, text: true }
+    tr.on_began(2, 100.0, 100.0, 100.0, field, &mut evs)
+    tr.on_moved(2, 101.0, 102.0, 116.0, false, &mut evs)
+    assert(evs.len == 0)
+    tr.on_ended(2, 101.0, 102.0, 132.0, &mut evs)
+    mut downs := 0
+    for i in 0..evs.len { match evs[i] { .MouseDown(_, _, _, _, _) => { downs += 1 }, _ => {} } }
+    assert(downs == 1)
+    evs.clear()
+    tr.on_began(3, 100.0, 100.0, 200.0, field, &mut evs)
+    tr.on_moved(3, 100.0, 60.0, 216.0, false, &mut evs)
+    tr.on_ended(3, 100.0, 60.0, 400.0, &mut evs)
+    for i in 0..evs.len { match evs[i] { .Scroll(_, _, _, _, _, _, _) => {}, _ => assert(false, "only scrolls") } }
+}
+
+@test
+fn test_touch_tracker_keeps_to_one_way_and_counts_taps() {
+    mut tr := TouchTracker::new()
+    mut evs: []input.InputEvent = []
+    // A page set moving up and down never slips sideways, wherever the finger goes on to.
+    tr.on_began(1, 100.0, 100.0, 0.0, PANS, &mut evs)
+    tr.on_moved(1, 103.0, 80.0, 16.0, false, &mut evs)
+    tr.on_moved(1, 160.0, 78.0, 32.0, false, &mut evs)
+    mut down: f32 = 0.0
+    for i in 0..evs.len {
+        match evs[i] {
+            .Scroll(x, y, dx, dy, _, _, _) => {
+                assert(dx == 0.0 && x == 100.0 && y == 100.0)
+                down += dy
+            },
+            _ => {},
+        }
+    }
+    assert(down == 22.0)
+    tr.on_ended(1, 160.0, 78.0, 400.0, &mut evs)
+    // Two taps on one place are a double tap; one far off, or late, is a tap anew.
+    evs.clear()
+    tr.on_began(2, 50.0, 50.0, 1000.0, PANS, &mut evs)
+    tr.on_ended(2, 50.0, 50.0, 1050.0, &mut evs)
+    tr.on_began(3, 60.0, 55.0, 1200.0, PANS, &mut evs)
+    tr.on_ended(3, 60.0, 55.0, 1250.0, &mut evs)
+    tr.on_began(4, 200.0, 55.0, 1400.0, PANS, &mut evs)
+    tr.on_ended(4, 200.0, 55.0, 1450.0, &mut evs)
+    mut counts: []i32 = []
+    for i in 0..evs.len { match evs[i] { .MouseDown(_, _, _, n, _) => counts.push(n), _ => {} } }
+    assert(counts == [1, 2, 1])
+}
