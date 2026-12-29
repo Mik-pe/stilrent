@@ -1793,9 +1793,23 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   const takesTouch = typeof instance.exports.stilrent_web_touch === 'function';
   if (takesTouch) canvas.dataset.touch = '';
   let finger = -1;
+  let touchedLast = false;
+  // A finger whose end was never told, as when the window lost it.
+  const dropFinger = () => {
+    if (finger === -1) return;
+    instance.exports.stilrent_web_touch(3, finger, 0, 0, performance.now());
+    finger = -1;
+    scheduleFrame();
+  };
+  // The mouse a browser plays after a tap would take the focus back from a field it brought up.
+  listen(canvas, 'mousedown', (e) => { if (touchedLast) e.preventDefault(); });
   const onTouch = (kind, e) => {
     if (!takesTouch || e.pointerType !== 'touch') return false;
-    if (kind === 0 ? finger !== -1 : finger !== e.pointerId) return true;
+    if (kind === 0) {
+      touchedLast = true;
+      if (finger !== -1 && !e.isPrimary) return true;
+      dropFinger();
+    } else if (finger !== e.pointerId) return true;
     if (kind === 0) {
       finger = e.pointerId;
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
@@ -1811,6 +1825,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   };
 
   listen(canvas, 'pointerdown', (e) => {
+    touchedLast = false;
     if (onTouch(0, e)) return;
     // Ignore secondary touch fingers while a primary pointer interaction is active
     if (e.isPrimary === false && activePointerId !== -1) return;
@@ -1889,6 +1904,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
 
   // Guard against browser-revoked pointer capture (Alt-Tab, OS dialogs, Escape)
   listen(canvas, 'lostpointercapture', (e) => {
+    if (finger === e.pointerId) dropFinger();
     if (activePointerId === e.pointerId) {
       const btn = activePointerBtn;
       activePointerId = -1;
@@ -2123,6 +2139,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       imeInput.value = '';
       instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
     }
+    dropFinger();
     if (activePointerId !== -1) {
       try { canvas.releasePointerCapture(activePointerId); } catch (_) {}
       activePointerId = -1;

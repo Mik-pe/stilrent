@@ -112,6 +112,9 @@ pub struct InteractionState {
     // The pointer is a finger: it hovers over nothing as it scrolls, and takes hold of what scrolls
     // rather than of its scrollbar.
     by_touch: bool,
+    // What the finger scrolls, from its first move until the glide is over, whatever comes to lie
+    // where it began. 0 when that scrolls itself.
+    held_scroll_key: u64,
 }
 
 fn can_consume_scroll_axis(offset: f32, max_scroll: f32, delta: f32, enabled: bool) -> bool {
@@ -204,6 +207,7 @@ impl InteractionState {
             prev_modal_trap_z: -1_000_000,
             last_visual_dirty: false,
             by_touch: false,
+            held_scroll_key: 0,
         }
     }
 
@@ -829,12 +833,34 @@ impl InteractionState {
         wide := s >= 0 && self.hitboxes[s].max_scroll.x > 0.5
         tall := s >= 0 && self.hitboxes[s].max_scroll.y > 0.5
         idx := self.hit_test_index(p)
-        touch_in.Under { pans: own || wide || tall, free: own || (wide && tall), text: idx >= 0 && self.hitboxes[idx].cursor == .IBeam }
+        held := self.held_scroll_index()
+        glides := if held >= 0 {
+            self.hitboxes[held].contains(p) && self.hitboxes[held].z_layer >= self.min_unoccluded_z_at(p)
+        } else {
+            own
+        }
+        touch_in.Under { pans: own || wide || tall, free: own || (wide && tall), glides, text: idx >= 0 && self.hitboxes[idx].cursor == .IBeam }
     }
 
-    // Whether anything under `p` can still scroll by `delta`; true where that is not known, since
+    fn held_scroll_index(&self) -> i32 {
+        if self.held_scroll_key == 0 { return -1 }
+        for idx in &self.scroll_hitboxes {
+            if self.hitboxes[idx].stable_key == self.held_scroll_key { return idx }
+        }
+        -1
+    }
+
+    // Whether what the finger scrolled, or else anything under `p`, can still scroll by `delta`; true where that is not known, since
     // what is there scrolls itself.
     pub fn can_scroll_on(&mut self, p: geom.Vec2, delta: geom.Vec2, surface: &rec.SurfaceTree) -> bool {
+        held := self.held_scroll_index()
+        if held >= 0 {
+            key := self.hitboxes[held].stable_key
+            (can_x, can_y) := surface.scroll_axes_of(key)
+            at := surface.scroll_offset(key)
+            most := surface.max_scroll_of(key)
+            return can_consume_scroll_axis(at.x, most.x, delta.x, can_x) || can_consume_scroll_axis(at.y, most.y, delta.y, can_y)
+        }
         s := self.hit_test_scroll_index(p)
         if s < 0 || (s < self.hb_auto_scroll.len && !self.hb_auto_scroll[s]) { return true }
         min_z := self.min_unoccluded_z_at(p)
@@ -1526,7 +1552,11 @@ impl InteractionState {
                     self.modal_trap_z
                 }
                 scroll_idx := self.hit_test_scroll_index(p)
-                wheel_id := if hit_idx >= 0 {
+                if self.by_touch && phase == .Began { self.held_scroll_key = 0 }
+                held_idx := if self.by_touch { self.held_scroll_index() } else { -1 }
+                wheel_id := if held_idx >= 0 {
+                    self.hitboxes[held_idx].scroll_id
+                } else if hit_idx >= 0 {
                     hb := &self.hitboxes[hit_idx]
                     if hb.scroll_id != 0 {
                         hb.scroll_id
@@ -1568,10 +1598,12 @@ impl InteractionState {
                             eff_dy = 0.0
                         }
                     }
+                    if held_idx >= 0 { target_idx = held_idx }
                     if target_idx < 0 {
                         target_idx = self.pick_scroll_chain_target(p, dx, dy, min_z, surface)
                     }
                     if target_idx >= 0 {
+                        if self.by_touch { self.held_scroll_key = self.hitboxes[target_idx].stable_key }
                         shb := &self.hitboxes[target_idx]
                         glide := !precise && (phase == .Ended || phase == .None)
                         new_off := surface.apply_scroll_delta(shb.stable_key, eff_dx, eff_dy, glide)
@@ -1800,6 +1832,66 @@ fn finger(
         }
         assert(ends == (if from.y > 100.0 { 1 } else { 0 }) && !inter.has_active_drag())
     }
+}
+
+@test fn test_a_finger_keeps_what_it_scrolls_and_a_tap_may_drift() {
+    mut inter := InteractionState::new()
+    mut surf := rec.SurfaceTree::new()
+    mut tr := touch_in.TouchTracker::new()
+    surf.begin_frame()
+    surf.touch(100, "page")
+    surf.touch(200, "list")
+    surf.record_scroll_layout(100, 0, geom.Rect::new(0.0, 0.0, 400.0, 400.0), geom.Size::new(400.0, 400.0), geom.Size::new(400.0, 800.0), false, true)
+    surf.record_scroll_layout(200, 0, geom.Rect::new(0.0, 250.0, 400.0, 100.0), geom.Size::new(400.0, 100.0), geom.Size::new(400.0, 400.0), false, true)
+    inter.set_by_touch(true)
+    mut raw: []input.InputEvent = []
+    mut out: []ui.UiEvent = []
+    mut read: i32 = 0
+    for step in 0..17 {
+        // Laid out anew where the page stands: the list comes to lie where the finger came down.
+        off := surf.scroll_offset(100).y
+        inter.begin_prepaint()
+        mut page := make_test_hitbox(100, geom.Rect::new(0.0, 0.0, 400.0, 400.0), 0, 1)
+        page.scroll_id = 100
+        page.max_scroll = geom.Vec2::new(0.0, 400.0)
+        page.show_scrollbar = true
+        inter.push_hitbox(move page)
+        mut both := make_test_hitbox(300, geom.Rect::new(0.0, 0.0 - off, 400.0, 60.0), 0, 2)
+        both.click_id = 300
+        both.drag_id = 300
+        inter.push_hitbox(move both)
+        mut list := make_test_hitbox(200, geom.Rect::new(0.0, 250.0 - off, 400.0, 100.0), 0, 3)
+        list.scroll_id = 200
+        list.max_scroll = geom.Vec2::new(0.0, 300.0)
+        list.show_scrollbar = true
+        inter.push_hitbox(move list)
+        at := f64(step) * 16.0
+        if step == 0 {
+            // A tap that drifts a little, on what takes both a click and a drag.
+            tr.on_began(1, 50.0, 30.0, 0.0, inter.touch_target(geom.Vec2::new(50.0, 30.0)), &mut raw)
+            tr.on_ended(1, 53.0, 33.0, 8.0, &mut raw)
+        } else if step == 1 {
+            tr.on_began(2, 50.0, 200.0, at, inter.touch_target(geom.Vec2::new(50.0, 200.0)), &mut raw)
+        } else {
+            tr.on_moved(2, 50.0, 200.0 - f32(step - 1) * 10.0, at, inter.has_active_drag(), &mut raw)
+        }
+        while read < raw.len {
+            _ := inter.process_input_dirty(&raw[read], &mut surf, at, &mut out)
+            read += 1
+        }
+    }
+    mut clicks: i32 = 0
+    for i in 0..out.len {
+        match out[i] {
+            .Click(_, _, _) => { clicks += 1 },
+            .DragStart(_, _) => assert(false, "a tap that drifts is no drag"),
+            _ => {},
+        }
+    }
+    assert(clicks == 1)
+    assert(surf.scroll_offset(100).y == 150.0 && surf.scroll_offset(200).y == 0.0)
+    // What was scrolled is what a finger may catch as it glides.
+    assert(inter.touch_target(geom.Vec2::new(50.0, 200.0)).glides && !inter.touch_target(geom.Vec2::new(500.0, 200.0)).glides)
 }
 
 @test fn test_interaction_nested_scroll_chaining_and_axis_routing() {
