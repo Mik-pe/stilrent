@@ -210,6 +210,10 @@ pub struct FramePipeline {
     icon_bank: icons.IconBank,
     asset_roots: []string,
     image_file_cache: map.Map<u64, CachedImageFile>,
+    // How much further than the page the picture goes on each side of it: under a phone's clock and
+    // home bar, under a window's keys. A page is laid out and pressed within its own edges, and what
+    // covers it to one of them (a ground, a sky, a world, a list) goes on over the rest.
+    around: geom.Edges,
     viewport: geom.Rect,
     scale: f32,
     order_counter: i32,
@@ -451,6 +455,7 @@ impl FramePipeline {
                 "../../assets",
             ],
             image_file_cache: map.Map<u64, CachedImageFile>::new(),
+            around: geom.Edges::zero(),
             viewport: geom.Rect::new(0.0, 0.0, 800.0, 600.0),
             scale: 1.0,
             order_counter: 0,
@@ -541,6 +546,51 @@ impl FramePipeline {
         }
         self.image_file_cache.put(key, entry)
         entry
+    }
+
+    fn has_around(&self) -> bool { self.around.horizontal() > 0.0 || self.around.vertical() > 0.0 }
+
+    // The whole picture, as the page counts.
+    fn picture(&self) -> geom.Rect {
+        geom.Rect::new(-self.around.left, -self.around.top, self.viewport.w + self.around.horizontal(), self.viewport.h + self.around.vertical())
+    }
+
+    // `r` with each side `on` says, and that reaches the page's edge there, at the picture's.
+    fn out_to(&self, r: geom.Rect, top: bool, right: bool, bottom: bool, left: bool) -> geom.Rect {
+        (p, v) := (self.picture(), self.viewport)
+        x0 := if left && r.x <= 0.5 { r.x.min(p.x) } else { r.x }
+        y0 := if top && r.y <= 0.5 { r.y.min(p.y) } else { r.y }
+        x1 := if right && r.right() >= v.w - 0.5 { r.right().max(p.right()) } else { r.right() }
+        y1 := if bottom && r.bottom() >= v.h - 0.5 { r.bottom().max(p.bottom()) } else { r.bottom() }
+        geom.Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    // A ground: what holds half the page's edge, or reaches from there to the edge across, goes on
+    // past it. A line along the edge, or a small thing in a corner, is left as it is.
+    fn ground(&self, r: geom.Rect) -> geom.Rect {
+        if !self.has_around() { return r }
+        v := self.viewport
+        wide := r.h >= 24.0 && r.w >= v.w * 0.5
+        tall := r.w >= 24.0 && r.h >= v.h * 0.5
+        across := r.x <= 0.5 && r.right() >= v.w - 0.5 && r.h >= 24.0
+        along := r.y <= 0.5 && r.bottom() >= v.h - 0.5 && r.w >= 24.0
+        self.out_to(r, wide || along, tall || across, wide || along, tall || across)
+    }
+
+    // The same of what is drawn on a canvas, where a thing may pass the edge: only what is as wide as
+    // the page, or as high, is its ground.
+    fn drawn_ground(&self, r: geom.Rect) -> geom.Rect {
+        if !self.has_around() { return r }
+        v := self.viewport
+        wide := r.x <= 0.5 && r.right() >= v.w - 0.5
+        tall := r.y <= 0.5 && r.bottom() >= v.h - 0.5
+        self.out_to(r, wide, wide || tall, wide, wide || tall)
+    }
+
+    // What clips at the page's edge clips at the picture's, but the top of a list: its rows would
+    // pass among a clock's figures.
+    fn clip_out(&self, r: geom.Rect, is_list: bool) -> geom.Rect {
+        if self.has_around() { self.out_to(r, !is_list, true, true, true) } else { r }
     }
 
     pub fn set_live_resize(&mut self, live: bool) { self.live_resize = live }
@@ -974,7 +1024,7 @@ impl FramePipeline {
             }
         }
 
-        let_clip := if is_overlay { self.viewport } else { parent_clip }
+        let_clip := if is_overlay { self.picture() } else { parent_clip }
         let_clip_r := if is_overlay { f32(0.0) } else { parent_clip_r }
 
         self.flat[fi].effective_rect = rect
@@ -1079,7 +1129,7 @@ impl FramePipeline {
 
         // Compute child clip
         is_clipped := node.clip || node.style.overflow_x != .Visible || node.style.overflow_y != .Visible
-        child_clip := if is_clipped { let_clip.intersect(rect) } else { let_clip }
+        child_clip := if is_clipped { let_clip.intersect(self.clip_out(rect, self.flat[fi].is_scrollable)) } else { let_clip }
         child_clip_r := if is_clipped {
             if node.clip_radius > 0.0 { node.clip_radius } else { node.style.corner_radii.max_radius() }
         } else {
@@ -1340,14 +1390,16 @@ impl FramePipeline {
 
         inst_start := gpu_scene.instance_count()
 
+        under := self.ground(rect)
+
         // Modal backdrop
         match &node.kind {
             .Modal(mp) => {
                 if mp.blur_sigma > 0.0 {
                     g := st.Glass::frosted(mp.blur_sigma, mp.backdrop_color)
-                    gpu_scene.push_glass(rect, geom.CornerRadii::zero(), 2.0, g, 0.0, color.Color::transparent(), op)
+                    gpu_scene.push_glass(under, geom.CornerRadii::zero(), 2.0, g, 0.0, color.Color::transparent(), op)
                 } else {
-                    gpu_scene.push_rect(rect, geom.CornerRadii::zero(), mp.backdrop_color, 0.0, color.Color::transparent(), op)
+                    gpu_scene.push_rect(under, geom.CornerRadii::zero(), mp.backdrop_color, 0.0, color.Color::transparent(), op)
                 }
             },
             _ => {},
@@ -1361,10 +1413,10 @@ impl FramePipeline {
                     .Glass(kg) if !ex.glass.enabled && kg.enabled => {
                         mut ex2 := ex
                         ex2.glass = kg
-                        gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &ex2)
+                        gpu_scene.push_rect_styled_bordered(under, radii, squircle, bg, border_w, border_c, border_edges, op, &ex2)
                     },
                     _ => {
-                        gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &ex)
+                        gpu_scene.push_rect_styled_bordered(under, radii, squircle, bg, border_w, border_c, border_edges, op, &ex)
                     },
                 }
             },
@@ -1373,19 +1425,19 @@ impl FramePipeline {
                     .Glass(kg) if kg.enabled => {
                         mut ex2 := st.StyleExtras::default()
                         ex2.glass = kg
-                        gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &ex2)
+                        gpu_scene.push_rect_styled_bordered(under, radii, squircle, bg, border_w, border_c, border_edges, op, &ex2)
                     },
                     _ => {
                         if !bg.is_transparent() || (border_w > 0.0 && !border_c.is_transparent()) {
                             if squircle > 2.01 {
                                 if border_edges != st.BORDER_EDGE_ALL {
                                     def_ex := st.StyleExtras::default()
-                                    gpu_scene.push_rect_styled_bordered(rect, radii, squircle, bg, border_w, border_c, border_edges, op, &def_ex)
+                                    gpu_scene.push_rect_styled_bordered(under, radii, squircle, bg, border_w, border_c, border_edges, op, &def_ex)
                                 } else {
-                                    gpu_scene.push_squircle(rect, radii, squircle, bg, border_w, border_c, op)
+                                    gpu_scene.push_squircle(under, radii, squircle, bg, border_w, border_c, op)
                                 }
                             } else {
-                                gpu_scene.push_rect_bordered(rect, radii, bg, border_w, border_c, border_edges, op)
+                                gpu_scene.push_rect_bordered(under, radii, bg, border_w, border_c, border_edges, op)
                             }
                         }
                     },
@@ -1520,8 +1572,8 @@ impl FramePipeline {
                             for ri in ln.run_start..ln.run_end {
                                 pr := &para.runs[ri]
                                 run_txt := if pr.is_ellipsis { "…" }
-                                    else if pr.end > pr.start { para.text[pr.start..pr.end] }
-                                    else { "" }
+                                else if pr.end > pr.start { para.text[pr.start..pr.end] }
+                                else { "" }
                                 if run_txt.len > 0 {
                                     emit_text_baseline(
                                         renderer,
@@ -1568,8 +1620,8 @@ impl FramePipeline {
                             )
                         }
                         run_txt := if pr.is_ellipsis { "…" }
-                            else if pr.end > pr.start { para.text[pr.start..pr.end] }
-                            else { "" }
+                        else if pr.end > pr.start { para.text[pr.start..pr.end] }
+                        else { "" }
                         if run_txt.len > 0 {
                             fam := resolve_font_family(pr.font)
                             emit_text_baseline(
@@ -1668,7 +1720,9 @@ impl FramePipeline {
                 if self_clip { gpu_scene.pop_clip() }
             },
             .TextureTarget(ttp) => {
-                gpu_scene.push_texture_target(rect, radii, ttp.tex_id, op)
+                goes_on := ttp.tex_id == id.TextureId::new(stage_hook.STAGE_IMAGE) && stage_hook.goes_on()
+                shown := if goes_on { self.picture().translate(rect.x, rect.y) } else { rect }
+                gpu_scene.push_texture_target(shown, radii, ttp.tex_id, op)
             },
             .CellGrid(cg) => {
                 gpu_scene.push_clip(rect, 0.0)
@@ -1676,7 +1730,7 @@ impl FramePipeline {
                 gpu_scene.pop_clip()
             },
             .Canvas(cp) => {
-                gpu_scene.push_clip(rect, radii.max_radius())
+                gpu_scene.push_clip(self.clip_out(rect, false), radii.max_radius())
                 mut vb_scale: f32 = 1.0
                 mut ox := rect.x
                 mut oy := rect.y
@@ -1693,7 +1747,7 @@ impl FramePipeline {
                 for oi in 0..cp.ops.len {
                     match &cp.ops[oi] {
                         .FillRect(r, c) => {
-                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            tr := self.drawn_ground(geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale))
                             gpu_scene.push_rect(tr, geom.CornerRadii::zero(), c, 0.0, color.Color::transparent(), op)
                         },
                         .FillRoundedRect(r, rr, c) => {
@@ -1770,22 +1824,27 @@ impl FramePipeline {
                             gpu_scene.push_radial_glow(tc, rad * vb_scale, c, op)
                         },
                         .LinearGradient(r, rr, angle_deg, start_c, end_c) => {
-                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            tr := self.drawn_ground(geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale))
                             gpu_scene.push_linear_gradient_two(tr, scale_radii(rr, vb_scale), angle_deg, start_c, end_c, op)
                         },
                         .FillPath(path, c) => {
-                            path_cv.fill_path(gpu_scene, path, c)
+                            if self.has_around() {
+                                path_cv.fill_path_on_page(gpu_scene, path, c, self.viewport.size(), self.around)
+                            } else {
+                                path_cv.fill_path(gpu_scene, path, c)
+                            }
                         },
                         .StrokePath(path, sw, c) => {
                             path_cv.stroke_path(gpu_scene, path, sw, c)
                         },
                         .AreaSlice(x0, yt0, x1, yt1, yb, tc, bc) => {
+                            foot := oy + yb * vb_scale
                             gpu_scene.push_area_slice(
                                 ox + x0 * vb_scale,
                                 oy + yt0 * vb_scale,
                                 ox + x1 * vb_scale,
                                 oy + yt1 * vb_scale,
-                                oy + yb * vb_scale,
+                                if foot >= self.viewport.h - 0.5 { foot.max(self.viewport.h + self.around.bottom) } else { foot },
                                 tc.with_alpha(tc.a * op),
                                 bc.with_alpha(bc.a * op),
                             )
@@ -1806,7 +1865,7 @@ impl FramePipeline {
                             _ := renderer.push_text(gpu_scene, txt, ox + pos.x * vb_scale, oy + pos.y * vb_scale, fam, sz * vb_scale, c, op)
                         },
                         .Image(r, rr, tid, tint) => {
-                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            tr := self.drawn_ground(geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale))
                             gpu_scene.push_image(tr, scale_radii(rr, vb_scale), [0.0, 0.0, 1.0, 1.0], tid, tint, op)
                         },
                         .DropShadow(r, rr, ds) => {
@@ -1814,7 +1873,7 @@ impl FramePipeline {
                             gpu_scene.push_drop_shadow(tr, scale_radii(rr, vb_scale), scale_drop_shadow(ds, vb_scale))
                         },
                         .PushClip(r, cr) => {
-                            tr := geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale)
+                            tr := self.clip_out(geom.Rect::new(ox + r.x * vb_scale, oy + r.y * vb_scale, r.w * vb_scale, r.h * vb_scale), false)
                             gpu_scene.push_clip(tr, cr * vb_scale)
                             clip_depth += 1
                         },
@@ -2013,7 +2072,7 @@ impl FramePipeline {
         time_secs := f32(now_ms * 0.001)
         self.viewport = geom.Rect::new(0.0, 0.0, viewport_w, viewport_h)
         self.scale = if scale > 0.0 { scale } else { 1.0 }
-        stage_hook.draw(renderer, self.scale)
+        stage_hook.draw(renderer, self.scale, geom.Size::new(viewport_w, viewport_h), self.around)
         self.layout_tree.reset_keep_capacity()
         self.flat.clear()
         self.measure_node_addrs.clear()
@@ -2050,7 +2109,7 @@ impl FramePipeline {
         self.prepaint_rec(
             root,
             &mut prepaint_cursor,
-            self.viewport,
+            self.picture(),
             0.0,
             geom.Vec2::zero(),
             geom.Vec2::zero(),
@@ -2064,11 +2123,12 @@ impl FramePipeline {
 
         // Phase 3: Paint + Ghost Exit Promotion & Replay
         renderer.begin_frame()
-        gpu_scene.clear(viewport_w, viewport_h, self.scale, time_secs)
+        gpu_scene.clear_around(viewport_w, viewport_h, self.around, self.scale, time_secs)
         mut paint_cursor := 0
         self.paint_rec(root, &mut paint_cursor, 1.0, now_ms, surface, interaction, &setter, renderer, gpu_scene, href)
         surface.promote_exiting_ghosts(now_ms)
         surface.replay_exiting_ghosts(gpu_scene)
+        gpu_scene.lay_in_picture(self.around)
         gpu_scene.sort_by_layer()
         t3 := clock.monotonic_ns()
 

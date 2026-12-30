@@ -1589,6 +1589,19 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   let lastLogicalH = 800;
   let lastDpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
 
+  // How far the canvas goes on past `options.page` on each side, once the program is known to take it.
+  let around = { top: 0, right: 0, bottom: 0, left: 0 };
+  const readAround = () => {
+    if (!('edges' in canvas.dataset)) return false;
+    const [c, p] = [canvas, options.page].map((e) => e.getBoundingClientRect());
+    const next = { top: p.top - c.top, right: c.right - p.right, bottom: c.bottom - p.bottom, left: p.left - c.left };
+    const moved = Object.keys(next).some((k) => Math.abs(next[k] - around[k]) > 0.01);
+    around = next;
+    if (moved) instance.exports.stilrent_web_around(next.top, next.right, next.bottom, next.left);
+    return moved;
+  };
+  const pageSize = (res) => [res.w - around.left - around.right, res.h - around.top - around.bottom];
+
   const getLogicalSize = (allowFallback = true) => {
     const rect = canvas.getBoundingClientRect();
     const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
@@ -1728,7 +1741,9 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     web_now_ms: () => performance.now(),
     web_log: (ptr, len) => console.log('[Stilrent]', readUtf8(ptr, len)),
     web_get_viewport: (outPtr) => {
-      const { w, h, dpr } = syncCanvasBacking(true);
+      const res = syncCanvasBacking(true);
+      const [w, h] = pageSize(res);
+      const { dpr } = res;
       lastSentW = w; lastSentH = h; lastSentDpr = dpr;
       const f32 = new Float32Array(getMem(), outPtr, 3);
       f32[0] = w; f32[1] = h; f32[2] = dpr;
@@ -1880,8 +1895,8 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       isTextFocused = focused !== 0;
       if (isTextFocused) {
         const rect = canvas.getBoundingClientRect();
-        imeInput.style.left = `${Math.round(rect.left + x)}px`;
-        imeInput.style.top = `${Math.round(rect.top + y)}px`;
+        imeInput.style.left = `${Math.round(rect.left + around.left + x)}px`;
+        imeInput.style.top = `${Math.round(rect.top + around.top + y)}px`;
         imeInput.style.width = `${Math.max(2, Math.round(w))}px`;
         imeInput.style.height = `${Math.max(16, Math.round(h))}px`;
         if (document.activeElement !== imeInput) {
@@ -2009,6 +2024,13 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     instance.exports.stilrent_web_set_host_has_touch(matchMedia('(pointer: coarse)').matches ? 1 : 0);
   }
 
+  // The canvas may be laid out larger than the page, for a program that knows to fill it: `data-edges`
+  // says so, for the host's own style to go by.
+  if (options.page && typeof instance.exports.stilrent_web_around === 'function') {
+    canvas.dataset.edges = '';
+    readAround();
+  }
+
   // Run Dunder `main()` -> AppRunner::run_pure mounts WebSession, compiles all 9 Prisma shaders -> WGSL, renders Frame 1!
   const rc = instance.exports.main();
   if (rc !== 0) {
@@ -2031,7 +2053,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
 
   const toCanvasLocal = (e) => {
     const rect = canvas.getBoundingClientRect();
-    return [e.clientX - rect.left, e.clientY - rect.top];
+    return [e.clientX - rect.left - around.left, e.clientY - rect.top - around.top];
   };
 
   // Multi-click tracker (pointerdown doesn't always carry e.detail on touch/all browsers)
@@ -2123,7 +2145,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
         const rect = canvas.getBoundingClientRect();
         for (let i = 0; i < coalesced.length; i++) {
           const ce = coalesced[i];
-          instance.exports.stilrent_web_mouse_move(ce.clientX - rect.left, ce.clientY - rect.top, mods);
+          instance.exports.stilrent_web_mouse_move(ce.clientX - rect.left - around.left, ce.clientY - rect.top - around.top, mods);
         }
         scheduleFrame();
         return;
@@ -2360,17 +2382,20 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     }
     const res = syncCanvasBacking(false);
     if (!res.valid) return;
+    const moved = readAround();
+    const [w, h] = pageSize(res);
     if (
-      Math.abs(res.w - lastSentW) <= 0.01 &&
-      Math.abs(res.h - lastSentH) <= 0.01 &&
+      !moved &&
+      Math.abs(w - lastSentW) <= 0.01 &&
+      Math.abs(h - lastSentH) <= 0.01 &&
       Math.abs(res.dpr - lastSentDpr) <= 0.005
     ) {
       return;
     }
-    lastSentW = res.w;
-    lastSentH = res.h;
+    lastSentW = w;
+    lastSentH = h;
     lastSentDpr = res.dpr;
-    instance.exports.stilrent_web_resize(res.w, res.h, res.dpr);
+    instance.exports.stilrent_web_resize(w, h, res.dpr);
     const keep = instance.exports.stilrent_web_tick(performance.now());
     if (keep) scheduleFrame();
   };
@@ -2381,6 +2406,11 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     ro.observe(canvas);
   }
   cleanups.push(() => ro.disconnect());
+  if ('edges' in canvas.dataset) {
+    const po = new ResizeObserver(() => handleResize());
+    po.observe(options.page);
+    cleanups.push(() => po.disconnect());
+  }
   listen(window, 'resize', () => handleResize());
 
   // Watch devicePixelRatio changes (moving window between Retina & standard displays)
