@@ -6,6 +6,14 @@ import .node as ui
 import .reconciler as rec
 import .touch as touch_in
 
+// A finger that is down on what takes fingers.
+struct HeldFinger {
+    finger: i32,
+    id: u64,
+    key: u64,
+    origin: geom.Vec2,
+}
+
 pub struct Hitbox {
     stable_key: u64,
     key_name: string,
@@ -15,6 +23,7 @@ pub struct Hitbox {
     order: i32,
     click_id: u64,
     drag_id: u64,
+    finger_id: u64,
     scroll_id: u64,
     hover_id: u64,
     context_menu_id: u64,
@@ -117,6 +126,7 @@ pub struct InteractionState {
     held_scroll_key: u64,
     // Whose wheel that is: what scrolls itself on the page may hear it, not the page.
     held_wheel_id: u64,
+    fingers: []HeldFinger,
 }
 
 fn can_consume_scroll_axis(offset: f32, max_scroll: f32, delta: f32, enabled: bool) -> bool {
@@ -211,6 +221,7 @@ impl InteractionState {
             by_touch: false,
             held_scroll_key: 0,
             held_wheel_id: 0,
+            fingers: [],
         }
     }
 
@@ -649,7 +660,7 @@ impl InteractionState {
             hb := &self.hitboxes[i]
             if hb.z_layer >= self.modal_trap_z && hb.z_layer >= best_z {
                 if hb.contains(p) {
-                    interactive := hb.click_id != 0 || hb.drag_id != 0 || hb.hover_id != 0 ||
+                    interactive := hb.click_id != 0 || hb.drag_id != 0 || hb.finger_id != 0 || hb.hover_id != 0 ||
                         hb.focusable || hb.blocks_pointer || hb.cursor != .Arrow
                     if interactive {
                         if hb.z_layer > best_z || (hb.z_layer == best_z && hb.order > best_order) {
@@ -825,6 +836,48 @@ impl InteractionState {
             }
         }
         fallback_idx
+    }
+
+    // Whether what lies under `p` takes fingers itself.
+    pub fn takes_finger(&self, p: geom.Vec2) -> bool {
+        idx := self.hit_test_index(p)
+        idx >= 0 && self.hitboxes[idx].finger_id != 0
+    }
+
+    fn finger_index(&self, finger: i32) -> i32 {
+        for i in 0..self.fingers.len { if self.fingers[i].finger == finger { return i } }
+        -1
+    }
+
+    // Tells of a finger; false when it is on nothing that takes one.
+    fn tell_finger(&mut self, finger: i32, phase: input.FingerPhase, p: geom.Vec2, out: &mut []ui.UiEvent) -> bool {
+        if phase == .Down {
+            idx := self.hit_test_index(p)
+            if idx < 0 || self.hitboxes[idx].finger_id == 0 { return false }
+            if self.finger_index(finger) >= 0 { _ := self.tell_finger(finger, .Cancel, p, out) }
+            id := self.hitboxes[idx].finger_id
+            r := self.hitboxes[idx].rect
+            origin := geom.Vec2::new(r.x, r.y)
+            self.fingers.push(HeldFinger { finger, id, key: self.hitboxes[idx].stable_key, origin })
+            if self.focused_key != 0 { self.set_focus_with_visibility(0, 0, false, out) }
+            out.push(.Finger(id, finger, phase, geom.Vec2::new(p.x - r.x, p.y - r.y), p))
+            return true
+        }
+        at := self.finger_index(finger)
+        if at < 0 { return false }
+        key := self.fingers[at].key
+        for i in 0..self.hitboxes.len {
+            if self.hitboxes[i].stable_key == key {
+                r := self.hitboxes[i].rect
+                self.fingers[at].origin = geom.Vec2::new(r.x, r.y)
+                break
+            }
+        }
+        id := self.fingers[at].id
+        o := self.fingers[at].origin
+        if phase != .Move { _ := self.fingers.remove(at) }
+        out.push(.Finger(id, finger, phase, geom.Vec2::new(p.x - o.x, p.y - o.y), p))
+        true
     }
 
     pub fn set_by_touch(&mut self, on: bool) { self.by_touch = on }
@@ -1106,6 +1159,10 @@ impl InteractionState {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
                 self.has_mouse_pos = true
+                if self.tell_finger(0, .Move, p, out) {
+                    self.last_visual_dirty = trapped
+                    return trapped
+                }
                 if self.sb_dragging {
                     self.refresh_active_scrollbar(surface)
                     travel := self.sb_track_h - self.sb_thumb_h
@@ -1210,6 +1267,12 @@ impl InteractionState {
                 out.push(.WindowFocus(focused))
                 if !focused {
                     input.set_current_modifiers(input.Modifiers::none())
+                    input.release_keys()
+                    while self.fingers.len > 0 {
+                        f := self.fingers[0].finger
+                        o := self.fingers[0].origin
+                        _ := self.tell_finger(f, .Cancel, o, out)
+                    }
                     if self.cancel_active_drag(surface, out) {
                         dirty = true
                     }
@@ -1251,6 +1314,10 @@ impl InteractionState {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
                 self.has_mouse_pos = true
+                if btn == .Left && self.tell_finger(0, .Down, p, out) {
+                    self.last_visual_dirty = true
+                    return true
+                }
                 self.mouse_down_pos = p
                 self.mouse_down_active = true
                 self.mouse_down_btn = btn
@@ -1463,6 +1530,10 @@ impl InteractionState {
                 p := geom.Vec2::new(x, y)
                 self.mouse_pos = p
                 self.has_mouse_pos = true
+                if btn == .Left && self.tell_finger(0, .Up, p, out) {
+                    self.last_visual_dirty = true
+                    return true
+                }
                 if self.sb_dragging {
                     if btn == .Left {
                         self.sb_dragging = false
@@ -1635,6 +1706,7 @@ impl InteractionState {
             },
             .KeyDown(code, vk, is_repeat, mods, _) => {
                 input.set_current_modifiers(mods)
+                input.note_key(vk, true, mods)
                 dirty = true
                 // Escape cancels an in-flight drag or scrollbar drag cleanly without leaking to dialogs
                 if code == .Escape && mods.is_empty() && (self.sb_dragging || self.drag_armed) {
@@ -1691,8 +1763,13 @@ impl InteractionState {
                 }
                 out.push(.Key(code, vk, mods))
             },
-            .KeyUp(_, _, mods) => {
+            .KeyUp(code, vk, mods) => {
                 input.set_current_modifiers(mods)
+                input.note_key(vk, false, mods)
+                out.push(.KeyUp(code, vk, mods))
+            },
+            .Finger(finger, phase, x, y) => {
+                _ := self.tell_finger(finger, phase, geom.Vec2::new(x, y), out)
             },
             .TextInput(txt) => {
                 if txt.len > 0 {
@@ -1736,6 +1813,7 @@ fn make_test_hitbox(key: u64, rect: geom.Rect, z: i32, order: i32) -> Hitbox {
         order: order,
         click_id: 0,
         drag_id: 0,
+        finger_id: 0,
         scroll_id: 0,
         hover_id: 0,
         context_menu_id: 0,

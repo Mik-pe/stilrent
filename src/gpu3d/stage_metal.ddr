@@ -1,0 +1,208 @@
+// Draws a stage with Metal, for a Mac and an iPhone's own programs.
+
+capability unsafe
+
+import ..metal.ffi as mffi
+import ..objc as objc
+import .stage_shader as shader
+import std.ffi as ffi
+
+const SHADE_SIDE: i32 = 2048
+const SAMPLES: usize = 4
+const MULTISAMPLE: usize = 4
+const TRIANGLES: usize = 3
+const LESS: usize = 1
+const LESS_EQUAL: usize = 3
+const RESOLVE: usize = 2
+
+struct Shape { vertices: objc.Id, indices: objc.Id, count: usize }
+
+pub struct Stage {
+    ready: bool,
+    shapes: []Shape,
+    shade: objc.Id,
+    piece: objc.Id,
+    sky: objc.Id,
+    nearer: objc.Id,
+    behind: objc.Id,
+    shade_map: objc.Id,
+    color: objc.Id,
+    many: objc.Id,
+    depth: objc.Id,
+    width: i32,
+    height: i32,
+}
+
+unsafe fn pipeline(device: objc.Id, lib: objc.Id, vs: string, fs: string, samples: usize) -> Result<objc.Id, string> {
+    desc := objc.new_obj(c"MTLRenderPipelineDescriptor")
+    defer { objc.release(desc) }
+    v := mffi.new_function(lib, vs.clone())
+    defer { objc.release(v) }
+    objc.msg_set_ptr(desc, objc.sel(c"setVertexFunction:"), v)
+    objc.msg_set_usize(desc, objc.sel(c"setDepthAttachmentPixelFormat:"), mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT)
+    objc.msg_set_usize(desc, objc.sel(c"setRasterSampleCount:"), samples)
+    if fs.len > 0 {
+        f := mffi.new_function(lib, fs)
+        defer { objc.release(f) }
+        objc.msg_set_ptr(desc, objc.sel(c"setFragmentFunction:"), f)
+        c0 := objc.msg_ptr_usize(objc.msg_ptr(desc, objc.sel(c"colorAttachments")), objc.sel(c"objectAtIndexedSubscript:"), 0)
+        objc.msg_set_usize(c0, objc.sel(c"setPixelFormat:"), mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM)
+    }
+    mut err := ffi.null_mut<ffi.c_void>()
+    p := objc.msg_ptr_2ptrs(device, objc.sel(c"newRenderPipelineStateWithDescriptor:error:"), desc, addr_of(&mut err).cast<ffi.c_void>())
+    if p.is_null() { return .Err(f"{vs}: {objc.nserror_message(err)}") }
+    .Ok(p)
+}
+
+unsafe fn depth_rule(device: objc.Id, compare: usize, writes: bool) -> objc.Id {
+    desc := objc.new_obj(c"MTLDepthStencilDescriptor")
+    defer { objc.release(desc) }
+    objc.msg_set_usize(desc, objc.sel(c"setDepthCompareFunction:"), compare)
+    objc.msg_set_bool(desc, objc.sel(c"setDepthWriteEnabled:"), if writes { 1 } else { 0 })
+    objc.msg_ptr_ptr(device, objc.sel(c"newDepthStencilStateWithDescriptor:"), desc)
+}
+
+unsafe fn many_texture(device: objc.Id, format: usize, w: i32, h: i32) -> objc.Id {
+    desc := objc.new_obj(c"MTLTextureDescriptor")
+    defer { objc.release(desc) }
+    objc.msg_set_usize(desc, objc.sel(c"setTextureType:"), MULTISAMPLE)
+    objc.msg_set_usize(desc, objc.sel(c"setSampleCount:"), SAMPLES)
+    objc.msg_set_usize(desc, objc.sel(c"setPixelFormat:"), format)
+    objc.msg_set_usize(desc, objc.sel(c"setWidth:"), usize(w))
+    objc.msg_set_usize(desc, objc.sel(c"setHeight:"), usize(h))
+    objc.msg_set_usize(desc, objc.sel(c"setStorageMode:"), mffi.MTL_STORAGE_MODE_PRIVATE)
+    objc.msg_set_usize(desc, objc.sel(c"setUsage:"), mffi.MTL_TEXTURE_USAGE_RENDER_TARGET)
+    objc.msg_ptr_ptr(device, objc.sel(c"newTextureWithDescriptor:"), desc)
+}
+
+unsafe fn view_of(enc: objc.Id, w: i32, h: i32) {
+    mffi.msg_set_viewport(enc, objc.sel(c"setViewport:"), mffi.MTLViewport { origin_x: 0.0, origin_y: 0.0, width: f64(w), height: f64(h), znear: 0.0, zfar: 1.0 })
+}
+
+impl Stage {
+    pub fn new() -> Self {
+        n := ffi.null_mut<ffi.c_void>()
+        Self { ready: false, shapes: [], shade: n, piece: n, sky: n, nearer: n, behind: n, shade_map: n, color: n, many: n, depth: n, width: 0, height: 0 }
+    }
+
+    pub fn keep(&mut self, device: objc.Id, vertices: &[]f32, indices: &[]u32) {
+        if !target_is("darwin") || vertices.len == 0 || indices.len == 0 {
+            self.shapes.push(Shape { vertices: ffi.null_mut<ffi.c_void>(), indices: ffi.null_mut<ffi.c_void>(), count: 0 })
+            return
+        }
+        unsafe {
+            v := mffi.new_buffer_bytes(device, addr_of(&vertices[0]).cast<ffi.c_void>(), usize(vertices.len) * 4)
+            i := mffi.new_buffer_bytes(device, addr_of(&indices[0]).cast<ffi.c_void>(), usize(indices.len) * 4)
+            self.shapes.push(Shape { vertices: v, indices: i, count: usize(indices.len) })
+        }
+    }
+
+    unsafe fn begin(&mut self, device: objc.Id) -> Result<(), string> {
+        lib := mffi.compile_library(device, shader.MSL)?
+        defer { objc.release(lib) }
+        self.shade = pipeline(device, lib, "shade_vs", "", 1)?
+        self.piece = pipeline(device, lib, "piece_vs", "piece_fs", SAMPLES)?
+        self.sky = pipeline(device, lib, "sky_vs", "sky_fs", SAMPLES)?
+        self.nearer = depth_rule(device, LESS, true)
+        self.behind = depth_rule(device, LESS_EQUAL, false)
+        self.shade_map = mffi.new_texture_2d(
+            device, mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT, SHADE_SIDE, SHADE_SIDE,
+            mffi.MTL_TEXTURE_USAGE_RENDER_TARGET.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_READ), mffi.MTL_STORAGE_MODE_PRIVATE,
+        )
+        self.ready = true
+        .Ok(())
+    }
+
+    unsafe fn runs(&self, enc: objc.Id, runs: &[]u32) {
+        mut r := 0
+        while r + 2 < runs.len {
+            s := &self.shapes[i32(runs[r])]
+            if s.count > 0 {
+                bind := objc.sel(c"setVertexBuffer:offset:atIndex:")
+                mffi.msg_bind_buffer(enc, bind, s.vertices, 0, 2)
+                mffi.msg_bind_buffer(enc, bind, s.indices, 0, 3)
+                mffi.msg_draw_primitives_instanced_base(
+                    enc, objc.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+                    TRIANGLES, 0, s.count, usize(runs[r + 2]), usize(runs[r + 1]),
+                )
+            }
+            r += 3
+        }
+    }
+
+    // Draws the frame and gives the picture it is in.
+    pub fn draw(&mut self, device: objc.Id, queue: objc.Id, w: i32, h: i32, frame: &[f32; 76], pieces: &[]f32, runs: &[]u32) -> Result<objc.Id, string> {
+        if !target_is("darwin") { return .Err("a stage is drawn on Apple's devices and on the web") }
+        unsafe {
+            pool := objc.pool_push()
+            defer { objc.pool_pop(pool) }
+            if !self.ready { self.begin(device)? }
+            if self.width != w || self.height != h {
+                objc.release(self.color)
+                objc.release(self.many)
+                objc.release(self.depth)
+                self.color = mffi.new_texture_2d(
+                    device, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, w, h,
+                    mffi.MTL_TEXTURE_USAGE_RENDER_TARGET.bit_or(mffi.MTL_TEXTURE_USAGE_SHADER_READ), mffi.MTL_STORAGE_MODE_PRIVATE,
+                )
+                self.many = many_texture(device, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, w, h)
+                self.depth = many_texture(device, mffi.MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h)
+                self.width = w
+                self.height = h
+            }
+            cmd := objc.msg_ptr(queue, objc.sel(c"commandBuffer"))
+            if cmd.is_null() || self.color.is_null() || self.many.is_null() || self.depth.is_null() { return .Err("the device gave no room to draw in") }
+            data := if pieces.len > 0 {
+                mffi.new_buffer_bytes(device, addr_of(&pieces[0]).cast<ffi.c_void>(), usize(pieces.len) * 4)
+            } else { mffi.new_buffer_empty(device, 96) }
+            defer { objc.release(data) }
+            bind := objc.sel(c"setVertexBuffer:offset:atIndex:")
+            vbytes := objc.sel(c"setVertexBytes:length:atIndex:")
+            fbytes := objc.sel(c"setFragmentBytes:length:atIndex:")
+            f := addr_of(&frame[0]).cast<ffi.c_void>()
+
+            passes := objc.cls(c"MTLRenderPassDescriptor")
+            first := objc.msg_ptr(passes, objc.sel(c"renderPassDescriptor"))
+            d := objc.msg_ptr(first, objc.sel(c"depthAttachment"))
+            objc.msg_set_ptr(d, objc.sel(c"setTexture:"), self.shade_map)
+            objc.msg_set_usize(d, objc.sel(c"setLoadAction:"), mffi.MTL_LOAD_ACTION_CLEAR)
+            objc.msg_set_usize(d, objc.sel(c"setStoreAction:"), mffi.MTL_STORE_ACTION_STORE)
+            objc.msg_set_f64(d, objc.sel(c"setClearDepth:"), 1.0)
+            shade := objc.msg_ptr_ptr(cmd, objc.sel(c"renderCommandEncoderWithDescriptor:"), first)
+            view_of(shade, SHADE_SIDE, SHADE_SIDE)
+            objc.msg_set_ptr(shade, objc.sel(c"setRenderPipelineState:"), self.shade)
+            objc.msg_set_ptr(shade, objc.sel(c"setDepthStencilState:"), self.nearer)
+            mffi.msg_bind_bytes(shade, vbytes, f, 304, 0)
+            mffi.msg_bind_buffer(shade, bind, data, 0, 1)
+            self.runs(shade, runs)
+            objc.msg_void(shade, objc.sel(c"endEncoding"))
+
+            second := objc.msg_ptr(passes, objc.sel(c"renderPassDescriptor"))
+            c0 := objc.msg_ptr_usize(objc.msg_ptr(second, objc.sel(c"colorAttachments")), objc.sel(c"objectAtIndexedSubscript:"), 0)
+            objc.msg_set_ptr(c0, objc.sel(c"setTexture:"), self.many)
+            objc.msg_set_ptr(c0, objc.sel(c"setResolveTexture:"), self.color)
+            objc.msg_set_usize(c0, objc.sel(c"setLoadAction:"), mffi.MTL_LOAD_ACTION_CLEAR)
+            objc.msg_set_usize(c0, objc.sel(c"setStoreAction:"), RESOLVE)
+            d2 := objc.msg_ptr(second, objc.sel(c"depthAttachment"))
+            objc.msg_set_ptr(d2, objc.sel(c"setTexture:"), self.depth)
+            objc.msg_set_usize(d2, objc.sel(c"setLoadAction:"), mffi.MTL_LOAD_ACTION_CLEAR)
+            objc.msg_set_usize(d2, objc.sel(c"setStoreAction:"), mffi.MTL_STORE_ACTION_DONT_CARE)
+            objc.msg_set_f64(d2, objc.sel(c"setClearDepth:"), 1.0)
+            enc := objc.msg_ptr_ptr(cmd, objc.sel(c"renderCommandEncoderWithDescriptor:"), second)
+            view_of(enc, w, h)
+            mffi.msg_bind_bytes(enc, vbytes, f, 304, 0)
+            mffi.msg_bind_bytes(enc, fbytes, f, 304, 0)
+            mffi.msg_bind_buffer(enc, bind, data, 0, 1)
+            mffi.msg_bind_res(enc, objc.sel(c"setFragmentTexture:atIndex:"), self.shade_map, 0)
+            objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.piece)
+            objc.msg_set_ptr(enc, objc.sel(c"setDepthStencilState:"), self.nearer)
+            self.runs(enc, runs)
+            objc.msg_set_ptr(enc, objc.sel(c"setRenderPipelineState:"), self.sky)
+            objc.msg_set_ptr(enc, objc.sel(c"setDepthStencilState:"), self.behind)
+            mffi.msg_draw_primitives(enc, objc.sel(c"drawPrimitives:vertexStart:vertexCount:"), TRIANGLES, 0, 3)
+            objc.msg_void(enc, objc.sel(c"endEncoding"))
+            objc.msg_void(cmd, objc.sel(c"commit"))
+            .Ok(self.color)
+        }
+    }
+}

@@ -1,0 +1,199 @@
+// The stage's one shader, said twice: in WGSL for the web and in MSL for Apple's own. They reckon
+// alike, line for line, so what is changed in one is changed in the other. Each thing is lit by
+// the sun, with shadows, and by the sky above and the ground below, and fades into the sky far off.
+
+pub const WGSL: string = r#"""
+struct Frame {
+  vp: mat4x4<f32>, inv: mat4x4<f32>, light: mat4x4<f32>,
+  eye: vec4<f32>, sun: vec4<f32>, sunlight: vec4<f32>,
+  high: vec4<f32>, low: vec4<f32>, ground: vec4<f32>, fog: vec4<f32>,
+};
+struct Piece { model: mat4x4<f32>, tint: vec4<f32>, look: vec4<f32> };
+@group(0) @binding(0) var<uniform> f: Frame;
+@group(0) @binding(1) var<storage, read> pieces: array<Piece>;
+@group(1) @binding(0) var shade_map: texture_depth_2d;
+@group(1) @binding(1) var shade_cmp: sampler_comparison;
+
+struct Out {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) world: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) tint: vec3<f32>,
+  @location(3) @interpolate(flat) look: vec4<f32>,
+};
+
+@vertex fn shade_vs(@location(0) p: vec3<f32>, @builtin(instance_index) i: u32) -> @builtin(position) vec4<f32> {
+  return f.light * (pieces[i].model * vec4<f32>(p, 1.0));
+}
+
+@vertex fn piece_vs(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) c: vec3<f32>, @builtin(instance_index) i: u32) -> Out {
+  let m = pieces[i].model;
+  let w = m * vec4<f32>(p, 1.0);
+  let a = m[0].xyz; let b = m[1].xyz; let d = m[2].xyz;
+  var o: Out;
+  o.pos = f.vp * w;
+  o.world = w.xyz;
+  o.normal = cross(b, d) * n.x + cross(d, a) * n.y + cross(a, b) * n.z;
+  o.tint = pow(max(c * pieces[i].tint.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  o.look = vec4<f32>(pieces[i].tint.w, pieces[i].look.xyz);
+  return o;
+}
+
+fn sky(d: vec3<f32>) -> vec3<f32> {
+  let high = pow(f.high.rgb, vec3<f32>(2.2));
+  let low = pow(f.low.rgb, vec3<f32>(2.2));
+  let up = pow(clamp(d.y, 0.0, 1.0), 0.55);
+  let s = max(dot(d, f.sun.xyz), 0.0);
+  let glow = pow(f.sunlight.rgb, vec3<f32>(2.2)) * f.sun.w * (pow(s, 900.0) * 4.0 + pow(s, 12.0) * 0.18);
+  return mix(low, high, up) + glow;
+}
+
+fn shown(c: vec3<f32>) -> vec4<f32> {
+  let x = c * 0.92;
+  let t = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(pow(t, vec3<f32>(1.0 / 2.2)), 1.0);
+}
+
+fn lit(world: vec3<f32>, n: vec3<f32>) -> f32 {
+  let q = f.light * vec4<f32>(world + n * (f.fog.z * 0.0022), 1.0);
+  let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+  let z = q.z - 0.0009;
+  let texel = 1.0 / 2048.0;
+  var sum = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      sum += textureSampleCompareLevel(shade_map, shade_cmp, uv + vec2<f32>(f32(x), f32(y)) * texel * 1.2, z);
+    }
+  }
+  let edge = max(abs(q.x), abs(q.y));
+  return mix(sum / 9.0, 1.0, smoothstep(0.86, 0.98, edge));
+}
+
+@fragment fn piece_fs(o: Out) -> @location(0) vec4<f32> {
+  let away = o.world - f.eye.xyz;
+  let far = length(away);
+  let v = -away / max(far, 0.0001);
+  var n = normalize(o.normal);
+  if (dot(n, v) < 0.0) { n = -n; }
+  let l = f.sun.xyz;
+  let nl = max(dot(n, l), 0.0);
+  let sun = pow(f.sunlight.rgb, vec3<f32>(2.2)) * f.sun.w * lit(o.world, n) * nl;
+  let above = mix(pow(f.low.rgb, vec3<f32>(2.2)), pow(f.high.rgb, vec3<f32>(2.2)), 0.35);
+  let around = mix(pow(f.ground.rgb, vec3<f32>(2.2)) * 0.55, above, n.y * 0.5 + 0.5);
+  let rough = o.look.y;
+  let metal = o.look.z;
+  let h = normalize(l + v);
+  let sharp = 2.0 / (rough * rough * rough * rough) - 1.0;
+  let shine = pow(max(dot(n, h), 0.0), sharp) * (sharp + 2.0) * 0.125;
+  let base = mix(vec3<f32>(0.04), o.tint, metal);
+  let edge = base + (max(vec3<f32>(1.0 - rough), base) - base) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  let bounce = sky(reflect(-v, n)) * (1.0 - rough) * (1.0 - rough);
+  var c = o.tint * (1.0 - metal) * (sun * 1.9 + around * 1.05) + sun * base * shine + edge * (bounce + around * 0.25 * metal);
+  c = c + o.tint * o.look.x * 2.0;
+  let gone = smoothstep(f.fog.x, f.fog.y, far);
+  return shown(mix(c, sky(vec3<f32>(-v.x, max(-v.y, 0.0), -v.z)), gone));
+}
+
+struct Sky { @builtin(position) pos: vec4<f32>, @location(0) at: vec2<f32> };
+@vertex fn sky_vs(@builtin(vertex_index) i: u32) -> Sky {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+  return Sky(vec4<f32>(p, 1.0, 1.0), p);
+}
+@fragment fn sky_fs(o: Sky) -> @location(0) vec4<f32> {
+  let w = f.inv * vec4<f32>(o.at, 1.0, 1.0);
+  let d = normalize(w.xyz / w.w - f.eye.xyz);
+  let below = pow(f.ground.rgb, vec3<f32>(2.2));
+  return shown(mix(sky(d), mix(pow(f.low.rgb, vec3<f32>(2.2)), below, 0.35), smoothstep(0.0, -0.25, d.y)));
+}
+"""#
+
+pub const MSL: string = r#"""
+#include <metal_stdlib>
+using namespace metal;
+struct Frame { float4x4 vp, inv, light; float4 eye, sun, sunlight, high, low, ground, fog; };
+struct Piece { float4x4 model; float4 tint, look; };
+struct Out { float4 pos [[position]]; float3 world; float3 normal; float3 tint; float4 look [[flat]]; };
+
+static float3 at(device const float* v, uint i, uint k) { return float3(v[i * 9 + k], v[i * 9 + k + 1], v[i * 9 + k + 2]); }
+
+vertex float4 shade_vs(uint vid [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+    device const Piece* pieces [[buffer(1)]], device const float* v [[buffer(2)]], device const uint* idx [[buffer(3)]]) {
+  return f.light * (pieces[i].model * float4(at(v, idx[vid], 0), 1.0));
+}
+
+vertex Out piece_vs(uint vid [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+    device const Piece* pieces [[buffer(1)]], device const float* v [[buffer(2)]], device const uint* idx [[buffer(3)]]) {
+  uint k = idx[vid];
+  float3 n = at(v, k, 3);
+  float4x4 m = pieces[i].model;
+  float4 w = m * float4(at(v, k, 0), 1.0);
+  float3 a = m[0].xyz, b = m[1].xyz, d = m[2].xyz;
+  Out o;
+  o.pos = f.vp * w;
+  o.world = w.xyz;
+  o.normal = cross(b, d) * n.x + cross(d, a) * n.y + cross(a, b) * n.z;
+  o.tint = pow(max(at(v, k, 6) * pieces[i].tint.rgb, 0.0), 2.2);
+  o.look = float4(pieces[i].tint.w, pieces[i].look.xyz);
+  return o;
+}
+
+static float3 sky(constant Frame& f, float3 d) {
+  float3 high = pow(f.high.rgb, 2.2), low = pow(f.low.rgb, 2.2);
+  float up = pow(clamp(d.y, 0.0, 1.0), 0.55);
+  float s = max(dot(d, f.sun.xyz), 0.0);
+  float3 glow = pow(f.sunlight.rgb, 2.2) * f.sun.w * (pow(s, 900.0) * 4.0 + pow(s, 12.0) * 0.18);
+  return mix(low, high, up) + glow;
+}
+
+static float4 shown(float3 c) {
+  float3 x = c * 0.92;
+  float3 t = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+  return float4(pow(t, 1.0 / 2.2), 1.0);
+}
+
+static float lit(constant Frame& f, depth2d<float> shade_map, float3 world, float3 n) {
+  constexpr sampler cmp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less_equal);
+  float4 q = f.light * float4(world + n * (f.fog.z * 0.0022), 1.0);
+  float2 uv = float2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+  float z = q.z - 0.0009;
+  float sum = 0.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
+    sum += shade_map.sample_compare(cmp, uv + float2(x, y) * (1.2 / 2048.0), z);
+  return mix(sum / 9.0, 1.0, smoothstep(0.86, 0.98, max(abs(q.x), abs(q.y))));
+}
+
+fragment float4 piece_fs(Out o [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> shade_map [[texture(0)]]) {
+  float3 away = o.world - f.eye.xyz;
+  float far = length(away);
+  float3 v = -away / max(far, 0.0001);
+  float3 n = normalize(o.normal);
+  if (dot(n, v) < 0.0) n = -n;
+  float3 l = f.sun.xyz;
+  float3 sun = pow(f.sunlight.rgb, 2.2) * f.sun.w * lit(f, shade_map, o.world, n) * max(dot(n, l), 0.0);
+  float3 above = mix(pow(f.low.rgb, 2.2), pow(f.high.rgb, 2.2), 0.35);
+  float3 around = mix(pow(f.ground.rgb, 2.2) * 0.55, above, n.y * 0.5 + 0.5);
+  float rough = o.look.y, metal = o.look.z;
+  float3 h = normalize(l + v);
+  float sharp = 2.0 / (rough * rough * rough * rough) - 1.0;
+  float shine = pow(max(dot(n, h), 0.0), sharp) * (sharp + 2.0) * 0.125;
+  float3 base = mix(float3(0.04), o.tint, metal);
+  float3 edge = base + (max(float3(1.0 - rough), base) - base) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  float3 bounce = sky(f, reflect(-v, n)) * (1.0 - rough) * (1.0 - rough);
+  float3 c = o.tint * (1.0 - metal) * (sun * 1.9 + around * 1.05) + sun * base * shine + edge * (bounce + around * 0.25 * metal);
+  c += o.tint * o.look.x * 2.0;
+  float gone = smoothstep(f.fog.x, f.fog.y, far);
+  return shown(mix(c, sky(f, float3(-v.x, max(-v.y, 0.0), -v.z)), gone));
+}
+
+struct Sky { float4 pos [[position]]; float2 at; };
+vertex Sky sky_vs(uint i [[vertex_id]]) {
+  float2 p = float2((i << 1) & 2, i & 2) * 2.0 - 1.0;
+  return Sky { float4(p, 1.0, 1.0), p };
+}
+fragment float4 sky_fs(Sky o [[stage_in]], constant Frame& f [[buffer(0)]]) {
+  float4 w = f.inv * float4(o.at, 1.0, 1.0);
+  float3 d = normalize(w.xyz / w.w - f.eye.xyz);
+  float3 below = pow(f.ground.rgb, 2.2);
+  return shown(mix(sky(f, d), mix(pow(f.low.rgb, 2.2), below, 0.35), smoothstep(0.0, -0.25, d.y)));
+}
+"""#

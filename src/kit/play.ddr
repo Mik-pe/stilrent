@@ -1,0 +1,268 @@
+// A game's controls, the same for fingers, keys and a mouse. `Controls` gives which way to go and
+// which of the game's own keys is down, from the arrow keys, WASD and Space on a computer and from
+// a stick and round keys on the glass where there is a touch screen:
+//
+//     controls: play.Controls::new([play.PadKey::new("Jump", input.KEY_SPACE)])
+//     on_event:  if s.controls.handle(ev) { return true }      // first of all
+//     on Tick:   s.x += s.controls.x() * speed * dt;  if s.controls.pressed(0) { jump(s) }
+//     view:      ui.div().size_full().child(world).child(s.controls.view(m.width, m.height))
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.input as input
+import ..runtime.node as ui
+
+const STICK: u64 = 0xC0117201
+const LOOK: u64 = 0xC0117202
+const KEYS: u64 = 0xC0117210
+const STICK_AREA: f32 = 176.0
+const REACH: f32 = 52.0
+
+pub struct PadKey {
+    label: string,
+    key: u16,
+}
+
+impl PadKey {
+    // What it is called on the glass, a word or a sign, and the key that does the same.
+    pub fn new(label: &str, key: u16) -> Self { Self { label: label.to_string(), key } }
+}
+
+pub struct Controls {
+    keys: []PadKey,
+    has_stick: bool,
+    has_look: bool,
+    // The finger on the stick, where it came down, and how far it is from there.
+    finger: i32,
+    from: geom.Vec2,
+    pull: geom.Vec2,
+    looker: i32,
+    looked_at: geom.Vec2,
+    looked: geom.Vec2,
+    // How far the looking finger went in all, and where one that hardly moved was lifted.
+    went_far: f32,
+    tap: Option<geom.Vec2>,
+    // The finger on each key, or none; whether it went down since it was asked.
+    on: []i32,
+    went: []bool,
+}
+
+const NO_FINGER: i32 = -2147483647
+
+impl Controls {
+    pub fn new(move keys: []PadKey) -> Self {
+        mut on: []i32 = []
+        mut went: []bool = []
+        for _ in 0..keys.len { on.push(NO_FINGER); went.push(false) }
+        Self {
+            keys: move keys, has_stick: true, has_look: false, finger: NO_FINGER, from: geom.Vec2::zero(), pull: geom.Vec2::zero(),
+            looker: NO_FINGER, looked_at: geom.Vec2::zero(), looked: geom.Vec2::zero(), went_far: 0.0, tap: .None, on: move on, went: move went,
+        }
+    }
+
+    // For a game with keys alone.
+    pub fn without_stick(move mut self) -> Self { self.has_stick = false; self }
+    // Dragging anywhere else on the page looks around, as in a first-person game: see `look`.
+    pub fn with_look(move mut self) -> Self { self.has_look = true; self }
+
+    pub fn handle(&mut self, ev: &ui.UiEvent) -> bool {
+        match ev {
+            .Finger(id, finger, phase, local, pos) => {
+                if id == STICK {
+                    match phase {
+                        .Down => { if self.finger == NO_FINGER { self.finger = finger; self.from = local; self.pull = geom.Vec2::zero() } },
+                        .Move => { if self.finger == finger { self.pull = local.sub(self.from) } },
+                        _ => { if self.finger == finger { self.finger = NO_FINGER; self.pull = geom.Vec2::zero() } },
+                    }
+                    return true
+                }
+                if id == LOOK {
+                    match phase {
+                        .Down => { if self.looker == NO_FINGER { self.looker = finger; self.looked_at = pos; self.went_far = 0.0 } },
+                        .Move => {
+                            if self.looker == finger {
+                                self.looked = self.looked.add(pos.sub(self.looked_at))
+                                self.went_far += pos.sub(self.looked_at).length()
+                                self.looked_at = pos
+                            }
+                        },
+                        .Up => {
+                            if self.looker == finger {
+                                self.looker = NO_FINGER
+                                if self.went_far < 8.0 { self.tap = .Some(pos) }
+                            }
+                        },
+                        .Cancel => { if self.looker == finger { self.looker = NO_FINGER } },
+                    }
+                    return true
+                }
+                if id < KEYS || id >= KEYS + u64(self.keys.len) { return false }
+                k := i32(id - KEYS)
+                match phase {
+                    .Down => { self.on[k] = finger; self.went[k] = true },
+                    .Move => {},
+                    _ => { if self.on[k] == finger { self.on[k] = NO_FINGER } },
+                }
+                true
+            },
+            .Key(_, vk, mods) => {
+                if mods.cmd() || mods.ctrl() || mods.alt() { return false }
+                for k in 0..self.keys.len { if self.keys[k].key == vk { self.went[k] = true; return true } }
+                self.has_stick && way(vk)
+            },
+            _ => false,
+        }
+    }
+
+    // Which way, -1 to 1: right and down are more than 0.
+    pub fn x(&self) -> f32 { self.along(self.pull.x, input.KEY_LEFT, input.KEY_A, input.KEY_RIGHT, input.KEY_D) }
+    pub fn y(&self) -> f32 { self.along(self.pull.y, input.KEY_UP, input.KEY_W, input.KEY_DOWN, input.KEY_S) }
+
+    fn along(&self, pull: f32, less: u16, less_too: u16, more: u16, more_too: u16) -> f32 {
+        if self.finger != NO_FINGER {
+            // Near the middle it stands still.
+            v := (pull / REACH).clamp(-1.0, 1.0)
+            return if v.abs() < 0.14 { 0.0 } else { v }
+        }
+        if !self.has_stick { return 0.0 }
+        mut v: f32 = 0.0
+        if self.is_down(less) || self.is_down(less_too) { v -= 1.0 }
+        if self.is_down(more) || self.is_down(more_too) { v += 1.0 }
+        v
+    }
+
+    // A key of the game's own is no way to go.
+    fn is_down(&self, vk: u16) -> bool {
+        for k in &self.keys { if k.key == vk { return false } }
+        input.key_held(vk)
+    }
+
+    // Whether key `k` is down now.
+    pub fn held(&self, k: i32) -> bool { self.on[k] != NO_FINGER || input.key_held(self.keys[k].key) }
+
+    // Whether it went down since this was last asked: once for each press.
+    pub fn pressed(&mut self, k: i32) -> bool {
+        was := self.went[k]
+        self.went[k] = false
+        was
+    }
+
+    // How far the look was dragged since this was last asked, in points.
+    pub fn look(&mut self) -> geom.Vec2 {
+        v := self.looked
+        self.looked = geom.Vec2::zero()
+        v
+    }
+
+    // Where the page was tapped or clicked, with `with_look`, once for each: to shoot, or to pick
+    // what is under the finger with `Camera::ray`.
+    pub fn tapped(&mut self) -> Option<geom.Vec2> {
+        at := self.tap
+        self.tap = .None
+        at
+    }
+
+    // What lies over the whole page: nothing seen on a computer, a stick and keys on the glass.
+    pub fn view(&self, w: f32, h: f32) -> ui.Node {
+        mut all := ui.div().absolute().inset_px(0.0, 0.0, 0.0, 0.0)
+        if self.has_look { all.push_child(ui.div().absolute().inset_px(0.0, 0.0, 0.0, 0.0).on_finger(LOOK)) }
+        if !input.host_has_touch() { return all }
+        ink := color.Color::hexa(0xFFFFFFE6)
+        glass := color.Color::hexa(0xFFFFFF2E)
+        low: f32 = if h > w { 26.0 } else { 14.0 }
+        if self.has_stick {
+            r := STICK_AREA * 0.5
+            held := self.finger != NO_FINGER
+            mid := if held { self.from } else { geom.Vec2::new(r, r) }
+            far := self.pull.length()
+            by := if far > REACH { REACH / far } else { 1.0 }
+            knob := geom.Vec2::new(mid.x + self.pull.x * by, mid.y + self.pull.y * by)
+            ops: []ui.CanvasOp = [
+                .FillCircle(mid, REACH + 12.0, glass),
+                .FillCircle(knob, 27.0, if held { ink } else { color.Color::hexa(0xFFFFFF8C) }),
+            ]
+            all.push_child(ui.canvas(move ops).size(STICK_AREA, STICK_AREA).absolute().left(12.0).bottom(low).on_finger(STICK))
+        }
+        // The first is under the thumb, and the rest stand in an arc around it.
+        for k in 0..self.keys.len {
+            side: f32 = if k == 0 { 80.0 } else { 64.0 }
+            (right, bottom) := spot(k)
+            down := self.held(k)
+            all.push_child(
+                ui.row().size(side, side).absolute().right(right).bottom(low + bottom - 14.0).rounded(side * 0.5)
+                    .items(.Center).justify(.Center).bg(if down { ink } else { glass }).on_finger(KEYS + u64(k))
+                    .child(ui.text(self.keys[k].label.clone()).font_size(if self.keys[k].label.len > 5 { 13.0 } else { 16.0 }).bold()
+                        .text_color(if down { color.Color::hex(0x14202B) } else { ink })),
+            )
+        }
+        all
+    }
+}
+
+fn way(vk: u16) -> bool {
+    for k in [input.KEY_LEFT, input.KEY_RIGHT, input.KEY_UP, input.KEY_DOWN, input.KEY_A, input.KEY_D, input.KEY_W, input.KEY_S] {
+        if k == vk { return true }
+    }
+    false
+}
+
+fn spot(k: i32) -> (f32, f32) {
+    if k == 0 { return (22.0, 30.0) }
+    if k == 1 { return (112.0, 22.0) }
+    if k == 2 { return (98.0, 98.0) }
+    if k == 3 { return (24.0, 124.0) }
+    (22.0 + f32(k - 4) * 74.0, 200.0)
+}
+
+// How a field of its own size fits a page: as large as it can be, in the middle.
+pub struct Fit { scale: f32, x: f32, y: f32 }
+
+impl Fit {
+    pub fn new(field_w: f32, field_h: f32, page_w: f32, page_h: f32) -> Self {
+        scale := (page_w / field_w.max(1.0)).min(page_h / field_h.max(1.0))
+        Self { scale, x: (page_w - field_w * scale) * 0.5, y: (page_h - field_h * scale) * 0.5 }
+    }
+    pub fn to_page(&self, x: f32, y: f32) -> geom.Vec2 { geom.Vec2::new(self.x + x * self.scale, self.y + y * self.scale) }
+    pub fn to_field(&self, p: geom.Vec2) -> geom.Vec2 { geom.Vec2::new((p.x - self.x) / self.scale, (p.y - self.y) / self.scale) }
+}
+
+// Where a round thing stands once it cannot stand inside a box on the ground: it slides along it.
+pub fn slide(x: f32, z: f32, radius: f32, box_x: f32, box_z: f32, wide: f32, deep: f32) -> (f32, f32) {
+    dx := x - box_x
+    dz := z - box_z
+    nx := dx.clamp(-wide * 0.5, wide * 0.5)
+    nz := dz.clamp(-deep * 0.5, deep * 0.5)
+    ox := dx - nx
+    oz := dz - nz
+    far := (ox * ox + oz * oz).sqrt()
+    if far >= radius { return (x, z) }
+    if far > 0.0001 { return (box_x + nx + ox / far * radius, box_z + nz + oz / far * radius) }
+    // Inside it: out by the nearest side.
+    out_x := wide * 0.5 + radius - dx.abs()
+    out_z := deep * 0.5 + radius - dz.abs()
+    if out_x < out_z { (x + (if dx < 0.0 { -out_x } else { out_x }), z) } else { (x, z + (if dz < 0.0 { -out_z } else { out_z })) }
+}
+
+@test fn a_stick_and_a_key_at_once() {
+    input.release_keys()
+    mut c := Controls::new([PadKey::new("Jump", input.KEY_SPACE)])
+    at := geom.Vec2::new(80.0, 80.0)
+    assert(c.handle(&ui.UiEvent.Finger(STICK, 7, input.FingerPhase.Down, at, at)))
+    assert(c.x() == 0.0)
+    to := geom.Vec2::new(180.0, 80.0)
+    assert(c.handle(&ui.UiEvent.Finger(STICK, 7, input.FingerPhase.Move, to, to)))
+    assert(c.handle(&ui.UiEvent.Finger(KEYS, 9, input.FingerPhase.Down, at, at)))
+    assert(c.x() == 1.0 && c.y() == 0.0 && c.held(0))
+    assert(c.pressed(0) && !c.pressed(0))
+    _ := c.handle(&ui.UiEvent.Finger(STICK, 7, input.FingerPhase.Up, to, to))
+    assert(c.x() == 0.0 && c.held(0))
+    _ := c.handle(&ui.UiEvent.Finger(KEYS, 9, input.FingerPhase.Cancel, at, at))
+    assert(!c.held(0))
+}
+
+@test fn it_slides_along_a_wall() {
+    (x, z) := slide(0.9, 0.2, 0.5, 0.0, 0.0, 1.0, 1.0)
+    assert((x - 1.0).abs() < 0.001 && z == 0.2)
+    (a, b) := slide(3.0, 0.0, 0.5, 0.0, 0.0, 1.0, 1.0)
+    assert(a == 3.0 && b == 0.0)
+}

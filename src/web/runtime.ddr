@@ -24,6 +24,7 @@ import ..runtime.touch as touch_in
 import ..scene.scene as sc
 import ..style.theme as theme
 import .ffi as wffi
+import std.array as array
 import std.bytes as bytes
 import std.ffi as ffi
 import std.sys as sys
@@ -158,8 +159,13 @@ pub struct WebSession {
     last_timings: pipe.FrameTimings,
     dirty: bool,
     continuous_redraw: bool,
+    // The app said its last Tick changed something, so time goes on: another frame is asked for.
+    // True before the first Tick, so that a view that moves from the start gets one.
+    ticking: bool,
     initialized: bool,
     touch: touch_in.TouchTracker,
+    // The fingers told as they are, to what takes them (`Node.on_finger`).
+    fingers: []i32,
 }
 
 static mut WEB_SESSION_ADDR: usize = 0
@@ -250,6 +256,7 @@ impl WebSession {
                     if !focused {
                         self.keymap.cancel_chord()
                         self.touch.reset()
+                        self.fingers.clear()
                     }
                 },
                 _ => {},
@@ -275,6 +282,7 @@ impl WebSession {
             }
         }
         self.ui_events.push(.Tick(elapsed_ms))
+        self.ticking = false
 
         // Dispatch translated UiEvents (DevTools F12 intercepts first, just like AppRunner)
         for i in 0..self.ui_events.len {
@@ -285,6 +293,7 @@ impl WebSession {
             }
             if (self.event_fn)(self.box_addr, ev) {
                 self.dirty = true
+                match ev { .Tick(_) => { self.ticking = true }, _ => {} }
             }
         }
 
@@ -382,7 +391,7 @@ impl WebSession {
         }
 
         self.sync_cursor_and_ime()
-        self.dirty || self.touch.is_gliding() || self.continuous_redraw || self.surface.has_active_animations() || self.scene.has_gpu_animations()
+        self.dirty || self.ticking || self.touch.is_gliding() || self.continuous_redraw || self.surface.has_active_animations() || self.scene.has_gpu_animations()
     }
 }
 
@@ -467,8 +476,10 @@ pub fn mount_pure_app<S>(
             last_timings: pipe.FrameTimings::zero(),
             dirty: true,
             continuous_redraw: false,
+            ticking: true,
             initialized: true,
             touch: touch_in.TouchTracker::new(),
+            fingers: [],
         }
         // Render initial frame immediately and request RAF if animations are active!
         keep_animating := sess.render_if_needed(now)
@@ -572,6 +583,15 @@ fn mouse_btn_from_code(btn: i32) -> input.MouseButton {
     .Other(u16(if btn >= 0 { btn } else { 0 }))
 }
 
+// 0 is the mouse.
+fn finger_of(id: i32) -> i32 { if id == 0 { -1 } else { id } }
+
+// Whether the device is played with fingers, said before `main`.
+@export("stilrent_web_set_host_has_touch")
+pub extern "C" fn stilrent_web_set_host_has_touch(on: i32) {
+    input.set_host_has_touch(on != 0)
+}
+
 fn scroll_phase_from_code(phase: i32) -> input.ScrollPhase {
     if phase == 1 { return .Began }
     if phase == 2 { return .Changed }
@@ -636,6 +656,20 @@ pub extern "C" fn stilrent_web_touch(kind: i32, id: i32, x: f32, y: f32, at_ms: 
         mut owner: i32 = 0
         match ffi.from_addr_mut<WebSession>(addr).as_mut(&mut owner) {
             .Some(sess) => {
+                input.set_host_has_touch(true)
+                p := geom.Vec2::new(x, y)
+                if kind == 0 && sess.interaction.takes_finger(p) {
+                    if !array.contains(&sess.fingers, id) { sess.fingers.push(id) }
+                    sess.push_raw_event(.Finger(finger_of(id), .Down, x, y))
+                    return
+                }
+                for i in 0..sess.fingers.len {
+                    if sess.fingers[i] != id { continue }
+                    phase := if kind == 1 { input.FingerPhase.Move } else if kind == 2 { input.FingerPhase.Up } else { input.FingerPhase.Cancel }
+                    if kind != 1 { _ := sess.fingers.remove(i) }
+                    sess.push_raw_event(.Finger(finger_of(id), phase, x, y))
+                    return
+                }
                 // 0 is no touch to the tracker.
                 tid := usize(id.cast_unsigned()) + 1
                 sess.interaction.set_by_touch(true)

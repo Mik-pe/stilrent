@@ -1,0 +1,469 @@
+// A 3D world for a pure view, in light and shadow: `stage.view(scene, w, h)` is a node like any
+// other. What stands in it is said anew each frame; the shapes are kept, and drawn many at once.
+//
+//     mut world := stage.Scene::new(stage.Camera::looking(eye, target))
+//     world.box(m3.Vec3::new(0.0, 0.5, 0.0), m3.Vec3::one(), color.Color::hex(0xE4572E))
+//     stage.view(move world, m.width, m.height)
+//
+// y is up, and a shape stands with its middle where it is put. One stage is shown at a time.
+
+capability unsafe
+
+import ..core.color as color
+import ..core.geom as geom
+import ..core.id as id
+import ..metal.renderer as mren
+import ..runtime.node as ui
+import ..web.ffi as wffi
+import .math3d as m3
+import .stage_hook as hook
+import .stage_metal as native
+import .stage_shader as shader
+import std.ffi as ffi
+import std.math as math
+import std.sys as sys
+
+// Shapes there from the start, each one unit across.
+pub const BOX: i32 = 0
+pub const SPHERE: i32 = 1
+pub const CYLINDER: i32 = 2
+pub const CONE: i32 = 3
+pub const PLANE: i32 = 4
+pub const CAPSULE: i32 = 5
+const BUILT_IN: i32 = 6
+
+// What a vertex takes: place, normal, colour.
+pub const VERTEX_FLOATS: i32 = 9
+// What a piece takes: its matrix, colour and glow, roughness, metal and two unused.
+pub const PIECE_FLOATS: i32 = 24
+pub const FRAME_FLOATS: i32 = 76
+const PIECES_MOST: i32 = 20000
+const PIXELS_MOST: f32 = 3600000.0
+const PI: f32 = 3.1415927
+
+// A shape of one's own: triangles, each corner with a colour that tints the piece's.
+pub struct Shape {
+    vertices: []f32,
+    indices: []u32,
+}
+
+impl Shape {
+    pub fn new() -> Self { Self { vertices: [], indices: [] } }
+
+    fn corner(&mut self, p: m3.Vec3, n: m3.Vec3, c: color.Color) -> u32 {
+        at := u32(self.vertices.len / VERTEX_FLOATS)
+        for v in [p.x, p.y, p.z, n.x, n.y, n.z, c.r, c.g, c.b] { self.vertices.push(v) }
+        at
+    }
+
+    // A flat triangle. Both its sides are seen.
+    pub fn triangle(&mut self, a: m3.Vec3, b: m3.Vec3, c: m3.Vec3, tint: color.Color) {
+        n := b.sub(a).cross(c.sub(a)).normalize()
+        for p in [a, b, c] {
+            i := self.corner(p, n, tint)
+            self.indices.push(i)
+        }
+    }
+
+    // A flat face with four corners, in order around it.
+    pub fn quad(&mut self, a: m3.Vec3, b: m3.Vec3, c: m3.Vec3, d: m3.Vec3, tint: color.Color) {
+        n := b.sub(a).cross(c.sub(a)).normalize()
+        i := self.corner(a, n, tint)
+        _ := self.corner(b, n, tint)
+        _ := self.corner(c, n, tint)
+        _ := self.corner(d, n, tint)
+        for k in [0, 1, 2, 0, 2, 3] { self.indices.push(i + u32(k)) }
+    }
+
+    // What a line of points (how far out, how high, and its normal) makes as it is turned round.
+    fn turned(line: &[](f32, f32, f32, f32), around: i32) -> Self {
+        mut s := Self::new()
+        white := color.Color::rgb(1.0, 1.0, 1.0)
+        for i in 0..line.len {
+            (r, y, nr, ny) := line[i]
+            for k in 0..(around + 1) {
+                a := f64(k) / f64(around) * (2.0 * math.PI)
+                (sn, cs) := (f32(math.sin(a)), f32(math.cos(a)))
+                _ := s.corner(m3.Vec3::new(r * cs, y, r * sn), m3.Vec3::new(nr * cs, ny, nr * sn), white)
+            }
+        }
+        row := u32(around + 1)
+        for i in 0..(line.len - 1) {
+            for k in 0..around {
+                a := u32(i) * row + u32(k)
+                for n in [a, a + 1, a + row, a + 1, a + row + 1, a + row] { s.indices.push(n) }
+            }
+        }
+        s
+    }
+}
+
+fn built_in(which: i32) -> Shape {
+    white := color.Color::rgb(1.0, 1.0, 1.0)
+    h: f32 = 0.5
+    v := fn(x: f32, y: f32, z: f32) -> m3.Vec3 { m3.Vec3::new(x, y, z) }
+    if which == BOX {
+        mut s := Shape::new()
+        s.quad(v(-h, -h, h), v(h, -h, h), v(h, h, h), v(-h, h, h), white)
+        s.quad(v(h, -h, -h), v(-h, -h, -h), v(-h, h, -h), v(h, h, -h), white)
+        s.quad(v(h, -h, h), v(h, -h, -h), v(h, h, -h), v(h, h, h), white)
+        s.quad(v(-h, -h, -h), v(-h, -h, h), v(-h, h, h), v(-h, h, -h), white)
+        s.quad(v(-h, h, h), v(h, h, h), v(h, h, -h), v(-h, h, -h), white)
+        s.quad(v(-h, -h, -h), v(h, -h, -h), v(h, -h, h), v(-h, -h, h), white)
+        return s
+    }
+    if which == PLANE {
+        mut s := Shape::new()
+        s.quad(v(-h, 0.0, h), v(h, 0.0, h), v(h, 0.0, -h), v(-h, 0.0, -h), white)
+        return s
+    }
+    if which == CYLINDER {
+        return Shape::turned(&[(0.0, h, 0.0, 1.0), (h, h, 0.0, 1.0), (h, h, 1.0, 0.0), (h, -h, 1.0, 0.0), (h, -h, 0.0, -1.0), (0.0, -h, 0.0, -1.0)], 32)
+    }
+    if which == CONE {
+        return Shape::turned(&[(0.0, h, 0.894, 0.447), (h, -h, 0.894, 0.447), (h, -h, 0.0, -1.0), (0.0, -h, 0.0, -1.0)], 32)
+    }
+    // A ball, or two halves of one with a quarter's length between.
+    mut line: [](f32, f32, f32, f32) = []
+    (r, up) := if which == CAPSULE { (f32(0.25), f32(0.25)) } else { (h, f32(0.0)) }
+    for i in 0..17 {
+        a := f64(i) / 16.0 * math.PI
+        (sn, cs) := (f32(math.sin(a)), f32(math.cos(a)))
+        lift := if i <= 8 { up } else { -up }
+        line.push((r * sn, r * cs + lift, sn, cs))
+        if i == 8 && up > 0.0 { line.push((r, -up, 1.0, 0.0)) }
+    }
+    Shape::turned(&line, 32)
+}
+
+pub struct Camera {
+    eye: m3.Vec3,
+    target: m3.Vec3,
+    up: m3.Vec3,
+    // How much it sees from top to bottom, in degrees. On a tall page it is widened, so that what
+    // stands at the sides of a wide page is seen there too.
+    fov: f32,
+    near: f32,
+    far: f32,
+}
+
+impl Camera {
+    pub fn looking(eye: m3.Vec3, target: m3.Vec3) -> Self {
+        Self { eye, target, up: m3.Vec3::unit_y(), fov: 55.0, near: 0.1, far: 400.0 }
+    }
+
+    // From someone's own eyes: `yaw` 0 looks along -z and grows to the right, `pitch` up.
+    pub fn first_person(eye: m3.Vec3, yaw: f32, pitch: f32) -> Self {
+        mut c := Self::looking(eye, eye.add(ahead(yaw, pitch)))
+        c.fov = 70.0
+        c.near = 0.05
+        c
+    }
+
+    fn view_proj(&self, aspect: f32) -> m3.Mat4 {
+        mut half := f32(math.tan(f64(self.fov.clamp(5.0, 150.0)) * math.PI / 360.0))
+        if aspect < 1.0 { half = half / aspect.clamp(0.55, 1.0) }
+        fov := 2.0 * f32(math.atan2(f64(half), 1.0))
+        m3.Mat4::perspective(fov, aspect, self.near, self.far).mul(m3.Mat4::look_at(self.eye, self.target, self.up))
+    }
+
+    // Where a place in the world stands on a stage `w` by `h`; none behind the eye.
+    pub fn on_page(&self, p: m3.Vec3, w: f32, h: f32) -> Option<geom.Vec2> {
+        v := self.view_proj(w / h.max(1.0)).transform_vec4(m3.Vec4::from_vec3(p, 1.0))
+        if v.w <= self.near { return .None }
+        .Some(geom.Vec2::new((v.x / v.w * 0.5 + 0.5) * w, (0.5 - v.y / v.w * 0.5) * h))
+    }
+
+    // The way into the world from a place on the stage, as under a finger.
+    pub fn ray(&self, at: geom.Vec2, w: f32, h: f32) -> m3.Ray3 {
+        x := at.x / w.max(1.0) * 2.0 - 1.0
+        y := 1.0 - at.y / h.max(1.0) * 2.0
+        match self.view_proj(w / h.max(1.0)).inverse() {
+            .Some(inv) => {
+                far := inv.transform_point(m3.Vec3::new(x, y, 1.0))
+                m3.Ray3::new(self.eye, far.sub(self.eye))
+            },
+            .None => m3.Ray3::new(self.eye, self.target.sub(self.eye)),
+        }
+    }
+}
+
+// The way someone looks who has turned `yaw` and tipped `pitch`, in radians.
+pub fn ahead(yaw: f32, pitch: f32) -> m3.Vec3 {
+    cp := f32(math.cos(f64(pitch)))
+    m3.Vec3::new(f32(math.sin(f64(yaw))) * cp, f32(math.sin(f64(pitch))), -f32(math.cos(f64(yaw))) * cp)
+}
+
+// How far along the ray a box is met; none when it is missed.
+pub fn ray_box(ray: &m3.Ray3, at: m3.Vec3, size: m3.Vec3) -> Option<f32> {
+    mut near: f32 = 0.0
+    mut far: f32 = 1000000.0
+    o := [ray.origin.x - at.x, ray.origin.y - at.y, ray.origin.z - at.z]
+    d := [ray.dir.x, ray.dir.y, ray.dir.z]
+    s := [size.x * 0.5, size.y * 0.5, size.z * 0.5]
+    for i in 0..3 {
+        if d[i].abs() < 0.000001 {
+            if o[i].abs() > s[i] { return .None }
+            continue
+        }
+        a := (-s[i] - o[i]) / d[i]
+        b := (s[i] - o[i]) / d[i]
+        near = near.max(a.min(b))
+        far = far.min(a.max(b))
+    }
+    if near <= far { .Some(near) } else { .None }
+}
+
+pub fn ray_ball(ray: &m3.Ray3, at: m3.Vec3, radius: f32) -> Option<f32> {
+    to := at.sub(ray.origin)
+    along := to.dot(ray.dir)
+    off := to.len_sq() - along * along
+    if off > radius * radius { return .None }
+    back := (radius * radius - off).sqrt()
+    if along - back >= 0.0 { .Some(along - back) } else if along + back >= 0.0 { .Some(0.0) } else { .None }
+}
+
+// One thing in the world, before it is put there.
+pub struct Piece {
+    shape: i32,
+    at: m3.Vec3,
+    size: m3.Vec3,
+    // Turned round y, then x, then z, in radians.
+    turn: m3.Vec3,
+    tint: color.Color,
+    // How much it shines by itself: 0 not at all, 1 in its own colour, more for a lamp.
+    glow: f32,
+    rough: f32,
+    metal: f32,
+}
+
+impl Piece {
+    pub fn new(shape: i32, at: m3.Vec3, size: m3.Vec3, tint: color.Color) -> Self {
+        Self { shape, at, size, turn: m3.Vec3::zero(), tint, glow: 0.0, rough: 0.7, metal: 0.0 }
+    }
+    pub fn turned(move mut self, turn: m3.Vec3) -> Self { self.turn = turn; self }
+    pub fn glowing(move mut self, glow: f32) -> Self { self.glow = glow; self }
+    // From a mirror's 0 to chalk's 1, and whether it is metal.
+    pub fn surface(move mut self, rough: f32, metal: f32) -> Self { self.rough = rough; self.metal = metal; self }
+}
+
+struct Put { shape: i32, data: [f32; 24] }
+
+pub struct Scene {
+    camera: Camera,
+    sky_high: color.Color,
+    sky_low: color.Color,
+    ground: color.Color,
+    // The way to the sun, and its light.
+    sun: m3.Vec3,
+    sun_light: color.Color,
+    sun_strength: f32,
+    // Where what is far begins to go over into the sky, and where it is gone.
+    fog_from: f32,
+    fog_to: f32,
+    // How far around what is looked at shadows fall.
+    shadows: f32,
+    pieces: []Put,
+}
+
+impl Scene {
+    pub fn new(camera: Camera) -> Self {
+        Self {
+            camera,
+            sky_high: color.Color::hex(0x3E7FC4), sky_low: color.Color::hex(0xCFE3F2), ground: color.Color::hex(0x6B6459),
+            sun: m3.Vec3::new(0.5, 0.8, 0.35), sun_light: color.Color::hex(0xFFF1DC), sun_strength: 1.0,
+            fog_from: 60.0, fog_to: 250.0, shadows: 28.0, pieces: [],
+        }
+    }
+
+    pub fn sky(&mut self, high: color.Color, low: color.Color, ground: color.Color) {
+        self.sky_high = high
+        self.sky_low = low
+        self.ground = ground
+    }
+
+    pub fn sunlight(&mut self, towards: m3.Vec3, light: color.Color, strength: f32) {
+        self.sun = towards
+        self.sun_light = light
+        self.sun_strength = strength
+    }
+
+    pub fn fog(&mut self, from: f32, to: f32) {
+        self.fog_from = from
+        self.fog_to = to
+    }
+
+    pub fn put(&mut self, p: Piece) {
+        if self.pieces.len >= PIECES_MOST { return }
+        (sy, cy) := (f32(math.sin(f64(p.turn.y))), f32(math.cos(f64(p.turn.y))))
+        (sx, cx) := (f32(math.sin(f64(p.turn.x))), f32(math.cos(f64(p.turn.x))))
+        (sz, cz) := (f32(math.sin(f64(p.turn.z))), f32(math.cos(f64(p.turn.z))))
+        s := p.size
+        self.pieces.push(Put { shape: p.shape, data: [
+            (cy * cz + sy * sx * sz) * s.x, cx * sz * s.x, (cy * sx * sz - sy * cz) * s.x, 0.0,
+            (sy * sx * cz - cy * sz) * s.y, cx * cz * s.y, (sy * sz + cy * sx * cz) * s.y, 0.0,
+            sy * cx * s.z, -sx * s.z, cy * cx * s.z, 0.0,
+            p.at.x, p.at.y, p.at.z, 1.0,
+            p.tint.r, p.tint.g, p.tint.b, p.glow,
+            p.rough.clamp(0.05, 1.0), p.metal.clamp(0.0, 1.0), 0.0, 0.0,
+        ] })
+    }
+
+    pub fn box(&mut self, at: m3.Vec3, size: m3.Vec3, tint: color.Color) { self.put(Piece::new(BOX, at, size, tint)) }
+    pub fn ball(&mut self, at: m3.Vec3, radius: f32, tint: color.Color) {
+        self.put(Piece::new(SPHERE, at, m3.Vec3::splat(radius * 2.0), tint))
+    }
+    pub fn cylinder(&mut self, at: m3.Vec3, radius: f32, height: f32, tint: color.Color) {
+        self.put(Piece::new(CYLINDER, at, m3.Vec3::new(radius * 2.0, height, radius * 2.0), tint))
+    }
+    pub fn cone(&mut self, at: m3.Vec3, radius: f32, height: f32, tint: color.Color) {
+        self.put(Piece::new(CONE, at, m3.Vec3::new(radius * 2.0, height, radius * 2.0), tint))
+    }
+    // Ground that lies flat, its middle at `at`.
+    pub fn floor(&mut self, at: m3.Vec3, width: f32, depth: f32, tint: color.Color) {
+        self.put(Piece::new(PLANE, at, m3.Vec3::new(width, 1.0, depth), tint).surface(0.95, 0.0))
+    }
+
+    // What the shader is told of the whole frame.
+    fn frame(&self, aspect: f32) -> [f32; 76] {
+        vp := self.camera.view_proj(aspect)
+        inv := vp.inverse().unwrap_or(m3.Mat4::identity())
+        sun := self.sun.normalize()
+        // The shadows' own camera follows what is looked at, a whole step at a time so that their
+        // edges stand still.
+        look := self.camera.target.sub(self.camera.eye)
+        far := look.length().min(self.shadows * 0.7)
+        reach := self.shadows.max(1.0)
+        step := reach / 64.0
+        c := self.camera.eye.add(look.normalize().scale(far))
+        mid := m3.Vec3::new((c.x / step).floor() * step, (c.y / step).floor() * step, (c.z / step).floor() * step)
+        up := if sun.y.abs() > 0.98 { m3.Vec3::unit_z() } else { m3.Vec3::unit_y() }
+        lit := m3.Mat4::look_at(mid.add(sun.scale(reach * 3.0)), mid, up)
+        mut flat := m3.Mat4::identity()
+        flat.m[0] = 1.0 / reach
+        flat.m[5] = 1.0 / reach
+        flat.m[10] = -1.0 / (reach * 6.0)
+        light := flat.mul(lit)
+        mut f: [f32; 76] = [0.0; 76]
+        for i in 0..16 {
+            f[i] = vp.m[i]
+            f[16 + i] = inv.m[i]
+            f[32 + i] = light.m[i]
+        }
+        e := self.camera.eye
+        rest := [
+            e.x, e.y, e.z, 0.0, sun.x, sun.y, sun.z, self.sun_strength,
+            self.sun_light.r, self.sun_light.g, self.sun_light.b, 0.0,
+            self.sky_high.r, self.sky_high.g, self.sky_high.b, 0.0, self.sky_low.r, self.sky_low.g, self.sky_low.b, 0.0,
+            self.ground.r, self.ground.g, self.ground.b, 0.0, self.fog_from, self.fog_to.max(self.fog_from + 0.01), reach, 0.0,
+        ]
+        for i in 0..28 { f[48 + i] = rest[i] }
+        f
+    }
+}
+
+struct Held {
+    shapes: []Shape,
+    // How many of them the device has.
+    sent: i32,
+    // The scene to draw next, or none.
+    next: []Scene,
+    width: f32,
+    height: f32,
+    // The picture drawn into, and its size.
+    target: i32,
+    target_w: i32,
+    target_h: i32,
+    failed: bool,
+    metal: native.Stage,
+}
+
+// Where the one `Held` stands for as long as the program runs; 0 before the first stage.
+static mut HELD: usize = 0
+
+fn held() -> *mut Held {
+    unsafe {
+        if HELD == 0 {
+            mut shapes: []Shape = []
+            for i in 0..BUILT_IN { shapes.push(built_in(i)) }
+            mut one: []Held = [Held { shapes: move shapes, sent: 0, next: [], width: 0.0, height: 0.0, target: 0, target_w: 0, target_h: 0, failed: false, metal: native.Stage::new() }]
+            HELD = addr_of(&mut one[0]).addr()
+            // Never dropped.
+            sys.memory_zero(addr_of(&mut one).cast<u8>(), size_of([]Held))
+        }
+        ffi.from_addr_mut<Held>(HELD)
+    }
+}
+
+// Keeps a shape and gives the number to put it by. Make each once, as the program begins.
+pub fn add_shape(move s: Shape) -> i32 {
+    at := held()
+    h := unsafe { &mut(* at) }
+    h.shapes.push(move s)
+    h.shapes.len - 1
+}
+
+// The world as a node, `w` by `h`.
+pub fn view(move scene: Scene, w: f32, h: f32) -> ui.Node {
+    at := held()
+    k := unsafe { &mut(* at) }
+    k.next.clear()
+    k.next.push(move scene)
+    k.width = w.max(1.0)
+    k.height = h.max(1.0)
+    hook.set_draw(draw)
+    ui.texture_target(id.TextureId::new(hook.STAGE_IMAGE)).size(w, h)
+}
+
+fn draw(renderer: &mut mren.MetalRenderer, scale: f32) {
+    at := held()
+    k := unsafe { &mut(* at) }
+    if k.failed || k.next.len == 0 { return }
+    scene := k.next.remove(0)
+    // As sharp as the page, held to what a phone draws in a frame.
+    mut by := scale.clamp(1.0, 2.0)
+    if k.width * k.height * by * by > PIXELS_MOST { by = (PIXELS_MOST / (k.width * k.height)).sqrt() }
+    w := i32((k.width * by).clamp(1.0, 8192.0))
+    h := i32((k.height * by).clamp(1.0, 8192.0))
+    frame := scene.frame(f32(w) / f32(h))
+    // Those of one shape are drawn at once.
+    mut pieces: []f32 = []
+    mut runs: []u32 = []
+    pieces.reserve(scene.pieces.len * PIECE_FLOATS)
+    for shape in 0..k.shapes.len {
+        first := pieces.len / PIECE_FLOATS
+        for p in &scene.pieces {
+            if p.shape == shape { for v in p.data { pieces.push(v) } }
+        }
+        n := pieces.len / PIECE_FLOATS - first
+        if n > 0 { runs.push(u32(shape)); runs.push(u32(first)); runs.push(u32(n)) }
+    }
+    if target_is("wasm32") {
+        if k.sent == 0 && !wffi.stage_begin(shader.WGSL) { k.failed = true; return }
+        while k.sent < k.shapes.len {
+            (v, i) := (k.shapes[k.sent].vertices.clone(), k.shapes[k.sent].indices.clone())
+            wffi.stage_shape(k.sent, &v, &i)
+            k.sent += 1
+        }
+        if k.target == 0 || k.target_w != w || k.target_h != h {
+            unsafe {
+                if k.target != 0 { wffi.tex_destroy(k.target) }
+                k.target = wffi.tex_create(1, w, h)
+                renderer.images.set_external(hook.STAGE_IMAGE, wffi.pack_tex_handle(k.target), w, h)
+            }
+            k.target_w = w
+            k.target_h = h
+        }
+        wffi.stage_draw(k.target, w, h, &frame, &pieces, &runs)
+        return
+    }
+    while k.sent < k.shapes.len {
+        (v, i) := (k.shapes[k.sent].vertices.clone(), k.shapes[k.sent].indices.clone())
+        k.metal.keep(renderer.device(), &v, &i)
+        k.sent += 1
+    }
+    match k.metal.draw(renderer.device(), renderer.command_queue(), w, h, &frame, &pieces, &runs) {
+        .Ok(tex) => renderer.images.set_external(hook.STAGE_IMAGE, tex, w, h),
+        .Err(why) => { print(f"stage: {why}\n"); k.failed = true },
+    }
+}

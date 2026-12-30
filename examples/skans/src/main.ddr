@@ -1,0 +1,265 @@
+// A 3D game for a phone and a computer alike: walk among crates and hit the drones. It shows a
+// stage (`gpu3d/stage.ddr`), controls that are fingers on a phone and keys and a mouse on a
+// computer (`kit/play.ddr`), and sounds (`audio/speaker.ddr`).
+capability filesystem, stdio
+
+import std.math as math
+import std.parse as parse
+import stilrent.audio.speaker as speaker
+import stilrent.core.color as color
+import stilrent.core.input as input
+import stilrent.gpu3d.math3d as m3
+import stilrent.gpu3d.stage as stage
+import stilrent.kit.play as play
+import stilrent.runtime.app as app
+import stilrent.runtime.node as ui
+import stilrent.web.ffi as web
+
+const BEGIN: u64 = 1
+const FIRE: i32 = 0
+const JUMP: i32 = 1
+const EYE: f32 = 1.6
+const HALF: f32 = 18.0
+const ROUND: f32 = 60.0
+
+enum Phase { Ready, Going, Over }
+
+struct Crate { x: f32, z: f32, wide: f32, high: f32, tint: u32 }
+struct Drone { at: m3.Vec3, turn: f32, gone: f32 }
+struct Spark { at: m3.Vec3, way: m3.Vec3, left: f32 }
+
+pub struct State {
+    phase: Phase,
+    controls: play.Controls,
+    sound: speaker.Speaker,
+    x: f32, y: f32, z: f32,
+    fall: f32,
+    yaw: f32, pitch: f32,
+    crates: []Crate,
+    drones: []Drone,
+    sparks: []Spark,
+    kick: f32,
+    score: i32, best: i32,
+    left: f32,
+    time: f32,
+    last: f64,
+    seed: u64,
+}
+
+fn chance(s: &mut State) -> f32 {
+    s.seed = s.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    f32((s.seed / 65536) % 10000) / 10000.0
+}
+
+fn place(s: &mut State) -> Drone {
+    x := (chance(s) * 2.0 - 1.0) * (HALF - 3.0)
+    z := (chance(s) * 2.0 - 1.0) * (HALF - 3.0)
+    y := 1.4 + chance(s) * 2.6
+    turn := chance(s) * 6.28
+    Drone { at: m3.Vec3::new(x, y, z), turn, gone: 0.0 }
+}
+
+pub fn begin(s: &mut State) {
+    s.phase = .Going
+    s.score = 0
+    s.left = ROUND
+    s.sound.play(.Coin)
+}
+
+fn sin(a: f32) -> f32 { f32(math.sin(f64(a))) }
+
+fn fire(s: &mut State) {
+    s.kick = 1.0
+    s.sound.play(.Shoot)
+    way := m3.Ray3::new(m3.Vec3::new(s.x, s.y + EYE, s.z), stage.ahead(s.yaw, s.pitch))
+    // What is hit first: a crate in the way stops it.
+    mut near: f32 = 60.0
+    for c in &s.crates {
+        if .Some(far) := stage.ray_box(&way, m3.Vec3::new(c.x, c.high * 0.5, c.z), m3.Vec3::new(c.wide, c.high, c.wide)) { near = near.min(far) }
+    }
+    mut hit := -1
+    for i in 0..s.drones.len {
+        if s.drones[i].gone > 0.0 { continue }
+        if .Some(far) := stage.ray_ball(&way, s.drones[i].at, 0.75) { if far < near { near = far; hit = i } }
+    }
+    if hit < 0 { return }
+    at := s.drones[hit].at
+    s.drones[hit].gone = 1.2
+    s.score += 1
+    s.sound.play(.Explosion)
+    for _ in 0..14 {
+        w := m3.Vec3::new(chance(s) * 2.0 - 1.0, chance(s) * 1.6, chance(s) * 2.0 - 1.0).scale(5.0)
+        s.sparks.push(Spark { at, way: w, left: 0.7 })
+    }
+}
+
+pub fn step(s: &mut State, dt: f32) {
+    s.time += dt
+    s.kick = (s.kick - dt * 7.0).max(0.0)
+    look := s.controls.look()
+    s.yaw += look.x * 0.0055
+    s.pitch = (s.pitch - look.y * 0.0055).clamp(-1.3, 1.3)
+    // Ahead is the way it looks, and x to its right.
+    (right, on) := (s.controls.x(), -s.controls.y())
+    ahead := stage.ahead(s.yaw, 0.0)
+    s.x += (ahead.x * on - ahead.z * right) * 6.0 * dt
+    s.z += (ahead.z * on + ahead.x * right) * 6.0 * dt
+    for c in &s.crates {
+        if s.y > c.high - 0.2 { continue }
+        (x, z) := play.slide(s.x, s.z, 0.5, c.x, c.z, c.wide, c.wide)
+        s.x = x
+        s.z = z
+    }
+    s.x = s.x.clamp(-HALF + 0.8, HALF - 0.8)
+    s.z = s.z.clamp(-HALF + 0.8, HALF - 0.8)
+    // Down to the ground, or to the crate it stands on.
+    mut ground: f32 = 0.0
+    for c in &s.crates {
+        if (s.x - c.x).abs() < c.wide * 0.5 && (s.z - c.z).abs() < c.wide * 0.5 && s.y > c.high - 0.3 { ground = ground.max(c.high) }
+    }
+    s.fall -= 18.0 * dt
+    s.y += s.fall * dt
+    if s.y <= ground {
+        s.y = ground
+        s.fall = 0.0
+        if s.controls.pressed(JUMP) { s.fall = 7.4; s.sound.play(.Jump) }
+    }
+    for i in 0..s.drones.len {
+        s.drones[i].turn += dt
+        if s.drones[i].gone > 0.0 {
+            s.drones[i].gone -= dt
+            if s.drones[i].gone <= 0.0 { d := place(s); s.drones[i] = d }
+            continue
+        }
+        t := s.drones[i].turn
+        s.drones[i].at.x = (s.drones[i].at.x + sin(t * 0.7) * dt * 2.0).clamp(-HALF + 1.5, HALF - 1.5)
+        s.drones[i].at.z = (s.drones[i].at.z + sin(t * 0.5 + 1.6) * dt * 2.0).clamp(-HALF + 1.5, HALF - 1.5)
+    }
+    for i in 0..s.sparks.len {
+        s.sparks[i].left -= dt
+        s.sparks[i].way.y -= 12.0 * dt
+        s.sparks[i].at = s.sparks[i].at.add(s.sparks[i].way.scale(dt))
+    }
+    mut k := 0
+    while k < s.sparks.len { if s.sparks[k].left <= 0.0 { _ := s.sparks.remove(k) } else { k += 1 } }
+    tapped := s.controls.tapped().is_some()
+    if s.controls.pressed(FIRE) || tapped { fire(s) }
+    s.left -= dt
+    if s.left <= 0.0 {
+        s.left = 0.0
+        s.phase = .Over
+        s.sound.play(.Win)
+        if s.score > s.best { s.best = s.score; web.storage_set("best", s.best.str()) }
+    }
+}
+
+fn init(s: &mut State, _args: &app.AppCliArgs, _m: app.WindowMetrics) {
+    if .Some(kept) := web.storage_get("best") { s.best = i32(parse.i64_range(kept, 0, kept.len).value) }
+}
+
+pub fn on_event(s: &mut State, ev: &ui.UiEvent) -> bool {
+    going := match s.phase { .Going => true, _ => false }
+    if going && s.controls.handle(ev) { return true }
+    match ev {
+        .Tick(ms) => {
+            dt := if s.last < 0.0 { 0.0 } else { f32((ms - s.last).clamp(0.0, 50.0) / 1000.0) }
+            s.last = ms
+            if going { step(s, dt) }
+            s.sound.tick(ms)
+            going || s.sound.is_busy()
+        },
+        .Click(id, _, _) => { if id == BEGIN { begin(s); true } else { false } },
+        .Key(_, vk, _) => {
+            if going || (vk != input.KEY_SPACE && vk != input.KEY_RETURN) { return false }
+            begin(s)
+            true
+        },
+        _ => false,
+    }
+}
+
+fn world(s: &State) -> stage.Scene {
+    mut w := stage.Scene::new(stage.Camera::first_person(m3.Vec3::new(s.x, s.y + EYE, s.z), s.yaw, s.pitch))
+    w.sky(color.Color::hex(0x2C5FA8), color.Color::hex(0xF3C9A0), color.Color::hex(0x6E5B49))
+    w.sunlight(m3.Vec3::new(-0.55, 0.5, -0.6), color.Color::hex(0xFFE2B8), 1.15)
+    w.fog(30.0, 120.0)
+    w.floor(m3.Vec3::zero(), 160.0, 160.0, color.Color::hex(0xB99A74))
+    wall := color.Color::hex(0xD8C3A5)
+    for side in [-1.0, 1.0] {
+        w.box(m3.Vec3::new(f32(side) * HALF, 1.25, 0.0), m3.Vec3::new(0.6, 2.5, HALF * 2.0 + 0.6), wall)
+        w.box(m3.Vec3::new(0.0, 1.25, f32(side) * HALF), m3.Vec3::new(HALF * 2.0 + 0.6, 2.5, 0.6), wall)
+    }
+    for c in &s.crates {
+        w.box(m3.Vec3::new(c.x, c.high * 0.5, c.z), m3.Vec3::new(c.wide, c.high, c.wide), color.Color::hex(c.tint))
+        w.box(m3.Vec3::new(c.x, c.high - 0.08, c.z), m3.Vec3::new(c.wide + 0.1, 0.16, c.wide + 0.1), color.Color::hex(0x4A3A2C))
+    }
+    for d in &s.drones {
+        if d.gone > 0.0 { continue }
+        at := d.at.add(m3.Vec3::new(0.0, sin(d.turn * 2.0) * 0.15, 0.0))
+        turn := m3.Vec3::new(0.0, d.turn, 0.0)
+        w.put(stage.Piece::new(stage.SPHERE, at, m3.Vec3::splat(0.9), color.Color::hex(0x30363D)).surface(0.25, 0.9))
+        w.put(stage.Piece::new(stage.CYLINDER, at, m3.Vec3::new(1.5, 0.12, 1.5), color.Color::hex(0xE4572E)).turned(turn).surface(0.4, 0.2))
+        w.put(stage.Piece::new(stage.SPHERE, at.add(m3.Vec3::new(sin(d.turn) * 0.42, 0.08, sin(d.turn + 1.57) * 0.42)), m3.Vec3::splat(0.3), color.Color::hex(0xFF5A3C)).glowing(1.6))
+    }
+    for p in &s.sparks { w.put(stage.Piece::new(stage.BOX, p.at, m3.Vec3::splat(0.16 * p.left + 0.03), color.Color::hex(0xFFC04D)).glowing(2.0)) }
+    // What is held stands before the eye, to the right and a little down.
+    ahead := stage.ahead(s.yaw, s.pitch)
+    right := m3.Vec3::new(-stage.ahead(s.yaw, 0.0).z, 0.0, stage.ahead(s.yaw, 0.0).x)
+    up := right.cross(ahead)
+    hand := m3.Vec3::new(s.x, s.y + EYE, s.z).add(ahead.scale(0.75 - s.kick * 0.1)).add(right.scale(0.24)).add(up.scale(-0.27))
+    turn := m3.Vec3::new(s.pitch + s.kick * 0.15, -s.yaw, 0.0)
+    w.put(stage.Piece::new(stage.BOX, hand, m3.Vec3::new(0.05, 0.065, 0.4), color.Color::hex(0x39424C)).turned(turn).surface(0.3, 0.8))
+    w.put(stage.Piece::new(stage.BOX, hand.add(ahead.scale(-0.12)).add(up.scale(-0.08)), m3.Vec3::new(0.045, 0.12, 0.07), color.Color::hex(0x2A2F36)).turned(turn))
+    if s.kick > 0.6 { w.put(stage.Piece::new(stage.SPHERE, hand.add(ahead.scale(0.26)), m3.Vec3::splat(0.09), color.Color::hex(0xFFD27A)).glowing(4.0)) }
+    w
+}
+
+pub fn view(s: &State, m: app.WindowMetrics) -> ui.Node {
+    white := color.Color::hex(0xFFFFFF)
+    mut page := ui.div().size_full().child(stage.view(world(s), m.width, m.height))
+    top: f32 = 18.0
+    page.push_child(ui.row().absolute().left(20.0).right(20.0).top(top).justify(.SpaceBetween).items(.Center)
+        .child(ui.text(f"{s.score}").font_size(40.0).bold().tabular_nums().text_color(white))
+        .child(ui.text(f"{i32(s.left + 0.99)} s").font_size(24.0).bold().tabular_nums().text_color(white)))
+    match s.phase {
+        .Going => {
+            page.push_child(ui.div().absolute().left(m.width * 0.5 - 4.0).top(m.height * 0.5 - 4.0).size(8.0, 8.0).rounded(4.0).border(1.5, white))
+            page.push_child(s.controls.view(m.width, m.height))
+        },
+        _ => {
+            over := match s.phase { .Over => true, _ => false }
+            how := if input.host_has_touch() { "Walk with the stick, drag to look around" } else { "Walk with W A S D, drag to look, Space or a click fires, J jumps" }
+            page.push_child(ui.col().absolute().inset_px(0.0, 0.0, 0.0, 0.0).items(.Center).justify(.End).pb(56.0).px(24.0).gap(14.0)
+                .child(ui.text(if over { f"{s.score} hit" } else { "Drones" }).font_size(44.0).bold().text_color(white))
+                .child(ui.text(if s.best > 0 { f"Best {s.best}" } else { how }).font_size(17.0).text_color(white))
+                .child(ui.row().h(56.0).px(36.0).items(.Center).justify(.Center).rounded(28.0).bg(color.Color::hex(0xE4572E)).press_scale(0.95).on_click(BEGIN)
+                    .child(ui.text(if over { "Once more" } else { "Start" }).font_size(20.0).bold().text_color(white))))
+        },
+    }
+    page
+}
+
+fn clear(_s: &State) -> color.Color { color.Color::hex(0x2C5FA8) }
+
+pub fn start() -> State {
+    mut s := State {
+        phase: .Ready, controls: play.Controls::new([play.PadKey::new("Fire", input.KEY_SPACE), play.PadKey::new("Jump", input.KEY_J)]).with_look(),
+        sound: speaker.Speaker::new(), x: 0.0, y: 0.0, z: 12.0, fall: 0.0, yaw: 0.25, pitch: 0.0, crates: [], drones: [], sparks: [], kick: 0.0,
+        score: 0, best: 0, left: ROUND, time: 0.0, last: -1.0, seed: 88172645463325252,
+    }
+    tints: []u32 = [0xC98B4B, 0x4F8A8B, 0xB5533C, 0x8A9A5B]
+    for i in 0..14 {
+        x := (chance(&mut s) * 2.0 - 1.0) * 14.0
+        z := (chance(&mut s) * 2.0 - 1.0) * 14.0 - 3.0
+        wide := 1.6 + chance(&mut s) * 1.6
+        high := 1.0 + chance(&mut s) * 2.2
+        if (x - s.x).abs() < 3.0 && (z - s.z).abs() < 4.0 { continue }
+        s.crates.push(Crate { x, z, wide, high, tint: tints[i % 4] })
+    }
+    for _ in 0..7 { d := place(&mut s); s.drones.push(d) }
+    s
+}
+
+fn main() -> i32 {
+    app.AppRunner::new("Drones").default_size(1100.0, 720.0).run_pure(start(), init, on_event, view, clear)
+}

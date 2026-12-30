@@ -496,6 +496,159 @@ class GlassDirtyTracker {
   }
 }
 
+// A 3D stage (`gpu3d/stage.ddr`): the program says each shape once and then every frame's pieces,
+// and what they become is a texture that the scene shows as any picture.
+class WebStage {
+  constructor(gpu, code) {
+    this.gpu = gpu;
+    const dev = this.dev = gpu.device;
+    const mod = dev.createShaderModule({ label: 'stilrent_stage', code });
+    mod.getCompilationInfo().then((info) => {
+      for (const m of info.messages) if (m.type === 'error') console.error(`[Stilrent stage] L${m.lineNum}: ${m.message}`);
+    });
+    const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const frame = dev.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: both, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+    ] });
+    const shade = dev.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+    ] });
+    this.frameLayout = frame;
+    const one = dev.createPipelineLayout({ bindGroupLayouts: [frame] });
+    const two = dev.createPipelineLayout({ bindGroupLayouts: [frame, shade] });
+    const buffers = [{ arrayStride: 36, attributes: [
+      { shaderLocation: 0, offset: 0, format: 'float32x3' },
+      { shaderLocation: 1, offset: 12, format: 'float32x3' },
+      { shaderLocation: 2, offset: 24, format: 'float32x3' },
+    ] }];
+    const depth = (compare, writes) => ({ format: 'depth32float', depthCompare: compare, depthWriteEnabled: writes });
+    const targets = [{ format: 'rgba8unorm' }];
+    this.shade = dev.createRenderPipeline({ layout: one, vertex: { module: mod, entryPoint: 'shade_vs', buffers }, depthStencil: depth('less', true) });
+    this.piece = dev.createRenderPipeline({
+      layout: two, vertex: { module: mod, entryPoint: 'piece_vs', buffers }, fragment: { module: mod, entryPoint: 'piece_fs', targets },
+      depthStencil: depth('less', true), multisample: { count: 4 },
+    });
+    this.sky = dev.createRenderPipeline({
+      layout: two, vertex: { module: mod, entryPoint: 'sky_vs' }, fragment: { module: mod, entryPoint: 'sky_fs', targets },
+      depthStencil: depth('less-equal', false), multisample: { count: 4 },
+    });
+    this.map = dev.createTexture({ size: [2048, 2048], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }).createView();
+    this.shadeGroup = dev.createBindGroup({ layout: shade, entries: [
+      { binding: 0, resource: this.map },
+      { binding: 1, resource: dev.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear' }) },
+    ] });
+    this.frame = dev.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.shapes = [];
+    this.room = 0;
+    this.w = 0;
+    this.h = 0;
+  }
+
+  keep(id, vertices, indices) {
+    const buffer = (data, usage) => {
+      const b = this.dev.createBuffer({ size: data.byteLength, usage: usage | GPUBufferUsage.COPY_DST });
+      this.dev.queue.writeBuffer(b, 0, data);
+      return b;
+    };
+    this.shapes[id] = { v: buffer(vertices, GPUBufferUsage.VERTEX), i: buffer(indices, GPUBufferUsage.INDEX), n: indices.length };
+  }
+
+  draw(handle, w, h, frame, pieces, runs) {
+    const out = this.gpu.textures.get(handle);
+    if (!out) return;
+    const dev = this.dev;
+    if (pieces.byteLength > this.room || !this.room) {
+      if (this.pieces) this.pieces.destroy();
+      this.room = Math.max(96 * 64, pieces.byteLength * 2);
+      this.pieces = dev.createBuffer({ size: this.room, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      this.group = dev.createBindGroup({ layout: this.frameLayout, entries: [
+        { binding: 0, resource: { buffer: this.frame } }, { binding: 1, resource: { buffer: this.pieces } },
+      ] });
+    }
+    if (this.w !== w || this.h !== h) {
+      if (this.many) { this.many.destroy(); this.depth.destroy(); }
+      const make = (format) => dev.createTexture({ size: [w, h], format, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      this.many = make('rgba8unorm');
+      this.depth = make('depth32float');
+      this.w = w;
+      this.h = h;
+    }
+    dev.queue.writeBuffer(this.frame, 0, frame);
+    if (pieces.length) dev.queue.writeBuffer(this.pieces, 0, pieces);
+    const enc = dev.createCommandEncoder();
+    const all = (pass) => {
+      for (let r = 0; r + 2 < runs.length; r += 3) {
+        const s = this.shapes[runs[r]];
+        if (!s) continue;
+        pass.setVertexBuffer(0, s.v);
+        pass.setIndexBuffer(s.i, 'uint32');
+        pass.drawIndexed(s.n, runs[r + 2], 0, 0, runs[r + 1]);
+      }
+    };
+    const first = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: this.map, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+    first.setPipeline(this.shade);
+    first.setBindGroup(0, this.group);
+    all(first);
+    first.end();
+    const second = enc.beginRenderPass({
+      colorAttachments: [{ view: this.many.createView(), resolveTarget: out.view, clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'discard' }],
+      depthStencilAttachment: { view: this.depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+    });
+    second.setPipeline(this.piece);
+    second.setBindGroup(0, this.group);
+    second.setBindGroup(1, this.shadeGroup);
+    all(second);
+    second.setPipeline(this.sky);
+    second.draw(3);
+    second.end();
+    dev.queue.submit([enc.finish()]);
+  }
+}
+
+// The program's own sound: it makes the samples and this plays them one after another. A browser
+// keeps it quiet until the person has touched the page or a key.
+class WebSpeaker {
+  open(rate) {
+    if (this.ctx) return true;
+    const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!Ctx) return false;
+    try { this.ctx = new Ctx({ sampleRate: rate, latencyHint: 'interactive' }); } catch (_) { return false; }
+    this.rate = rate;
+    this.next = 0;
+    this.gain = this.ctx.createGain();
+    this.gain.connect(this.ctx.destination);
+    return true;
+  }
+
+  wake() { if (this.ctx && this.ctx.state !== 'running') this.ctx.resume().catch(() => {}); }
+
+  // While nothing may sound, what is made is let go of rather than heard late.
+  push(samples, frames) {
+    if (this.ctx.state !== 'running' || frames <= 0) return;
+    const b = this.ctx.createBuffer(2, frames, this.rate);
+    const l = b.getChannelData(0);
+    const r = b.getChannelData(1);
+    for (let i = 0; i < frames; i++) { l[i] = samples[i * 2]; r[i] = samples[i * 2 + 1]; }
+    const src = this.ctx.createBufferSource();
+    src.buffer = b;
+    src.connect(this.gain);
+    const now = this.ctx.currentTime;
+    if (this.next < now + 0.005) this.next = now + 0.012;
+    src.start(this.next);
+    this.next += frames / this.rate;
+  }
+
+  // -1 while nothing may sound, so that the program lets its tones pass by the clock.
+  queued() {
+    if (this.ctx.state !== 'running') return -1;
+    return Math.max(0, Math.round((this.next - this.ctx.currentTime) * this.rate));
+  }
+
+  close() { if (this.ctx) this.ctx.close().catch(() => {}); this.ctx = null; }
+}
+
 // WebGPU renderer powered by Prisma-compiled WGSL 1.0 shaders
 class StilrentWebGpuRenderer {
   constructor(canvas, device, swapFormat) {
@@ -1431,6 +1584,8 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
 
   const gpu = new StilrentWebGpuRenderer(canvas, device, swapFormat);
   const fonts = new WebFontEngine();
+  const speaker = new WebSpeaker();
+  let stage = null;
   const decoder = new TextDecoder('utf-8');
   const encoder = new TextEncoder();
 
@@ -1630,6 +1785,20 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       return fonts.rasterizeGlyph(familyId >>> 0, sizePt, scale, cp >>> 0, meta, buf, bufCap);
     },
 
+    web_audio_open: (rate) => (speaker.open(rate) ? 1 : 0),
+    web_audio_push: (ptr, frames) => speaker.push(new Float32Array(getMem(), ptr, frames * 2), frames),
+    web_audio_queued: () => speaker.queued(),
+    web_audio_volume: (v) => { if (speaker.gain) speaker.gain.gain.value = v; },
+    web_stage_begin: (ptr, len) => {
+      try { stage = new WebStage(gpu, readUtf8(ptr, len)); return 1; } catch (err) { console.error('[Stilrent stage]', err); return 0; }
+    },
+    web_stage_shape: (id, vPtr, vLen, iPtr, iLen) => stage.keep(id, new Float32Array(getMem(), vPtr, vLen), new Uint32Array(getMem(), iPtr, iLen)),
+    web_stage_draw: (tex, w, h, fPtr, pPtr, pieces, rPtr, runs) => stage.draw(
+      tex, w, h, new Float32Array(getMem(), fPtr, 76),
+      pieces ? new Float32Array(getMem(), pPtr, pieces * 24) : new Float32Array(0),
+      runs ? new Uint32Array(getMem(), rPtr, runs * 3) : new Uint32Array(0),
+    ),
+
     web_set_cursor: (kind) => {
       const css = CURSOR_CSS[kind] || 'default';
       canvas.style.cursor = css;
@@ -1761,6 +1930,11 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     instance.exports.stilrent_web_set_host_is_macos(mac ? 1 : 0);
   }
 
+  // Whether it is played with fingers, so that a game shows its own keys from its first frame.
+  if (typeof instance.exports.stilrent_web_set_host_has_touch === 'function') {
+    instance.exports.stilrent_web_set_host_has_touch(matchMedia('(pointer: coarse)').matches ? 1 : 0);
+  }
+
   // Run Dunder `main()` -> AppRunner::run_pure mounts WebSession, compiles all 9 Prisma shaders -> WGSL, renders Frame 1!
   const rc = instance.exports.main();
   if (rc !== 0) {
@@ -1776,6 +1950,11 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     cleanups.push(() => target.removeEventListener(type, fn, opts));
   };
 
+  // Only within a touch or a key may a page begin to sound; a lifted finger counts and one put down
+  // may not.
+  for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) listen(window, type, () => speaker.wake(), { capture: true, passive: true });
+  cleanups.push(() => speaker.close());
+
   const toCanvasLocal = (e) => {
     const rect = canvas.getBoundingClientRect();
     return [e.clientX - rect.left, e.clientY - rect.top];
@@ -1788,34 +1967,35 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   let lastDownBtn = -1;
   let clickCount = 1;
 
-  // A finger scrolls what is under it, which the program tells from a tap or a drag. One finger
-  // at a time; a program built before it took touches gets them as a mouse.
+  // A finger scrolls what is under it, which the program tells from a tap or a drag. Every finger
+  // is told, and the program picks: one scrolls and presses, and a node with `on_finger` has all
+  // of its own. A program built before it took touches gets them as a mouse.
   const takesTouch = typeof instance.exports.stilrent_web_touch === 'function';
   if (takesTouch) canvas.dataset.touch = '';
-  let finger = -1;
+  const fingers = new Set();
   let touchedLast = false;
-  // A finger whose end was never told, as when the window lost it.
-  const dropFinger = () => {
-    if (finger === -1) return;
-    instance.exports.stilrent_web_touch(3, finger, 0, 0, performance.now());
-    finger = -1;
+  // Fingers whose end was never told, as when the window lost them.
+  const dropFinger = (id) => {
+    if (!fingers.delete(id)) return;
+    instance.exports.stilrent_web_touch(3, id, 0, 0, performance.now());
     scheduleFrame();
   };
+  const dropFingers = () => { for (const id of [...fingers]) dropFinger(id); };
   // The mouse a browser plays after a tap would take the focus back from a field it brought up.
   listen(canvas, 'mousedown', (e) => { if (touchedLast) e.preventDefault(); });
   const onTouch = (kind, e) => {
     if (!takesTouch || e.pointerType !== 'touch') return false;
     if (kind === 0) {
       touchedLast = true;
-      if (finger !== -1 && !e.isPrimary) return true;
-      dropFinger();
-    } else if (finger !== e.pointerId) return true;
+      // The first finger of a touch: any still held was never told to lift.
+      if (e.isPrimary) dropFingers();
+    } else if (!fingers.has(e.pointerId)) return true;
     if (kind === 0) {
-      finger = e.pointerId;
+      fingers.add(e.pointerId);
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       if (!isTextFocused) canvas.focus({ preventScroll: true });
     } else if (kind > 1) {
-      finger = -1;
+      fingers.delete(e.pointerId);
     }
     const [x, y] = toCanvasLocal(e);
     instance.exports.stilrent_web_touch(kind, e.pointerId, x, y, e.timeStamp);
@@ -1904,7 +2084,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
 
   // Guard against browser-revoked pointer capture (Alt-Tab, OS dialogs, Escape)
   listen(canvas, 'lostpointercapture', (e) => {
-    if (finger === e.pointerId) dropFinger();
+    dropFinger(e.pointerId);
     if (activePointerId === e.pointerId) {
       const btn = activePointerBtn;
       activePointerId = -1;
@@ -2139,7 +2319,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       imeInput.value = '';
       instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
     }
-    dropFinger();
+    dropFingers();
     if (activePointerId !== -1) {
       try { canvas.releasePointerCapture(activePointerId); } catch (_) {}
       activePointerId = -1;

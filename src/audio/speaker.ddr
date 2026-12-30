@@ -1,0 +1,196 @@
+// A game's sounds, made as they are played: `speaker.play(.Coin)`, or a tone of one's own. It
+// sounds alike on a Mac and on the web, and a device that has no sound plays on in silence.
+//
+// Make one in the state, call `tick(ms)` on every `Tick`, and return true from it while
+// `is_busy()`, or the last sound is cut. A browser lets nothing sound before the first touch or key.
+
+import .output as output
+import std.math as math
+
+const RATE: f32 = 48000.0
+const TONES_MOST: i32 = 256
+// How much is made ahead: long enough for a late frame, short enough to come with what is seen.
+const AHEAD: i32 = 2880
+
+pub enum Wave { Sine, Square, Saw, Triangle, Noise }
+
+pub enum Sound { Tap, Jump, Coin, Hit, Shoot, Explosion, Step, Win, Lose }
+
+pub struct Tone {
+    wave: Wave,
+    // It glides from one pitch to the other, in Hz.
+    from: f32,
+    to: f32,
+    ms: f32,
+    // 0 to 1.
+    volume: f32,
+    // How long until it begins.
+    wait_ms: f32,
+}
+
+impl Tone {
+    pub fn new(wave: Wave, from: f32, to: f32, ms: f32, volume: f32) -> Self {
+        Self { wave, from, to, ms, volume, wait_ms: 0.0 }
+    }
+    pub fn after(move mut self, ms: f32) -> Self { self.wait_ms = ms; self }
+}
+
+// The pitch of a key of a piano: 60 is middle C, 69 the A of 440 Hz.
+pub fn note(key: i32) -> f32 { f32(440.0 * math.pow(2.0, f64(key - 69) / 12.0)) }
+
+struct Going { tone: Tone, at: i32, wait: i32, long: i32, phase: f32 }
+
+pub struct Speaker {
+    out: Option<output.AudioOutput>,
+    tried: bool,
+    muted: bool,
+    tones: []Going,
+    made: []f32,
+    seed: u32,
+    last_ms: f64,
+}
+
+impl Speaker {
+    pub fn new() -> Self {
+        Self { out: .None, tried: false, muted: false, tones: [], made: [], seed: 0x1F123BB5, last_ms: -1.0 }
+    }
+
+    pub fn is_busy(&self) -> bool { self.tones.len > 0 }
+    pub fn is_muted(&self) -> bool { self.muted }
+    pub fn mute(&mut self, on: bool) { self.muted = on; if on { self.tones.clear() } }
+    pub fn stop(&mut self) { self.tones.clear() }
+
+    pub fn tone(&mut self, t: Tone) {
+        if self.muted || self.tones.len >= TONES_MOST || t.ms <= 0.0 { return }
+        long := i32((t.ms.min(10000.0) * RATE / 1000.0).max(1.0))
+        wait := i32((t.wait_ms.clamp(0.0, 600000.0) * RATE / 1000.0))
+        self.tones.push(Going { tone: t, at: 0, wait, long, phase: 0.0 })
+    }
+
+    pub fn play(&mut self, s: Sound) {
+        match s {
+            .Tap => self.tone(Tone::new(.Sine, 520.0, 420.0, 45.0, 0.25)),
+            .Jump => self.tone(Tone::new(.Square, 220.0, 620.0, 150.0, 0.16)),
+            .Coin => {
+                self.tone(Tone::new(.Triangle, 988.0, 988.0, 70.0, 0.35))
+                self.tone(Tone::new(.Triangle, 1319.0, 1319.0, 260.0, 0.35).after(70.0))
+            },
+            .Hit => {
+                self.tone(Tone::new(.Noise, 1400.0, 300.0, 90.0, 0.35))
+                self.tone(Tone::new(.Square, 190.0, 70.0, 130.0, 0.22))
+            },
+            .Shoot => {
+                self.tone(Tone::new(.Noise, 6000.0, 700.0, 110.0, 0.3))
+                self.tone(Tone::new(.Saw, 760.0, 110.0, 120.0, 0.16))
+            },
+            .Explosion => {
+                self.tone(Tone::new(.Noise, 1800.0, 80.0, 620.0, 0.55))
+                self.tone(Tone::new(.Sine, 120.0, 34.0, 480.0, 0.6))
+            },
+            .Step => self.tone(Tone::new(.Noise, 700.0, 260.0, 45.0, 0.12)),
+            .Win => {
+                mut wait: f32 = 0.0
+                for k in [72, 76, 79, 84] {
+                    self.tone(Tone::new(.Triangle, note(k), note(k), 260.0, 0.32).after(wait))
+                    wait += 105.0
+                }
+            },
+            .Lose => {
+                mut wait: f32 = 0.0
+                for k in [67, 63, 60, 55] {
+                    self.tone(Tone::new(.Triangle, note(k), note(k) * 0.97, 300.0, 0.3).after(wait))
+                    wait += 150.0
+                }
+            },
+        }
+    }
+
+    // Makes what is to be heard next. `ms` is the Tick's own time.
+    pub fn tick(&mut self, ms: f64) {
+        passed := if self.last_ms < 0.0 { 0.0 } else { (ms - self.last_ms).clamp(0.0, 100.0) }
+        self.last_ms = ms
+        if self.tones.len == 0 && self.out.is_none() { return }
+        if !self.tried {
+            self.tried = true
+            self.out = match output.AudioOutput::open(RATE, 512) {
+                .Ok(o) => {
+                    mut opened := move o
+                    if .Ok(_) := opened.start() { .Some(move opened) } else { .None }
+                },
+                .Err(_) => .None,
+            }
+        }
+        held := match &self.out { .Some(o) => o.queued_frames(), .None => -1 }
+        // With nothing to hear it, the tones pass all the same.
+        frames := if held < 0 { i32(passed * f64(RATE) / 1000.0) } else { AHEAD - held }
+        if frames <= 0 { return }
+        self.mix(frames)
+        if .Some(o) := &mut self.out { _ := o.push_samples(&self.made) }
+    }
+
+    fn mix(&mut self, frames: i32) {
+        self.made.clear()
+        self.made.reserve(frames * 2)
+        for _ in 0..frames {
+            mut sum: f32 = 0.0
+            for i in 0..self.tones.len {
+                g := &mut self.tones[i]
+                if g.wait > 0 { g.wait -= 1; continue }
+                if g.at >= g.long { continue }
+                part := f32(g.at) / f32(g.long)
+                hz := g.tone.from + (g.tone.to - g.tone.from) * part
+                before := g.phase
+                g.phase += hz / RATE
+                g.phase -= g.phase.floor()
+                v := match g.tone.wave {
+                    .Sine => f32(math.sin(f64(g.phase) * (2.0 * math.PI))),
+                    .Square => if g.phase < 0.5 { 0.6 } else { -0.6 },
+                    .Saw => (g.phase * 2.0 - 1.0) * 0.7,
+                    .Triangle => 1.0 - (g.phase * 4.0 - 2.0).abs(),
+                    .Noise => {
+                        // Held for as long as its pitch says, so that a low one rumbles.
+                        if g.phase < before || g.at == 0 {
+                            self.seed = self.seed.bit_xor(self.seed.shl(13))
+                            self.seed = self.seed.bit_xor(self.seed.shr(17))
+                            self.seed = self.seed.bit_xor(self.seed.shl(5))
+                            g.tone.wait_ms = f32(self.seed.shr(8)) / 8388608.0 - 1.0
+                        }
+                        g.tone.wait_ms
+                    },
+                }
+                // In within two thousandths of a second and out to nothing, so that it never clicks.
+                rise := (f32(g.at) / 96.0).min(1.0)
+                fall := 1.0 - part
+                sum += v * g.tone.volume.clamp(0.0, 1.0) * rise * fall * (2.0 - fall)
+                g.at += 1
+            }
+            held := (sum * 0.8).clamp(-1.5, 1.5)
+            loud := held - held * held * held * 0.1482
+            self.made.push(loud)
+            self.made.push(loud)
+        }
+        mut i := 0
+        while i < self.tones.len {
+            if self.tones[i].wait <= 0 && self.tones[i].at >= self.tones[i].long { _ := self.tones.remove(i) } else { i += 1 }
+        }
+    }
+}
+
+@test fn a_sound_is_heard_and_ends() {
+    mut s := Speaker::new()
+    s.play(.Coin)
+    s.mix(4800)
+    mut loudest: f32 = 0.0
+    for v in &s.made { loudest = loudest.max(v.abs()) }
+    assert(loudest > 0.1 && loudest <= 1.0, f"{loudest}")
+    assert(s.is_busy())
+    s.mix(48000)
+    assert(!s.is_busy())
+}
+
+@test fn many_at_once_stay_within_what_can_be_heard() {
+    mut s := Speaker::new()
+    for _ in 0..40 { s.play(.Explosion) }
+    s.mix(9600)
+    for v in &s.made { assert(v.abs() <= 1.0) }
+}

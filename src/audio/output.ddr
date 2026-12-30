@@ -5,6 +5,7 @@
 
 capability unsafe
 
+import ..web.ffi as wffi
 import .dsp as dsp
 import std.dl as dl
 import std.ffi as ffi
@@ -18,6 +19,13 @@ const NUM_AQ_BUFFERS: i32 = 3
 const RING_CAP_FLOATS: u32 = 32768 // power of 2 (~341ms at 48kHz stereo)
 const RING_MASK: u32 = 32767
 
+// A page has no C beneath it, and no ring either: its host holds what waits.
+@cfg(target = "wasm32")
+unsafe fn c_calloc(_count: usize, _size: usize) -> *mut ffi.c_void { ffi.null_mut<ffi.c_void>() }
+@cfg(target = "wasm32")
+unsafe fn c_free(_p: *mut ffi.c_void) {}
+
+@cfg(not(target = "wasm32"))
 @link("c")
 extern "C" {
     @link_name("calloc")
@@ -369,6 +377,12 @@ impl AudioOutput {
     pub fn open(sample_rate: f32, frames_per_buffer: i32) -> Result<Self, string> {
         sr := if sample_rate >= 8000.0 && sample_rate <= 192000.0 { sample_rate } else { 48000.0 }
         fpb := if frames_per_buffer >= 128 && frames_per_buffer <= 4096 { frames_per_buffer } else { 512 }
+        if target_is("wasm32") {
+            if !wffi.audio_open(sr) { return .Err("the page has no sound") }
+            mut out := Self::headless(sr, fpb)
+            out.headless = false
+            return .Ok(move out)
+        }
         if target_is("linux") {
             (lib, sfns) := load_sdl3_audio()?
             unsafe {
@@ -497,6 +511,10 @@ impl AudioOutput {
             self.started = true
             return .Ok
         }
+        if target_is("wasm32") {
+            self.started = true
+            return .Ok
+        }
         if self.started || self.queue.is_null() { return .Ok }
         if target_is("linux") {
             match self.sdl_fns {
@@ -554,6 +572,7 @@ impl AudioOutput {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
+        if target_is("wasm32") { wffi.audio_volume(volume.clamp(0.0, 1.0)); return }
         if self.headless || self.queue.is_null() { return }
         v: f32 = if volume < 0.0 { f32(0.0) } else if volume > 1.0 { f32(1.0) } else { volume }
         if target_is("linux") {
@@ -576,6 +595,7 @@ impl AudioOutput {
     }
 
     pub fn queued_frames(&self) -> i32 {
+        if target_is("wasm32") { return wffi.audio_queued() }
         if self.headless { return 0 }
         if target_is("linux") {
             if self.queue.is_null() { return 0 }
@@ -604,6 +624,7 @@ impl AudioOutput {
     // Push interleaved stereo f32 samples into the lock-free ring buffer (macOS) or SDL3 stream (Linux).
     // Returns number of floats written.
     pub fn push_samples(&mut self, interleaved: &[]f32) -> i32 {
+        if target_is("wasm32") { wffi.audio_push(interleaved); return interleaved.len }
         if self.headless { return interleaved.len }
         if target_is("linux") {
             if self.queue.is_null() || interleaved.len == 0 { return 0 }
@@ -634,8 +655,11 @@ impl AudioOutput {
         }
         mut rendered: i32 = 0
         while self.queued_frames() < target {
+            if target_is("wasm32") && self.queued_frames() < 0 { break }
             engine.render_block(&mut self.scratch, self.frames_per_buffer)
-            if target_is("linux") {
+            if target_is("wasm32") {
+                wffi.audio_push(&self.scratch)
+            } else if target_is("linux") {
                 if !self.queue.is_null() && self.scratch.len > 0 {
                     match self.sdl_fns {
                         .Some(sfns) => {
