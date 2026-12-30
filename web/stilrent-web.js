@@ -1548,6 +1548,68 @@ async function smallPicture(file) {
   throw new Error('too large');
 }
 
+// Photos picked for `kit/photo.ddr`, each as a file under its name, in the page's own database.
+const PHOTO_SIDE = 2560;
+const photoStore = (mode, ask) => new Promise((resolve, reject) => {
+  const open = indexedDB.open('stilrent', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('photos');
+  open.onerror = () => reject(open.error);
+  open.onsuccess = () => {
+    const db = open.result;
+    const work = db.transaction('photos', mode);
+    const req = ask(work.objectStore('photos'));
+    work.oncomplete = () => { db.close(); resolve(req.result); };
+    work.onabort = work.onerror = () => { db.close(); reject(work.error); };
+  };
+});
+
+const jpegOf = (canvas, quality) => new Promise((resolve, reject) => {
+  canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('no picture came of it'))), 'image/jpeg', quality);
+});
+
+// `blob` upright, drawn no larger than `most` along its longer side.
+async function photoCanvas(blob, most) {
+  const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+  try {
+    const by = Math.min(1, most / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * by));
+    c.height = Math.max(1, Math.round(bmp.height * by));
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(bmp, 0, 0, c.width, c.height);
+    return c;
+  } finally {
+    bmp.close();
+  }
+}
+
+// What becomes of a photo the program saves, where its page says nothing else (`options.onPhoto`).
+function downloadPhoto(blob, title) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${title}.jpg`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
+// The person picks one picture; `then` is given its file.
+function pickImage(then) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  // In the page while the person picks: one outside it may be let go of before it answers.
+  input.style.display = 'none';
+  document.body.appendChild(input);
+  input.oncancel = () => input.remove();
+  input.onchange = () => {
+    const file = input.files && input.files[0];
+    input.remove();
+    if (file) then(file);
+  };
+  input.click();
+}
+
 export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   const assetBaseUrl = (options.assetBaseUrl ?? 'assets/').replace(/\/?$/, '/');
   const onStatus = options.onStatus || (() => {});
@@ -1703,6 +1765,8 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   let lastSentDpr = lastDpr;
   const imageStates = new Map(); // path -> { status: 0|1|-1, handle, w, h }
 
+  // Photos by name: one that waits to be read (a canvas), null while it is looked for, false once read.
+  const photos = new Map();
   const getMem = () => instance.exports.memory.buffer;
   const readUtf8 = (ptr, len) => {
     if (!ptr || len <= 0) return '';
@@ -1728,6 +1792,13 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       const keepGoing = instance.exports.stilrent_web_tick(ts);
       if (keepGoing) scheduleFrame();
     });
+  };
+
+  // Something the program waits for came: it hears a tick and is drawn anew.
+  const assetReady = () => {
+    if (!instance || destroyed) return;
+    instance.exports.stilrent_web_notify_asset_ready();
+    scheduleFrame();
   };
 
   const resolveAssetUrl = (relPath) => {
@@ -1953,28 +2024,70 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     },
     web_pick_picture: (kPtr, kLen) => {
       const key = readUtf8(kPtr, kLen);
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = 'image/*';
-      // In the page while the person picks: one outside it may be let go of before it answers.
-      input.style.display = 'none';
-      document.body.appendChild(input);
-      input.oncancel = () => input.remove();
-      input.onchange = async () => {
-        const file = input.files && input.files[0];
-        input.remove();
-        if (!file || destroyed) return;
+      pickImage(async (file) => {
+        if (destroyed) return;
         try {
           localStorage.setItem('stilrent:' + key, await smallPicture(file));
         } catch (err) {
           console.warn('[Stilrent] The picture could not be kept', err);
         }
-        if (instance && !destroyed) {
-          instance.exports.stilrent_web_notify_asset_ready();
-          scheduleFrame();
+        assetReady();
+      });
+    },
+    web_photo_pick: (kPtr, kLen) => {
+      const key = readUtf8(kPtr, kLen);
+      pickImage(async (file) => {
+        try {
+          const c = await photoCanvas(file, PHOTO_SIDE);
+          if (destroyed) return;
+          photos.set(key, c);
+          assetReady();
+          const kept = { type: 'image/jpeg', data: await (await jpegOf(c, 0.94)).arrayBuffer() };
+          await photoStore('readwrite', (s) => s.put(kept, key));
+        } catch (err) {
+          console.warn('[Stilrent] The photo could not be read or kept', err);
         }
-      };
-      input.click();
+      });
+    },
+    web_photo_size: (kPtr, kLen, out) => {
+      const key = readUtf8(kPtr, kLen);
+      if (!photos.has(key)) {
+        photos.set(key, null);
+        photoStore('readonly', (s) => s.get(key)).then(async (kept) => {
+          if (!kept) return;
+          const c = await photoCanvas(new Blob([kept.data], { type: kept.type }), PHOTO_SIDE);
+          // One picked meanwhile stands.
+          if (destroyed || photos.get(key) !== null) return;
+          photos.set(key, c);
+          assetReady();
+        }).catch((err) => console.warn('[Stilrent] The photo kept could not be read', err));
+      }
+      const c = photos.get(key);
+      if (!c) return 0;
+      new Int32Array(getMem(), out, 2).set([c.width, c.height]);
+      return 1;
+    },
+    web_photo_read: (kPtr, kLen, to, len) => {
+      const key = readUtf8(kPtr, kLen);
+      const c = photos.get(key);
+      if (!c || len !== c.width * c.height * 4) return 0;
+      new Uint8Array(getMem(), to, len).set(c.getContext('2d').getImageData(0, 0, c.width, c.height).data);
+      photos.set(key, false);
+      return 1;
+    },
+    web_photo_save: (tPtr, tLen, w, h, from) => {
+      const title = readUtf8(tPtr, tLen);
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(getMem(), from, w * h * 4).slice(), w, h), 0, 0);
+      jpegOf(c, 0.94).then((blob) => (options.onPhoto || downloadPhoto)(blob, title, w, h))
+        .catch((err) => console.warn('[Stilrent] The photo could not be saved', err));
+    },
+    web_photo_forget: (kPtr, kLen) => {
+      const key = readUtf8(kPtr, kLen);
+      photos.set(key, false);
+      photoStore('readwrite', (s) => s.delete(key)).catch(() => {});
     },
     web_storage_set: (kPtr, kLen, vPtr, vLen) => {
       try {

@@ -1,0 +1,239 @@
+// A photo the person picks, as its own pixels: look at them, change them, show what came of it and
+// save it. It stays on their device; only what they then save or share leaves the app.
+//
+//     on a press:  photo.pick("photo")
+//     on Tick:     if .Some(p) := photo.arrived("photo") { photo.show("photo", &p); s.photo = .Some(p) }
+//     view:        photo.shown("photo", w, h)
+//     on a press:  photo.save("Holiday", &edited)
+//
+// `arrived` gives a photo once: as it was picked, and as the app starts where one was picked
+// before. It is upright, at most `SIDE_MOST` along its longer side (in `try_out` it is a sample of
+// 640 x 480). So large, it is about five million pixels and takes a good part of a second to go
+// through; `fitted(1000)` is a copy that is gone through between two frames.
+
+capability filesystem
+
+import ..core.color as color
+import ..core.png as png
+import ..macos.dialogs as dialogs
+import ..metal.imageio as imageio
+import ..runtime.node as ui
+import ..runtime.photo_shelf as shelf
+import ..web.ffi as web
+import std.bytes as bytes
+
+pub const SIDE_MOST: i32 = 2560
+
+// `rgba` holds four bytes a pixel, a row after another from the top left: red, green, blue and how
+// solid it is, each 0 to 255. The pixel at `x`, `y` begins at `(y * width + x) * 4`.
+pub struct Photo {
+    width: i32,
+    height: i32,
+    rgba: []u8,
+}
+
+fn byte(v: f32) -> u8 { u8(i32(v.clamp(0.0, 1.0) * 255.0 + 0.5)) }
+
+impl Photo {
+    // Black and solid, for one to be made from nothing.
+    pub fn new(width: i32, height: i32) -> Photo {
+        (w, h) := (width.clamp(1, 8192), height.clamp(1, 8192))
+        mut rgba := bytes.zeroed(w * h * 4)
+        for i in 0..w * h { rgba[i * 4 + 3] = 255 }
+        Photo { width: w, height: h, move rgba }
+    }
+
+    // The colour at a place, the nearest there is for one outside.
+    pub fn at(&self, x: i32, y: i32) -> color.Color {
+        i := (y.clamp(0, self.height - 1) * self.width + x.clamp(0, self.width - 1)) * 4
+        color.Color::rgba(f32(self.rgba[i]) / 255.0, f32(self.rgba[i + 1]) / 255.0, f32(self.rgba[i + 2]) / 255.0, f32(self.rgba[i + 3]) / 255.0)
+    }
+
+    pub fn set(&mut self, x: i32, y: i32, c: color.Color) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height { return }
+        i := (y * self.width + x) * 4
+        self.rgba[i] = byte(c.r)
+        self.rgba[i + 1] = byte(c.g)
+        self.rgba[i + 2] = byte(c.b)
+        self.rgba[i + 3] = byte(c.a)
+    }
+
+    // A copy no longer than `most` along its longer side, each pixel the mean of those it stands for.
+    pub fn fitted(&self, most: i32) -> Photo {
+        long := if self.width > self.height { self.width } else { self.height }
+        if long <= most || most < 1 { return self.clone() }
+        w := (i32(i64(self.width) * i64(most) / i64(long))).max(1)
+        h := (i32(i64(self.height) * i64(most) / i64(long))).max(1)
+        mut out := Photo::new(w, h)
+        for y in 0..h {
+            y0 := i32(i64(y) * i64(self.height) / i64(h))
+            y1 := (i32(i64(y + 1) * i64(self.height) / i64(h))).max(y0 + 1)
+            for x in 0..w {
+                x0 := i32(i64(x) * i64(self.width) / i64(w))
+                x1 := (i32(i64(x + 1) * i64(self.width) / i64(w))).max(x0 + 1)
+                mut sum: [i32; 4] = [0, 0, 0, 0]
+                for yy in y0..y1 {
+                    mut i := (yy * self.width + x0) * 4
+                    for _ in x0..x1 {
+                        for k in 0..4 { sum[k] += i32(self.rgba[i + k]) }
+                        i += 4
+                    }
+                }
+                n := (x1 - x0) * (y1 - y0)
+                to := (y * w + x) * 4
+                for k in 0..4 { out.rgba[to + k] = u8((sum[k] + n / 2) / n) }
+            }
+        }
+        out
+    }
+
+    // The part of it from `x`, `y`, as much as there is.
+    pub fn cropped(&self, x: i32, y: i32, width: i32, height: i32) -> Photo {
+        (x0, y0) := (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1))
+        mut out := Photo::new(width.clamp(1, self.width - x0), height.clamp(1, self.height - y0))
+        for r in 0..out.height { bytes.copy_range(&mut out.rgba, r * out.width * 4, &self.rgba, ((y0 + r) * self.width + x0) * 4, out.width * 4) }
+        out
+    }
+
+    // Turned a quarter to the right.
+    pub fn turned(&self) -> Photo {
+        mut out := Photo::new(self.height, self.width)
+        for y in 0..self.height {
+            for x in 0..self.width {
+                (from, to) := ((y * self.width + x) * 4, (x * out.width + out.width - 1 - y) * 4)
+                for k in 0..4 { out.rgba[to + k] = self.rgba[from + k] }
+            }
+        }
+        out
+    }
+
+    // Its left where its right was.
+    pub fn mirrored(&self) -> Photo {
+        mut out := Photo::new(self.width, self.height)
+        for y in 0..self.height {
+            for x in 0..self.width {
+                (from, to) := ((y * self.width + x) * 4, (y * self.width + self.width - 1 - x) * 4)
+                for k in 0..4 { out.rgba[to + k] = self.rgba[from + k] }
+            }
+        }
+        out
+    }
+
+    // Soft over `radius` pixels, as quick for a large radius as for a small one. What a photo has
+    // more than its soft copy is its detail.
+    pub fn blurred(&self, radius: i32) -> Photo {
+        if radius < 1 { return self.clone() }
+        // Two boxes one after the other fall off as a lens does, near enough.
+        r := ((radius + 1) / 2).max(1)
+        mut out := self.clone()
+        for _ in 0..2 {
+            out = out.boxed(r, true)
+            out = out.boxed(r, false)
+        }
+        out
+    }
+
+    fn boxed(&self, r: i32, along: bool) -> Photo {
+        mut out := Photo::new(self.width, self.height)
+        (lines, n) := if along { (self.height, self.width) } else { (self.width, self.height) }
+        (step, next) := if along { (4, self.width * 4) } else { (self.width * 4, 4) }
+        all := 2 * r + 1
+        for l in 0..lines {
+            for k in 0..4 {
+                base := l * next + k
+                mut sum := i32(self.rgba[base]) * (r + 1)
+                for i in 1..r + 1 { sum += i32(self.rgba[base + i.min(n - 1) * step]) }
+                for i in 0..n {
+                    out.rgba[base + i * step] = u8((sum + all / 2) / all)
+                    sum += i32(self.rgba[base + (i + r + 1).min(n - 1) * step]) - i32(self.rgba[base + (i - r).max(0) * step])
+                }
+            }
+        }
+        out
+    }
+}
+
+// Called on a press: lets the person pick a photo, which `arrived(name)` then gives.
+pub fn pick(name: &str) {
+    if target_is("wasm32") { web.photo_pick(name); return }
+    mut opts := dialogs.OpenDialogOptions::files()
+    opts.allowed_extensions = ["jpg", "jpeg", "png", "heic", "webp", "tiff", "gif"]
+    paths := dialogs.open_file_dialog(&opts)
+    if paths.len == 0 { return }
+    if .Ok(i) := imageio.decode_file(paths[0].clone()) {
+        whole := Photo { width: i.width, height: i.height, rgba: i.rgba.clone() }
+        small := whole.fitted(SIDE_MOST)
+        shelf.comes(name, small.width, small.height, small.rgba.clone())
+    }
+}
+
+// Asked for on each `Tick`: a photo that came under `name` since it was last asked for.
+pub fn arrived(name: &str) -> Option<Photo> {
+    if target_is("wasm32") {
+        (width, height) := web.photo_size(name)?
+        mut rgba := bytes.zeroed(width * height * 4)
+        if !web.photo_read(name, &mut rgba) { return .None }
+        return .Some(Photo { width, height, move rgba })
+    }
+    p := shelf.came(name)?
+    .Some(Photo { width: p.width, height: p.height, rgba: p.rgba.clone() })
+}
+
+// Called on an event, never in the view: from now on `shown(name, ..)` shows `p` as it is now.
+pub fn show(name: &str, p: &Photo) { shelf.put(name, p.width, p.height, &p.rgba) }
+
+// What was last shown under `name`, whole and as large as it goes within `width` by `height`;
+// nothing before.
+pub fn shown(name: &str, width: f32, height: f32) -> ui.Node { ui.image_file_contain(shelf.path_of(name)).w(width).h(height) }
+
+// The same, filling all of it.
+pub fn shown_filling(name: &str, width: f32, height: f32) -> ui.Node { ui.image_file_cover(shelf.path_of(name)).w(width).h(height) }
+
+// Called on a press: the person chooses where `p` goes as a file of its own, among their photos or
+// to someone. The one they picked is never changed.
+pub fn save(title: &str, p: &Photo) {
+    if target_is("wasm32") { web.photo_save(title, p.width, p.height, &p.rgba); return }
+    mut opts := dialogs.SaveDialogOptions::default(f"{title}.png")
+    opts.allowed_extensions = ["png"]
+    if .Some(at) := dialogs.save_file_dialog(&opts) { _ := png.write_rgba_file(at, p.width, p.height, &p.rgba) }
+}
+
+// Lets go of the photo kept under `name` for the next start.
+pub fn forget(name: &str) { if target_is("wasm32") { web.photo_forget(name) } }
+
+fn two_by_three() -> Photo {
+    mut p := Photo::new(2, 3)
+    for i in 0..6 { p.rgba[i * 4] = u8(i * 10) }
+    p
+}
+
+fn reds(p: &Photo) -> []i32 {
+    mut out: []i32 = []
+    for i in 0..p.width * p.height { out.push(i32(p.rgba[i * 4])) }
+    out
+}
+
+@test fn a_photo_is_turned_cropped_and_mirrored_pixel_by_pixel() {
+    p := two_by_three()
+    t := p.turned()
+    assert(t.width == 3 && t.height == 2 && reds(&t) == [40, 20, 0, 50, 30, 10])
+    assert(reds(&p.mirrored()) == [10, 0, 30, 20, 50, 40])
+    c := p.cropped(1, 1, 9, 9)
+    assert(c.width == 1 && c.height == 2 && reds(&c) == [30, 50])
+    assert(reds(&p.turned().turned().turned().turned()) == reds(&p))
+}
+
+@test fn a_photo_made_smaller_is_the_mean_of_what_it_was_and_a_soft_one_keeps_an_even_field() {
+    mut p := Photo::new(400, 200)
+    for y in 0..200 { for x in 0..400 { p.set(x, y, if (x + y) % 2 == 0 { color.Color::white() } else { color.Color::black() }) } }
+    f := p.fitted(100)
+    assert(f.width == 100 && f.height == 50 && f.rgba[0] == 128 && f.rgba[3] == 255)
+    assert(p.fitted(400).width == 400 && p.fitted(4000).height == 200)
+    b := p.blurred(8)
+    v := i32(b.rgba[(100 * 400 + 200) * 4])
+    assert(v > 118 && v < 138, f"{v}")
+    even := Photo::new(9, 5).blurred(20)
+    assert(reds(&even)[0] == 0 && even.rgba[3] == 255)
+    p.set(-1, 0, color.Color::white())
+    assert(p.at(-5, 0).r == p.at(0, 0).r)
+}
