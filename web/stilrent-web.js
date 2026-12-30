@@ -1630,6 +1630,14 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   const encoder = new TextEncoder();
 
   // Hidden native <textarea> IME + mobile keyboard + clipboard bridge
+  // What imeInput holds that was passed on already, and whether a Backspace key was, too.
+  let typed = '';
+  let deletesByKey = false;
+  const forgetTyped = () => {
+    typed = '';
+    deletesByKey = false;
+    if (imeInput.value !== '') imeInput.value = '';
+  };
   const imeInput = document.createElement('textarea');
   imeInput.setAttribute('aria-label', 'Stilrent text input');
   imeInput.setAttribute('autocomplete', 'off');
@@ -1876,10 +1884,6 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
         imeInput.style.top = `${Math.round(rect.top + y)}px`;
         imeInput.style.width = `${Math.max(2, Math.round(w))}px`;
         imeInput.style.height = `${Math.max(16, Math.round(h))}px`;
-        // Never wipe imeInput.value while an IME composition session is active!
-        if (!isComposing) {
-          imeInput.value = '';
-        }
         if (document.activeElement !== imeInput) {
           imeInput.focus({ preventScroll: true });
         }
@@ -1889,7 +1893,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
           if (instance) instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
         }
         imeInput.style.left = '-9999px';
-        imeInput.value = '';
+        forgetTyped();
         if (document.activeElement === imeInput) {
           canvas.focus({ preventScroll: true });
         }
@@ -2195,6 +2199,11 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     if (isComposing || e.isComposing || e.keyCode === 229) return;
     if (isBrowserReservedShortcut(e, mac)) return;
 
+    if (e.key === 'Backspace') {
+      deletesByKey = true;
+    } else if (!isPrintableKeyEvent(e) && !['Shift', 'Alt', 'AltGraph', 'Control', 'Meta', 'CapsLock'].includes(e.key)) {
+      forgetTyped();
+    }
     const vk = eventToMacVk(e);
     const mods = eventModifiers(e);
     const primary = mac ? e.metaKey : e.ctrlKey;
@@ -2258,8 +2267,8 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   });
   listen(imeInput, 'compositionend', (e) => {
     isComposing = false;
-    const data = e.data || imeInput.value || '';
-    imeInput.value = '';
+    const data = e.data || (imeInput.value.startsWith(typed) ? imeInput.value.slice(typed.length) : imeInput.value);
+    forgetTyped();
     if (data.length > 0) {
       const tb = writeUtf8Scratch(data);
       instance.exports.stilrent_web_ime_commit(tb.ptr, tb.len);
@@ -2272,22 +2281,34 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   listen(imeInput, 'compositioncancel', () => {
     if (!isComposing) return;
     isComposing = false;
-    imeInput.value = '';
+    forgetTyped();
     instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
     scheduleFrame();
   });
+  // What was typed stays in imeInput until the caret goes elsewhere: a keyboard hands its letters over
+  // from another process, and one on its way is lost when the value is written under it. Only what is
+  // new since `typed` is passed on; what the keyboard itself took back is taken back first.
   listen(imeInput, 'input', () => {
     if (isComposing) return;
     const raw = imeInput.value;
-    imeInput.value = '';
-    const val = sanitizeDirectInputText(raw);
+    let same = 0;
+    while (same < raw.length && same < typed.length && raw[same] === typed[same]) same++;
+    const gone = deletesByKey ? 0 : Array.from(typed.slice(same)).length;
+    deletesByKey = false;
+    typed = raw;
+    for (let i = 0; i < gone; i++) {
+      instance.exports.stilrent_web_key_down(0x33, 0, 0, 0, 0);
+      instance.exports.stilrent_web_key_up(0x33, 0);
+    }
+    const val = sanitizeDirectInputText(raw.slice(same));
     if (val.length > 0) {
       const tb = writeUtf8Scratch(val);
       instance.exports.stilrent_web_text_input(tb.ptr, tb.len);
       freeScratch(tb.ptr);
-      scheduleFrame();
     }
+    if (gone > 0 || val.length > 0) scheduleFrame();
   });
+  listen(canvas, 'pointerdown', () => { if (!isComposing) forgetTyped(); });
 
   const handleClipboardCopyOrCut = (e) => {
     if (performance.now() - lastClipboardWriteTs < 250 && syncedClipboard.length > 0 && e.clipboardData) {
@@ -2381,7 +2402,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     if (destroyed || !instance) return;
     if (isComposing) {
       isComposing = false;
-      imeInput.value = '';
+      forgetTyped();
       instance.exports.stilrent_web_ime_preedit(0, 0, 0, 0);
     }
     dropFingers();
