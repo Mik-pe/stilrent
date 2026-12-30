@@ -1941,8 +1941,13 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       const input = document.createElement('input');
       input.type = 'file';
       input.accept = 'image/*';
+      // In the page while the person picks: one outside it may be let go of before it answers.
+      input.style.display = 'none';
+      document.body.appendChild(input);
+      input.oncancel = () => input.remove();
       input.onchange = async () => {
         const file = input.files && input.files[0];
+        input.remove();
         if (!file || destroyed) return;
         try {
           localStorage.setItem('stilrent:' + key, await smallPicture(file));
