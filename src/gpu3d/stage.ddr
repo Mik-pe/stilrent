@@ -30,16 +30,25 @@ pub const CYLINDER: i32 = 2
 pub const CONE: i32 = 3
 pub const PLANE: i32 = 4
 pub const CAPSULE: i32 = 5
-const BUILT_IN: i32 = 6
+pub const BUILT_IN: i32 = 6
 
 // What a vertex takes: place, normal, colour.
 pub const VERTEX_FLOATS: i32 = 9
-// What a piece takes: its matrix, colour and glow, roughness, metal and two unused.
+// What a piece takes: its matrix, colour and glow, roughness, metal, one unused and how much
+// nearer it is drawn (`in_order`).
 pub const PIECE_FLOATS: i32 = 24
 pub const FRAME_FLOATS: i32 = 76
 const PIECES_MOST: i32 = 20000
 const PIXELS_MOST: f32 = 3600000.0
 const PI: f32 = 3.1415927
+// How much nearer a piece is drawn for each one it lies on, as a part of the way to the eye: more
+// than the depth loses at a hundred away, and too little to see.
+const NEARER: f32 = 0.0008
+const LAYERS_MOST: i32 = 12
+// Faces this near one another are in one plane.
+const SAME_PLANE: f32 = 0.002
+// Those looked at for such faces, the largest ones where there are more.
+const LAID_MOST: i32 = 400
 
 // A shape of one's own: triangles, each corner with a colour that tints the piece's.
 pub struct Shape {
@@ -98,7 +107,7 @@ impl Shape {
     }
 }
 
-fn built_in(which: i32) -> Shape {
+pub fn built_in(which: i32) -> Shape {
     white := color.Color::rgb(1.0, 1.0, 1.0)
     h: f32 = 0.5
     v := fn(x: f32, y: f32, z: f32) -> m3.Vec3 { m3.Vec3::new(x, y, z) }
@@ -249,6 +258,58 @@ impl Piece {
 
 struct Put { shape: i32, data: [f32; 24] }
 
+// A piece with flat faces: where it reaches to, and how many it lies on.
+struct Laid { piece: i32, mid: m3.Vec3, reach: m3.Vec3, layer: i32 }
+
+// Whether two reach over one another along a line, not only up to one another; what is flat along it
+// may lie in the other's face.
+fn over(a: f32, reach_a: f32, b: f32, reach_b: f32) -> bool {
+    by := reach_a + reach_b - (a - b).abs()
+    by > SAME_PLANE || (by > -SAME_PLANE && reach_a.min(reach_b) < SAME_PLANE)
+}
+
+impl Put {
+    // The half of the piece along its own x, y or z.
+    fn half(&self, axis: i32) -> m3.Vec3 {
+        o := axis * 4
+        m3.Vec3::new(self.data[o] * 0.5, self.data[o + 1] * 0.5, self.data[o + 2] * 0.5)
+    }
+
+    fn laid(&self, piece: i32) -> Laid {
+        (x, y, z) := (self.half(0), if self.shape == PLANE { m3.Vec3::zero() } else { self.half(1) }, self.half(2))
+        Laid {
+            piece, layer: 0, mid: m3.Vec3::new(self.data[12], self.data[13], self.data[14]),
+            reach: m3.Vec3::new(x.x.abs() + y.x.abs() + z.x.abs(), x.y.abs() + y.y.abs() + z.y.abs(), x.z.abs() + y.z.abs() + z.z.abs()),
+        }
+    }
+
+    // Whether a face of this and one of `other` look the same way in one plane.
+    fn in_plane_with(&self, other: &Put) -> bool {
+        apart := m3.Vec3::new(other.data[12] - self.data[12], other.data[13] - self.data[13], other.data[14] - self.data[14])
+        for a in 0..3 {
+            if a != 1 && self.shape != BOX { continue }
+            h := self.half(a)
+            long := h.length()
+            if long < 0.000001 { continue }
+            n := h.scale(1.0 / long)
+            for b in 0..3 {
+                if b != 1 && other.shape != BOX { continue }
+                k := other.half(b)
+                there := k.length()
+                if there < 0.000001 { continue }
+                turned := n.dot(k) / there
+                if turned.abs() < 0.9999 { continue }
+                // A plane has the one face, up its own y.
+                (mine, theirs) := (if self.shape == PLANE { f32(0.0) } else { long }, if other.shape == PLANE { f32(0.0) } else { there })
+                off := n.dot(apart)
+                if (off + theirs - mine).abs() < SAME_PLANE && (other.shape != PLANE || turned > 0.0) { return true }
+                if (off - theirs + mine).abs() < SAME_PLANE && self.shape != PLANE && (other.shape != PLANE || turned < 0.0) { return true }
+            }
+        }
+        false
+    }
+}
+
 pub struct Scene {
     camera: Camera,
     sky_high: color.Color,
@@ -299,14 +360,16 @@ impl Scene {
         (sx, cx) := (f32(math.sin(f64(p.turn.x))), f32(math.cos(f64(p.turn.x))))
         (sz, cz) := (f32(math.sin(f64(p.turn.z))), f32(math.cos(f64(p.turn.z))))
         s := p.size
-        self.pieces.push(Put { shape: p.shape, data: [
-            (cy * cz + sy * sx * sz) * s.x, cx * sz * s.x, (cy * sx * sz - sy * cz) * s.x, 0.0,
-            (sy * sx * cz - cy * sz) * s.y, cx * cz * s.y, (sy * sz + cy * sx * cz) * s.y, 0.0,
-            sy * cx * s.z, -sx * s.z, cy * cx * s.z, 0.0,
-            p.at.x, p.at.y, p.at.z, 1.0,
-            p.tint.r, p.tint.g, p.tint.b, p.glow,
-            p.rough.clamp(0.05, 1.0), p.metal.clamp(0.0, 1.0), 0.0, 0.0,
-        ] })
+        self.pieces.push(Put {
+            shape: p.shape, data: [
+                (cy * cz + sy * sx * sz) * s.x, cx * sz * s.x, (cy * sx * sz - sy * cz) * s.x, 0.0,
+                (sy * sx * cz - cy * sz) * s.y, cx * cz * s.y, (sy * sz + cy * sx * cz) * s.y, 0.0,
+                sy * cx * s.z, -sx * s.z, cy * cx * s.z, 0.0,
+                p.at.x, p.at.y, p.at.z, 1.0,
+                p.tint.r, p.tint.g, p.tint.b, p.glow,
+                p.rough.clamp(0.05, 1.0), p.metal.clamp(0.0, 1.0), 0.0, 0.0,
+            ]
+        })
     }
 
     pub fn box(&mut self, at: m3.Vec3, size: m3.Vec3, tint: color.Color) { self.put(Piece::new(BOX, at, size, tint)) }
@@ -324,8 +387,57 @@ impl Scene {
         self.put(Piece::new(PLANE, at, m3.Vec3::new(width, 1.0, depth), tint).surface(0.95, 0.0))
     }
 
+    // Of flat faces in one plane, over one another, neither is nearer, and what is seen would
+    // change from place to place and from frame to frame. So the one put there last lies on top.
+    pub fn in_order(&mut self) {
+        mut least: f32 = 0.0
+        mut flat: []Laid = []
+        while true {
+            flat.clear()
+            for i in 0..self.pieces.len {
+                p := &self.pieces[i]
+                if p.shape != BOX && p.shape != PLANE && p.shape != CYLINDER { continue }
+                one := p.laid(i)
+                r := one.reach
+                if (r.x * r.y).max(r.y * r.z).max(r.x * r.z) < least { continue }
+                flat.push(one)
+                if flat.len > LAID_MOST { break }
+            }
+            if flat.len <= LAID_MOST { break }
+            least = (least * 4.0).max(0.01)
+        }
+        for j in 1..flat.len {
+            mut layer := 0
+            for i in 0..j {
+                (a, b) := (&flat[i], &flat[j])
+                if a.layer < layer { continue }
+                if !over(a.mid.x, a.reach.x, b.mid.x, b.reach.x) || !over(a.mid.z, a.reach.z, b.mid.z, b.reach.z) || !over(a.mid.y, a.reach.y, b.mid.y, b.reach.y) { continue }
+                if !self.pieces[a.piece].in_plane_with(&self.pieces[b.piece]) { continue }
+                layer = a.layer + 1
+            }
+            flat[j].layer = layer.min(LAYERS_MOST)
+            if layer > 0 { self.pieces[flat[j].piece].data[23] = f32(flat[j].layer) * NEARER }
+        }
+    }
+
+    // Its pieces as the device takes them, and the runs of them: those of one shape are drawn at once.
+    pub fn packed(&self, shapes: i32) -> ([]f32, []u32) {
+        mut pieces: []f32 = []
+        mut runs: []u32 = []
+        pieces.reserve(self.pieces.len * PIECE_FLOATS)
+        for shape in 0..shapes {
+            first := pieces.len / PIECE_FLOATS
+            for p in &self.pieces {
+                if p.shape == shape { for v in p.data { pieces.push(v) } }
+            }
+            n := pieces.len / PIECE_FLOATS - first
+            if n > 0 { runs.push(u32(shape)); runs.push(u32(first)); runs.push(u32(n)) }
+        }
+        (move pieces, move runs)
+    }
+
     // What the shader is told of the whole frame.
-    fn frame(&self, aspect: f32) -> [f32; 76] {
+    pub fn frame(&self, aspect: f32) -> [f32; 76] {
         vp := self.camera.view_proj(aspect)
         inv := vp.inverse().unwrap_or(m3.Mat4::identity())
         sun := self.sun.normalize()
@@ -419,25 +531,15 @@ fn draw(renderer: &mut mren.MetalRenderer, scale: f32) {
     at := held()
     k := unsafe { &mut(* at) }
     if k.failed || k.next.len == 0 { return }
-    scene := k.next.remove(0)
+    mut scene := k.next.remove(0)
+    scene.in_order()
     // As sharp as the page, held to what a phone draws in a frame.
     mut by := scale.clamp(1.0, 2.0)
     if k.width * k.height * by * by > PIXELS_MOST { by = (PIXELS_MOST / (k.width * k.height)).sqrt() }
     w := i32((k.width * by).clamp(1.0, 8192.0))
     h := i32((k.height * by).clamp(1.0, 8192.0))
     frame := scene.frame(f32(w) / f32(h))
-    // Those of one shape are drawn at once.
-    mut pieces: []f32 = []
-    mut runs: []u32 = []
-    pieces.reserve(scene.pieces.len * PIECE_FLOATS)
-    for shape in 0..k.shapes.len {
-        first := pieces.len / PIECE_FLOATS
-        for p in &scene.pieces {
-            if p.shape == shape { for v in p.data { pieces.push(v) } }
-        }
-        n := pieces.len / PIECE_FLOATS - first
-        if n > 0 { runs.push(u32(shape)); runs.push(u32(first)); runs.push(u32(n)) }
-    }
+    (pieces, runs) := scene.packed(k.shapes.len)
     if target_is("wasm32") {
         if k.sent == 0 && !wffi.stage_begin(shader.WGSL) { k.failed = true; return }
         while k.sent < k.shapes.len {

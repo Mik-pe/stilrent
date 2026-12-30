@@ -6,10 +6,13 @@ capability unsafe, filesystem
 import .compute as compute
 import .math3d as m3
 import .mesh as mesh
+import .stage as stage
+import .stage_metal as stage_metal
 import .viewport3d as vp3d
 import ..core.color as color
 import ..metal.ffi as mffi
 import ..objc as objc
+import std.time as time
 
 @test
 fn test_math3d_and_orbit_camera() {
@@ -261,7 +264,88 @@ fn test_headless_100k_particle_compute_and_raster_compositor() {
     comp.readback_rgba(&mut rgba)
     // Center pixel (64, 64) should be magenta-ish (R=255, G~102, B=255) from Add blend!
     center := (64 * 128 + 64) * 4
-    assert(rgba[center] > 240)     // R
+    assert(rgba[center] > 240) // R
     assert(rgba[center + 2] > 240) // B
     assert(rgba[center + 3] == 255)
+}
+
+// How many places of a picture of a red ground with a green one on it, the same height, are red
+// and how many green, from an eye that goes a little further each time.
+fn grounds(ordered: bool, turned: bool) -> (i32, i32) {
+    (red, green) := (color.Color::hex(0xC02010), color.Color::hex(0x20A020))
+    (mut reds, mut greens) := (0, 0)
+    unsafe {
+        device := mffi.create_device()
+        queue := mffi.new_command_queue(device)
+        copy := mffi.new_texture_2d(device, mffi.MTL_PIXEL_FORMAT_BGRA8_UNORM, 300, 300, mffi.MTL_TEXTURE_USAGE_SHADER_READ, mffi.MTL_STORAGE_MODE_SHARED)
+        defer { objc.release(copy); objc.release(queue); objc.release(device) }
+        mut on := stage_metal.Stage::new()
+        for i in 0..stage.BUILT_IN {
+            s := stage.built_in(i)
+            on.keep(device, &s.vertices, &s.indices)
+        }
+        for step in 0..8 {
+            z := 14.0 + f32(step) * 0.37
+            mut world := stage.Scene::new(stage.Camera::looking(m3.Vec3::new(f32(step) * 0.21, 5.0, z), m3.Vec3::new(0.0, 0.0, 0.0)))
+            world.fog(5000.0, 6000.0)
+            way := m3.Vec3::new(0.0, if turned { 0.4 } else { 0.0 }, 0.0)
+            world.put(stage.Piece::new(stage.BOX, m3.Vec3::new(0.0, -0.5, 0.0), m3.Vec3::new(61.0, 1.0, 59.0), red).turned(way))
+            world.floor(m3.Vec3::new(1.3, 0.0, 0.7), 64.0, 62.0, green)
+            if ordered { world.in_order() }
+            (pieces, runs) := world.packed(stage.BUILT_IN)
+            pic := on.draw(device, queue, 300, 300, &world.frame(1.0), &pieces, &runs).unwrap()
+            cmd := objc.msg_ptr(queue, objc.sel(c"commandBuffer"))
+            enc := objc.msg_ptr(cmd, objc.sel(c"blitCommandEncoder"))
+            _ := objc.msg_ptr_2ptrs(enc, objc.sel(c"copyFromTexture:toTexture:"), pic, copy)
+            objc.msg_void(enc, objc.sel(c"endEncoding"))
+            objc.msg_void(cmd, objc.sel(c"commit"))
+            objc.msg_void(cmd, objc.sel(c"waitUntilCompleted"))
+            mut got: []u8 = []
+            mffi.readback_texture_2d(copy, 300, 300, 4, &mut got)
+            for i in 180 * 300..300 * 300 {
+                (g, r) := (i32(got[i * 4 + 1]), i32(got[i * 4 + 2]))
+                if r > g + 30 { reds += 1 } else if g > r + 30 { greens += 1 }
+            }
+        }
+    }
+    (reds, greens)
+}
+
+@test
+fn of_two_grounds_in_one_plane_the_last_lies_on_top_in_every_frame() {
+    if !target_is("macos") { return }
+    (r0, g0) := grounds(false, false)
+    assert(r0 > 1000 && g0 > 1000, f"what is mended shows: {r0} red, {g0} green")
+    print(f"as they are: {r0} red, {g0} green\n")
+    for turned in [false, true] {
+        (r, g) := grounds(true, turned)
+        assert(r == 0 && g > 200000, f"{turned}: {r} red, {g} green")
+    }
+}
+
+@test
+fn what_lies_in_no_plane_with_another_is_drawn_where_it_is() {
+    c := color.Color::hex(0xC02010)
+    mut w := stage.Scene::new(stage.Camera::looking(m3.Vec3::new(0.0, 5.0, 14.0), m3.Vec3::zero()))
+    w.floor(m3.Vec3::zero(), 60.0, 60.0, c)
+    // On the ground, beside one another, and one a little over the ground.
+    w.box(m3.Vec3::new(0.0, 0.5, 0.0), m3.Vec3::one(), c)
+    w.box(m3.Vec3::new(1.0, 0.5, 0.0), m3.Vec3::one(), c)
+    w.floor(m3.Vec3::new(9.0, 0.01, 0.0), 4.0, 4.0, c)
+    // On top of all there: the ground, then this.
+    w.floor(m3.Vec3::new(-9.0, 0.0, 0.0), 4.0, 4.0, c)
+    w.in_order()
+    mut moved: []f32 = []
+    for p in &w.pieces { moved.push(p.data[23]) }
+    for i in 0..4 { assert(moved[i] == 0.0, f"{i}: {moved[i]}") }
+    assert(moved[4] > 0.0)
+    // As many as there may be are seen to within a frame.
+    mut full := stage.Scene::new(stage.Camera::looking(m3.Vec3::new(0.0, 5.0, 14.0), m3.Vec3::zero()))
+    for i in 0..5000 { full.box(m3.Vec3::new(f32(i % 70), 0.5, f32(i / 70)), m3.Vec3::one(), c) }
+    full.floor(m3.Vec3::zero(), 200.0, 200.0, c)
+    full.floor(m3.Vec3::zero(), 190.0, 190.0, c)
+    from := time.monotonic_ns()
+    full.in_order()
+    print(f"5002 pieces: {(time.monotonic_ns() - from) / 1000} us\n")
+    assert(full.pieces[5001].data[23] > 0.0)
 }
