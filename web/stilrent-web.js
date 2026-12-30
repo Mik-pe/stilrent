@@ -228,6 +228,15 @@ class WebFontEngine {
       case 4: return `400 ${sz} ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace`;
       case 5: return `600 ${sz} ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace`;
       case 6: return `400 ${sz} Georgia, "New York", ui-serif, serif`;
+      case 7: return `700 ${sz} Georgia, "New York", ui-serif, serif`;
+      case 8: return `500 ${sz} ui-rounded, "SF Pro Rounded", "Arial Rounded MT Bold", Nunito, system-ui, sans-serif`;
+      case 9: return `800 ${sz} ui-rounded, "SF Pro Rounded", "Arial Rounded MT Bold", Nunito, system-ui, sans-serif`;
+      case 10: return `500 ${sz} "Avenir Next Condensed", "Arial Narrow", "Roboto Condensed", sans-serif-condensed, sans-serif`;
+      case 11: return `800 ${sz} "Avenir Next Condensed", "Arial Narrow", "Roboto Condensed", sans-serif-condensed, sans-serif`;
+      case 12: return `400 ${sz} "American Typewriter", Rockwell, "Roboto Slab", serif-monospace, serif`;
+      case 13: return `700 ${sz} "American Typewriter", Rockwell, "Roboto Slab", serif-monospace, serif`;
+      case 14: return `400 ${sz} "Bradley Hand", "Segoe Print", casual, cursive`;
+      case 15: return `700 ${sz} "Marker Felt", "Segoe Print", casual, cursive`;
       default: return `400 ${sz} -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif`;
     }
   }
