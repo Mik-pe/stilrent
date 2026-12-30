@@ -1,0 +1,246 @@
+// What an app gets from outside itself: the day and the time, and, through whoever shows it,
+// a picture the person picks, a reminder, something shared, and what the weather, a price or a
+// day's games are now. The person is asked first, by whoever shows the app; an app never reaches
+// the net or the device itself. Everything here is asked on `Tick` and answered at once or later:
+//
+//     on Tick:   s.sky = s.out.weather("Stockholm")
+//     view:      match &s.sky { .Here(w) => ..., .Waiting => ..., .No => ... }
+//
+// `.No` is a no of the person's, or nothing to be had: an app works without it.
+
+import std.json as json
+import std.time as time
+import ..web.ffi as web
+
+pub struct Moment {
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    // 1 is Monday, 7 is Sunday.
+    weekday: i32,
+    // Seconds since 1970, for how long ago something was.
+    unix: i64,
+}
+
+fn two(n: i32) -> string { if n < 10 { f"0{n}" } else { f"{n}" } }
+
+impl Moment {
+    // "2026-12-31", which sorts as the days do.
+    pub fn date(&self) -> string { f"{self.year}-{two(self.month)}-{two(self.day)}" }
+    // "08:05"
+    pub fn time(&self) -> string { f"{two(self.hour)}:{two(self.minute)}" }
+    // The same time `n` days later, or earlier where `n` is less than 0.
+    pub fn plus_days(&self, n: i32) -> Moment {
+        mut m := of_day(day_number(self.year, self.month, self.day) + n)
+        m.hour = self.hour
+        m.minute = self.minute
+        m.second = self.second
+        m.unix = self.unix + i64(n) * 86400
+        m
+    }
+}
+
+// Days since 1970-01-01.
+fn day_number(year: i32, month: i32, day: i32) -> i32 {
+    y := if month <= 2 { year - 1 } else { year }
+    era := (if y >= 0 { y } else { y - 399 }) / 400
+    of_era := y - era * 400
+    of_year := (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+fn of_day(n: i32) -> Moment {
+    z := n + 719468
+    era := (if z >= 0 { z } else { z - 146096 }) / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    month := if mp < 10 { mp + 3 } else { mp - 9 }
+    week := (n + 3) % 7
+    Moment {
+        year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1,
+        hour: 0, minute: 0, second: 0, weekday: (if week < 0 { week + 7 } else { week }) + 1, unix: i64(n) * 86400,
+    }
+}
+
+// Now, where the person is.
+pub fn now() -> Moment {
+    (unix, minutes) := web.wall_clock().unwrap_or((time.unix_now_ms() / 1000, 0))
+    here := unix + i64(minutes) * 60
+    mut days := here / 86400
+    mut of_day_s := here % 86400
+    if of_day_s < 0 { days -= 1; of_day_s += 86400 }
+    mut m := of_day(i32(days))
+    s := i32(of_day_s)
+    m.hour = s / 3600
+    m.minute = s % 3600 / 60
+    m.second = s % 60
+    m.unix = unix
+    m
+}
+
+// "2026-12-31" as a day; none for anything else.
+pub fn day(date: &str) -> Option<Moment> {
+    b := date.as_bytes()
+    if b.len != 10 || b[4] != 45 || b[7] != 45 { return .None }
+    n := fn[&b](from: i32, to: i32) -> i32 {
+        mut v := 0
+        for i in from..to { if b[i] < 48 || b[i] > 57 { return -1 }; v = v * 10 + i32(b[i]) - 48 }
+        v
+    }
+    (y, m, d) := (n(0, 4), n(5, 7), n(8, 10))
+    if y < 0 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    out := of_day(day_number(y, m, d))
+    if out.month != m || out.day != d { .None } else { .Some(out) }
+}
+
+pub enum Said<T> {
+    Waiting,
+    No,
+    Here(T),
+}
+
+// `sky` is one of clear, clouds, fog, rain, snow and storm; degrees are Celsius, `rain` millimetres.
+pub struct WeatherHour { time: string, temp: f32, sky: string, rain: f32 }
+pub struct WeatherDay { date: string, low: f32, high: f32, sky: string, rain: f32 }
+pub struct Weather { place: string, temp: f32, sky: string, daylight: bool, hours: []WeatherHour, days: []WeatherDay }
+
+// `change` is in percent since the day before. A share, a currency pair, a metal, a coin.
+pub struct Price { name: string, price: f64, currency: string, change: f32 }
+
+// `stands` is ahead, playing or over; `said` how far it came ("63'", "Full time") or when it starts.
+pub struct Game { home: string, away: string, home_score: string, away_score: string, stands: string, said: string }
+
+struct Asked { name: string, given: Option<string>, no: bool }
+
+pub struct Outside { asked: []Asked }
+
+impl Outside {
+    pub fn new() -> Self { Self { asked: [] } }
+
+    // The place by its name, "Stockholm".
+    pub fn weather(&mut self, place: &str) -> Said<Weather> {
+        raw := match self.hear(f"weather|{place}".as_str(), "{}") { .Here(r) => r, .No => return .No, .Waiting => return .Waiting }
+        doc := match json.Doc::parse(raw.as_str()) { .Ok(d) => d, .Err(_) => return .No }
+        r := doc.root
+        mut w := Weather { place: words(&doc, r, "place"), temp: f32(number(&doc, r, "temp")), sky: words(&doc, r, "sky"), daylight: number(&doc, r, "daylight") > 0.0, hours: [], days: [] }
+        for n in rows(&doc, r, "hours") { w.hours.push(WeatherHour { time: words(&doc, n, "time"), temp: f32(number(&doc, n, "temp")), sky: words(&doc, n, "sky"), rain: f32(number(&doc, n, "rain")) }) }
+        for n in rows(&doc, r, "days") { w.days.push(WeatherDay { date: words(&doc, n, "date"), low: f32(number(&doc, n, "low")), high: f32(number(&doc, n, "high")), sky: words(&doc, n, "sky"), rain: f32(number(&doc, n, "rain")) }) }
+        .Here(w)
+    }
+
+    // By its name or its sign: "Volvo", "AAPL", "EUR/SEK", "Bitcoin".
+    pub fn price(&mut self, of: &str) -> Said<Price> {
+        raw := match self.hear(f"price|{of}".as_str(), "{}") { .Here(r) => r, .No => return .No, .Waiting => return .Waiting }
+        doc := match json.Doc::parse(raw.as_str()) { .Ok(d) => d, .Err(_) => return .No }
+        r := doc.root
+        .Here(Price { name: words(&doc, r, "name"), price: number(&doc, r, "price"), currency: words(&doc, r, "currency"), change: f32(number(&doc, r, "change")) })
+    }
+
+    // A league's games on a day: "Premier League", "SHL", "NHL"; the day as "2026-12-31".
+    pub fn games(&mut self, league: &str, date: &str) -> Said<[]Game> {
+        raw := match self.hear(f"games|{league}|{date}".as_str(), "{}") { .Here(r) => r, .No => return .No, .Waiting => return .Waiting }
+        doc := match json.Doc::parse(raw.as_str()) { .Ok(d) => d, .Err(_) => return .No }
+        mut out: []Game = []
+        for n in rows(&doc, doc.root, "games") {
+            out.push(Game {
+                home: words(&doc, n, "home"), away: words(&doc, n, "away"), home_score: words(&doc, n, "home_score"), away_score: words(&doc, n, "away_score"),
+                stands: words(&doc, n, "stands"), said: words(&doc, n, "said"),
+            })
+        }
+        .Here(out)
+    }
+
+    // Asks for the same again, as when the person pulls for what is new: what came before is let go.
+    pub fn again(&mut self) { self.asked.clear() }
+
+    fn hear(&mut self, name: &str, with: &str) -> Said<string> {
+        for i in 0..self.asked.len {
+            if self.asked[i].name != name { continue }
+            if self.asked[i].no { return .No }
+            if .Some(g) := &self.asked[i].given { return .Here(g.clone()) }
+            raw := match web.storage_get(f"host.said:{name}") { .Some(r) => r, .None => return .Waiting }
+            if raw.len == 0 { return .Waiting }
+            is_no := raw == "no"
+            self.asked[i].no = is_no
+            if is_no { return .No }
+            self.asked[i].given = .Some(raw.clone())
+            return .Here(raw)
+        }
+        self.asked.push(Asked { name: name.to_string(), given: .None, no: false })
+        web.storage_set(f"host.said:{name}", "")
+        web.storage_set(f"host.ask:{name}", with.to_string())
+        .Waiting
+    }
+}
+
+fn words(doc: &json.Doc, at: i32, name: &str) -> string {
+    n := doc.field(at, name)
+    if n < 0 { return "" }
+    match doc.as_str(n) { .Some(s) => s.to_string(), .None => "" }
+}
+
+fn number(doc: &json.Doc, at: i32, name: &str) -> f64 {
+    n := doc.field(at, name)
+    if n < 0 { return 0.0 }
+    doc.as_f64(n).unwrap_or(0.0)
+}
+
+fn rows(doc: &json.Doc, at: i32, name: &str) -> []i32 {
+    n := doc.field(at, name)
+    if n < 0 { return [] }
+    mut out: []i32 = []
+    for c in doc.children(n) { out.push(c) }
+    out
+}
+
+// Called on a press: a reminder that rings with the app closed, `date` as "2026-12-31" and `clock`
+// as "08:00". The person says yes to each, in a question of the one who shows the app.
+pub fn remind(words: &str, date: &str, clock: &str) {
+    mut w := json.Writer::new()
+    _ := w.object()
+    _ := w.key("words")
+    _ := w.string(words)
+    _ := w.key("at")
+    _ := w.string(f"{date}T{clock}".as_str())
+    _ := w.end()
+    web.storage_set("host.ask:remind", w.finish().unwrap_or("{}"))
+}
+
+// Called on a press: hands words (a list, a table as CSV) to whoever the person then picks.
+pub fn share(words: &str) {
+    mut w := json.Writer::new()
+    _ := w.object()
+    _ := w.key("words")
+    _ := w.string(words)
+    _ := w.end()
+    web.storage_set("host.ask:share", w.finish().unwrap_or("{}"))
+}
+
+// Called on a press: lets the person pick a picture, kept under `name` until another is picked.
+pub fn pick_picture(name: &str) { web.pick_picture(name.to_string()) }
+
+// The picture kept under `name`, for `ui.image_file_cover` and its like; none while there is none.
+pub fn picture(name: &str) -> Option<string> {
+    held := web.storage_get(name.to_string())?
+    if held.len < 32 { return .None }
+    // Another picture under the same name is another picture to draw.
+    mut h: u32 = 2166136261
+    for b in held.as_bytes() { h = h.bit_xor(u32(b)).wrapping_mul(16777619) }
+    .Some(f"kept:{name}#{h}")
+}
+
+@test fn a_day_is_reckoned_over_months_and_years() {
+    d := day("2026-12-31").unwrap()
+    assert(d.weekday == 4 && d.date() == "2026-12-31")
+    assert(d.plus_days(1).date() == "2027-01-01" && d.plus_days(1).weekday == 5)
+    assert(day("2028-02-28").unwrap().plus_days(1).date() == "2028-02-29")
+    assert(day("2026-03-01").unwrap().plus_days(-1).date() == "2026-02-28")
+    for bad in ["", "2026-02-30", "2026-13-01", "2026/01/01", "2026-1-01x"] { assert(day(bad).is_none(), bad) }
+    n := now()
+    assert(n.year >= 2026 && n.weekday >= 1 && n.weekday <= 7 && n.time().len == 5)
+}

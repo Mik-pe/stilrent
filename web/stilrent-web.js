@@ -1508,6 +1508,37 @@ function computeCanvasBacking(rectW, rectH, dprIn, devicePixelSize, maxTexDim, a
  * @param {string | URL} wasmUrl
  * @param {{ assetBaseUrl?: string, onStatus?: (msg: string) => void, onError?: (err: Error) => void }} [options]
  */
+// A picture kept in storage under `kept:<key>#<which>`, as `web_pick_picture` leaves one.
+async function keptPicture(path) {
+  const cut = path.lastIndexOf('#');
+  const held = localStorage.getItem('stilrent:' + path.slice(5, cut < 0 ? undefined : cut)) || '';
+  const [head, body] = held.split(',');
+  if (!/^data:image\/(jpeg|png);base64$/.test(head)) throw new Error('no picture is kept there');
+  return new Blob([Uint8Array.from(atob(body), (c) => c.charCodeAt(0))], { type: head.slice(5, -7) });
+}
+
+// `file` upright and small enough to be kept: a JPEG in a data address of less than 48 KiB.
+async function smallPicture(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  try {
+    for (let most = 1024; most >= 128; most = Math.round(most * 0.8)) {
+      const by = Math.min(1, most / Math.max(bmp.width, bmp.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(bmp.width * by));
+      c.height = Math.max(1, Math.round(bmp.height * by));
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(bmp, 0, 0, c.width, c.height);
+      const said = c.toDataURL('image/jpeg', 0.8);
+      if (said.length < 48 * 1024) return said;
+    }
+  } finally {
+    bmp.close();
+  }
+  throw new Error('too large');
+}
+
 export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
   const assetBaseUrl = (options.assetBaseUrl ?? 'assets/').replace(/\/?$/, '/');
   const onStatus = options.onStatus || (() => {});
@@ -1739,11 +1770,10 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       const entry = { status: 0, handle: 0, w: 0, h: 0 };
       imageStates.set(path, entry);
       const url = resolveAssetUrl(path);
-      fetch(url)
-        .then((res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-          return res.blob();
-        })
+      (path.startsWith('kept:') ? keptPicture(path) : fetch(url).then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+        return res.blob();
+      }))
         .then((blob) => createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }))
         .then((bmp) => {
           if (destroyed) { bmp.close(); return; }
@@ -1886,6 +1916,32 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       } catch (_) {
         return -1;
       }
+    },
+    web_wall_clock: (outPtr) => {
+      const now = new Date();
+      const out = new Float64Array(getMem(), outPtr, 2);
+      out[0] = Math.floor(now.getTime() / 1000);
+      out[1] = -now.getTimezoneOffset();
+    },
+    web_pick_picture: (kPtr, kLen) => {
+      const key = readUtf8(kPtr, kLen);
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'image/*';
+      input.onchange = async () => {
+        const file = input.files && input.files[0];
+        if (!file || destroyed) return;
+        try {
+          localStorage.setItem('stilrent:' + key, await smallPicture(file));
+        } catch (err) {
+          console.warn('[Stilrent] The picture could not be kept', err);
+        }
+        if (instance && !destroyed) {
+          instance.exports.stilrent_web_notify_asset_ready();
+          scheduleFrame();
+        }
+      };
+      input.click();
     },
     web_storage_set: (kPtr, kLen, vPtr, vLen) => {
       try {
