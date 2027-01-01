@@ -1517,6 +1517,33 @@ function computeCanvasBacking(rectW, rectH, dprIn, devicePixelSize, maxTexDim, a
  * @param {string | URL} wasmUrl
  * @param {{ assetBaseUrl?: string, onStatus?: (msg: string) => void, onError?: (err: Error) => void }} [options]
  */
+// A name for an entry that no other has, on any device; they sort as they were made.
+let lastId = 0;
+function newId() {
+  lastId = Math.max(lastId + 1, Date.now());
+  let id = lastId.toString(36).padStart(9, '0');
+  for (const b of crypto.getRandomValues(new Uint8Array(6))) id += (b % 36).toString(36);
+  return id;
+}
+
+// The entries kept as `<log>/<id>`: with `asked` as `<log>/<after>` the ids that sort after that one,
+// a line each, as many as a reading of 64 KiB holds. One kept as "" was ended.
+function entriesKept(storage, asked) {
+  const cut = asked.lastIndexOf('/') + 1;
+  const log = 'stilrent:' + asked.slice(0, cut);
+  const after = asked.slice(cut);
+  const ids = [];
+  for (const k of storage.keys()) {
+    if (!k.startsWith(log)) continue;
+    const id = k.slice(log.length);
+    if (id > after && !/[/\n]/.test(id) && storage.getItem(k)) ids.push(id);
+  }
+  ids.sort();
+  let many = 0;
+  for (let size = 0; many < ids.length && (size += ids[many].length + 1) <= 20000; many++);
+  return ids.slice(0, many).join('\n');
+}
+
 // A picture kept in storage under `kept:<key>#<which>`, as `web_pick_picture` leaves one.
 async function keptPicture(path) {
   const cut = path.lastIndexOf('#');
@@ -1767,6 +1794,12 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
 
   // Photos by name: one that waits to be read (a canvas), null while it is looked for, false once read.
   const photos = new Map();
+  // Where the program's texts are kept: the page's own storage, or one its host gives.
+  const storage = options.storage || {
+    keys: () => Object.keys(localStorage),
+    getItem: (k) => localStorage.getItem(k),
+    setItem: (k, v) => localStorage.setItem(k, v),
+  };
   const getMem = () => instance.exports.memory.buffer;
   const readUtf8 = (ptr, len) => {
     if (!ptr || len <= 0) return '';
@@ -2006,7 +2039,10 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     },
     web_storage_get: (kPtr, kLen, outPtr, cap) => {
       try {
-        const val = localStorage.getItem('stilrent:' + readUtf8(kPtr, kLen));
+        const key = readUtf8(kPtr, kLen);
+        const val = key === 'host.id' ? newId()
+          : key.startsWith('host.entries:') ? entriesKept(storage, key.slice(13))
+            : storage.getItem('stilrent:' + key);
         if (val === null) return -1;
         const bytes = encoder.encode(val);
         const n = Math.min(bytes.length, cap);
@@ -2027,7 +2063,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
       pickImage(async (file) => {
         if (destroyed) return;
         try {
-          localStorage.setItem('stilrent:' + key, await smallPicture(file));
+          storage.setItem('stilrent:' + key, await smallPicture(file));
         } catch (err) {
           console.warn('[Stilrent] The picture could not be kept', err);
         }
@@ -2091,7 +2127,7 @@ export async function mountStilrentApp(canvas, wasmUrl, options = {}) {
     },
     web_storage_set: (kPtr, kLen, vPtr, vLen) => {
       try {
-        localStorage.setItem('stilrent:' + readUtf8(kPtr, kLen), readUtf8(vPtr, vLen));
+        storage.setItem('stilrent:' + readUtf8(kPtr, kLen), readUtf8(vPtr, vLen));
       } catch (_) {}
     },
   };

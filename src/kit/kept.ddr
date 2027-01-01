@@ -1,0 +1,127 @@
+// What an app keeps as entries: a list, a log, results. What is kept is common to all who have the
+// app once it is shared. Each entry stands by itself under an id of its own, so that two who add at
+// once both have theirs there, and what others do comes while the app is open:
+//
+//     the state:    runs: kept.Log            made by kept.Log::new("runs"), with what was kept
+//     on a press:   s.runs.add("5 km\tAnna")      s.runs.change(i, "6 km\tAnna")      s.runs.end(i)
+//     on Tick:      if s.runs.news() { return true }
+//     view:         for e in &s.runs.entries { ui.text(e.text) }
+//
+// An entry's text is the app's own to write and read. They stand in the order they were added, at
+// most 2000 in all, and are kept at once.
+
+import std.array as array
+import std.parse as parse
+import std.text as text
+import std.time as time
+import ..web.ffi as web
+
+pub struct Entry { id: string, text: string }
+
+// `lists`: whether the host names the entries there are and gives ids.
+pub struct Log { name: string, entries: []Entry, heard: i32, lists: bool }
+
+// How many times what the app keeps was changed by others since it opened. What is kept with
+// `web.storage_set` is read again when this is another number than it was.
+pub fn changes() -> i32 {
+    match web.storage_get("host.changed") { .Some(n) => parse.value<i32>(n).unwrap_or(0), .None => 0 }
+}
+
+impl Log {
+    pub fn new(name: &str) -> Log {
+        mut log := Log { name: name.to_string(), entries: [], heard: changes(), lists: web.storage_get("host.id").is_some() }
+        log.entries = log.read()
+        log
+    }
+
+    // Reads again what others changed, and says whether anything did. Asked on `Tick` alone, an
+    // entry's place is still the one that was drawn when a press on it comes.
+    pub fn news(&mut self) -> bool {
+        now := changes()
+        if now == self.heard { return false }
+        self.heard = now
+        there := self.read()
+        mut same := there.len == self.entries.len
+        for i in 0..there.len { same = same && there[i].id == self.entries[i].id && there[i].text == self.entries[i].text }
+        if !same { self.entries = there }
+        !same
+    }
+
+    // Adds an entry last. One with no text is none.
+    pub fn add(&mut self, text: &str) {
+        if text.len == 0 { return }
+        id := new_id(self.entries.len)
+        web.storage_set(f"{self.name}/{id}", text.to_string())
+        self.entries.push(Entry { id: id, text: text.to_string() })
+        self.list()
+    }
+
+    // Gives the entry at place `i` another text.
+    pub fn change(&mut self, i: i32, text: &str) {
+        if i < 0 || i >= self.entries.len { return }
+        if text.len == 0 { self.end(i); return }
+        web.storage_set(f"{self.name}/{self.entries[i].id}", text.to_string())
+        self.entries[i].text = text.to_string()
+    }
+
+    // Takes the entry at place `i` away.
+    pub fn end(&mut self, i: i32) {
+        if i < 0 || i >= self.entries.len { return }
+        gone := self.entries.remove(i)
+        web.storage_set(f"{self.name}/{gone.id}", "")
+        self.list()
+    }
+
+    fn read(&self) -> []Entry {
+        mut ids: []string = []
+        if !self.lists { ids = text.split(web.storage_get(self.listed()).unwrap_or(""), "\n") }
+        mut after := ""
+        while self.lists {
+            page := web.storage_get(f"host.entries:{self.name}/{after}").unwrap_or("")
+            if page.len == 0 { break }
+            for id in text.split(page, "\n") { after = id.clone(); ids.push(id.clone()) }
+        }
+        mut out: []Entry = []
+        for id in &ids {
+            if id.len == 0 { continue }
+            kept := web.storage_get(f"{self.name}/{id}").unwrap_or("")
+            if kept.len > 0 { out.push(Entry { id: id.clone(), text: kept }) }
+        }
+        array.sort_by(&mut out, &fn(a: &Entry, b: &Entry) -> Ordering { a.id.as_str().cmp(b.id.as_str()) })
+        out
+    }
+
+    // For a host that lists no entries the ids are kept beside them.
+    fn listed(&self) -> string { f"{self.name}.ids" }
+
+    fn list(&self) {
+        if self.lists { return }
+        mut ids := ""
+        for e in &self.entries { ids += e.id + "\n" }
+        web.storage_set(self.listed(), ids)
+    }
+}
+
+// The host's own where it gives one, else by the time.
+fn new_id(many: i32) -> string {
+    if .Some(id) := web.storage_get("host.id") { return id }
+    f"{time.unix_now_ms()}-{web.now_ms()}-{many}"
+}
+
+@test fn entries_are_added_changed_and_taken_away_by_their_place() {
+    mut log := Log::new("runs")
+    assert(log.entries.len == 0 && !log.news())
+    log.add("5 km\tAnna")
+    log.add("3 km\tErik")
+    log.add("")
+    log.add("8 km\tAnna")
+    assert(log.entries.len == 3 && log.entries[1].text == "3 km\tErik")
+    assert(log.entries[0].id != log.entries[1].id && log.entries[1].id != log.entries[2].id)
+    log.change(1, "4 km\tErik")
+    log.change(7, "nothing")
+    log.end(0)
+    log.end(-1)
+    assert(log.entries.len == 2 && log.entries[0].text == "4 km\tErik" && log.entries[1].text == "8 km\tAnna")
+    log.change(1, "")
+    assert(log.entries.len == 1)
+}
