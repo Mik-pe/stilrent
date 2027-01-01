@@ -1517,11 +1517,12 @@ function computeCanvasBacking(rectW, rectH, dprIn, devicePixelSize, maxTexDim, a
  * @param {string | URL} wasmUrl
  * @param {{ assetBaseUrl?: string, onStatus?: (msg: string) => void, onError?: (err: Error) => void }} [options]
  */
-// A name for an entry that no other has, on any device; they sort as they were made.
+// A name for an entry that no other has, on any device; they sort as they were made, by the time in
+// milliseconds as those `kit/kept.ddr` makes itself do.
 let lastId = 0;
 function newId() {
   lastId = Math.max(lastId + 1, Date.now());
-  let id = lastId.toString(36).padStart(9, '0');
+  let id = lastId + '-';
   for (const b of crypto.getRandomValues(new Uint8Array(6))) id += (b % 36).toString(36);
   return id;
 }
